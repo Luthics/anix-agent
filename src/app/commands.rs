@@ -1213,13 +1213,36 @@ impl Workbench {
             }
             BuiltinSlashCommand::Compact => {
                 let wid = self.focused_worker.clone();
-                if let Some(st) = self.workers.get_mut(&wid) {
-                    match st.handle.send_compact() {
-                        Ok(()) => self.push_notice(
+                if wid == "main" {
+                    if !self.session_persisted || !self.meta.active_wal.is_file() {
+                        return self.push_notice(
                             terminal,
-                            Color::Cyan,
-                            format!("🗜 sent `Anix-Control: compact` to `{wid}`"),
-                        ),
+                            Color::DarkGray,
+                            "nothing to compact yet — send a prompt first",
+                        );
+                    }
+                    self.ensure_main_worker_ready(terminal)?;
+                }
+                if let Some(st) = self.workers.get_mut(&wid) {
+                    if !st.handle.alive {
+                        return self.push_notice(
+                            terminal,
+                            Color::Yellow,
+                            format!("worker `{wid}` is not running — cannot compact"),
+                        );
+                    }
+                    match st.handle.send_compact() {
+                        Ok(()) => {
+                            st.compacting = true;
+                            if st.busy_since.is_none() {
+                                st.busy_since = Some(Instant::now());
+                            }
+                            self.push_notice(
+                                terminal,
+                                Color::Cyan,
+                                format!("🗜 sent `Anix-Control: compact` to `{wid}`"),
+                            )
+                        }
                         Err(err) => self.push_notice(
                             terminal,
                             Color::Red,

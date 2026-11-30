@@ -388,6 +388,8 @@ impl TurnTpsTracker {
 struct WorkerUiState {
     handle: WorkerHandle,
     streaming_reasoning: String,
+    receiving_reasoning: bool,
+    compacting: bool,
     text_streamer: MarkdownStreamer,
     turn_reply_buf: String,
     last_assistant_reply: String,
@@ -433,6 +435,8 @@ impl WorkerUiState {
         Self {
             handle,
             streaming_reasoning: String::new(),
+            receiving_reasoning: false,
+            compacting: false,
             text_streamer: MarkdownStreamer::new(),
             turn_reply_buf: String::new(),
             last_assistant_reply: String::new(),
@@ -1620,6 +1624,10 @@ impl Workbench {
                 let mut woke_async = false;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = true;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.text_streamer.reset();
                     st.turn_reply_buf.clear();
                     if !st.plan_steps.is_empty()
                         && st.plan_steps.iter().all(|s| {
@@ -1691,12 +1699,14 @@ impl Workbench {
             WorkerEvent::ReasoningDelta { worker_id, text } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_stream_delta(text.chars().count(), Instant::now());
+                    st.receiving_reasoning = true;
                     st.streaming_reasoning.push_str(&text);
                 }
             }
             WorkerEvent::TextDelta { worker_id, text } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_stream_delta(text.chars().count(), Instant::now());
+                    st.receiving_reasoning = false;
                     st.turn_reply_buf.push_str(&text);
                     st.text_streamer.push_delta(&text);
                 }
@@ -1707,6 +1717,9 @@ impl Workbench {
                 tool_name,
                 cmd,
             } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.receiving_reasoning = false;
+                }
                 // Flush any preliminary assistant text/thinking before tool execution.
                 if worker_id == self.focused_worker {
                     self.flush_focused_buffers(terminal, false)?;
@@ -1835,24 +1848,79 @@ impl Workbench {
             }
             WorkerEvent::Compact {
                 worker_id,
+                ts,
                 reason,
                 checkpoint_turn,
                 leaf_id,
+                compact_usage,
+                cumulative_usage,
+                cumulative_cost_usd,
+                context,
             } => {
-                if let Some(st) = self.workers.get_mut(&worker_id)
-                    && leaf_id.is_some()
-                {
-                    st.handle.current_leaf = leaf_id;
+                let mut resolved_leaf = None;
+                let mut ctx_suffix = String::new();
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    // Always reset stream buffers on compaction so no internal summary delta
+                    // (including from older `anix` binaries) can leak into the next turn or
+                    // trigger premature per-token Thought flushing.
+                    st.text_streamer.reset();
+                    st.streaming_reasoning.clear();
+                    st.receiving_reasoning = false;
+                    st.turn_reply_buf.clear();
+                    st.compacting = false;
+                    if reason.eq_ignore_ascii_case("Anix-Control: compact") {
+                        st.handle.busy = false;
+                        st.busy_since = None;
+                        st.tps.on_abort_or_idle();
+                    }
+                    if let Some(u) = cumulative_usage {
+                        st.handle.session_usage = u;
+                    }
+                    if cumulative_cost_usd.is_some() {
+                        st.handle.session_cost_usd = cumulative_cost_usd;
+                    }
+                    if let Some(cu) = compact_usage {
+                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
+                        let prov = (!st.handle.current_provider.is_empty())
+                            .then(|| st.handle.current_provider.clone())
+                            .or_else(|| st.handle.spec.provider.clone());
+                        let model = if !st.handle.current_model.is_empty() {
+                            st.handle.current_model.clone()
+                        } else {
+                            st.handle.spec.model.clone().unwrap_or_default()
+                        };
+                        st.turn_usage_log.push(TurnUsageRecord {
+                            ts_unix,
+                            provider: prov,
+                            model,
+                            usage: cu,
+                            is_aggregate_baseline: false,
+                        });
+                    }
+                    if let Some(c) = context {
+                        let pct = if c.max_tokens > 0 {
+                            (c.tokens.saturating_mul(100) / u64::from(c.max_tokens)).min(100)
+                        } else {
+                            0
+                        };
+                        ctx_suffix = format!(" · ctx {pct}%");
+                        st.handle.context = Some(c);
+                    }
+                    if leaf_id.is_some() {
+                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
+                        st.handle.current_leaf = safe_leaf;
+                        resolved_leaf = safe_leaf;
+                    }
                 }
-                if worker_id == "main" && leaf_id.is_some() {
-                    self.meta.active_leaf = leaf_id;
+                if worker_id == "main" && resolved_leaf.is_some() {
+                    self.meta.active_leaf = resolved_leaf;
                     let _ = save_session_meta(&self.session_dir, &self.meta);
                 }
                 self.push_notice(
                     terminal,
                     Color::Cyan,
                     format!(
-                        "🗜 [{worker_id}] compacted context ({reason}, checkpoint turn #{checkpoint_turn})"
+                        "🗜 [{worker_id}] compacted context ({reason}, checkpoint turn #{checkpoint_turn}{ctx_suffix})"
                     ),
                 )?;
             }
@@ -1923,6 +1991,8 @@ impl Workbench {
                     st.last_exit_code = Some(exit_code);
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
                     st.active_tools.clear();
                     st.queued_steering.clear();
                     if !st.turn_reply_buf.trim().is_empty() {
@@ -1984,6 +2054,7 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.compacting = false;
                     st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
                 }
@@ -1996,6 +2067,11 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.text_streamer.reset();
+                    st.turn_reply_buf.clear();
                     st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
                 }
@@ -2028,6 +2104,11 @@ impl Workbench {
                     st.handle.alive = false;
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.text_streamer.reset();
+                    st.turn_reply_buf.clear();
                     st.active_tools.clear();
                     st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
@@ -2117,7 +2198,8 @@ impl Workbench {
             let Some(st) = self.workers.get_mut(&self.focused_worker) else {
                 return Ok(());
             };
-            let reasoning = if st.text_streamer.has_visible_content()
+            let reasoning = if !st.receiving_reasoning
+                && st.text_streamer.has_visible_content()
                 && !st.streaming_reasoning.trim().is_empty()
             {
                 let r = std::mem::take(&mut st.streaming_reasoning);

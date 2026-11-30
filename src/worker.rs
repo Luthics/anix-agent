@@ -149,9 +149,14 @@ pub enum WorkerEvent {
     },
     Compact {
         worker_id: String,
+        ts: String,
         reason: String,
         checkpoint_turn: u64,
         leaf_id: Option<u64>,
+        compact_usage: Option<TokenUsage>,
+        cumulative_usage: Option<TokenUsage>,
+        cumulative_cost_usd: Option<f64>,
+        context: Option<ContextWatermark>,
     },
     Fold {
         worker_id: String,
@@ -803,12 +808,27 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
         }),
         "compact" => Some(WorkerEvent::Compact {
             worker_id: wid,
+            ts: env.ts,
             reason: str_field(f.get("reason")),
             checkpoint_turn: f
                 .get("checkpoint_turn")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             leaf_id: f.get("leaf_id").and_then(Value::as_u64),
+            compact_usage: f
+                .get("compact_usage")
+                .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
+            cumulative_usage: f
+                .get("cumulative_usage")
+                .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
+            cumulative_cost_usd: f
+                .get("cumulative_usage")
+                .and_then(|v| v.get("cost"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            context: f
+                .get("context")
+                .and_then(|v| serde_json::from_value::<ContextWatermark>(v.clone()).ok()),
         }),
         "fold" => Some(WorkerEvent::Fold {
             worker_id: wid,

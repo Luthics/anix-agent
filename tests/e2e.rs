@@ -408,17 +408,26 @@ for line in sys.stdin:
     );
     assert!(main_leaf.is_some(), "expected CycleEnd leaf_id");
 
-    // Trigger online `Anix-Control: compact` and verify Compact trace event!
+    // Trigger online `Anix-Control: compact` and verify Compact trace event without leaked deltas!
     main_worker.send_compact().expect("send compact");
     let mut saw_compact = false;
+    let mut saw_compact_context = false;
+    let mut leaked_delta = false;
     let compact_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < compact_deadline {
         if let Ok(msg) = ev_rx.recv_timeout(Duration::from_millis(200)) {
             match msg.event {
+                WorkerEvent::TextDelta { .. } | WorkerEvent::ReasoningDelta { .. } => {
+                    leaked_delta = true;
+                }
                 WorkerEvent::Compact {
-                    worker_id, leaf_id, ..
+                    worker_id,
+                    leaf_id,
+                    context,
+                    ..
                 } if worker_id == "main" => {
                     saw_compact = true;
+                    saw_compact_context = context.is_some();
                     if leaf_id.is_some() {
                         main_leaf = leaf_id;
                     }
@@ -432,6 +441,14 @@ for line in sys.stdin:
     assert!(
         saw_compact,
         "expected Compact event after Anix-Control: compact"
+    );
+    assert!(
+        !leaked_delta,
+        "compaction must not leak internal summary/reasoning deltas into worker stream"
+    );
+    assert!(
+        saw_compact_context,
+        "Compact event should carry updated post-compact context watermark"
     );
 
     // Fork WAL via `anix fork` & verify WalGraph + cross-file load_recent_replay!

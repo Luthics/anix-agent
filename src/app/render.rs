@@ -62,7 +62,8 @@ impl Workbench {
                     status_count += 1;
                 }
             }
-            if !st.streaming_reasoning.trim().is_empty() && !st.text_streamer.has_visible_content()
+            if !st.streaming_reasoning.trim().is_empty()
+                && (st.receiving_reasoning || !st.text_streamer.has_visible_content())
             {
                 status_count += 1;
             }
@@ -1840,7 +1841,8 @@ impl Workbench {
             if !st.plan_steps.is_empty() {
                 status_lines.extend(plan_checklist_lines(&st.plan_steps, width));
             }
-            if !st.streaming_reasoning.trim().is_empty() && !st.text_streamer.has_visible_content()
+            if !st.streaming_reasoning.trim().is_empty()
+                && (st.receiving_reasoning || !st.text_streamer.has_visible_content())
             {
                 let tail = tail_preview(&st.streaming_reasoning, width.saturating_sub(14));
                 status_lines.push(Line::from(vec![
@@ -1930,7 +1932,9 @@ impl Workbench {
             if st.handle.busy {
                 let spin = SPINNER_FRAMES[self.spinner_idx];
                 let elapsed = st.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                let phase = if !st.active_tools.is_empty() {
+                let phase = if st.compacting {
+                    "compacting…"
+                } else if !st.active_tools.is_empty() {
                     "running tool…"
                 } else {
                     "streaming…"
@@ -2687,10 +2691,12 @@ impl Workbench {
         } else if let Some(w) = st
             && w.handle.busy
         {
-            if !w.active_tools.is_empty() {
+            if w.compacting {
+                "compact"
+            } else if !w.active_tools.is_empty() {
                 "tool"
             } else if !w.streaming_reasoning.trim().is_empty()
-                && !w.text_streamer.has_visible_content()
+                && (w.receiving_reasoning || !w.text_streamer.has_visible_content())
             {
                 "thinking"
             } else {
