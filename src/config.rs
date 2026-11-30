@@ -61,7 +61,7 @@ impl BangMode {
 /// live here. Human-authored model pricing & effort profiles live in read-only
 /// `~/.config/anix-agent/models.toml`; incidental runtime state (`recent_models`, `model_efforts`)
 /// lives in `$XDG_STATE_HOME/anix-agent/state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     /// Default shell approval policy when `--mode` is not explicitly passed on CLI (`ask|auto|plan`).
@@ -81,6 +81,12 @@ pub struct AgentConfig {
     /// Emit terminal bell + OSC 9 notification when a turn exceeds this many seconds or requires
     /// shell approval (`0` disables notifications, default `10`).
     pub notify_after_secs: u64,
+    /// Display currency for `{cost}`, `/context`, and `/model` (`"native"` shows each model's
+    /// native currency; `"CNY"`, `"USD"`, `"EUR"`, ... converts all spend to that currency).
+    pub currency: String,
+    /// Optional FX rate overrides (units of currency per `1.0 USD`, e.g. `{"CNY": 7.25}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fx_rates: BTreeMap<String, f64>,
     /// DIY status bar template rendered dynamically with `{var}` placeholders (see `/statusbar vars`).
     pub status_bar: String,
 }
@@ -110,6 +116,8 @@ impl Default for AgentConfig {
             bang_shell,
             always_allowed_commands: Vec::new(),
             notify_after_secs: 10,
+            currency: crate::pricing::DISPLAY_CURRENCY_NATIVE.to_owned(),
+            fx_rates: BTreeMap::new(),
             status_bar: DEFAULT_STATUS_BAR.to_owned(),
         }
     }
@@ -581,6 +589,41 @@ impl AgentConfig {
                 self.bang_shell = s.to_owned();
                 Ok(format!("bang_shell = \"{s}\""))
             }
+            "currency" => {
+                let norm = crate::pricing::normalize_display_currency(value)?;
+                self.currency = norm.clone();
+                Ok(format!("currency = \"{norm}\""))
+            }
+            "fx" | "fx_rates" => {
+                let trimmed = value.trim();
+                if trimmed.eq_ignore_ascii_case("reset") || trimmed.eq_ignore_ascii_case("clear") {
+                    self.fx_rates.clear();
+                    return Ok("fx_rates = {} (cleared)".into());
+                }
+                let mut updated = Vec::new();
+                for token in trimmed.split_whitespace() {
+                    let (raw_code, raw_rate) = token.split_once('=').ok_or_else(|| {
+                        format!("invalid fx entry `{token}` (expected e.g. `CNY=7.25` or `reset`)")
+                    })?;
+                    let code = crate::pricing::normalize_currency(raw_code);
+                    if code == "USD" {
+                        return Err("USD is the base currency (always 1.0)".into());
+                    }
+                    let rate: f64 = raw_rate
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid rate `{raw_rate}` for `{code}`"))?;
+                    if !rate.is_finite() || rate <= 0.0 {
+                        return Err(format!("rate for `{code}` must be positive"));
+                    }
+                    self.fx_rates.insert(code.clone(), rate);
+                    updated.push(format!("{code}={rate}"));
+                }
+                if updated.is_empty() {
+                    return Err("expected `CODE=RATE` (e.g. `CNY=7.25`) or `reset`".into());
+                }
+                Ok(format!("fx_rates updated: {}", updated.join(", ")))
+            }
             "status_bar" => {
                 let tpl = resolve_preset(value)
                     .map(ToOwned::to_owned)
@@ -592,7 +635,7 @@ impl AgentConfig {
                 Ok(format!("status_bar = \"{tpl}\""))
             }
             other => Err(format!(
-                "unknown config key `{other}` (valid: bang_mode, default_mode, notify_after_secs, status_bar, auto_resume_last, expand_details, replay_turns, bang_shell)"
+                "unknown config key `{other}` (valid: bang_mode, default_mode, currency, fx, notify_after_secs, status_bar, auto_resume_last, expand_details, replay_turns, bang_shell)"
             )),
         }
     }
@@ -791,6 +834,8 @@ mod tests {
                 c.set_field("bang_mode", "trigger").unwrap();
                 c.set_field("auto_resume_last", "true").unwrap();
                 c.set_field("notify_after_secs", "0").unwrap();
+                c.set_field("currency", "rmb").unwrap();
+                c.set_field("fx", "CNY=7.20").unwrap();
             })
             .unwrap();
 
@@ -799,6 +844,8 @@ mod tests {
         assert_eq!(reloaded.bang_mode, BangMode::Trigger);
         assert!(reloaded.auto_resume_last);
         assert_eq!(reloaded.notify_after_secs, 0);
+        assert_eq!(reloaded.currency, "CNY");
+        assert_eq!(reloaded.fx_rates.get("CNY"), Some(&7.20));
 
         fs::write(
             &path,

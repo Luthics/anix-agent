@@ -1293,6 +1293,11 @@ fn compute_completion(
                 "notify_after_secs",
                 "Bell/OSC 9 alert threshold in secs (0 disables, default 10)",
             ),
+            (
+                "currency",
+                "Display currency for costs: native | CNY | USD | EUR | ...",
+            ),
+            ("fx", "Set FX rate per 1 USD (e.g. CNY=7.25) or `reset`"),
             ("bang_shell", "Shell used for `!cmd` (default $SHELL)"),
             (
                 "status_bar",
@@ -1367,6 +1372,41 @@ fn compute_completion(
         ]
         .into_iter()
         .filter(|(v, _)| v.starts_with(&q))
+        .map(|(v, desc)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: true,
+            append_space: false,
+        })
+        .collect(),
+        ("/config", 1, Some("currency")) => [
+            ("native", "Show each model/provider in its native currency"),
+            ("CNY", "Convert and display all spend in RMB (¥)"),
+            ("USD", "Convert and display all spend in USD ($)"),
+            ("EUR", "Convert and display all spend in EUR (€)"),
+            ("JPY", "Convert and display all spend in JPY (¥)"),
+        ]
+        .into_iter()
+        .filter(|(v, _)| v.to_ascii_lowercase().starts_with(&q))
+        .map(|(v, desc)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: true,
+            append_space: false,
+        })
+        .collect(),
+        ("/config", 1, Some("fx" | "fx_rates")) => [
+            ("CNY=7.25", "Set 1 USD = 7.25 CNY"),
+            ("EUR=0.92", "Set 1 USD = 0.92 EUR"),
+            (
+                "reset",
+                "Clear custom FX overrides (use models.toml / defaults)",
+            ),
+        ]
+        .into_iter()
+        .filter(|(v, _)| v.to_ascii_lowercase().starts_with(&q))
         .map(|(v, desc)| CompletionItem {
             label: v.to_owned(),
             insert: v.to_owned(),

@@ -115,7 +115,7 @@ pub const AVAILABLE_VARS: &[(&str, &str)] = &[
     ("plan", "Active plan progress (e.g. 2/5, empty if no plan)"),
     (
         "cost",
-        "Session USD spend (provider usage.cost > ~/.config/anix-agent/models.toml > /models cache)",
+        "Session spend (multi-currency: usage.cost > models.toml flat/tiers/schedules/expr > /models cache)",
     ),
     (
         "exit_code",
@@ -193,7 +193,8 @@ pub struct StatusVars {
     pub tools: u64,
     pub active_tool: Option<String>,
     pub plan_progress: Option<String>,
-    pub cost_usd: Option<f64>,
+    pub cost_amount: Option<f64>,
+    pub cost_currency: String,
     pub cost_estimated: bool,
     pub last_exit_code: Option<i32>,
     pub leaf: Option<u64>,
@@ -408,9 +409,9 @@ impl StatusVars {
                 Style::default().fg(Color::Cyan),
             )),
             "cost" => Some((
-                self.cost_usd
-                    .map(|usd| {
-                        let s = fmt_usd_compact(usd);
+                self.cost_amount
+                    .map(|amt| {
+                        let s = crate::pricing::format_money(amt, &self.cost_currency);
                         if self.cost_estimated {
                             format!("~{s}")
                         } else {
@@ -532,7 +533,7 @@ impl StatusVars {
             "tools" => self.tools > 0,
             "active_tool" => self.active_tool.as_deref().is_some_and(|s| !s.is_empty()),
             "plan" => self.plan_progress.as_deref().is_some_and(|s| !s.is_empty()),
-            "cost" => self.cost_usd.is_some(),
+            "cost" => self.cost_amount.is_some(),
             "exit_code" => self.last_exit_code.is_some_and(|c| c != 0),
             "holds" => self.holds > 0,
             "workers_extra" => self.workers > 1,
@@ -636,16 +637,6 @@ fn fmt_ms_compact(ms: u64) -> String {
     } else {
         let total_s = ms / 1000;
         format!("{}m{}s", total_s / 60, total_s % 60)
-    }
-}
-
-fn fmt_usd_compact(usd: f64) -> String {
-    if usd < 0.01 {
-        format!("${usd:.4}")
-    } else if usd < 1.0 {
-        format!("${usd:.3}")
-    } else {
-        format!("${usd:.2}")
     }
 }
 
@@ -1181,7 +1172,8 @@ mod tests {
             tools: 9,
             active_tool: None,
             plan_progress: Some("2/5".into()),
-            cost_usd: Some(0.042),
+            cost_amount: Some(0.042),
+            cost_currency: "USD".into(),
             cost_estimated: false,
             last_exit_code: None,
             leaf: Some(7),
@@ -1246,6 +1238,17 @@ mod tests {
         let sys = sample_system_telemetry();
         assert!(sys.load_1m.is_some());
         assert!(!detect_hostname().is_empty());
+
+        // Multi-currency `{cost}` rendering (CNY renders `¥` without hardcoded `$`)
+        let mut cny_vars = vars.clone();
+        cny_vars.cost_amount = Some(0.128);
+        cny_vars.cost_currency = "CNY".into();
+        cny_vars.cost_estimated = false;
+        assert!(
+            render_status_bar("{cost}", &cny_vars, 20)
+                .to_string()
+                .contains("¥0.128")
+        );
 
         // Custom DIY template with explicit color override
         let custom = render_status_bar(

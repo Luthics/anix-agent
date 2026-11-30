@@ -451,6 +451,98 @@ pub fn load_wal_usage_summary(
     (total_usage, ctx_tokens)
 }
 
+/// Load per-turn `TokenUsage` observations (with RFC-3339 timestamps) along the active WAL lineage
+/// for accurate per-turn tiered / time-scheduled / expression billing on resumed sessions.
+pub fn load_wal_turn_usages(
+    wal_path: &Path,
+    active_leaf: Option<u64>,
+    provider: Option<&str>,
+    model: &str,
+) -> Vec<crate::pricing::TurnUsageRecord> {
+    if !wal_path.is_file() {
+        return Vec::new();
+    }
+    let mut visited = HashSet::new();
+    let events = collect_lineage_events(wal_path, active_leaf, &mut visited);
+    if events.is_empty() {
+        return Vec::new();
+    }
+
+    let prov_owned = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(ToOwned::to_owned);
+    let model_owned = model.trim().to_owned();
+    let mut out = Vec::new();
+
+    for ev in &events {
+        match ev {
+            WalEvent::Checkpoint {
+                ts,
+                cumulative_usage: Some(cu),
+                ..
+            } => {
+                // Reset prior records to checkpoint baseline so we don't double-count.
+                out.clear();
+                if cu.input_tokens > 0 || cu.output_tokens > 0 || cu.cost.is_some() {
+                    out.push(crate::pricing::TurnUsageRecord {
+                        ts_unix: crate::pricing::parse_rfc3339_unix(ts)
+                            .unwrap_or_else(crate::pricing::now_unix_secs),
+                        provider: prov_owned.clone(),
+                        model: model_owned.clone(),
+                        usage: *cu,
+                        is_aggregate_baseline: true,
+                    });
+                }
+            }
+            WalEvent::Message {
+                role: WalRole::Assistant,
+                ts,
+                usage: Some(u),
+                ..
+            } => {
+                out.push(crate::pricing::TurnUsageRecord {
+                    ts_unix: crate::pricing::parse_rfc3339_unix(ts)
+                        .unwrap_or_else(crate::pricing::now_unix_secs),
+                    provider: prov_owned.clone(),
+                    model: model_owned.clone(),
+                    usage: *u,
+                    is_aggregate_baseline: false,
+                });
+            }
+            WalEvent::Fold {
+                ts,
+                fold_usage,
+                pruned_usage,
+                ..
+            } => {
+                let ts_unix = crate::pricing::parse_rfc3339_unix(ts)
+                    .unwrap_or_else(crate::pricing::now_unix_secs);
+                if let Some(fu) = fold_usage {
+                    out.push(crate::pricing::TurnUsageRecord {
+                        ts_unix,
+                        provider: prov_owned.clone(),
+                        model: model_owned.clone(),
+                        usage: *fu,
+                        is_aggregate_baseline: false,
+                    });
+                }
+                if let Some(pu) = pruned_usage {
+                    out.push(crate::pricing::TurnUsageRecord {
+                        ts_unix,
+                        provider: prov_owned.clone(),
+                        model: model_owned.clone(),
+                        usage: *pu,
+                        is_aggregate_baseline: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Read-only scan of provider-reported `usage.cost` (USD) persisted in raw WAL JSON lines.
 ///
 /// Works seamlessly even when the linked `anix-proto` crate predates `TokenUsage.cost`.

@@ -102,6 +102,7 @@ pub enum WorkerEvent {
     },
     LlmResponse {
         worker_id: String,
+        ts: String,
         usage: Option<TokenUsage>,
     },
     ReasoningDelta {
@@ -747,6 +748,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
         "llm_request_start" => Some(WorkerEvent::LlmRequestStart { worker_id: wid }),
         "llm_response" => Some(WorkerEvent::LlmResponse {
             worker_id: wid,
+            ts: env.ts,
             usage: f
                 .get("usage")
                 .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
@@ -995,8 +997,13 @@ mod tests {
 
         let resp_raw = r#"{"v":1,"ts":"2026-11-30T03:00:02Z","pid":123,"ppid":100,"agent":"anix","type":"llm_response","provider":"openai-responses","finish_reason":"tool_calls","tool_calls":1,"usage":{"input_tokens":1200,"output_tokens":180,"cached_input_tokens":800}}"#;
         match parse_trace_line("main", resp_raw).expect("parse llm_response") {
-            WorkerEvent::LlmResponse { worker_id, usage } => {
+            WorkerEvent::LlmResponse {
+                worker_id,
+                ts,
+                usage,
+            } => {
                 assert_eq!(worker_id, "main");
+                assert_eq!(ts, "2026-11-30T03:00:02Z");
                 let u = usage.expect("usage present");
                 assert_eq!(u.input_tokens, 1200);
                 assert_eq!(u.output_tokens, 180);

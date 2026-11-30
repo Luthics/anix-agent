@@ -2175,6 +2175,7 @@ type: project
                     format!("{}s", self.agent_config.notify_after_secs)
                 },
             ),
+            ("Display currency", self.agent_config.currency.clone()),
             ("Status bar preset", preset_name),
         ]
     }
@@ -2237,6 +2238,15 @@ type: project
                             _ => 0,
                         };
                         format!("notify_after_secs = {}", cfg.notify_after_secs)
+                    }
+                    6 => {
+                        cfg.currency = match cfg.currency.as_str() {
+                            "native" => "CNY".to_owned(),
+                            "CNY" => "USD".to_owned(),
+                            "USD" => "EUR".to_owned(),
+                            _ => "native".to_owned(),
+                        };
+                        format!("currency = {}", cfg.currency)
                     }
                     _ => {
                         let next = if cfg.status_bar == DEFAULT_STATUS_BAR {

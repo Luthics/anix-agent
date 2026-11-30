@@ -2125,19 +2125,18 @@ impl Workbench {
         .filter(|w| u64::from(w.tokens) == max_tokens)
         .map(|w| w.source);
 
-        let cost_bd = session_usage.and_then(|u| {
-            resolve_cost_breakdown(
-                reported_cost,
-                &self.models_file,
-                &self.models_cache,
-                prov.as_deref(),
-                &raw_model,
-                u.input_tokens,
-                u.cached(),
-                u.cache_write(),
-                u.output_tokens,
-            )
-        });
+        let turns_slice = st.map(|w| w.turn_usage_log.as_slice()).unwrap_or(&[]);
+        let cost_bd = evaluate_session_cost(
+            turns_slice,
+            reported_cost,
+            &self.models_file,
+            &self.models_cache,
+            prov.as_deref(),
+            &raw_model,
+            session_usage.as_ref(),
+            &self.agent_config.currency,
+            &self.agent_config.fx_rates,
+        );
 
         let bd: ContextBreakdown =
             analyze_wal_context(&wal_path, leaf, max_tokens, reported_tokens);
@@ -2438,22 +2437,28 @@ fn build_context_memory_map(
     out.push(Line::from(tel));
     if let Some(cb) = cost_bd {
         let total_s = if cb.estimated {
-            format!("~{}", fmt_usd_amount(cb.total_usd))
+            format!("~{}", format_money(cb.total, &cb.currency))
         } else {
-            fmt_usd_amount(cb.total_usd)
+            format_money(cb.total, &cb.currency)
         };
         let mut parts: Vec<String> = vec![cb.source.to_owned()];
-        if let Some(v) = cb.uncached_usd {
-            parts.push(format!("in {}", fmt_usd_amount(v)));
+        if let Some(ref rule) = cb.active_rule {
+            parts.push(rule.clone());
         }
-        if let Some(v) = cb.cache_read_usd {
-            parts.push(format!("cache_r {}", fmt_usd_amount(v)));
+        if let Some(v) = cb.uncached {
+            parts.push(format!("in {}", format_money(v, &cb.currency)));
         }
-        if let Some(v) = cb.cache_write_usd {
-            parts.push(format!("cache_w {}", fmt_usd_amount(v)));
+        if let Some(v) = cb.cache_read {
+            parts.push(format!("cache_r {}", format_money(v, &cb.currency)));
         }
-        if let Some(v) = cb.output_usd {
-            parts.push(format!("out {}", fmt_usd_amount(v)));
+        if let Some(v) = cb.cache_write {
+            parts.push(format!("cache_w {}", format_money(v, &cb.currency)));
+        }
+        if let Some(v) = cb.output {
+            parts.push(format!("out {}", format_money(v, &cb.currency)));
+        }
+        if let Some(v) = cb.per_call {
+            parts.push(format!("calls {}", format_money(v, &cb.currency)));
         }
         out.push(Line::from(vec![
             Span::styled("  cost:      ", Style::default().fg(Color::DarkGray)),
@@ -2500,13 +2505,16 @@ mod tests {
             cost: None,
         };
         let cost = CostBreakdown {
-            total_usd: 0.036,
+            total: 0.036,
+            currency: "USD".into(),
             estimated: false,
             source: "models.toml",
-            uncached_usd: Some(0.0061),
-            cache_read_usd: Some(0.0083),
-            cache_write_usd: None,
-            output_usd: Some(0.0212),
+            uncached: Some(0.0061),
+            cache_read: Some(0.0083),
+            cache_write: None,
+            output: Some(0.0212),
+            per_call: None,
+            active_rule: None,
         };
         let lines = build_context_memory_map(
             &bd,

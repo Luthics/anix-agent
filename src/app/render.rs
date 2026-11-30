@@ -1646,18 +1646,17 @@ impl Workbench {
                 ) {
                     meta_parts.push(fmt_k(u64::from(win.tokens)));
                 }
-                if let Some((in_r, out_r, est)) = resolve_model_price_hint(
+                if let Some(hint) = resolve_model_price_hint(
                     &self.models_file,
                     &self.models_cache,
                     parsed_prov.as_deref(),
                     &parsed_model,
+                    &self.agent_config.currency,
+                    &self.agent_config.fx_rates,
+                    now_unix_secs(),
                 ) {
-                    let tilde = if est { "~" } else { "" };
-                    meta_parts.push(format!(
-                        "{tilde}{}/{}",
-                        fmt_rate_short(in_r),
-                        fmt_rate_short(out_r)
-                    ));
+                    let tilde = if hint.estimated { "~" } else { "" };
+                    meta_parts.push(format!("{tilde}{}", hint.display));
                 }
                 if !meta_parts.is_empty() {
                     let meta_str = format!("  {}", meta_parts.join(" · "));
@@ -2573,7 +2572,7 @@ impl Workbench {
             ctx_max,
             ctx_free,
             in_raw,
-            cache_raw,
+            _cache_raw,
             out_raw,
             cache_pct_num,
             cached_tokens,
@@ -2751,24 +2750,23 @@ impl Workbench {
             None => (None, None, None, None, None, 0, 0, None, None, None),
         };
 
-        let cache_write_raw = st
-            .map(|w| w.handle.session_usage.cache_write())
-            .unwrap_or(0);
         let reported_cost = st.and_then(|w| w.handle.session_cost_usd);
+        let turns_slice = st.map(|w| w.turn_usage_log.as_slice()).unwrap_or(&[]);
+        let session_usage_ref = st.map(|w| &w.handle.session_usage);
         let cost_est = resolve_session_cost(
+            turns_slice,
             reported_cost,
             &self.models_file,
             &self.models_cache,
             Some(&provider),
             &raw_model,
-            in_raw,
-            cache_raw,
-            cache_write_raw,
-            out_raw,
+            session_usage_ref,
+            &self.agent_config.currency,
+            &self.agent_config.fx_rates,
         );
-        let (cost_usd, cost_estimated) = match cost_est {
-            Some(est) => (Some(est.usd), est.estimated),
-            None => (None, false),
+        let (cost_amount, cost_currency, cost_estimated) = match cost_est {
+            Some(est) => (Some(est.amount), est.currency, est.estimated),
+            None => (None, "USD".to_owned(), false),
         };
         let all_subs = self.all_active_subagents();
         let sub_list = all_subs
@@ -2813,7 +2811,8 @@ impl Workbench {
             tools,
             active_tool,
             plan_progress,
-            cost_usd,
+            cost_amount,
+            cost_currency,
             cost_estimated,
             last_exit_code,
             leaf,

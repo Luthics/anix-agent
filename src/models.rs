@@ -10,11 +10,17 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use anix_proto::provider::TokenUsage;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{
     EffortMappingTarget, ResolvedEffortProfile, builtin_effort_profile, effort_sort_rank,
+};
+pub use crate::pricing::{
+    DISPLAY_CURRENCY_NATIVE, ModelPrice, ModelPriceHint, PriceSchedule, PriceTier, TurnUsageRecord,
+    convert_currency, currency_symbol, format_money, format_rate, normalize_currency,
+    normalize_display_currency, now_unix_secs, parse_rfc3339_unix,
 };
 use crate::session::ConfiguredProvider;
 
@@ -71,16 +77,17 @@ pub fn xdg_state_dir() -> io::Result<PathBuf> {
     Ok(root.join("anix-agent"))
 }
 
-/// Per-1M-token USD pricing declared by the user in `~/.config/anix-agent/models.toml`.
+/// Optional provider-level pricing defaults declared under `[providers.<name>]` in `models.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelPrice {
-    pub input: f64,
-    pub output: f64,
+pub struct ProviderPricingConfig {
+    /// Default currency for models under this provider (e.g., `"CNY"` for domestic providers).
     #[serde(default)]
-    pub cache_read: Option<f64>,
+    pub currency: Option<String>,
+    /// Currency of provider-reported `usage.cost` (e.g., `"CNY"` for a domestic New API gateway;
+    /// falls back to `currency`, then `"USD"`).
     #[serde(default)]
-    pub cache_write: Option<f64>,
+    pub cost_currency: Option<String>,
 }
 
 /// Per-model metadata declared under `[models.<provider>."<model_id>"]` in `models.toml`.
@@ -101,6 +108,12 @@ pub struct ModelEntry {
 pub struct ModelsFile {
     #[serde(default = "default_models_version")]
     pub version: u32,
+    /// Optional exchange rates expressed as units per `1.0 USD` (e.g., `[fx_rates]\nCNY = 7.25`).
+    #[serde(default)]
+    pub fx_rates: BTreeMap<String, f64>,
+    /// Optional provider-level currency defaults (`[providers.<name>]`).
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderPricingConfig>,
     /// Named reusable reasoning effort wire mappings (`[effort_profiles.<name>]`).
     #[serde(default)]
     pub effort_profiles: BTreeMap<String, BTreeMap<String, EffortMappingTarget>>,
@@ -113,6 +126,8 @@ impl Default for ModelsFile {
     fn default() -> Self {
         Self {
             version: MODELS_FILE_VERSION,
+            fx_rates: BTreeMap::new(),
+            providers: BTreeMap::new(),
             effort_profiles: BTreeMap::new(),
             models: BTreeMap::new(),
         }
@@ -175,24 +190,70 @@ impl ModelsFile {
                 )),
             );
         }
-        let mut dangling = Vec::new();
+        let mut warnings = Vec::new();
+        for (code, &rate) in &parsed.fx_rates {
+            if !rate.is_finite() || rate <= 0.0 {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "invalid `{loc}`: `fx_rates.{code}` must be a positive finite number"
+                    )),
+                );
+            }
+        }
         for (prov, models) in &parsed.models {
             for (model_id, entry) in models {
                 if let Some(ref prof) = entry.effort_profile
                     && !parsed.effort_profiles.contains_key(prof)
                 {
-                    dangling.push(format!(
+                    warnings.push(format!(
                         "{prov}/{model_id} -> unknown effort_profile `{prof}`"
                     ));
                 }
+                if let Some(ref price) = entry.price
+                    && let Err(err) = price.validate()
+                {
+                    return (
+                        Self::default(),
+                        Some(format!("invalid `{loc}` ({prov}/{model_id}): {err}")),
+                    );
+                }
             }
         }
-        let warn = if dangling.is_empty() {
+        let warn = if warnings.is_empty() {
             None
         } else {
-            Some(format!("`{loc}` warning: {}", dangling.join("; ")))
+            Some(format!("`{loc}` warning: {}", warnings.join("; ")))
         };
         (parsed, warn)
+    }
+
+    /// Look up provider-level pricing defaults (`[providers.<name>]`).
+    pub fn provider_config(&self, provider: Option<&str>) -> Option<&ProviderPricingConfig> {
+        let prov = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")?;
+        if let Some(cfg) = self.providers.get(prov) {
+            return Some(cfg);
+        }
+        self.providers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(prov))
+            .map(|(_, cfg)| cfg)
+    }
+
+    /// Default currency for a provider's `models.toml` price declarations.
+    pub fn provider_currency(&self, provider: Option<&str>) -> Option<&str> {
+        self.provider_config(provider)
+            .and_then(|c| c.currency.as_deref())
+    }
+
+    /// Currency of upstream provider-reported `usage.cost` (defaults to `"USD"`).
+    pub fn provider_cost_currency(&self, provider: Option<&str>) -> String {
+        self.provider_config(provider)
+            .and_then(|c| c.cost_currency.as_deref().or(c.currency.as_deref()))
+            .map(normalize_currency)
+            .unwrap_or_else(|| "USD".to_owned())
     }
 
     /// Look up an exact two-level `(provider, model_id)` entry.
@@ -524,52 +585,428 @@ pub fn resolve_context_window(
     None
 }
 
-/// Resolve a compact `(input_per_mtok, output_per_mtok, estimated)` display hint for Model Picker.
+/// Resolve a compact multi-currency display hint for the `/model` picker (`¥2/¥8`, `$3/$15`,
+/// `¥2.4+/¥9.6+`, `¥expr`, `~$3/$15`).
 pub fn resolve_model_price_hint(
     models_file: &ModelsFile,
     models_cache: &ModelsCacheFile,
     provider: Option<&str>,
     model: &str,
-) -> Option<(f64, f64, bool)> {
+    display_currency: &str,
+    config_fx: &BTreeMap<String, f64>,
+    now_unix: i64,
+) -> Option<ModelPriceHint> {
+    let want_native = display_currency.eq_ignore_ascii_case(DISPLAY_CURRENCY_NATIVE);
     if let Some(p) = models_file
         .entry(provider, model)
         .and_then(|e| e.price.as_ref())
     {
-        return Some((p.input, p.output, false));
+        let prov_cur = models_file.provider_currency(provider);
+        let native_hint = p.display_hint(now_unix, prov_cur);
+        if want_native || native_hint.currency == normalize_currency(display_currency) {
+            return Some(native_hint);
+        }
+        let target = normalize_currency(display_currency);
+        // Convert flat/tiered numeric hint rates to requested display currency when possible.
+        if p.expr.is_none()
+            && let (Some(ir), Some(or)) = (
+                p.input.or_else(|| p.tiers.first().and_then(|t| t.input)),
+                p.output.or_else(|| p.tiers.first().and_then(|t| t.output)),
+            )
+            && let (Some((ci, fb1)), Some((co, fb2))) = (
+                convert_currency(
+                    ir,
+                    &native_hint.currency,
+                    &target,
+                    &models_file.fx_rates,
+                    config_fx,
+                ),
+                convert_currency(
+                    or,
+                    &native_hint.currency,
+                    &target,
+                    &models_file.fx_rates,
+                    config_fx,
+                ),
+            )
+        {
+            let plus = if p.tiers.len() > 1 { "+" } else { "" };
+            return Some(ModelPriceHint {
+                display: format!(
+                    "{}{plus}/{}{plus}",
+                    format_rate(ci, &target),
+                    format_rate(co, &target)
+                ),
+                currency: target,
+                estimated: fb1 || fb2,
+            });
+        }
+        return Some(native_hint);
     }
     if let Some(p) = models_cache
         .find_model(provider, model)
         .and_then(|m| m.pricing.as_ref())
         && let (Some(i), Some(o)) = (p.input, p.output)
     {
-        return Some((i, o, true));
+        if !want_native {
+            let target = normalize_currency(display_currency);
+            if let (Some((ci, _)), Some((co, _))) = (
+                convert_currency(i, "USD", &target, &models_file.fx_rates, config_fx),
+                convert_currency(o, "USD", &target, &models_file.fx_rates, config_fx),
+            ) {
+                return Some(ModelPriceHint {
+                    display: format!("{}/{}", format_rate(ci, &target), format_rate(co, &target)),
+                    currency: target,
+                    estimated: true,
+                });
+            }
+        }
+        return Some(ModelPriceHint {
+            display: format!("{}/{}", format_rate(i, "USD"), format_rate(o, "USD")),
+            currency: "USD".to_owned(),
+            estimated: true,
+        });
     }
     None
 }
 
 /// Resolved session spend and whether it is exact (provider-reported or explicit `models.toml`)
-/// vs estimated from cached `/models` pricing (`~$...`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// vs estimated from cached `/models` pricing or fallback FX (`~`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CostEstimate {
-    pub usd: f64,
+    pub amount: f64,
+    pub currency: String,
     pub estimated: bool,
 }
 
-/// Detailed session spend breakdown for `/context`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Detailed multi-currency session spend breakdown for `/context`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CostBreakdown {
-    pub total_usd: f64,
+    pub total: f64,
+    pub currency: String,
     pub estimated: bool,
     pub source: &'static str,
-    pub uncached_usd: Option<f64>,
-    pub cache_read_usd: Option<f64>,
-    pub cache_write_usd: Option<f64>,
-    pub output_usd: Option<f64>,
+    pub uncached: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub output: Option<f64>,
+    pub per_call: Option<f64>,
+    pub active_rule: Option<String>,
 }
 
-/// Compute detailed session cost breakdown strictly following precedence:
+/// Determine target display currency given user setting and active model/provider defaults.
+fn resolve_target_currency(
+    display_currency: &str,
+    models_file: &ModelsFile,
+    active_provider: Option<&str>,
+    active_model: &str,
+    fallback_currency: Option<&str>,
+) -> String {
+    if !display_currency.eq_ignore_ascii_case(DISPLAY_CURRENCY_NATIVE) {
+        return normalize_currency(display_currency);
+    }
+    if let Some(p) = models_file
+        .entry(active_provider, active_model)
+        .and_then(|e| e.price.as_ref())
+    {
+        return p.effective_currency(models_file.provider_currency(active_provider));
+    }
+    if let Some(pc) = models_file.provider_currency(active_provider) {
+        return normalize_currency(pc);
+    }
+    fallback_currency
+        .map(normalize_currency)
+        .unwrap_or_else(|| "USD".to_owned())
+}
+
+/// Evaluate exact per-turn session spend across `turns`, supporting multi-currency, context tiers,
+/// time-window schedules, `per_call`, and `new-api`-style billing expressions.
+///
+/// Precedence per turn:
+/// 1. Provider-reported `usage.cost` (exact)
+/// 2. Explicit `price` in `~/.config/anix-agent/models.toml` (exact unless checkpoint aggregate on non-linear rule)
+/// 3. Cached `/models` `pricing` in `models-cache.json` (estimated `~`)
+/// 4. Unknown -> skipped (`None` if no turn has known pricing)
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_session_cost(
+    turns: &[TurnUsageRecord],
+    provider_reported_total: Option<f64>,
+    models_file: &ModelsFile,
+    models_cache: &ModelsCacheFile,
+    active_provider: Option<&str>,
+    active_model: &str,
+    session_usage: Option<&TokenUsage>,
+    display_currency: &str,
+    config_fx: &BTreeMap<String, f64>,
+) -> Option<CostBreakdown> {
+    let any_turn_has_cost = turns
+        .iter()
+        .any(|t| t.usage.cost.is_some_and(|v| v.is_finite() && v >= 0.0));
+
+    // If the session reports an authoritative total `usage.cost` without per-turn `usage.cost`
+    // (or `turns` is empty), honor precedence #1 directly.
+    if !any_turn_has_cost
+        && let Some(actual) = provider_reported_total.filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        let native_cur = models_file.provider_cost_currency(active_provider);
+        let target_cur = if display_currency.eq_ignore_ascii_case(DISPLAY_CURRENCY_NATIVE) {
+            native_cur.clone()
+        } else {
+            normalize_currency(display_currency)
+        };
+        let (total, used_fb) = convert_currency(
+            actual,
+            &native_cur,
+            &target_cur,
+            &models_file.fx_rates,
+            config_fx,
+        )
+        .unwrap_or((actual, false));
+        let final_cur = if convert_currency(
+            actual,
+            &native_cur,
+            &target_cur,
+            &models_file.fx_rates,
+            config_fx,
+        )
+        .is_some()
+        {
+            target_cur
+        } else {
+            native_cur
+        };
+        return Some(CostBreakdown {
+            total,
+            currency: final_cur,
+            estimated: used_fb,
+            source: "usage.cost",
+            uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output: None,
+            per_call: None,
+            active_rule: None,
+        });
+    }
+
+    if turns.is_empty() {
+        let u = session_usage?;
+        return resolve_cost_breakdown(
+            provider_reported_total,
+            models_file,
+            models_cache,
+            active_provider,
+            active_model,
+            u.input_tokens,
+            u.cached(),
+            u.cache_write(),
+            u.output_tokens,
+            display_currency,
+            config_fx,
+        );
+    }
+
+    // Evaluate each turn independently in its native currency first.
+    struct RatedTurn {
+        total: f64,
+        currency: String,
+        estimated: bool,
+        source: &'static str,
+        uncached: Option<f64>,
+        cache_read: Option<f64>,
+        cache_write: Option<f64>,
+        output: Option<f64>,
+        per_call: Option<f64>,
+        active_rule: Option<String>,
+    }
+
+    let mut rated: Vec<RatedTurn> = Vec::with_capacity(turns.len());
+    for t in turns {
+        let prov = t.provider.as_deref().or(active_provider);
+        let model = if t.model.is_empty() {
+            active_model
+        } else {
+            t.model.as_str()
+        };
+
+        if let Some(actual) = t.usage.cost.filter(|v| v.is_finite() && *v >= 0.0) {
+            rated.push(RatedTurn {
+                total: actual,
+                currency: models_file.provider_cost_currency(prov),
+                estimated: false,
+                source: "usage.cost",
+                uncached: None,
+                cache_read: None,
+                cache_write: None,
+                output: None,
+                per_call: None,
+                active_rule: None,
+            });
+            continue;
+        }
+
+        if t.usage.input_tokens == 0 && t.usage.output_tokens == 0 {
+            continue;
+        }
+
+        if let Some(price) = models_file
+            .entry(prov, model)
+            .and_then(|e| e.price.as_ref())
+            && let Some(tc) = price.evaluate_turn(
+                &t.usage,
+                t.ts_unix,
+                models_file.provider_currency(prov),
+                t.is_aggregate_baseline,
+            )
+        {
+            rated.push(RatedTurn {
+                total: tc.total,
+                currency: tc.currency,
+                estimated: t.is_aggregate_baseline && price.is_non_linear(),
+                source: "models.toml",
+                uncached: tc.uncached,
+                cache_read: tc.cache_read,
+                cache_write: tc.cache_write,
+                output: tc.output,
+                per_call: tc.per_call,
+                active_rule: tc.active_rule,
+            });
+            continue;
+        }
+
+        if let Some(pr) = models_cache
+            .find_model(prov, model)
+            .and_then(|m| m.pricing.as_ref())
+            && let (Some(in_rate), Some(out_rate)) = (pr.input, pr.output)
+        {
+            let cr = t.usage.cached();
+            let cw = t.usage.cache_write();
+            let uncached_in = t.usage.input_tokens.saturating_sub(cr).saturating_sub(cw);
+            let cr_rate = pr.cache_read.unwrap_or(in_rate);
+            let cw_rate = pr.cache_write.unwrap_or(in_rate);
+            let unc = (uncached_in as f64 * in_rate) / 1_000_000.0;
+            let cr_v = (cr as f64 * cr_rate) / 1_000_000.0;
+            let cw_v = (cw as f64 * cw_rate) / 1_000_000.0;
+            let out_v = (t.usage.output_tokens as f64 * out_rate) / 1_000_000.0;
+            rated.push(RatedTurn {
+                total: unc + cr_v + cw_v + out_v,
+                currency: "USD".to_owned(),
+                estimated: true,
+                source: "models-cache",
+                uncached: Some(unc),
+                cache_read: (cr > 0).then_some(cr_v),
+                cache_write: (cw > 0).then_some(cw_v),
+                output: Some(out_v),
+                per_call: None,
+                active_rule: None,
+            });
+        }
+    }
+
+    if rated.is_empty() {
+        return None;
+    }
+
+    let first_cur = rated.last().map(|r| r.currency.as_str());
+    let target_cur = resolve_target_currency(
+        display_currency,
+        models_file,
+        active_provider,
+        active_model,
+        first_cur,
+    );
+
+    let mut total = 0.0_f64;
+    let mut estimated = false;
+    let mut source_opt: Option<&'static str> = None;
+    let mut all_have_components = true;
+    let mut unc_sum = 0.0_f64;
+    let mut cr_sum = 0.0_f64;
+    let mut cw_sum = 0.0_f64;
+    let mut out_sum = 0.0_f64;
+    let mut call_sum = 0.0_f64;
+    let mut saw_unc = false;
+    let mut saw_cr = false;
+    let mut saw_cw = false;
+    let mut saw_out = false;
+    let mut saw_call = false;
+    let mut last_rule: Option<String> = None;
+    let mut final_currency = target_cur.clone();
+
+    for r in rated {
+        let (scale, used_fb) = if r.currency == final_currency {
+            (1.0, false)
+        } else if let Some((one_conv, fb)) = convert_currency(
+            1.0,
+            &r.currency,
+            &final_currency,
+            &models_file.fx_rates,
+            config_fx,
+        ) {
+            (one_conv, fb)
+        } else {
+            // Unconvertible custom currency: keep native currency if first turn.
+            if total == 0.0 {
+                final_currency = r.currency.clone();
+                (1.0, false)
+            } else {
+                continue;
+            }
+        };
+
+        total += r.total * scale;
+        estimated |= r.estimated || used_fb;
+        source_opt = match source_opt {
+            None => Some(r.source),
+            Some(prev) if prev == r.source => Some(prev),
+            Some(_) => Some("mixed"),
+        };
+        if r.uncached.is_none() && r.output.is_none() && r.per_call.is_none() {
+            all_have_components = false;
+        }
+        if let Some(v) = r.uncached {
+            unc_sum += v * scale;
+            saw_unc = true;
+        }
+        if let Some(v) = r.cache_read {
+            cr_sum += v * scale;
+            saw_cr = true;
+        }
+        if let Some(v) = r.cache_write {
+            cw_sum += v * scale;
+            saw_cw = true;
+        }
+        if let Some(v) = r.output {
+            out_sum += v * scale;
+            saw_out = true;
+        }
+        if let Some(v) = r.per_call {
+            call_sum += v * scale;
+            saw_call = true;
+        }
+        if r.active_rule.is_some() {
+            last_rule = r.active_rule;
+        }
+    }
+
+    Some(CostBreakdown {
+        total,
+        currency: final_currency,
+        estimated,
+        source: source_opt.unwrap_or("models.toml"),
+        uncached: (all_have_components && saw_unc).then_some(unc_sum),
+        cache_read: (all_have_components && saw_cr).then_some(cr_sum),
+        cache_write: (all_have_components && saw_cw).then_some(cw_sum),
+        output: (all_have_components && saw_out).then_some(out_sum),
+        per_call: (all_have_components && saw_call).then_some(call_sum),
+        active_rule: last_rule,
+    })
+}
+
+/// Compute detailed session cost breakdown from aggregated session totals (used when per-turn
+/// usage history is unavailable) strictly following precedence:
 /// 1. Provider-reported actual `usage.cost` (exact)
-/// 2. Explicit `price` in `~/.config/anix-agent/models.toml` (exact)
+/// 2. Explicit `price` in `~/.config/anix-agent/models.toml`
 /// 3. Cached `/models` `pricing` from `$XDG_CACHE_HOME/anix-agent/models-cache.json` (estimated `~`)
 /// 4. Unknown -> `None` (never guess)
 #[allow(clippy::too_many_arguments)]
@@ -583,118 +1020,91 @@ pub fn resolve_cost_breakdown(
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     out_tokens: u64,
+    display_currency: &str,
+    config_fx: &BTreeMap<String, f64>,
 ) -> Option<CostBreakdown> {
-    if let Some(actual) = provider_reported_cost.filter(|v| v.is_finite() && *v >= 0.0) {
-        return Some(CostBreakdown {
-            total_usd: actual,
-            estimated: false,
-            source: "usage.cost",
-            uncached_usd: None,
-            cache_read_usd: None,
-            cache_write_usd: None,
-            output_usd: None,
-        });
+    let synthetic = TurnUsageRecord {
+        ts_unix: now_unix_secs(),
+        provider: provider.map(ToOwned::to_owned),
+        model: model.to_owned(),
+        usage: TokenUsage {
+            input_tokens: in_tokens,
+            output_tokens: out_tokens,
+            cached_tokens: (cache_read_tokens > 0).then_some(cache_read_tokens),
+            cache_write_tokens: (cache_write_tokens > 0).then_some(cache_write_tokens),
+            reasoning_tokens: None,
+            cost: None,
+        },
+        is_aggregate_baseline: true,
+    };
+    if provider_reported_cost.is_some() {
+        return evaluate_session_cost(
+            &[],
+            provider_reported_cost,
+            models_file,
+            models_cache,
+            provider,
+            model,
+            Some(&synthetic.usage),
+            display_currency,
+            config_fx,
+        );
     }
     if in_tokens == 0 && out_tokens == 0 {
         return None;
     }
-
-    let uncached_in = in_tokens
-        .saturating_sub(cache_read_tokens)
-        .saturating_sub(cache_write_tokens);
-
-    if let Some(price) = models_file
-        .entry(provider, model)
-        .and_then(|e| e.price.as_ref())
-    {
-        let cache_read_rate = price.cache_read.unwrap_or(price.input);
-        let cache_write_rate = price.cache_write.unwrap_or(price.input);
-        let uncached_usd = (uncached_in as f64 * price.input) / 1_000_000.0;
-        let cache_read_usd = (cache_read_tokens as f64 * cache_read_rate) / 1_000_000.0;
-        let cache_write_usd = (cache_write_tokens as f64 * cache_write_rate) / 1_000_000.0;
-        let output_usd = (out_tokens as f64 * price.output) / 1_000_000.0;
-        return Some(CostBreakdown {
-            total_usd: uncached_usd + cache_read_usd + cache_write_usd + output_usd,
-            estimated: false,
-            source: "models.toml",
-            uncached_usd: Some(uncached_usd),
-            cache_read_usd: (cache_read_tokens > 0).then_some(cache_read_usd),
-            cache_write_usd: (cache_write_tokens > 0).then_some(cache_write_usd),
-            output_usd: Some(output_usd),
-        });
-    }
-
-    if let Some(pr) = models_cache
-        .find_model(provider, model)
-        .and_then(|m| m.pricing.as_ref())
-        && let (Some(in_rate), Some(out_rate)) = (pr.input, pr.output)
-    {
-        let cache_read_rate = pr.cache_read.unwrap_or(in_rate);
-        let cache_write_rate = pr.cache_write.unwrap_or(in_rate);
-        let uncached_usd = (uncached_in as f64 * in_rate) / 1_000_000.0;
-        let cache_read_usd = (cache_read_tokens as f64 * cache_read_rate) / 1_000_000.0;
-        let cache_write_usd = (cache_write_tokens as f64 * cache_write_rate) / 1_000_000.0;
-        let output_usd = (out_tokens as f64 * out_rate) / 1_000_000.0;
-        return Some(CostBreakdown {
-            total_usd: uncached_usd + cache_read_usd + cache_write_usd + output_usd,
-            estimated: true,
-            source: "models-cache",
-            uncached_usd: Some(uncached_usd),
-            cache_read_usd: (cache_read_tokens > 0).then_some(cache_read_usd),
-            cache_write_usd: (cache_write_tokens > 0).then_some(cache_write_usd),
-            output_usd: Some(output_usd),
-        });
-    }
-
-    None
+    evaluate_session_cost(
+        &[synthetic],
+        None,
+        models_file,
+        models_cache,
+        provider,
+        model,
+        None,
+        display_currency,
+        config_fx,
+    )
 }
 
-/// Compute compact session spend estimate using [`resolve_cost_breakdown`].
+/// Compute compact session spend estimate using [`evaluate_session_cost`].
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_session_cost(
+    turns: &[TurnUsageRecord],
     provider_reported_cost: Option<f64>,
     models_file: &ModelsFile,
     models_cache: &ModelsCacheFile,
     provider: Option<&str>,
     model: &str,
-    in_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-    out_tokens: u64,
+    session_usage: Option<&TokenUsage>,
+    display_currency: &str,
+    config_fx: &BTreeMap<String, f64>,
 ) -> Option<CostEstimate> {
-    resolve_cost_breakdown(
+    evaluate_session_cost(
+        turns,
         provider_reported_cost,
         models_file,
         models_cache,
         provider,
         model,
-        in_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        out_tokens,
+        session_usage,
+        display_currency,
+        config_fx,
     )
     .map(|b| CostEstimate {
-        usd: b.total_usd,
+        amount: b.total,
+        currency: b.currency,
         estimated: b.estimated,
     })
 }
 
 /// Format a USD dollar amount compactly (`$0.0012` / `$0.042` / `$1.25`).
 pub fn fmt_usd_amount(usd: f64) -> String {
-    if usd < 0.01 {
-        format!("${usd:.4}")
-    } else if usd < 1.0 {
-        format!("${usd:.3}")
-    } else {
-        format!("${usd:.2}")
-    }
+    format_money(usd, "USD")
 }
 
-/// Format per-1M token rate cleanly without trailing zeroes (`$3`, `$0.27`, `$1.1`).
+/// Format per-1M token USD rate cleanly without trailing zeroes (`$3`, `$0.27`, `$1.1`).
 pub fn fmt_rate_short(rate: f64) -> String {
-    let s = format!("{rate:.2}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    format!("${trimmed}")
+    format_rate(rate, "USD")
 }
 
 fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
@@ -731,10 +1141,10 @@ effort_profile = "anthropic-thinking"
             .expect("entry");
         assert_eq!(entry.context_window, Some(200_000));
         let price = entry.price.as_ref().expect("price");
-        assert_eq!(price.input, 3.0);
+        assert_eq!(price.input, Some(3.0));
         assert_eq!(price.cache_read, Some(0.3));
         assert_eq!(price.cache_write, Some(3.75));
-        assert_eq!(price.output, 15.0);
+        assert_eq!(price.output, Some(15.0));
 
         let prof = catalog.resolve_effort_profile(
             Some("openrouter"),
@@ -800,73 +1210,90 @@ price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
             ],
         );
 
+        let no_fx = BTreeMap::new();
+        let mk_u = |i, cr, cw, o| TokenUsage {
+            input_tokens: i,
+            output_tokens: o,
+            cached_tokens: (cr > 0).then_some(cr),
+            cache_write_tokens: (cw > 0).then_some(cw),
+            reasoning_tokens: None,
+            cost: None,
+        };
+
         // 1. Provider-reported cost wins over everything
+        let u1 = mk_u(100_000, 0, 0, 10_000);
         let c1 = resolve_session_cost(
+            &[],
             Some(0.042),
             &mf,
             &cache,
             Some("openrouter"),
             "anthropic/claude-sonnet-4.5",
-            100_000,
-            0,
-            0,
-            10_000,
+            Some(&u1),
+            DISPLAY_CURRENCY_NATIVE,
+            &no_fx,
         )
         .unwrap();
         assert_eq!(
             c1,
             CostEstimate {
-                usd: 0.042,
+                amount: 0.042,
+                currency: "USD".into(),
                 estimated: false
             }
         );
 
         // 2. Explicit models.toml wins over cache (inclusive input = 1M = 200k uncached + 700k read + 100k write)
+        let u2 = mk_u(1_000_000, 700_000, 100_000, 100_000);
         let c2 = resolve_session_cost(
+            &[],
             None,
             &mf,
             &cache,
             Some("openrouter"),
             "anthropic/claude-sonnet-4.5",
-            1_000_000,
-            700_000,
-            100_000,
-            100_000,
+            Some(&u2),
+            DISPLAY_CURRENCY_NATIVE,
+            &no_fx,
         )
         .unwrap();
         // 0.2*3 + 0.7*0.3 + 0.1*3.75 + 0.1*15 = 0.6 + 0.21 + 0.375 + 1.5 = 2.685
         assert!(!c2.estimated);
-        assert!((c2.usd - 2.685).abs() < 1e-6, "got {}", c2.usd);
+        assert_eq!(c2.currency, "USD");
+        assert!((c2.amount - 2.685).abs() < 1e-6, "got {}", c2.amount);
 
         // 3. Cache pricing fallback marks estimated = true
+        let u3 = mk_u(1_000_000, 500_000, 0, 100_000);
         let c3 = resolve_session_cost(
+            &[],
             None,
             &mf,
             &cache,
             Some("openrouter"),
             "openai/gpt-5",
-            1_000_000,
-            500_000,
-            0,
-            100_000,
+            Some(&u3),
+            DISPLAY_CURRENCY_NATIVE,
+            &no_fx,
         )
         .unwrap();
         // 0.5*2 + 0.5*0.5 + 0.1*10 = 1.0 + 0.25 + 1.0 = 2.25
         assert!(c3.estimated);
-        assert!((c3.usd - 2.25).abs() < 1e-6);
+        assert_eq!(c3.currency, "USD");
+        assert!((c3.amount - 2.25).abs() < 1e-6);
 
         // 4. Unknown model -> None
+        let u4 = mk_u(1000, 0, 0, 100);
         assert!(
             resolve_session_cost(
+                &[],
                 None,
                 &mf,
                 &cache,
                 Some("openrouter"),
                 "unknown",
-                1000,
-                0,
-                0,
-                100
+                Some(&u4),
+                DISPLAY_CURRENCY_NATIVE,
+                &no_fx,
             )
             .is_none()
         );
@@ -880,16 +1307,180 @@ price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
                 &mf,
                 &cache,
                 Some("openrouter"),
-                "anthropic/claude-sonnet-4.5"
+                "anthropic/claude-sonnet-4.5",
+                DISPLAY_CURRENCY_NATIVE,
+                &no_fx,
+                0,
             ),
-            Some((3.0, 15.0, false))
+            Some(ModelPriceHint {
+                display: "$3/$15".into(),
+                currency: "USD".into(),
+                estimated: false,
+            })
         );
         assert_eq!(
-            resolve_model_price_hint(&mf, &cache, Some("openrouter"), "openai/gpt-5"),
-            Some((2.0, 10.0, true))
+            resolve_model_price_hint(
+                &mf,
+                &cache,
+                Some("openrouter"),
+                "openai/gpt-5",
+                DISPLAY_CURRENCY_NATIVE,
+                &no_fx,
+                0,
+            ),
+            Some(ModelPriceHint {
+                display: "$2/$10".into(),
+                currency: "USD".into(),
+                estimated: true,
+            })
         );
         assert_eq!(fmt_rate_short(3.0), "$3");
         assert_eq!(fmt_rate_short(0.27), "$0.27");
         assert_eq!(fmt_rate_short(1.10), "$1.1");
+    }
+
+    #[test]
+    fn evaluates_per_turn_cny_tiers_schedules_and_fx_conversion() {
+        let toml_raw = r#"
+version = 1
+
+[fx_rates]
+CNY = 7.20
+
+[providers.deepseek]
+currency = "CNY"
+
+[models.deepseek."deepseek-chat".price]
+input = 2.0
+output = 8.0
+cache_read = 0.2
+
+[[models.deepseek."deepseek-chat".price.schedules]]
+label = "off-peak"
+tz = "UTC"
+hours = "16:30-00:30"
+multiplier = 0.5
+
+[models.qwen."qwen-max".price]
+currency = "CNY"
+
+[[models.qwen."qwen-max".price.tiers]]
+max_input = 32000
+input = 2.4
+output = 9.6
+
+[[models.qwen."qwen-max".price.tiers]]
+input = 8.0
+output = 32.0
+"#;
+        let (mf, warn) = ModelsFile::parse_toml(toml_raw, None);
+        assert!(warn.is_none(), "unexpected warning: {warn:?}");
+        let cache = ModelsCacheFile::default();
+        let no_fx = BTreeMap::new();
+
+        // 10 turns of 30k input each on qwen-max:
+        // Total session input = 300k (>32k!), but EACH turn is <=32k so EVERY turn MUST use 2.4/9.6!
+        let ts_day = parse_rfc3339_unix("2026-11-30T08:00:00Z").unwrap();
+        let qwen_turns: Vec<TurnUsageRecord> = (0..10)
+            .map(|_| TurnUsageRecord {
+                ts_unix: ts_day,
+                provider: Some("qwen".into()),
+                model: "qwen-max".into(),
+                usage: TokenUsage {
+                    input_tokens: 30_000,
+                    output_tokens: 1_000,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    cost: None,
+                },
+                is_aggregate_baseline: false,
+            })
+            .collect();
+        let qwen_bd = evaluate_session_cost(
+            &qwen_turns,
+            None,
+            &mf,
+            &cache,
+            Some("qwen"),
+            "qwen-max",
+            None,
+            DISPLAY_CURRENCY_NATIVE,
+            &no_fx,
+        )
+        .unwrap();
+        // Per turn: 0.03 * 2.4 + 0.001 * 9.6 = 0.072 + 0.0096 = 0.0816 -> 10 turns = 0.816 CNY
+        assert_eq!(qwen_bd.currency, "CNY");
+        assert!(!qwen_bd.estimated);
+        assert!(
+            (qwen_bd.total - 0.816).abs() < 1e-6,
+            "got {}",
+            qwen_bd.total
+        );
+
+        // Two turns on deepseek-chat: 1 peak (12:00 UTC) + 1 off-peak (20:00 UTC) -> inherits provider CNY!
+        let ds_turns = vec![
+            TurnUsageRecord {
+                ts_unix: parse_rfc3339_unix("2026-11-30T12:00:00Z").unwrap(),
+                provider: Some("deepseek".into()),
+                model: "deepseek-chat".into(),
+                usage: TokenUsage {
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    cost: None,
+                },
+                is_aggregate_baseline: false,
+            },
+            TurnUsageRecord {
+                ts_unix: parse_rfc3339_unix("2026-11-30T20:00:00Z").unwrap(),
+                provider: Some("deepseek".into()),
+                model: "deepseek-chat".into(),
+                usage: TokenUsage {
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    cost: None,
+                },
+                is_aggregate_baseline: false,
+            },
+        ];
+        // Peak = 2.0 CNY + Off-peak = 1.0 CNY => 3.0 CNY
+        let ds_cny = evaluate_session_cost(
+            &ds_turns,
+            None,
+            &mf,
+            &cache,
+            Some("deepseek"),
+            "deepseek-chat",
+            None,
+            DISPLAY_CURRENCY_NATIVE,
+            &no_fx,
+        )
+        .unwrap();
+        assert_eq!(ds_cny.currency, "CNY");
+        assert!(!ds_cny.estimated);
+        assert!((ds_cny.total - 3.0).abs() < 1e-6);
+
+        // Display in USD using models.toml fx_rates (CNY = 7.20): 3.0 / 7.20 = 0.416666... USD (exact!)
+        let ds_usd = evaluate_session_cost(
+            &ds_turns,
+            None,
+            &mf,
+            &cache,
+            Some("deepseek"),
+            "deepseek-chat",
+            None,
+            "USD",
+            &no_fx,
+        )
+        .unwrap();
+        assert_eq!(ds_usd.currency, "USD");
+        assert!(!ds_usd.estimated);
+        assert!((ds_usd.total - (3.0 / 7.20)).abs() < 1e-6);
     }
 }

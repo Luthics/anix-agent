@@ -45,9 +45,9 @@ use crate::markdown::{
     render_diff_line, render_markdown, wrap_prefixed_lines,
 };
 use crate::models::{
-    CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, fmt_rate_short, fmt_usd_amount,
-    query_anix_models, resolve_context_window, resolve_cost_breakdown, resolve_model_price_hint,
-    resolve_session_cost,
+    CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, TurnUsageRecord,
+    evaluate_session_cost, format_money, now_unix_secs, parse_rfc3339_unix, query_anix_models,
+    resolve_context_window, resolve_model_price_hint, resolve_session_cost,
 };
 use crate::session::{
     ConfiguredProvider, CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore,
@@ -63,7 +63,7 @@ use crate::statusbar::{
 use crate::wal_view::{
     ContextBreakdown, DetailEntry, ExportMetadata, ReplayEntry, RewindPoint, WalGraph,
     analyze_wal_context, export_wal_to_markdown, load_last_assistant_reply, load_recent_replay,
-    load_wal_detail_entries, load_wal_reported_cost, load_wal_usage_summary,
+    load_wal_detail_entries, load_wal_reported_cost, load_wal_turn_usages, load_wal_usage_summary,
     resolve_resumable_leaf,
 };
 use crate::worker::{
@@ -403,6 +403,9 @@ struct WorkerUiState {
     last_exit_code: Option<i32>,
     queued_steering: Vec<String>,
     detail_log: Vec<DetailEntry>,
+    /// Per-turn LLM usage records (with timestamps & model identity) for accurate tiered /
+    /// time-scheduled / expression billing across turns.
+    turn_usage_log: Vec<TurnUsageRecord>,
 }
 
 impl WorkerUiState {
@@ -415,6 +418,12 @@ impl WorkerUiState {
             handle.session_usage = wal_usage;
         }
         handle.session_cost_usd = load_wal_reported_cost(&handle.spec.wal_path);
+        let turn_usage_log = load_wal_turn_usages(
+            &handle.spec.wal_path,
+            handle.current_leaf,
+            handle.spec.provider.as_deref(),
+            handle.spec.model.as_deref().unwrap_or(""),
+        );
         if let Some(tokens) = wal_ctx {
             handle.context = Some(anix_proto::trace::ContextWatermark {
                 tokens,
@@ -439,6 +448,7 @@ impl WorkerUiState {
             last_exit_code: None,
             queued_steering: Vec::new(),
             detail_log: Vec::new(),
+            turn_usage_log,
         }
     }
 
@@ -1303,6 +1313,11 @@ impl Workbench {
         } else {
             Vec::new()
         };
+        let prev_turn_log = if keep_plan {
+            std::mem::take(&mut old.turn_usage_log)
+        } else {
+            Vec::new()
+        };
         old.handle.stop(libc::SIGTERM);
         let mut spec = old.handle.spec.clone();
         if let Some(w) = new_wal {
@@ -1359,6 +1374,9 @@ impl Workbench {
             Ok(handle) => {
                 let mut ui_state = WorkerUiState::new(handle);
                 ui_state.plan_steps = prev_plan;
+                if !prev_turn_log.is_empty() {
+                    ui_state.turn_usage_log = prev_turn_log;
+                }
                 self.workers.insert(worker_id.to_owned(), ui_state);
                 Ok(())
             }
@@ -1570,6 +1588,15 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.current_model = model;
                     st.handle.current_provider = provider;
+                    // Backfill pre-seeded WAL turn records that lacked explicit `spec.model/provider`.
+                    for rec in &mut st.turn_usage_log {
+                        if rec.provider.is_none() && !st.handle.current_provider.is_empty() {
+                            rec.provider = Some(st.handle.current_provider.clone());
+                        }
+                        if rec.model.is_empty() && !st.handle.current_model.is_empty() {
+                            rec.model = st.handle.current_model.clone();
+                        }
+                    }
                     if let Some(lid) = leaf_id {
                         st.handle.current_leaf =
                             resolve_resumable_leaf(&st.handle.spec.wal_path, Some(lid));
@@ -1634,9 +1661,31 @@ impl Workbench {
                     st.tps.on_llm_request_start(Instant::now());
                 }
             }
-            WorkerEvent::LlmResponse { worker_id, usage } => {
+            WorkerEvent::LlmResponse {
+                worker_id,
+                ts,
+                usage,
+            } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_llm_response(usage.as_ref(), Instant::now());
+                    if let Some(u) = usage {
+                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
+                        let prov = (!st.handle.current_provider.is_empty())
+                            .then(|| st.handle.current_provider.clone())
+                            .or_else(|| st.handle.spec.provider.clone());
+                        let model = if !st.handle.current_model.is_empty() {
+                            st.handle.current_model.clone()
+                        } else {
+                            st.handle.spec.model.clone().unwrap_or_default()
+                        };
+                        st.turn_usage_log.push(TurnUsageRecord {
+                            ts_unix,
+                            provider: prov,
+                            model,
+                            usage: u,
+                            is_aggregate_baseline: false,
+                        });
+                    }
                 }
             }
             WorkerEvent::ReasoningDelta { worker_id, text } => {
