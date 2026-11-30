@@ -7,7 +7,7 @@
 * **Dynamic inline streaming terminal (`CjkSafeBackend` + `DynamicInlineTerminal`)**: zero Alt-Screen hijack, preserving native terminal scrollback and mouse text selection, dynamic height expansion, CJK-safe rendering, tree-style streaming (`❯`, `○ Thought`, `● shell(...)` + `⎿`), live Markdown rendering, and a DIY variable-interpolated status bar (`/statusbar`).
 * **Non-conflicting interactive approval (`approve-wrap`)**: wraps the kernel's `--shell` chain (`anix-agent approve-wrap --ipc <sock> -- msh`) over a private Unix domain socket so interactive `[y] Allow / [a] Always / [n] Deny / [e] Edit` and `Shift+Tab` mode switching (`ask` / `auto` / `plan`) work smoothly inside the TUI without fighting over `/dev/tty`.
 * **Tree WAL branching, rewind & session management**: `/tree` renders the full Tree WAL graph (including cross-file `branch_base` chains) to switch `--leaf <id>` or spawn parallel branches via `anix fork`; `/rewind` (or double-`Esc` on empty prompt) rewinds conversation turns via Tree WAL leaves; `/resume` provides a searchable multi-project conversation picker (`F2` rename, `F4` delete); `/compact` triggers online compaction via `Anix-Control: compact`; `/context` visualizes a 10×10 WAL token budget grid.
-* **Direct shell & Unix input ergonomics**: `! <cmd>` / `!!<cmd>` execute shell commands directly with configurable post-run behavior (`silent` / `attach` / `trigger` in `~/.config/anix-agent/config.json`), alongside `/config` 3-tab settings, `Ctrl+G` (`$EDITOR`), `Ctrl+S` prompt stash, `Ctrl+Z` POSIX suspend, `\Enter` newline, `?` shortcut help, and custom slash commands/skills discovery.
+* **Direct shell & Unix input ergonomics**: `! <cmd>` / `!!<cmd>` execute shell commands directly with configurable post-run behavior (`attach` [default] / `trigger` / `silent` in `~/.config/anix-agent/config.json`), alongside `/config` 3-tab settings, `Ctrl+G` (`$EDITOR`), `Ctrl+S` prompt stash, `Ctrl+Z` POSIX suspend, `\Enter` newline, `?` shortcut help, and custom slash commands/skills discovery.
 * **Multi-agent Maildir orchestration**: `/spawn <agent> [--fork [<leaf>]] [prompt]` launches parallel `--inbox` workers with `--notify` callbacks; `/workers` (`Ctrl+W`) monitors workers, active `hold` leases, and lets you switch views or dispatch messages via Maildir.
 
 ## Requirements
@@ -63,7 +63,7 @@ anix-agent update --check
 | Command / Key | Action |
 | :--- | :--- |
 | `/help` / `?` | Show available commands and 3-column shortcut cheatsheet |
-| `! <cmd>` / `!!<cmd>` | Run direct shell command (`!` follows `bang_mode`: `silent`/`attach`/`trigger`; `!!` toggles auto-trigger) |
+| `! <cmd>` / `!!<cmd>` | Run direct shell command (`!` follows `bang_mode`: `attach` [default]/`trigger`/`silent`; `!!` forces model trigger) |
 | `/resume` / `/sessions` | Searchable multi-project conversation picker (`Tab` Project/All, `F2` rename, `F4` delete) |
 | `/rewind` / `/undo` | Rewind conversation via Tree WAL leaves (or press `Esc` twice on an empty prompt) |
 | `/tree` | Browse Tree WAL branch graph (`Enter`: switch `--leaf`, `f`: `anix fork`) |

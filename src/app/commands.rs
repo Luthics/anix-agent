@@ -624,7 +624,7 @@ impl Workbench {
                 terminal,
                 Color::DarkGray,
                 format!(
-                    "usage: !<shell command> (current bang_mode={}, use `!!<cmd>` to force trigger model, or `/config bang_mode silent|attach|trigger`)",
+                    "usage: !<shell command> (current bang_mode={}, use `!!<cmd>` to force trigger model, or `/config bang_mode attach|trigger|silent`)",
                     self.agent_config.bang_mode.as_str()
                 ),
             );

@@ -25,31 +25,31 @@ use crate::statusbar::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BangMode {
-    /// Run locally and display output only; do NOT trigger or send to the model.
-    #[default]
-    Silent,
     /// Run locally; do NOT immediately wake the model, but attach output to your next prompt.
+    #[default]
     Attach,
     /// Run locally and immediately deliver command + output to the worker's Maildir to trigger the model.
     Trigger,
+    /// Run locally and display output only; do NOT trigger or send to the model.
+    Silent,
 }
 
 impl BangMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Silent => "silent",
             Self::Attach => "attach",
             Self::Trigger => "trigger",
+            Self::Silent => "silent",
         }
     }
 
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "silent" | "off" | "false" | "none" => Ok(Self::Silent),
             "attach" | "context" => Ok(Self::Attach),
             "trigger" | "auto" | "on" | "true" => Ok(Self::Trigger),
+            "silent" | "off" | "false" | "none" => Ok(Self::Silent),
             other => Err(format!(
-                "invalid bang_mode `{other}` (expected silent|attach|trigger)"
+                "invalid bang_mode `{other}` (expected attach|trigger|silent)"
             )),
         }
     }
@@ -66,7 +66,7 @@ impl BangMode {
 pub struct AgentConfig {
     /// Default shell approval policy when `--mode` is not explicitly passed on CLI (`ask|auto|plan`).
     pub default_mode: ApprovalPolicy,
-    /// What to do after `! <cmd>` finishes (`silent` | `attach` | `trigger`).
+    /// What to do after `! <cmd>` finishes (`attach` [default] | `trigger` | `silent`).
     pub bang_mode: BangMode,
     /// Whether thinking blocks and tool outputs start expanded (`Ctrl+O`).
     pub expand_details: bool,
@@ -109,7 +109,7 @@ impl Default for AgentConfig {
             .unwrap_or_else(|| "/bin/sh".into());
         Self {
             default_mode: ApprovalPolicy::Ask,
-            bang_mode: BangMode::Silent,
+            bang_mode: BangMode::Attach,
             expand_details: false,
             auto_resume_last: false,
             replay_turns: 8,
@@ -820,7 +820,7 @@ mod tests {
         let path = dir.join("config.json");
         let mut cfg_a = AgentConfig::load_or_init_at(&path).unwrap();
         let mut cfg_b = AgentConfig::load_or_init_at(&path).unwrap();
-        assert_eq!(cfg_a.bang_mode, BangMode::Silent);
+        assert_eq!(cfg_a.bang_mode, BangMode::Attach);
         assert_eq!(cfg_a.default_mode, ApprovalPolicy::Ask);
         assert_eq!(cfg_a.notify_after_secs, 10);
 

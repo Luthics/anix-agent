@@ -1277,7 +1277,7 @@ fn compute_completion(
         ("/config", 0, _) => [
             (
                 "bang_mode",
-                "Behavior after `!cmd`: silent | attach | trigger",
+                "Behavior after `!cmd`: attach (default) | trigger | silent",
             ),
             ("default_mode", "Default approval mode: ask | auto | plan"),
             (
@@ -1315,15 +1315,15 @@ fn compute_completion(
         })
         .collect(),
         ("/config", 1, Some("bang_mode")) => [
-            ("silent", "Run `!cmd` locally only; do NOT trigger model"),
             (
                 "attach",
-                "Run locally; attach output to your next prompt without waking model",
+                "Default: run locally; attach output to your next prompt without waking model",
             ),
             (
                 "trigger",
                 "Run locally and immediately wake model with command output",
             ),
+            ("silent", "Run `!cmd` locally only; do NOT send to model"),
         ]
         .into_iter()
         .filter(|(v, _)| v.starts_with(&q))

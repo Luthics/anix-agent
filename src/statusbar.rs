@@ -55,7 +55,7 @@ pub const AVAILABLE_VARS: &[(&str, &str)] = &[
     ("mode", "Approval policy (ask | auto | plan)"),
     (
         "bang_mode",
-        "Direct `!` shell mode (silent | attach | trigger)",
+        "Direct `!` shell mode (attach | trigger | silent)",
     ),
     ("worker", "Focused worker ID (main, w1, ...)"),
     ("agent", "Active *.agent filename"),
@@ -1142,7 +1142,7 @@ mod tests {
             state_label: "idle",
             spinner: "⠋",
             mode: ApprovalPolicy::Ask,
-            bang_mode: BangMode::Silent,
+            bang_mode: BangMode::Attach,
             worker: "main".into(),
             agent: "default.agent".into(),
             model: "openai-responses/deepseek-v4.1".into(),

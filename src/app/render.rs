@@ -2467,7 +2467,12 @@ impl Workbench {
     pub(super) fn render_input_box(&self, f: &mut RenderTarget<'_>, area: Rect) {
         let is_bang = self.input.text().starts_with('!');
         let prefix = if is_bang {
-            format!("! ({}) ", self.agent_config.bang_mode.as_str())
+            let mode_label = if self.input.text().starts_with("!!") {
+                "trigger"
+            } else {
+                self.agent_config.bang_mode.as_str()
+            };
+            format!("! ({mode_label}) ")
         } else if self.focused_worker == "main" {
             "> ".to_owned()
         } else {
