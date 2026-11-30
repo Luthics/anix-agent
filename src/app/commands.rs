@@ -14,32 +14,158 @@ use ratatui::text::{Line, Span};
 use super::*;
 
 impl Workbench {
+    pub(super) fn provider_filter_tabs(&self) -> Vec<String> {
+        let mut tabs = Vec::new();
+        for cp in &self.configured_providers {
+            if !tabs
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(&cp.name))
+            {
+                tabs.push(cp.name.clone());
+            }
+        }
+        if let Some(act) = self.focused_provider()
+            && !tabs.iter().any(|x| x.eq_ignore_ascii_case(&act))
+        {
+            tabs.push(act);
+        }
+        for p in self.models_cache.providers.keys() {
+            if !tabs.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                tabs.push(p.clone());
+            }
+        }
+        for p in self.models_file.models.keys() {
+            if !tabs.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                tabs.push(p.clone());
+            }
+        }
+        tabs
+    }
+
     pub(super) fn known_models(&self) -> Vec<String> {
+        let active_prov = self.focused_provider();
         let mut out = Vec::new();
-        let mut push_unique = |m: &str| {
-            let t = m.trim();
+        let mut push_unique = |spec: String| {
+            let t = spec.trim();
             if !t.is_empty() && t != "default" && t != "-" && !out.iter().any(|x| x == t) {
                 out.push(t.to_owned());
             }
         };
-        if let Some(st) = self.workers.get(&self.focused_worker) {
-            push_unique(&st.handle.current_model);
+
+        // 1. Active focused worker / draft `provider/model`.
+        let active_canon = self.focused_canonical_model();
+        push_unique(active_canon);
+
+        // 2. Static models from `anix models --json --offline` + explicit entries in `models.toml`.
+        for cp in &self.configured_providers {
+            for m in &cp.models {
+                push_unique(format_provider_model(Some(&cp.name), m));
+            }
         }
+        for (prov, entries) in &self.models_file.models {
+            for m in entries.keys() {
+                push_unique(format_provider_model(Some(prov), m));
+            }
+        }
+
+        // 3. Session meta / draft defaults.
+        let draft_prov = (!self.draft_provider.trim().is_empty() && self.draft_provider != "-")
+            .then_some(self.draft_provider.as_str());
         if let Some(ref m) = self.meta.model {
-            push_unique(m);
+            let p = self.meta.provider.as_deref().or(draft_prov);
+            push_unique(format_provider_model(p, m));
         }
-        push_unique(&self.draft_model);
-        for m in &self.agent_config.recent_models {
-            push_unique(m);
+        push_unique(format_provider_model(draft_prov, &self.draft_model));
+
+        // 4. Recently used models from `$XDG_STATE_HOME/anix-agent/state.json`.
+        for raw in &self.agent_state.recent_models {
+            let r = raw.trim();
+            if r.is_empty() || r == "default" || r == "-" {
+                continue;
+            }
+            if !r.contains('/') {
+                let (p, m) = parse_provider_model_spec(
+                    r,
+                    &self.configured_providers,
+                    active_prov.as_deref(),
+                );
+                push_unique(format_provider_model(p.as_deref(), &m));
+            } else {
+                let (head, _) = r.split_once('/').unwrap_or(("", r));
+                let head_is_known = self
+                    .configured_providers
+                    .iter()
+                    .any(|cp| cp.name.eq_ignore_ascii_case(head))
+                    || active_prov
+                        .as_deref()
+                        .is_some_and(|ap| ap.eq_ignore_ascii_case(head))
+                    || matches!(
+                        head.to_ascii_lowercase().as_str(),
+                        "openai-responses" | "openai-compat" | "anthropic"
+                    );
+                if head_is_known {
+                    let (p, m) = parse_provider_model_spec(
+                        r,
+                        &self.configured_providers,
+                        active_prov.as_deref(),
+                    );
+                    push_unique(format_provider_model(p.as_deref(), &m));
+                } else {
+                    let owners: Vec<&ConfiguredProvider> = self
+                        .configured_providers
+                        .iter()
+                        .filter(|cp| cp.models.iter().any(|m| m == r))
+                        .collect();
+                    if owners.len() == 1 {
+                        push_unique(format_provider_model(Some(&owners[0].name), r));
+                    } else {
+                        push_unique(r.to_owned());
+                    }
+                }
+            }
+        }
+
+        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
+        for cp in &self.configured_providers {
+            if let Some(models) = self.models_cache.providers.get(&cp.name) {
+                for m in models {
+                    push_unique(format_provider_model(Some(&cp.name), &m.id));
+                }
+            }
+        }
+        for (prov, models) in &self.models_cache.providers {
+            if self.configured_providers.iter().any(|cp| cp.name == *prov) {
+                continue;
+            }
+            for m in models {
+                push_unique(format_provider_model(Some(prov), &m.id));
+            }
         }
         out
     }
 
-    pub(super) fn filtered_models(&self, query: &str) -> Vec<String> {
+    pub(super) fn filtered_models(
+        &self,
+        query: &str,
+        provider_filter: Option<&str>,
+    ) -> Vec<String> {
         let q = query.trim().to_ascii_lowercase();
+        let active_prov = self.focused_provider();
         self.known_models()
             .into_iter()
-            .filter(|m| q.is_empty() || m.to_ascii_lowercase().contains(&q))
+            .filter(|spec| {
+                if let Some(pf) = provider_filter {
+                    let (p, _) = parse_provider_model_spec(
+                        spec,
+                        &self.configured_providers,
+                        active_prov.as_deref(),
+                    );
+                    if !p.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(pf)) {
+                        return false;
+                    }
+                }
+                q.is_empty() || spec.to_ascii_lowercase().contains(&q)
+            })
             .collect()
     }
 
@@ -58,10 +184,19 @@ impl Workbench {
         })
     }
 
-    pub(super) fn resolve_effort_profile_for(&self, model: &str) -> ResolvedEffortProfile {
+    pub(super) fn focused_canonical_model(&self) -> String {
         let prov = self.focused_provider();
-        self.agent_config
-            .resolve_effort_profile(prov.as_deref(), model)
+        let (model, _) = self.focused_model_and_effort();
+        format_provider_model(prov.as_deref(), &model)
+    }
+
+    pub(super) fn resolve_effort_profile_for_spec(&self, spec: &str) -> ResolvedEffortProfile {
+        let active_prov = self.focused_provider();
+        let (prov, model) =
+            parse_provider_model_spec(spec, &self.configured_providers, active_prov.as_deref());
+        let dialect = self.dialect_for_provider(prov.as_deref());
+        self.models_file
+            .resolve_effort_profile(prov.as_deref(), dialect, &model)
     }
 
     pub(super) fn focused_model_and_effort(&self) -> (String, Option<String>) {
@@ -83,31 +218,45 @@ impl Workbench {
                 .model
                 .clone()
                 .unwrap_or_else(|| self.draft_model.clone());
+            let prov = self.meta.provider.as_deref().or_else(|| {
+                let p = self.draft_provider.trim();
+                (!p.is_empty() && p != "-").then_some(p)
+            });
             let effort = self.meta.reasoning_effort.clone().or_else(|| {
-                self.agent_config
-                    .effort_for_model(&model)
+                self.agent_state
+                    .effort_for_provider_model(prov, &model)
                     .map(ToOwned::to_owned)
             });
             (model, effort)
         }
     }
 
-    pub(super) fn saved_effort_for_model(&self, model: &str) -> Option<String> {
-        let (active_model, active_effort) = self.focused_model_and_effort();
-        if model == active_model {
+    pub(super) fn saved_effort_for_model(&self, spec: &str) -> Option<String> {
+        let active_canon = self.focused_canonical_model();
+        let (_, active_effort) = self.focused_model_and_effort();
+        if spec == active_canon {
             active_effort
         } else {
-            self.agent_config
-                .effort_for_model(model)
+            let active_prov = self.focused_provider();
+            let (prov, model) =
+                parse_provider_model_spec(spec, &self.configured_providers, active_prov.as_deref());
+            self.agent_state
+                .effort_for_provider_model(prov.as_deref(), &model)
                 .map(ToOwned::to_owned)
         }
     }
 
     pub(super) fn sync_model_picker_effort(&self, picker: &mut ModelPicker) {
-        let items = self.filtered_models(&picker.query);
+        let items = self.filtered_models(&picker.query, picker.provider_filter.as_deref());
         let highlighted = items.get(picker.selected).cloned().or_else(|| {
             let q = picker.query.trim();
-            (!q.is_empty()).then(|| q.to_owned())
+            if q.is_empty() {
+                None
+            } else if let Some(ref pf) = picker.provider_filter {
+                Some(format_provider_model(Some(pf), q))
+            } else {
+                Some(q.to_owned())
+            }
         });
         if let Some(m) = highlighted {
             picker.effort = self.saved_effort_for_model(&m);
@@ -118,49 +267,193 @@ impl Workbench {
     }
 
     pub(super) fn open_model_picker(&mut self) {
-        let (active_model, active_effort) = self.focused_model_and_effort();
+        // Reload read-only `models.toml` and offline `anix models --json` so edits appear immediately.
+        let warn = self.reload_catalog_offline();
+        let active_canon = self.focused_canonical_model();
+        let (_, active_effort) = self.focused_model_and_effort();
         let known = self.known_models();
-        let selected = known.iter().position(|m| m == &active_model).unwrap_or(0);
+        let selected = known.iter().position(|m| m == &active_canon).unwrap_or(0);
         let mut picker = ModelPicker {
             query: String::new(),
+            provider_filter: None,
             selected,
             effort: active_effort,
-            status_msg: None,
+            status_msg: warn,
         };
         self.sync_model_picker_effort(&mut picker);
         self.overlay = Overlay::Models(picker);
     }
 
+    pub(super) fn start_models_refresh(&mut self, provider_filter: Option<&str>) {
+        if self.models_refreshing {
+            return;
+        }
+        // Re-read read-only `models.toml` on every refresh (no file watcher needed).
+        let _ = self.reload_catalog_offline();
+
+        self.models_refreshing = true;
+        if let Overlay::Models(ref mut picker) = self.overlay {
+            picker.status_msg = Some(match provider_filter {
+                Some(p) => format!("running `anix models --provider {p}`…"),
+                None => "running `anix models --json`…".into(),
+            });
+        }
+
+        let anix_bin = self.anix_bin.clone();
+        let config_file = self.config_file.clone();
+        let filter_owned = provider_filter.map(ToOwned::to_owned);
+        let tx = self.app_tx.clone();
+        thread::spawn(move || {
+            let res = match query_anix_models(
+                &anix_bin,
+                config_file.as_deref(),
+                filter_owned.as_deref(),
+                false,
+            ) {
+                Ok(catalog) => {
+                    let configured = if filter_owned.is_none() {
+                        Some(catalog.to_configured_providers())
+                    } else {
+                        None
+                    };
+                    let mut fetched = BTreeMap::new();
+                    let mut ok_providers = 0usize;
+                    let mut errors = Vec::new();
+                    for rep in catalog.providers {
+                        if rep.ok {
+                            ok_providers += 1;
+                            let cached: Vec<CachedModel> = rep
+                                .models
+                                .into_iter()
+                                .filter(|m| m.source == "remote")
+                                .map(|m| CachedModel {
+                                    id: m.id,
+                                    context_length: m.context_length,
+                                    pricing: m.pricing,
+                                })
+                                .collect();
+                            fetched.insert(rep.id, cached);
+                        } else {
+                            errors.push(format!(
+                                "{}: {}",
+                                rep.id,
+                                rep.error.unwrap_or_else(|| "failed".into())
+                            ));
+                        }
+                    }
+                    ModelSyncResult {
+                        configured,
+                        default_provider: catalog.default_provider,
+                        default_model: catalog.default_model,
+                        fetched,
+                        ok_providers,
+                        errors,
+                    }
+                }
+                Err(err) => ModelSyncResult {
+                    configured: None,
+                    default_provider: None,
+                    default_model: None,
+                    fetched: BTreeMap::new(),
+                    ok_providers: 0,
+                    errors: vec![err],
+                },
+            };
+            let _ = tx.send(AppEvent::ModelsSynced(res));
+        });
+    }
+
+    pub(super) fn handle_models_synced(&mut self, res: ModelSyncResult) {
+        self.models_refreshing = false;
+        if let Some(configured) = res.configured {
+            self.configured_providers = configured;
+        }
+        if res.default_provider.is_some() {
+            self.kernel_default_provider = res.default_provider;
+        }
+        if res.default_model.is_some() {
+            self.kernel_default_model = res.default_model;
+        }
+        let mut total_models = 0usize;
+        for (prov, models) in res.fetched {
+            total_models += models.len();
+            self.models_cache.providers.insert(prov, models);
+        }
+        if res.ok_providers > 0 {
+            self.models_cache.fetched_at = now_rfc3339();
+            let _ = self.models_cache.save_default();
+        }
+
+        let summary = if res.ok_providers > 0 && res.errors.is_empty() {
+            format!(
+                "synced {total_models} models from {} provider(s)",
+                res.ok_providers
+            )
+        } else if res.ok_providers > 0 {
+            format!(
+                "synced {total_models} models ({} failed: {})",
+                res.errors.len(),
+                res.errors[0]
+            )
+        } else if let Some(first) = res.errors.first() {
+            format!("refresh failed: {first}")
+        } else {
+            "no models returned".into()
+        };
+
+        if let Overlay::Models(mut picker) = std::mem::replace(&mut self.overlay, Overlay::None) {
+            let items = self.filtered_models(&picker.query, picker.provider_filter.as_deref());
+            if picker.selected >= items.len() {
+                picker.selected = items.len().saturating_sub(1);
+            }
+            picker.status_msg = Some(summary);
+            self.sync_model_picker_effort(&mut picker);
+            self.overlay = Overlay::Models(picker);
+        } else {
+            self.hint_line = Some(summary);
+        }
+    }
+
     pub(super) fn switch_focused_model(
         &mut self,
         terminal: &mut UiTerminal,
-        model_id: &str,
+        model_spec: &str,
         effort_override: Option<Option<&str>>,
     ) -> io::Result<()> {
-        let target = model_id.trim();
-        if target.is_empty() {
+        let raw = model_spec.trim();
+        if raw.is_empty() {
             return Ok(());
         }
-        let (active_model, _) = self.focused_model_and_effort();
-        let same_model = active_model == target;
+        let _ = self.reload_catalog_offline();
 
-        let mut config_dirty = self.agent_config.record_recent_model(target);
+        let active_prov = self.focused_provider();
+        let (active_model, _) = self.focused_model_and_effort();
+        let (target_prov, target_model) =
+            parse_provider_model_spec(raw, &self.configured_providers, active_prov.as_deref());
+        if target_model.is_empty() {
+            return Ok(());
+        }
+        let canonical = format_provider_model(target_prov.as_deref(), &target_model);
+        let same_target = active_model == target_model && active_prov == target_prov;
+
         let final_effort = match effort_override {
-            Some(explicit) => {
-                let norm = explicit.and_then(normalize_effort_input);
-                if self.agent_config.set_model_effort(target, norm.as_deref()) {
-                    config_dirty = true;
-                }
-                norm
-            }
+            Some(explicit) => explicit.and_then(normalize_effort_input),
             None => self
-                .agent_config
-                .effort_for_model(target)
+                .agent_state
+                .effort_for_provider_model(target_prov.as_deref(), &target_model)
                 .map(ToOwned::to_owned),
         };
-        if config_dirty {
-            let _ = self.agent_config.save_to(&self.agent_config_path);
-        }
+        let canon_for_state = canonical.clone();
+        let eff_for_state = final_effort.clone();
+        let write_effort = effort_override.is_some();
+        let _ = self
+            .agent_state
+            .update_and_save(&self.agent_state_path, |st| {
+                st.record_recent_model(&canon_for_state);
+                if write_effort {
+                    st.set_model_effort(&canon_for_state, eff_for_state.as_deref());
+                }
+            });
 
         let wid = self.focused_worker.clone();
         self.respawn_worker(
@@ -168,23 +461,27 @@ impl Workbench {
             &wid,
             None,
             None,
-            Some(Some(target.to_owned())),
+            Some(target_prov.clone()),
+            Some(Some(target_model.clone())),
             None,
             Some(final_effort.clone()),
         )?;
-        let profile = self.resolve_effort_profile_for(target);
+        let dialect = self.dialect_for_provider(target_prov.as_deref());
+        let profile =
+            self.models_file
+                .resolve_effort_profile(target_prov.as_deref(), dialect, &target_model);
         let wire = profile.wire_preview(final_effort.as_deref());
-        let msg = if same_model {
+        let msg = if same_target {
             let eff_label = final_effort.as_deref().unwrap_or("default");
             if final_effort.is_some() {
-                format!("◈ [{wid}] {target} reasoning effort -> {eff_label} ({wire})")
+                format!("◈ [{wid}] {canonical} reasoning effort -> {eff_label} ({wire})")
             } else {
-                format!("◈ [{wid}] {target} reasoning effort -> default")
+                format!("◈ [{wid}] {canonical} reasoning effort -> default")
             }
         } else if let Some(ref eff) = final_effort {
-            format!("◈ [{wid}] switched model -> {target} (effort: {eff} · {wire})")
+            format!("◈ [{wid}] switched model -> {canonical} (effort: {eff} · {wire})")
         } else {
-            format!("◈ [{wid}] switched model -> {target}")
+            format!("◈ [{wid}] switched model -> {canonical}")
         };
         self.push_notice(terminal, Color::Cyan, msg)
     }
@@ -275,6 +572,14 @@ impl Workbench {
         // Lazily materialize draft session & spawn `main` on the very first real user prompt.
         if wid == "main" {
             self.ensure_main_worker_ready(terminal)?;
+        }
+        // Capture a non-invasive shadow Git file checkpoint BEFORE delivering a fresh turn prompt
+        // so `/rewind` can restore disk files as well as conversation WAL state.
+        let main_idle = wid == "main" && self.workers.get("main").is_some_and(|st| !st.handle.busy);
+        if main_idle {
+            let (_, before_leaf) = self.focused_wal_and_leaf();
+            let ckpt_label = truncate_single_line(&effective_display, 48);
+            let _ = self.checkpoint_store().capture(before_leaf, &ckpt_label);
         }
         if let Some(st) = self.workers.get_mut(&wid) {
             let was_busy = st.handle.busy;
@@ -596,12 +901,7 @@ impl Workbench {
             }
             BuiltinSlashCommand::Export => {
                 let (wal_path, leaf) = self.focused_wal_and_leaf();
-                let model = self
-                    .workers
-                    .get(&self.focused_worker)
-                    .map(|st| st.handle.current_model.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&self.draft_model);
+                let model = self.focused_canonical_model();
                 let title = if self.meta.title.trim().is_empty() {
                     self.meta.id.as_str()
                 } else {
@@ -616,7 +916,7 @@ impl Workbench {
                         session_id: &self.meta.id,
                         title,
                         cwd: &cwd_str,
-                        model,
+                        model: &model,
                         exported_at: &exported_at,
                     },
                 ) else {
@@ -724,23 +1024,23 @@ impl Workbench {
                         terminal,
                         Color::Gray,
                         format!(
-                            "current status_bar:\n  {}\n\nDIY commands:\n  /statusbar vars                 List all {{variables}} with live values\n  /statusbar edit                 Pre-fill template in input to edit live\n  /statusbar preset <minimal|default|full>\n  /statusbar reset                Restore default template\n  /statusbar <template>           Apply & save custom template (supports {{var}}, {{var:color+bold}}, {{?cond ...}}, {{right}})",
+                            "current status_bar:\n  {}\n\nDIY commands:\n  /statusbar vars                 List all {{variables}} with live values\n  /statusbar edit                 Pre-fill template in input to edit live\n  /statusbar preset <minimal|default|full|dsh|dsh2>\n  /statusbar reset                Restore default template\n  /statusbar <template>           Apply & save custom template (supports {{var}}, {{var:color+bold}}, {{?cond ...}}, {{right}}, {{nl}})",
                             self.agent_config.status_bar
                         ),
                     );
                 }
                 if rest.eq_ignore_ascii_case("vars") {
                     let vars = self.build_status_vars();
-                    let mut rows = vec!["Available status_bar variables (use `{name}`, `{name:color+bold}`, `{?name ...}`, `{right}`):".to_owned()];
+                    let mut rows = vec!["Available status_bar variables (use `{name}`, `{name:color+bold}`, `{?name ...}`, `{right}`, `{nl}`):".to_owned()];
                     for &(name, desc) in AVAILABLE_VARS {
-                        let live = if name == "right" {
+                        let live = if name == "right" || name == "nl" {
                             "(layout)".to_owned()
                         } else {
                             vars.resolve(name)
                                 .map(|(v, _)| if v.is_empty() { "(empty)".into() } else { v })
                                 .unwrap_or_default()
                         };
-                        rows.push(format!("  {{{name:<13}}}  {live:<20}  {desc}"));
+                        rows.push(format!("  {{{name:<13}}}  {live:<22}  {desc}"));
                     }
                     return self.push_notice(terminal, Color::Gray, rows.join("\n"));
                 }
@@ -760,7 +1060,7 @@ impl Workbench {
                             return self.push_notice(
                                 terminal,
                                 Color::Red,
-                                "unknown preset (expected: default | minimal | full)",
+                                "unknown preset (expected: default | minimal | full | dsh | dsh2)",
                             );
                         }
                     }
@@ -769,8 +1069,13 @@ impl Workbench {
                 } else {
                     rest.to_owned()
                 };
-                self.agent_config.status_bar = new_tpl.clone();
-                if let Err(err) = self.agent_config.save_to(&self.agent_config_path) {
+                let tpl_save = new_tpl.clone();
+                if let Err(err) = self
+                    .agent_config
+                    .update_and_save(&self.agent_config_path, |c| {
+                        c.status_bar = tpl_save.clone();
+                    })
+                {
                     self.push_notice(
                         terminal,
                         Color::Red,
@@ -809,15 +1114,23 @@ impl Workbench {
                         "usage: /config <key> <value> (e.g. `/config bang_mode trigger`)",
                     );
                 }
-                match self.agent_config.set_field(key, val) {
+                let mut preview_cfg = self.agent_config.clone();
+                match preview_cfg.set_field(key, val) {
                     Ok(summary) => {
+                        let key_s = key.to_owned();
+                        let val_s = val.to_owned();
+                        let save_res =
+                            self.agent_config
+                                .update_and_save(&self.agent_config_path, |c| {
+                                    let _ = c.set_field(&key_s, &val_s);
+                                });
                         self.expand_details = self.agent_config.expand_details;
                         if key == "default_mode" {
                             self.policy = self.agent_config.default_mode;
                             self.meta.approval_policy = self.policy;
                             self.persist_meta_if_materialized();
                         }
-                        if let Err(err) = self.agent_config.save_to(&self.agent_config_path) {
+                        if let Err(err) = save_res {
                             self.push_notice(
                                 terminal,
                                 Color::Red,
@@ -1032,10 +1345,16 @@ impl Workbench {
                 let mut parts = rest.split_whitespace();
                 let first = parts.next().unwrap_or("");
                 let second = parts.next();
+                if first.eq_ignore_ascii_case("refresh") || first.eq_ignore_ascii_case("sync") {
+                    self.open_model_picker();
+                    self.start_models_refresh(second);
+                    return Ok(());
+                }
                 if first.eq_ignore_ascii_case("effort") {
-                    let (active_model, active_effort) = self.focused_model_and_effort();
+                    let active_canon = self.focused_canonical_model();
+                    let (_, active_effort) = self.focused_model_and_effort();
                     let Some(lvl) = second else {
-                        let profile = self.resolve_effort_profile_for(&active_model);
+                        let profile = self.resolve_effort_profile_for_spec(&active_canon);
                         let levels = profile.levels_with_current(active_effort.as_deref());
                         let cur = active_effort.as_deref().unwrap_or("default");
                         let wire = profile.wire_preview(active_effort.as_deref());
@@ -1043,7 +1362,7 @@ impl Workbench {
                             terminal,
                             Color::Gray,
                             format!(
-                                "current: {active_model} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-agent/config.json `model_effort_profiles`)",
+                                "current: {active_canon} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-agent/models.toml)",
                                 profile.source_label,
                                 levels.join("|")
                             ),
@@ -1052,7 +1371,7 @@ impl Workbench {
                     let norm = normalize_effort_input(lvl);
                     return self.switch_focused_model(
                         terminal,
-                        &active_model,
+                        &active_canon,
                         Some(norm.as_deref()),
                     );
                 }
@@ -1083,6 +1402,7 @@ impl Workbench {
                         self.respawn_worker(
                             terminal,
                             &wid,
+                            None,
                             None,
                             None,
                             None,
@@ -1206,6 +1526,7 @@ impl Workbench {
                     None,
                     None,
                     None,
+                    None,
                 )?;
                 self.push_notice(
                     terminal,
@@ -1236,17 +1557,27 @@ impl Workbench {
             return self.push_notice(
                 terminal,
                 Color::Red,
-                "usage: /spawn [--keep] [--fork [leaf_id]] <agent> [prompt...]",
+                "usage: /spawn [--keep] [--fork [leaf_id]] [--worktree|--copy] <agent> [prompt...]",
             );
         }
         let mut keep_alive = false;
         let mut do_fork = false;
         let mut fork_leaf: Option<u64> = None;
+        let mut want_worktree = false;
+        let mut want_copy = false;
         let mut idx = 0usize;
         while idx < tokens.len() {
             match tokens[idx] {
                 "--keep" => {
                     keep_alive = true;
+                    idx += 1;
+                }
+                "--worktree" | "-w" => {
+                    want_worktree = true;
+                    idx += 1;
+                }
+                "--copy" => {
+                    want_copy = true;
                     idx += 1;
                 }
                 "--fork" => {
@@ -1262,11 +1593,18 @@ impl Workbench {
                 _ => break,
             }
         }
+        if want_worktree && want_copy {
+            return self.push_notice(
+                terminal,
+                Color::Red,
+                "cannot combine `--worktree` and `--copy` (choose one isolation mode)",
+            );
+        }
         let Some(&agent_spec) = tokens.get(idx) else {
             return self.push_notice(
                 terminal,
                 Color::Red,
-                "usage: /spawn [--keep] [--fork [leaf_id]] <agent> [prompt...]",
+                "usage: /spawn [--keep] [--fork [leaf_id]] [--worktree|--copy] <agent> [prompt...]",
             );
         };
         let prompt = if idx + 1 < tokens.len() {
@@ -1311,6 +1649,22 @@ impl Workbench {
             worker_dir.join("worker.wal.jsonl")
         };
 
+        let isolation = if want_worktree {
+            let wt_dest = self.session_dir.join("worktrees").join(&worker_id);
+            match create_git_worktree(&self.store.cwd, &wt_dest) {
+                Ok(iso) => iso,
+                Err(err) => return self.push_notice(terminal, Color::Red, err),
+            }
+        } else if want_copy {
+            let cp_dest = self.session_dir.join("worktrees").join(&worker_id);
+            match create_cow_copy(&self.store.cwd, &cp_dest, &self.store.home_dir) {
+                Ok(iso) => iso,
+                Err(err) => return self.push_notice(terminal, Color::Red, err),
+            }
+        } else {
+            WorkerIsolation::Shared
+        };
+
         // One-shot prompt workers idle-exit after 2s so `anix --notify` automatically posts back to `main`.
         let idle_timeout_secs = if prompt.is_some() && !keep_alive {
             2
@@ -1318,12 +1672,16 @@ impl Workbench {
             0
         };
         let eff_model = self.meta.model.as_deref().unwrap_or(&self.draft_model);
+        let eff_provider = self.meta.provider.as_deref().or_else(|| {
+            let p = self.draft_provider.trim();
+            (!p.is_empty() && p != "-").then_some(p)
+        });
         let effort = self.meta.reasoning_effort.clone().or_else(|| {
-            self.agent_config
-                .effort_for_model(eff_model)
+            self.agent_state
+                .effort_for_provider_model(eff_provider, eff_model)
                 .map(ToOwned::to_owned)
         });
-        let spec = self.build_worker_spec(
+        let mut spec = self.build_worker_spec(
             worker_id.clone(),
             agent_path.clone(),
             wal_path,
@@ -1335,6 +1693,7 @@ impl Workbench {
             Some(self.main_inbox_dir()),
             idle_timeout_secs,
         );
+        spec.cwd = isolation.worker_cwd(&self.store.cwd).to_path_buf();
 
         match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
             Ok(mut handle) => {
@@ -1342,8 +1701,18 @@ impl Workbench {
                     let _ = handle.send_prompt(p, "main");
                 }
                 let pid = handle.pid;
-                self.workers
-                    .insert(worker_id.clone(), WorkerUiState::new(handle));
+                let iso_note = match &isolation {
+                    WorkerIsolation::Shared => String::new(),
+                    WorkerIsolation::GitWorktree { worktree_root, .. } => {
+                        format!(", worktree={}", worktree_root.display())
+                    }
+                    WorkerIsolation::CowCopy { path } => {
+                        format!(", copy={}", path.display())
+                    }
+                };
+                let mut ui_state = WorkerUiState::new(handle);
+                ui_state.isolation = isolation;
+                self.workers.insert(worker_id.clone(), ui_state);
                 let mode_tag = if idle_timeout_secs > 0 {
                     "auto-notify on completion"
                 } else {
@@ -1353,7 +1722,7 @@ impl Workbench {
                     terminal,
                     Color::Cyan,
                     format!(
-                        "⚡ spawned worker `{worker_id}` (pid={pid}, {mode_tag}, agent={})",
+                        "⚡ spawned worker `{worker_id}` (pid={pid}, {mode_tag}, agent={}{iso_note})",
                         agent_path
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
@@ -1361,11 +1730,14 @@ impl Workbench {
                     ),
                 )
             }
-            Err(err) => self.push_notice(
-                terminal,
-                Color::Red,
-                format!("failed spawning worker `{worker_id}`: {err}"),
-            ),
+            Err(err) => {
+                let _ = finalize_isolation(&isolation);
+                self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed spawning worker `{worker_id}`: {err}"),
+                )
+            }
         }
     }
 
@@ -1723,191 +2095,446 @@ impl Workbench {
 
     pub(super) fn print_context_grid(&self, terminal: &mut UiTerminal) -> io::Result<()> {
         let (wal_path, leaf) = self.focused_wal_and_leaf();
+        let model = self.focused_canonical_model();
+        let prov = self.focused_provider();
+        let (raw_model, effort) = self.focused_model_and_effort();
         let st = self.workers.get(&self.focused_worker);
-        let (max_tokens, reported_tokens, model) = match st {
+        let (max_tokens, reported_tokens, session_usage, reported_cost) = match st {
             Some(w) => {
-                let m = if w.handle.current_model.is_empty() {
-                    w.handle
-                        .spec
-                        .model
-                        .as_deref()
-                        .unwrap_or("default")
-                        .to_owned()
-                } else {
-                    w.handle.current_model.clone()
+                let (max_t, rep_t) = match w.handle.context.as_ref() {
+                    Some(c) => (u64::from(c.max_tokens), Some(c.tokens)),
+                    None => (u64::from(self.draft_max_tokens), None),
                 };
-                match w.handle.context.as_ref() {
-                    Some(c) => (u64::from(c.max_tokens), Some(c.tokens), m),
-                    None => (u64::from(self.draft_max_tokens), None, m),
-                }
+                (
+                    max_t,
+                    rep_t,
+                    Some(w.handle.session_usage),
+                    w.handle.session_cost_usd,
+                )
             }
-            None => (
-                u64::from(self.draft_max_tokens),
-                Some(0),
-                self.draft_model.clone(),
-            ),
+            None => (u64::from(self.draft_max_tokens), Some(0), None, None),
         };
+
+        let ctx_source = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
+            prov.as_deref(),
+            &raw_model,
+        )
+        .filter(|w| u64::from(w.tokens) == max_tokens)
+        .map(|w| w.source);
+
+        let cost_bd = session_usage.and_then(|u| {
+            resolve_cost_breakdown(
+                reported_cost,
+                &self.models_file,
+                &self.models_cache,
+                prov.as_deref(),
+                &raw_model,
+                u.input_tokens,
+                u.cached(),
+                u.cache_write(),
+                u.output_tokens,
+            )
+        });
 
         let bd: ContextBreakdown =
             analyze_wal_context(&wal_path, leaf, max_tokens, reported_tokens);
-        let max_f = bd.max_tokens.max(1) as f64;
-        let pct_total = ((bd.total_tokens as f64 / max_f) * 100.0).min(100.0);
-
-        let cells_for = |tok: u64| -> usize {
-            if tok == 0 {
-                0
-            } else {
-                (((tok as f64 / max_f) * 100.0).round() as usize).max(1)
-            }
-        };
-        let mut grid_cells: Vec<(&'static str, Color)> = Vec::with_capacity(100);
-        let push_cat = |grid: &mut Vec<(&'static str, Color)>, n: usize, color: Color| {
-            for _ in 0..n {
-                if grid.len() < 100 {
-                    grid.push(("⛁ ", color));
-                }
-            }
-        };
-        push_cat(&mut grid_cells, cells_for(bd.system_tokens), Color::Magenta);
-        push_cat(&mut grid_cells, cells_for(bd.user_tokens), Color::Cyan);
-        push_cat(
-            &mut grid_cells,
-            cells_for(bd.assistant_tokens),
-            Color::Green,
+        let width = self.term_width(terminal);
+        let out = build_context_memory_map(
+            &bd,
+            &model,
+            effort.as_deref(),
+            leaf,
+            ctx_source,
+            session_usage.as_ref(),
+            cost_bd,
+            self.custom_commands.len(),
+            width,
         );
-        push_cat(&mut grid_cells, cells_for(bd.tool_tokens), Color::Yellow);
-        push_cat(&mut grid_cells, cells_for(bd.fold_tokens), Color::Blue);
-        while grid_cells.len() < 100 {
-            grid_cells.push(("⛶ ", Color::DarkGray));
-        }
-
-        let free_tokens = bd.max_tokens.saturating_sub(bd.total_tokens);
-        let pct_of = |v: u64| format!("{:.1}%", (v as f64 / max_f) * 100.0);
-        let legend: Vec<Line<'static>> = vec![
-            Line::from(Span::styled(
-                model,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                format!(
-                    "{}/{} tokens ({:.1}%)",
-                    fmt_k(bd.total_tokens),
-                    fmt_k(bd.max_tokens),
-                    pct_total
-                ),
-                Style::default().fg(Color::Cyan),
-            )),
-            Line::default(),
-            Line::from(Span::styled(
-                "Estimated usage by category",
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(vec![
-                Span::styled("⛁ ", Style::default().fg(Color::Magenta)),
-                Span::styled(
-                    format!(
-                        "System / updates: {} ({})",
-                        fmt_k(bd.system_tokens),
-                        pct_of(bd.system_tokens)
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("⛁ ", Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!(
-                        "User messages:    {} ({})",
-                        fmt_k(bd.user_tokens),
-                        pct_of(bd.user_tokens)
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("⛁ ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!(
-                        "Assistant turns:  {} ({})",
-                        fmt_k(bd.assistant_tokens),
-                        pct_of(bd.assistant_tokens)
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("⛁ ", Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    format!(
-                        "Tool outputs ({}): {} ({})",
-                        bd.tool_count,
-                        fmt_k(bd.tool_tokens),
-                        pct_of(bd.tool_tokens)
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("⛁ ", Style::default().fg(Color::Blue)),
-                Span::styled(
-                    format!(
-                        "Folded turns ({}): {} ({})",
-                        bd.fold_count,
-                        fmt_k(bd.fold_tokens),
-                        pct_of(bd.fold_tokens)
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("⛶ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "Free space:       {} ({})",
-                        fmt_k(free_tokens),
-                        pct_of(free_tokens)
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]),
-        ];
-
-        let mut out = vec![
-            Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(Color::Cyan)),
-                Span::styled("/context", Style::default().fg(Color::White)),
-            ]),
-            Line::from(vec![
-                Span::styled("  ⎿ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "Context Usage ({} msgs · {} tools · {} custom cmds/skills)",
-                        bd.message_count,
-                        bd.tool_count,
-                        self.custom_commands.len()
-                    ),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-        ];
-
-        for row in 0..10 {
-            let mut spans = vec![Span::raw("    ")];
-            for col in 0..10 {
-                let (sym, color) = grid_cells[row * 10 + col];
-                spans.push(Span::styled(sym, Style::default().fg(color)));
-            }
-            spans.push(Span::raw("  "));
-            if let Some(leg) = legend.get(row) {
-                spans.extend(leg.spans.clone());
-            }
-            out.push(Line::from(spans));
-        }
-        out.push(Line::default());
         self.push_lines(terminal, out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_context_memory_map(
+    bd: &ContextBreakdown,
+    model: &str,
+    effort: Option<&str>,
+    leaf: Option<u64>,
+    ctx_source: Option<&str>,
+    session_usage: Option<&anix_proto::provider::TokenUsage>,
+    cost_bd: Option<CostBreakdown>,
+    custom_cmd_count: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let max_f = bd.max_tokens.max(1) as f64;
+    let pct_total = ((bd.total_tokens as f64 / max_f) * 100.0).min(100.0);
+    let free_tokens = bd.max_tokens.saturating_sub(bd.total_tokens);
+    let pct_color = if pct_total >= 85.0 {
+        Color::Red
+    } else if pct_total >= 70.0 {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    // Segmented `htop`-style horizontal memory meter with an 80% auto-compact watermark tick.
+    let bar_w = width.saturating_sub(30).clamp(24, 48);
+    let compact_col = ((bar_w * 4) / 5).min(bar_w.saturating_sub(1));
+    let segments: &[(&str, u64, Color, String)] = &[
+        (
+            "system / hooks",
+            bd.system_tokens,
+            Color::Magenta,
+            "frozen prefix".into(),
+        ),
+        (
+            "user prompts",
+            bd.user_tokens,
+            Color::Cyan,
+            format!("{} msgs", bd.message_count),
+        ),
+        (
+            "assistant",
+            bd.assistant_tokens,
+            Color::Green,
+            String::new(),
+        ),
+        (
+            "tool outputs",
+            bd.tool_tokens,
+            Color::Yellow,
+            format!("{} calls", bd.tool_count),
+        ),
+        (
+            "folded turns",
+            bd.fold_tokens,
+            Color::Blue,
+            format!("{} folds (aclr)", bd.fold_count),
+        ),
+    ];
+
+    let mut bar_cells: Vec<(&'static str, Color)> = Vec::with_capacity(bar_w);
+    for &(_, tok, color, _) in segments {
+        if tok == 0 || bar_cells.len() >= bar_w {
+            continue;
+        }
+        let n = (((tok as f64 / max_f) * bar_w as f64).round() as usize).max(1);
+        for _ in 0..n {
+            if bar_cells.len() >= bar_w {
+                break;
+            }
+            bar_cells.push(("█", color));
+        }
+    }
+    while bar_cells.len() < bar_w {
+        bar_cells.push(("·", Color::DarkGray));
+    }
+    if bar_cells[compact_col].0 == "·" {
+        bar_cells[compact_col] = (
+            "│",
+            if pct_total >= 80.0 {
+                Color::Red
+            } else {
+                Color::Yellow
+            },
+        );
+    }
+
+    let mut header_spans = vec![
+        Span::styled(
+            "◈ Context Memory Map  ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            model.to_owned(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(eff) = effort.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default")) {
+        header_spans.push(Span::styled(
+            format!(" ({eff})"),
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+    header_spans.push(Span::styled(
+        match leaf {
+            Some(l) => format!("  ·  leaf #{l}"),
+            None => "  ·  fresh".into(),
+        },
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    let mut bar_spans = vec![
+        Span::raw("  "),
+        Span::styled("[", Style::default().fg(Color::DarkGray)),
+    ];
+    for (glyph, color) in bar_cells {
+        bar_spans.push(Span::styled(glyph, Style::default().fg(color)));
+    }
+    bar_spans.push(Span::styled("]", Style::default().fg(Color::DarkGray)));
+    bar_spans.push(Span::styled(
+        format!("  {pct_total:>5.1}%"),
+        Style::default().fg(pct_color).add_modifier(Modifier::BOLD),
+    ));
+    let max_label = match ctx_source {
+        Some(src) => format!("{} ({src})", fmt_k(bd.max_tokens)),
+        None => fmt_k(bd.max_tokens),
+    };
+    bar_spans.push(Span::styled(
+        format!("  {} / {max_label}", fmt_k(bd.total_tokens)),
+        Style::default().fg(Color::Gray),
+    ));
+
+    let marker_pad = " ".repeat(3 + compact_col);
+    let marker_line = Line::from(Span::styled(
+        format!("{marker_pad}▲ 80% compact"),
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    let mini_bar = |tok: u64, color: Color| -> Vec<Span<'static>> {
+        let slots = 12usize;
+        let filled = if tok == 0 {
+            0
+        } else {
+            (((tok as f64 / max_f) * slots as f64).round() as usize).min(slots)
+        };
+        let mut s = Vec::with_capacity(2);
+        if tok > 0 && filled == 0 {
+            s.push(Span::styled("▏", Style::default().fg(color)));
+            s.push(Span::styled(
+                "░".repeat(slots - 1),
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            if filled > 0 {
+                s.push(Span::styled("█".repeat(filled), Style::default().fg(color)));
+            }
+            if filled < slots {
+                s.push(Span::styled(
+                    "░".repeat(slots - filled),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        s
+    };
+
+    let mut out = vec![
+        Line::from(header_spans),
+        Line::from(bar_spans),
+        marker_line,
+        Line::default(),
+        Line::from(Span::styled(
+            "  SEGMENT          TOKENS    SHARE   ALLOC",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    for &(label, tok, color, ref note) in segments {
+        let share = (tok as f64 / max_f) * 100.0;
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled("▪ ", Style::default().fg(color)),
+            Span::styled(format!("{label:<14}"), Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{:>7}   ", fmt_k(tok)),
+                Style::default().fg(if tok > 0 {
+                    Color::White
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                format!("{share:>5.1}%   "),
+                Style::default().fg(Color::Gray),
+            ),
+        ];
+        spans.extend(mini_bar(tok, color));
+        if !note.is_empty() {
+            spans.push(Span::styled(
+                format!("  {note}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        out.push(Line::from(spans));
+    }
+
+    let rule_w = width.saturating_sub(4).clamp(40, 62);
+    out.push(Line::from(Span::styled(
+        format!("  {}", "─".repeat(rule_w)),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let free_share = (free_tokens as f64 / max_f) * 100.0;
+    let mut free_spans = vec![
+        Span::raw("  "),
+        Span::styled("▫ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{:<14}", "free headroom"),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            format!("{:>7}   ", fmt_k(free_tokens)),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            format!("{free_share:>5.1}%   "),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ];
+    free_spans.extend(mini_bar(free_tokens, Color::Gray));
+    free_spans.push(Span::styled(
+        "  available",
+        Style::default().fg(Color::DarkGray),
+    ));
+    out.push(Line::from(free_spans));
+
+    // Runtime telemetry footer (session I/O, prompt cache hit rate, reasoning tokens, skills).
+    let mut tel = vec![Span::styled(
+        "  telemetry: ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    if let Some(u) = session_usage
+        && (u.input_tokens > 0 || u.output_tokens > 0)
+    {
+        let cache_raw = u.cached();
+        let cache_part = if u.input_tokens > 0 && cache_raw > 0 {
+            let pct = ((cache_raw * 100) / u.input_tokens).min(100);
+            format!(" (cache {pct}%)")
+        } else {
+            String::new()
+        };
+        tel.push(Span::styled(
+            format!(
+                "in {}{cache_part} · out {}",
+                fmt_k(u.input_tokens),
+                fmt_k(u.output_tokens)
+            ),
+            Style::default().fg(Color::Gray),
+        ));
+        let reason_raw = u.reasoning();
+        if reason_raw > 0 {
+            tel.push(Span::styled(
+                format!(" · reasoning {}", fmt_k(reason_raw)),
+                Style::default().fg(Color::Magenta),
+            ));
+        }
+        tel.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    }
+    tel.push(Span::styled(
+        format!("cmds/skills {custom_cmd_count}"),
+        Style::default().fg(Color::Gray),
+    ));
+    out.push(Line::default());
+    out.push(Line::from(tel));
+    if let Some(cb) = cost_bd {
+        let total_s = if cb.estimated {
+            format!("~{}", fmt_usd_amount(cb.total_usd))
+        } else {
+            fmt_usd_amount(cb.total_usd)
+        };
+        let mut parts: Vec<String> = vec![cb.source.to_owned()];
+        if let Some(v) = cb.uncached_usd {
+            parts.push(format!("in {}", fmt_usd_amount(v)));
+        }
+        if let Some(v) = cb.cache_read_usd {
+            parts.push(format!("cache_r {}", fmt_usd_amount(v)));
+        }
+        if let Some(v) = cb.cache_write_usd {
+            parts.push(format!("cache_w {}", fmt_usd_amount(v)));
+        }
+        if let Some(v) = cb.output_usd {
+            parts.push(format!("out {}", fmt_usd_amount(v)));
+        }
+        out.push(Line::from(vec![
+            Span::styled("  cost:      ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                total_s,
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ({})", parts.join(" · ")),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+    out.push(Line::default());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_memory_map_renders_unix_meter_and_telemetry_without_waffle_grid() {
+        let bd = ContextBreakdown {
+            system_tokens: 8_400,
+            user_tokens: 6_200,
+            assistant_tokens: 18_000,
+            tool_tokens: 38_500,
+            fold_tokens: 1_500,
+            total_tokens: 72_600,
+            max_tokens: 200_000,
+            message_count: 12,
+            tool_count: 24,
+            fold_count: 3,
+        };
+        let usage = anix_proto::provider::TokenUsage {
+            input_tokens: 142_000,
+            output_tokens: 19_300,
+            cached_tokens: Some(119_280),
+            cache_write_tokens: None,
+            reasoning_tokens: Some(6_400),
+            cost: None,
+        };
+        let cost = CostBreakdown {
+            total_usd: 0.036,
+            estimated: false,
+            source: "models.toml",
+            uncached_usd: Some(0.0061),
+            cache_read_usd: Some(0.0083),
+            cache_write_usd: None,
+            output_usd: Some(0.0212),
+        };
+        let lines = build_context_memory_map(
+            &bd,
+            "deepseek-v4.1",
+            Some("xhigh"),
+            Some(14),
+            Some("models.toml"),
+            Some(&usage),
+            Some(cost),
+            18,
+            88,
+        );
+        let rendered: String = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Context Memory Map"));
+        assert!(rendered.contains("deepseek-v4.1 (xhigh)"));
+        assert!(rendered.contains("leaf #14"));
+        assert!(rendered.contains("200.0k (models.toml)"));
+        assert!(rendered.contains("80% compact"));
+        assert!(rendered.contains("frozen prefix"));
+        assert!(rendered.contains("3 folds (aclr)"));
+        assert!(rendered.contains("cache 84%"));
+        assert!(rendered.contains("reasoning 6.4k"));
+        assert!(rendered.contains("$0.036"));
+        assert!(rendered.contains("cache_r $0.0083"));
+        assert!(!rendered.contains('⛁'));
+        assert!(!rendered.contains('⛶'));
     }
 }

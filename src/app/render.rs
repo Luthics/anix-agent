@@ -19,6 +19,23 @@ impl Workbench {
         rows + 2 // top & bottom subtle horizontal rule
     }
 
+    pub(super) fn total_active_subagents(&self) -> usize {
+        self.workers
+            .values()
+            .map(|w| w.active_subagents.len())
+            .sum()
+    }
+
+    pub(super) fn all_active_subagents(&self) -> Vec<(String, TrackedSubagent)> {
+        let mut out = Vec::new();
+        for (wid, st) in &self.workers {
+            for sub in &st.active_subagents {
+                out.push((wid.clone(), sub.clone()));
+            }
+        }
+        out
+    }
+
     pub(super) fn live_stream_height(&self, width: u16, max_h: u16) -> u16 {
         let stream_w = (width as usize).saturating_sub(1).max(30);
         let mut status_count = 0u16;
@@ -39,6 +56,12 @@ impl Workbench {
                 status_count += 1;
             }
             status_count += st.active_tools.len().min(3) as u16;
+            if !st.active_subagents.is_empty() {
+                status_count += st.active_subagents.len().min(4) as u16;
+                if st.active_subagents.len() > 4 {
+                    status_count += 1;
+                }
+            }
             if !st.streaming_reasoning.trim().is_empty() && !st.text_streamer.has_visible_content()
             {
                 status_count += 1;
@@ -51,36 +74,55 @@ impl Workbench {
         total.min(max_h.max(1))
     }
 
+    pub(super) fn status_bar_height(&self) -> u16 {
+        status_bar_line_count(&self.agent_config.status_bar)
+    }
+
     pub(super) fn desired_viewport_height(&self, size: Size) -> u16 {
         let width = size.width;
         let input_h = self.input_box_height(width);
+        let sb_h = self.status_bar_height();
+        let extra_sb = sb_h.saturating_sub(1);
         if self.active_approval.is_some() {
-            return 5 + input_h + 1;
+            return 5 + input_h + sb_h;
         }
         match &self.overlay {
-            Overlay::Sessions(_) => 14,
-            Overlay::Config(_) => 13,
-            Overlay::Rewind(_) => 13,
-            Overlay::Transcript(_) => 16.min(size.height.saturating_sub(1)).max(8),
-            Overlay::Diff(_) => 18.min(size.height.saturating_sub(1)).max(10),
-            Overlay::Memory(_) => 17.min(size.height.saturating_sub(1)).max(10),
-            Overlay::Import(_) => 14,
-            Overlay::HistorySearch(_) => 11,
-            Overlay::Models(_) => 14,
-            Overlay::Tree { .. } => 10 + input_h + 1,
-            Overlay::Workers { .. } => 7 + input_h + 1,
-            Overlay::Shortcuts => input_h + 8 + 1,
+            Overlay::Sessions(_) => 14 + extra_sb,
+            Overlay::Config(_) => 13 + extra_sb,
+            Overlay::Rewind(_) => 13 + extra_sb,
+            Overlay::Transcript(_) => (16 + extra_sb).min(size.height.saturating_sub(1)).max(8),
+            Overlay::Diff(_) => (18 + extra_sb).min(size.height.saturating_sub(1)).max(10),
+            Overlay::Memory(_) => (17 + extra_sb).min(size.height.saturating_sub(1)).max(10),
+            Overlay::Import(_) => 14 + extra_sb,
+            Overlay::HistorySearch(_) => 11 + extra_sb,
+            Overlay::Models(picker) => {
+                let show_tabs = self.provider_filter_tabs().len() > 1;
+                let header_rows: u16 = if show_tabs { 3 } else { 2 };
+                let item_count = self
+                    .filtered_models(&picker.query, picker.provider_filter.as_deref())
+                    .len();
+                let list_rows = item_count.clamp(1, 8) as u16;
+                // top border (1) + header/tabs + list + bottom effort/wire/footer (4) + status bar (sb_h)
+                (1 + header_rows + list_rows + 4 + sb_h)
+                    .min(size.height.saturating_sub(1))
+                    .max(9)
+            }
+            Overlay::Tree { .. } => 10 + input_h + sb_h,
+            Overlay::Workers { .. } => {
+                (7 + self.total_active_subagents().min(6) as u16) + input_h + sb_h
+            }
+            Overlay::Shortcuts => input_h + 8 + sb_h,
             Overlay::None => {
                 if let Some(menu) = self.input.completion() {
                     let items_h = menu.items.len().min(COMPLETION_VISIBLE_ROWS) as u16;
                     let overflow_h = u16::from(
                         menu.hidden_above() > 0 || menu.hidden_below(COMPLETION_VISIBLE_ROWS) > 0,
                     );
-                    return input_h + items_h + overflow_h + 2 + 1;
+                    return input_h + items_h + overflow_h + 2 + sb_h;
                 }
-                let max_live_h = size.height.saturating_sub(input_h + 2).max(4);
+                let max_live_h = size.height.saturating_sub(input_h + sb_h + 1).max(4);
                 let live_h = self.live_stream_height(width, max_live_h);
-                live_h + input_h + 1
+                live_h + input_h + sb_h
             }
         }
     }
@@ -88,6 +130,7 @@ impl Workbench {
     pub(super) fn render(&self, f: &mut RenderTarget<'_>) {
         let area = f.area();
         let input_h = self.input_box_height(area.width);
+        let sb_h = self.status_bar_height();
 
         // When `/resume` or `/config` full-width picker is active, give it the viewport above status bar.
         if self.active_approval.is_none()
@@ -95,7 +138,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_sessions_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -106,7 +149,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_config_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -117,7 +160,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_rewind_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -128,7 +171,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_transcript_overlay(f, viewer, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -139,7 +182,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_diff_overlay(f, viewer, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -150,7 +193,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_memory_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -161,7 +204,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_import_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -172,7 +215,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_history_search_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -183,7 +226,7 @@ impl Workbench {
         {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .constraints([Constraint::Min(6), Constraint::Length(sb_h)])
                 .split(area);
             self.render_models_overlay(f, picker, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -197,7 +240,7 @@ impl Workbench {
                 .constraints([
                     Constraint::Length(input_h),
                     Constraint::Min(4),
-                    Constraint::Length(1),
+                    Constraint::Length(sb_h),
                 ])
                 .split(area);
             self.render_input_box(f, chunks[0]);
@@ -217,7 +260,7 @@ impl Workbench {
                 .constraints([
                     Constraint::Length(input_h),
                     Constraint::Min(3),
-                    Constraint::Length(1),
+                    Constraint::Length(sb_h),
                 ])
                 .split(area);
             self.render_input_box(f, chunks[0]);
@@ -233,7 +276,7 @@ impl Workbench {
                 .constraints([
                     Constraint::Min(4),
                     Constraint::Length(input_h),
-                    Constraint::Length(1),
+                    Constraint::Length(sb_h),
                 ])
                 .split(area);
             if let Some(ref active) = self.active_approval {
@@ -268,13 +311,13 @@ impl Workbench {
             return;
         }
 
-        // Default compact mode: 0 live rows when idle -> EXACTLY 4 lines total!
-        let max_live_h = area.height.saturating_sub(input_h + 1);
+        // Default compact mode: 0 live rows when idle -> EXACTLY (input_h + sb_h) lines total!
+        let max_live_h = area.height.saturating_sub(input_h + sb_h);
         let live_h = self.live_stream_height(area.width, max_live_h);
         if live_h == 0 {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(input_h), Constraint::Length(1)])
+                .constraints([Constraint::Length(input_h), Constraint::Length(sb_h)])
                 .split(area);
             self.render_input_box(f, chunks[0]);
             self.render_status_bar(f, chunks[1]);
@@ -284,7 +327,7 @@ impl Workbench {
                 .constraints([
                     Constraint::Min(1),
                     Constraint::Length(input_h),
-                    Constraint::Length(1),
+                    Constraint::Length(sb_h),
                 ])
                 .split(area);
             self.render_live_stream(f, chunks[0]);
@@ -458,7 +501,7 @@ impl Workbench {
                 let rows = [
                     ("Session", format!("{} ({})", self.meta.id, self.meta.title)),
                     ("Agent", self.meta.agent_path.display().to_string()),
-                    ("Model", format!("{} ({})", vars.model, vars.provider)),
+                    ("Model", vars.model.clone()),
                     ("WAL", self.meta.active_wal.display().to_string()),
                     ("Config JSON", self.agent_config_path.display().to_string()),
                     ("Layer 1 anix", self.anix_bin.display().to_string()),
@@ -601,21 +644,28 @@ impl Workbench {
                     .before_leaf
                     .map(|l| format!("leaf #{l}"))
                     .unwrap_or_else(|| format!("leaf #{}", pt.after_leaf));
+                let has_ckpt = picker.ckpt_leaves.contains(&pt.before_leaf);
+                let ckpt_hint = if has_ckpt {
+                    "snapshot ready · auto-saves pre-rewind backup"
+                } else {
+                    "no file snapshot for this turn"
+                };
                 let actions = [
                     (
-                        "[1] Rewind before prompt & edit",
-                        format!("restore conversation to {before_tag} and pre-fill prompt"),
+                        "[1] Rewind chat + restore files",
+                        format!("restore {before_tag} & files ({ckpt_hint})"),
                     ),
                     (
-                        "[2] Rewind to end of this turn",
-                        format!(
-                            "keep this turn (leaf #{}) and drop later turns",
-                            pt.after_leaf
-                        ),
+                        "[2] Rewind chat only (keep files)",
+                        format!("restore conversation to {before_tag} & pre-fill prompt"),
                     ),
                     (
-                        "[3] Fork new branch from here",
-                        format!("run `anix fork --leaf` at {before_tag} and pre-fill prompt"),
+                        "[3] Restore files only (keep chat)",
+                        format!("revert disk files to pre-prompt state ({ckpt_hint})"),
+                    ),
+                    (
+                        "[4] Fork new branch from here",
+                        format!("run `anix fork --leaf` at {before_tag} & pre-fill prompt"),
                     ),
                 ];
                 let col_w = 34usize.min((width / 2).max(24));
@@ -656,14 +706,14 @@ impl Workbench {
             lines.push(Line::from(vec![
                 Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
                 Span::styled("Choose  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("enter / 1-3 ", Style::default().fg(Color::Cyan)),
+                Span::styled("enter / 1-4 ", Style::default().fg(Color::Cyan)),
                 Span::styled("Apply  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("esc ", Style::default().fg(Color::Cyan)),
                 Span::styled("Back", Style::default().fg(Color::DarkGray)),
             ]));
         } else {
             let visible = (inner.height as usize).saturating_sub(4).max(1);
-            let prompt_w = width.saturating_sub(24).max(16);
+            let prompt_w = width.saturating_sub(30).max(16);
             for (idx, pt) in picker
                 .points
                 .iter()
@@ -672,6 +722,7 @@ impl Workbench {
                 .take(visible)
             {
                 let is_sel = idx == picker.selected;
+                let has_ckpt = picker.ckpt_leaves.contains(&pt.before_leaf);
                 let pfx = if is_sel { "> " } else { "  " };
                 let left = format!(
                     "#{:<3} ❯ {}",
@@ -697,7 +748,11 @@ impl Workbench {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(pfx, ps),
-                    Span::styled(pad_display_width(&left, width.saturating_sub(13)), ls),
+                    Span::styled(pad_display_width(&left, width.saturating_sub(20)), ls),
+                    Span::styled(
+                        if has_ckpt { " [ckpt]" } else { "       " },
+                        Style::default().fg(Color::Green),
+                    ),
                     Span::raw(" "),
                     Span::styled(format!("{:>8}", pt.ts), ts_style),
                 ]));
@@ -1389,16 +1444,25 @@ impl Workbench {
         f.render_widget(block, area);
 
         let width = inner.width as usize;
-        let (active_model, _) = self.focused_model_and_effort();
-        let items = self.filtered_models(&picker.query);
+        let active_canon = self.focused_canonical_model();
+        let active_prov = self.focused_provider();
+        let provider_tabs = self.provider_filter_tabs();
+        let show_tabs = provider_tabs.len() > 1;
+        let items = self.filtered_models(&picker.query, picker.provider_filter.as_deref());
         let highlighted_model = items
             .get(picker.selected)
             .cloned()
             .or_else(|| {
                 let q = picker.query.trim();
-                (!q.is_empty()).then(|| q.to_owned())
+                if q.is_empty() {
+                    None
+                } else if let Some(ref pf) = picker.provider_filter {
+                    Some(format_provider_model(Some(pf), q))
+                } else {
+                    Some(q.to_owned())
+                }
             })
-            .unwrap_or_else(|| active_model.clone());
+            .unwrap_or_else(|| active_canon.clone());
 
         let mut out = Vec::with_capacity(inner.height as usize);
         let mut hdr = vec![
@@ -1410,7 +1474,7 @@ impl Workbench {
             ),
             Span::styled(
                 if picker.query.is_empty() {
-                    "type to filter or enter any custom model ID…".to_owned()
+                    "type to filter or enter provider/model…".to_owned()
                 } else {
                     format!("> {}", picker.query)
                 },
@@ -1423,20 +1487,82 @@ impl Workbench {
                 },
             ),
         ];
-        if let Some(ref msg) = picker.status_msg {
+        if self.models_refreshing {
+            let spin = SPINNER_FRAMES[self.spinner_idx];
+            hdr.push(Span::styled(
+                format!(" · {spin} refreshing…"),
+                Style::default().fg(Color::Cyan),
+            ));
+        } else if let Some(ref msg) = picker.status_msg {
             hdr.push(Span::styled(
                 format!(" · {msg}"),
                 Style::default().fg(Color::Yellow),
             ));
         }
+        if items.len() > 1 {
+            hdr.push(Span::styled(
+                format!("  [{}/{}]", picker.selected + 1, items.len()),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         out.push(Line::from(hdr));
+
+        if show_tabs {
+            let mut tab_spans = vec![Span::styled(
+                "  Provider: ",
+                Style::default().fg(Color::DarkGray),
+            )];
+            let all_active = picker.provider_filter.is_none();
+            tab_spans.push(Span::styled(
+                if all_active { "[All]" } else { "All" },
+                if all_active {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            ));
+            for p in &provider_tabs {
+                tab_spans.push(Span::raw("  "));
+                let is_cur = picker
+                    .provider_filter
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(p));
+                tab_spans.push(Span::styled(
+                    if is_cur { format!("[{p}]") } else { p.clone() },
+                    if is_cur {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ));
+            }
+            tab_spans.push(Span::styled(
+                "  (tab)",
+                Style::default().fg(Color::DarkGray),
+            ));
+            out.push(Line::from(tab_spans));
+        }
         out.push(Line::default());
 
-        // Reserve 4 bottom rows: blank separator + Reasoning Effort slider + Wire preview + footer hints.
-        let visible = (inner.height as usize).saturating_sub(6).max(1);
+        // Reserve top header/tab rows + 4 bottom rows (separator + Effort slider + Wire preview + footer).
+        let header_rows = if show_tabs { 3 } else { 2 };
+        let visible = (inner.height as usize)
+            .saturating_sub(header_rows + 4)
+            .max(1);
         let scroll = picker.selected.saturating_sub(visible.saturating_sub(1));
         if items.is_empty() {
             let custom = picker.query.trim();
+            let custom_spec = if custom.is_empty() {
+                String::new()
+            } else if let Some(ref pf) = picker.provider_filter {
+                format_provider_model(Some(pf), custom)
+            } else {
+                custom.to_owned()
+            };
             out.push(Line::from(vec![
                 Span::styled(
                     "> ",
@@ -1445,19 +1571,20 @@ impl Workbench {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    if custom.is_empty() {
-                        "(no recent models — type a model ID and press Enter)".to_owned()
+                    if custom_spec.is_empty() {
+                        "(no models — configure `[providers.<name>].models` or type `provider/model` + Enter)".to_owned()
                     } else {
-                        format!("Use custom model `{custom}`")
+                        format!("Use custom model `{custom_spec}`")
                     },
                     Style::default().fg(Color::Yellow),
                 ),
             ]));
         } else {
-            let col_w = width.saturating_sub(28).max(18);
+            let longest = items.iter().map(|m| m.width()).max().unwrap_or(24);
+            let col_w = longest.clamp(28, 54).min(width.saturating_sub(26).max(18));
             for (idx, m) in items.iter().enumerate().skip(scroll).take(visible) {
                 let is_sel = idx == picker.selected;
-                let is_active = m == &active_model;
+                let is_active = m == &active_canon;
                 let pfx = if is_sel { "> " } else { "  " };
                 let badge = if is_active { "[ACTIVE]" } else { "        " };
                 let row_effort = if is_sel {
@@ -1465,11 +1592,12 @@ impl Workbench {
                 } else {
                     self.saved_effort_for_model(m)
                 };
-                let (ps, ms, bs) = if is_sel {
+                let (ps, prov_style, model_style, bs) = if is_sel {
                     (
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::Cyan),
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
@@ -1478,21 +1606,66 @@ impl Workbench {
                 } else {
                     (
                         Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
                         Style::default().fg(Color::White),
                         Style::default().fg(Color::Green),
                     )
                 };
-                let mut row_spans = vec![
-                    Span::styled(pfx, ps),
-                    Span::styled(pad_display_width(m, col_w), ms),
-                    Span::raw("  "),
-                    Span::styled(badge, bs),
-                ];
+                let (parsed_prov, parsed_model) = parse_provider_model_spec(
+                    m,
+                    &self.configured_providers,
+                    active_prov.as_deref(),
+                );
+                let mut row_spans = vec![Span::styled(pfx, ps)];
+                let padded = pad_display_width(m, col_w);
+                if let Some(ref p) = parsed_prov
+                    && padded.len() > p.len() + 1
+                    && padded[..p.len()].eq_ignore_ascii_case(p)
+                    && padded.as_bytes()[p.len()] == b'/'
+                {
+                    let split_at = p.len() + 1;
+                    row_spans.push(Span::styled(padded[..split_at].to_owned(), prov_style));
+                    row_spans.push(Span::styled(padded[split_at..].to_owned(), model_style));
+                } else {
+                    row_spans.push(Span::styled(padded, model_style));
+                }
+                row_spans.push(Span::raw("  "));
+                row_spans.push(Span::styled(badge, bs));
                 if let Some(eff) = row_effort {
                     row_spans.push(Span::styled(
                         format!("  effort:{eff}"),
                         Style::default().fg(Color::Magenta),
                     ));
+                }
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(win) = resolve_context_window(
+                    &self.models_file,
+                    &self.models_cache,
+                    parsed_prov.as_deref(),
+                    &parsed_model,
+                ) {
+                    meta_parts.push(fmt_k(u64::from(win.tokens)));
+                }
+                if let Some((in_r, out_r, est)) = resolve_model_price_hint(
+                    &self.models_file,
+                    &self.models_cache,
+                    parsed_prov.as_deref(),
+                    &parsed_model,
+                ) {
+                    let tilde = if est { "~" } else { "" };
+                    meta_parts.push(format!(
+                        "{tilde}{}/{}",
+                        fmt_rate_short(in_r),
+                        fmt_rate_short(out_r)
+                    ));
+                }
+                if !meta_parts.is_empty() {
+                    let meta_str = format!("  {}", meta_parts.join(" · "));
+                    let used_w: usize = row_spans.iter().map(|s| s.content.width()).sum();
+                    if used_w + meta_str.width() <= width {
+                        row_spans
+                            .push(Span::styled(meta_str, Style::default().fg(Color::DarkGray)));
+                    }
                 }
                 out.push(Line::from(row_spans));
             }
@@ -1503,8 +1676,8 @@ impl Workbench {
         }
         out.push(Line::default());
 
-        // Interactive model-aware Reasoning Effort selector strip (`←/→`) + transparent wire preview.
-        let profile = self.resolve_effort_profile_for(&highlighted_model);
+        // Interactive provider+model-aware Reasoning Effort selector strip (`←/→`) + wire preview.
+        let profile = self.resolve_effort_profile_for_spec(&highlighted_model);
         let levels = profile.levels_with_current(picker.effort.as_deref());
         let cur_eff = picker.effort.as_deref().unwrap_or("default");
         let mut eff_spans = vec![Span::styled(
@@ -1552,18 +1725,30 @@ impl Workbench {
             ),
         ]));
 
-        out.push(Line::from(vec![
+        let mut footer = vec![
             Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
             Span::styled("Model  ", Style::default().fg(Color::DarkGray)),
+        ];
+        if show_tabs {
+            footer.push(Span::styled("tab ", Style::default().fg(Color::Cyan)));
+            footer.push(Span::styled(
+                "Provider  ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        footer.extend([
             Span::styled("←/→ ", Style::default().fg(Color::Magenta)),
             Span::styled("Effort  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("^r/f5 ", Style::default().fg(Color::Green)),
+            Span::styled("Refresh  ", Style::default().fg(Color::DarkGray)),
             Span::styled("enter ", Style::default().fg(Color::Cyan)),
             Span::styled("Apply  ", Style::default().fg(Color::DarkGray)),
             Span::styled("f4/del ", Style::default().fg(Color::Cyan)),
             Span::styled("Remove  ", Style::default().fg(Color::DarkGray)),
             Span::styled("esc ", Style::default().fg(Color::Cyan)),
             Span::styled("Cancel", Style::default().fg(Color::DarkGray)),
-        ]));
+        ]);
+        out.push(Line::from(footer));
         f.render_widget(Paragraph::new(out), inner);
     }
 
@@ -1684,6 +1869,45 @@ impl Workbench {
                         ),
                         Span::styled(format!(" ({secs}s)"), Style::default().fg(Color::DarkGray)),
                     ]));
+                }
+            }
+            if !st.active_subagents.is_empty() {
+                let spin = SPINNER_FRAMES[self.spinner_idx];
+                for sub in st.active_subagents.iter().take(4) {
+                    let secs = sub.started_at.elapsed().as_secs();
+                    let async_tag = if sub.is_async { " (async)" } else { "" };
+                    let model_tag = if sub.model.is_empty() || sub.model == "default" {
+                        String::new()
+                    } else {
+                        format!(" [{}]", sub.model)
+                    };
+                    let head = format!("⚡ {spin} {}{model_tag}", sub.id);
+                    let tail = format!("{async_tag} · {secs}s");
+                    let task_budget = width
+                        .saturating_sub(head.width() + tail.width() + 4)
+                        .max(12);
+                    status_lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {head} "),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            truncate_single_line(&sub.task, task_budget),
+                            Style::default().fg(Color::White),
+                        ),
+                        Span::styled(tail, Style::default().fg(Color::DarkGray)),
+                    ]));
+                }
+                if st.active_subagents.len() > 4 {
+                    status_lines.push(Line::from(Span::styled(
+                        format!(
+                            "    … +{} more sub-agent(s) (^W to inspect)",
+                            st.active_subagents.len() - 4
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    )));
                 }
             }
             if !st.queued_steering.is_empty() {
@@ -1826,7 +2050,14 @@ impl Workbench {
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(format!("Always `{argv0}`  ")),
+                    Span::raw(format!("Session `{argv0}`  ")),
+                    Span::styled(
+                        "[p] ",
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("Always persist  "),
                     Span::styled(
                         "[n] ",
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -1962,14 +2193,15 @@ impl Workbench {
                 .current_leaf
                 .map(|l| format!("#{l}"))
                 .unwrap_or_else(|| "-".into());
+            let model_display = if st.handle.current_model.is_empty() {
+                "-".to_owned()
+            } else {
+                format_provider_model(Some(&st.handle.current_provider), &st.handle.current_model)
+            };
             let row = format!(
-                "{focus} {id:<8} pid:{:<6} {state:<6} leaf:{leaf_str:<6} model:{}{holds_str}",
+                "{focus} {id:<8} pid:{:<6} {state:<6} leaf:{leaf_str:<6} model:{model_display}{holds_str}{}",
                 st.handle.pid,
-                if st.handle.current_model.is_empty() {
-                    "-"
-                } else {
-                    &st.handle.current_model
-                }
+                st.isolation.short_badge()
             );
             let style = if idx == selected {
                 Style::default()
@@ -1980,6 +2212,33 @@ impl Workbench {
                 Style::default().fg(Color::White)
             };
             lines.push(Line::from(Span::styled(row, style)));
+        }
+        let worker_count = self.workers.len();
+        let inner_w = area.width.saturating_sub(4) as usize;
+        for (sub_idx, (parent_wid, sub)) in self.all_active_subagents().into_iter().enumerate() {
+            let row_idx = worker_count + sub_idx;
+            let pid_str = sub.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+            let mode = if sub.is_async { "async" } else { "sync" };
+            let elapsed = sub.started_at.elapsed().as_secs();
+            let model_s = if sub.model.is_empty() {
+                "-"
+            } else {
+                &sub.model
+            };
+            let raw = format!(
+                "⚡ {:<8} pid:{pid_str:<6} {mode:<6} via:{parent_wid:<5} model:{model_s} ({elapsed}s) {}",
+                sub.id, sub.task
+            );
+            let clipped = truncate_single_line(&raw, inner_w);
+            let style = if row_idx == selected {
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            lines.push(Line::from(Span::styled(clipped, style)));
         }
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -2304,6 +2563,7 @@ impl Workbench {
 
         let (
             busy,
+            raw_model,
             model,
             effort,
             provider,
@@ -2311,8 +2571,10 @@ impl Workbench {
             ctx_pct_num,
             ctx_tokens,
             ctx_max,
-            in_tok,
-            out_tok,
+            ctx_free,
+            in_raw,
+            cache_raw,
+            out_raw,
             cache_pct_num,
             cached_tokens,
             reasoning_tokens,
@@ -2320,7 +2582,7 @@ impl Workbench {
             holds,
         ) = match st {
             Some(w) => {
-                let model = if w.handle.current_model.is_empty() {
+                let raw_model = if w.handle.current_model.is_empty() {
                     w.handle
                         .spec
                         .model
@@ -2336,19 +2598,19 @@ impl Workbench {
                 } else {
                     w.handle.current_provider.clone()
                 };
-                let (pct, ct, cm) = match w.handle.context.as_ref() {
+                let model = format_provider_model(Some(&provider), &raw_model);
+                let (pct, ct, cm, cf) = match w.handle.context.as_ref() {
                     Some(c) => {
-                        let pct = if c.max_tokens > 0 {
-                            ((c.tokens * 100) / u64::from(c.max_tokens)).min(100)
-                        } else {
-                            0
-                        };
-                        (Some(pct), fmt_k(c.tokens), fmt_k(u64::from(c.max_tokens)))
+                        let max_u64 = u64::from(c.max_tokens);
+                        let pct = (c.tokens * 100).checked_div(max_u64).unwrap_or(0).min(100);
+                        let free = max_u64.saturating_sub(c.tokens);
+                        (Some(pct), fmt_k(c.tokens), fmt_k(max_u64), fmt_k(free))
                     }
-                    None => (None, "-".into(), "-".into()),
+                    None => (None, "-".into(), "-".into(), "-".into()),
                 };
                 let in_raw = w.handle.session_usage.input_tokens;
                 let cache_raw = w.handle.session_usage.cached();
+                let out_raw = w.handle.session_usage.output_tokens;
                 let reason_raw = w.handle.session_usage.reasoning();
                 let cache_pct = if in_raw > 0 && cache_raw > 0 {
                     Some(((cache_raw * 100) / in_raw).min(100))
@@ -2372,6 +2634,7 @@ impl Workbench {
                 };
                 (
                     w.handle.busy || self.running_bang_cmd.is_some(),
+                    raw_model,
                     model,
                     effort,
                     provider,
@@ -2379,8 +2642,10 @@ impl Workbench {
                     pct,
                     ct,
                     cm,
-                    fmt_k(in_raw),
-                    fmt_k(w.handle.session_usage.output_tokens),
+                    cf,
+                    in_raw,
+                    cache_raw,
+                    out_raw,
                     cache_pct,
                     cached_s,
                     reason_s,
@@ -2390,21 +2655,25 @@ impl Workbench {
             }
             None => {
                 let draft_effort = self.meta.reasoning_effort.clone().or_else(|| {
-                    self.agent_config
-                        .effort_for_model(&self.draft_model)
+                    self.agent_state
+                        .effort_for_provider_model(Some(&self.draft_provider), &self.draft_model)
                         .map(ToOwned::to_owned)
                 });
+                let max_u64 = u64::from(self.draft_max_tokens);
                 (
                     self.running_bang_cmd.is_some(),
                     self.draft_model.clone(),
+                    format_provider_model(Some(&self.draft_provider), &self.draft_model),
                     draft_effort,
                     self.draft_provider.clone(),
                     self.meta.active_leaf,
                     Some(0),
                     "0".into(),
-                    fmt_k(u64::from(self.draft_max_tokens)),
-                    "0".into(),
-                    "0".into(),
+                    fmt_k(max_u64),
+                    fmt_k(max_u64),
+                    0,
+                    0,
+                    0,
                     None,
                     String::new(),
                     String::new(),
@@ -2414,39 +2683,159 @@ impl Workbench {
             }
         };
 
+        let state_label: &'static str = if self.active_approval.is_some() {
+            "approve"
+        } else if let Some(w) = st
+            && w.handle.busy
+        {
+            if !w.active_tools.is_empty() {
+                "tool"
+            } else if !w.streaming_reasoning.trim().is_empty()
+                && !w.text_streamer.has_visible_content()
+            {
+                "thinking"
+            } else {
+                "streaming"
+            }
+        } else if self.running_bang_cmd.is_some() {
+            "tool"
+        } else {
+            "idle"
+        };
+
+        let (
+            ttft_ms,
+            tps,
+            llm_time_ms,
+            tool_time_ms,
+            last_elapsed_ms,
+            turns,
+            tools,
+            active_tool,
+            plan_progress,
+            last_exit_code,
+        ) = match st {
+            Some(w) => {
+                let live_tps = w.tps.live_tps(
+                    w.handle.busy,
+                    !w.active_tools.is_empty(),
+                    self.active_approval.is_some(),
+                );
+                let active_tool = w
+                    .active_tools
+                    .last()
+                    .map(|t| format!("{}: {}", t.name, truncate_single_line(&t.cmd, 24)));
+                let plan_progress = if w.plan_steps.is_empty() {
+                    None
+                } else {
+                    let done = w
+                        .plan_steps
+                        .iter()
+                        .filter(|s| s.status == PlanStepStatus::Done)
+                        .count();
+                    Some(format!("{done}/{}", w.plan_steps.len()))
+                };
+                (
+                    w.tps.last_ttft_ms,
+                    live_tps,
+                    w.tps.last_llm_ms,
+                    w.tps.last_tool_ms,
+                    w.tps.last_elapsed_ms,
+                    w.total_turns,
+                    w.total_tools,
+                    active_tool,
+                    plan_progress,
+                    w.last_exit_code,
+                )
+            }
+            None => (None, None, None, None, None, 0, 0, None, None, None),
+        };
+
+        let cache_write_raw = st
+            .map(|w| w.handle.session_usage.cache_write())
+            .unwrap_or(0);
+        let reported_cost = st.and_then(|w| w.handle.session_cost_usd);
+        let cost_est = resolve_session_cost(
+            reported_cost,
+            &self.models_file,
+            &self.models_cache,
+            Some(&provider),
+            &raw_model,
+            in_raw,
+            cache_raw,
+            cache_write_raw,
+            out_raw,
+        );
+        let (cost_usd, cost_estimated) = match cost_est {
+            Some(est) => (Some(est.usd), est.estimated),
+            None => (None, false),
+        };
+        let all_subs = self.all_active_subagents();
+        let sub_list = all_subs
+            .iter()
+            .map(|(_, s)| s.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let (time_hm, time_hms) = local_time_hm_hms();
+
         StatusVars {
             busy,
+            state_label,
             spinner: SPINNER_FRAMES[self.spinner_idx],
             mode: self.policy,
             bang_mode: self.agent_config.bang_mode,
             worker: self.focused_worker.clone(),
             agent,
             model,
+            model_short: raw_model,
             effort,
             provider,
             cwd: self.store.cwd.display().to_string(),
             dir,
             git_branch: self.git_branch.clone(),
+            git_dirty: self.git_dirty,
             ctx_pct_num,
             ctx_tokens,
             ctx_max,
-            in_tokens: in_tok,
-            out_tokens: out_tok,
+            ctx_free,
+            in_tokens: fmt_k(in_raw),
+            out_tokens: fmt_k(out_raw),
             cache_pct_num,
             cached_tokens,
             reasoning_tokens,
+            ttft_ms,
+            tps,
+            llm_time_ms,
+            tool_time_ms,
             elapsed_secs,
+            last_elapsed_ms,
+            turns,
+            tools,
+            active_tool,
+            plan_progress,
+            cost_usd,
+            cost_estimated,
+            last_exit_code,
             leaf,
+            subagents: all_subs.len(),
+            sub_list,
             holds,
             workers: self.workers.len(),
+            host: self.hostname.clone(),
+            load_1m: self.sys_telemetry.load_1m,
+            cpu_pct: self.sys_telemetry.cpu_pct,
+            mem_pct: self.sys_telemetry.mem_pct,
+            time_hm,
+            time_hms,
             session_id: self.meta.id.clone(),
         }
     }
 
     pub(super) fn render_status_bar(&self, f: &mut RenderTarget<'_>, area: Rect) {
         let vars = self.build_status_vars();
-        let bar = render_status_bar(&self.agent_config.status_bar, &vars, area.width as usize);
-        f.render_widget(Paragraph::new(bar), area);
+        let lines =
+            render_status_bar_lines(&self.agent_config.status_bar, &vars, area.width as usize);
+        f.render_widget(Paragraph::new(lines), area);
     }
 }
 

@@ -29,7 +29,7 @@ Be concise, accurate, and pragmatic. Inspect before editing, verify changes with
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist on multi-step tasks without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache; `anix fork \"$ANIX_WAL\" --leaf \"$ANIX_LEAF\" -o <branch.wal>` + `\"$ANIX_AGENT\" -q -c <branch.wal>` to self-fork parallel sub-agents inheriting your current context (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -48,6 +48,116 @@ pub struct SessionMeta {
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
+}
+
+/// Lightweight provider descriptor returned by `anix models --json` (zero API keys or config parsing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredProvider {
+    pub name: String,
+    pub bin: Option<String>,
+    pub models: Vec<String>,
+}
+
+impl ConfiguredProvider {
+    /// Infer wire dialect (`anthropic` | `openai-responses` | `openai-compat`) from `bin` or `name`.
+    pub fn inferred_dialect(&self) -> Option<&'static str> {
+        let hint = self
+            .bin
+            .as_deref()
+            .unwrap_or(&self.name)
+            .to_ascii_lowercase();
+        if hint.contains("anthropic") {
+            Some("anthropic")
+        } else if hint.contains("responses") {
+            Some("openai-responses")
+        } else if hint.contains("compat") {
+            Some("openai-compat")
+        } else {
+            None
+        }
+    }
+}
+
+/// Format canonical `provider/model` display & config key (avoiding double-prefixing).
+pub fn format_provider_model(provider: Option<&str>, model: &str) -> String {
+    let m = model.trim();
+    let Some(p) = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+    else {
+        return m.to_owned();
+    };
+    if m.is_empty() || m == "default" {
+        return m.to_owned();
+    }
+    let prefix = format!("{p}/");
+    if m.len() > prefix.len() && m[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        format!("{p}/{}", &m[prefix.len()..])
+    } else {
+        format!("{p}/{m}")
+    }
+}
+
+/// Parse a user-entered `provider/model` (or bare `model`) specifier into `(provider, model)`.
+///
+/// Recognizes all providers configured in `~/.config/anix/config.toml`, the active provider,
+/// and built-in dialect names while preserving embedded slashes in model IDs such as
+/// `openrouter/anthropic/claude-opus-4-6` or bare `deepseek-ai/DeepSeek-V3`.
+pub fn parse_provider_model_spec(
+    raw: &str,
+    configured: &[ConfiguredProvider],
+    active_provider: Option<&str>,
+) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    let active_clean = active_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(ToOwned::to_owned);
+
+    if let Some((head, tail)) = trimmed.split_once('/') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() {
+            if let Some(cp) = configured
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(head))
+            {
+                return (Some(cp.name.clone()), tail.to_owned());
+            }
+            if let Some(ref act) = active_clean
+                && act.eq_ignore_ascii_case(head)
+            {
+                return (Some(act.clone()), tail.to_owned());
+            }
+            let head_lower = head.to_ascii_lowercase();
+            if matches!(
+                head_lower.as_str(),
+                "openai-responses" | "openai-compat" | "anthropic"
+            ) && !tail.contains('/')
+            {
+                return (Some(head_lower), tail.to_owned());
+            }
+        }
+    }
+
+    // Bare model ID: if active provider lists it, stay on active; else if uniquely listed under
+    // one configured provider, auto-route to that provider!
+    if let Some(ref act) = active_clean
+        && configured
+            .iter()
+            .any(|p| p.name == *act && p.models.iter().any(|m| m == trimmed))
+    {
+        return (Some(act.clone()), trimmed.to_owned());
+    }
+    let owners: Vec<&ConfiguredProvider> = configured
+        .iter()
+        .filter(|p| p.models.iter().any(|m| m == trimmed))
+        .collect();
+    if owners.len() == 1 {
+        return (Some(owners[0].name.clone()), trimmed.to_owned());
+    }
+
+    (active_clean, trimmed.to_owned())
 }
 
 /// Discovered custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) surfaced in `/`.
@@ -301,12 +411,13 @@ impl SessionStore {
     }
 
     /// Lightweight read-only peek at effective `(model, provider, max_tokens)` from `agent_path`
-    /// frontmatter + `~/.config/anix/config.toml` `[defaults]` so an unsaved draft session can
-    /// render accurate status bar & `/context` info before spawning `anix`.
+    /// frontmatter merged with kernel defaults returned by `anix models --json --offline`.
     pub fn preview_agent_defaults(
         &self,
         agent_path: &Path,
-        explicit_config: Option<&Path>,
+        default_provider: Option<&str>,
+        default_model: Option<&str>,
+        configured: &[ConfiguredProvider],
     ) -> (Option<String>, Option<String>, u32) {
         let mut model: Option<String> = None;
         let mut provider: Option<String> = None;
@@ -343,43 +454,25 @@ impl SessionStore {
             }
         }
 
-        let cfg_path = explicit_config.map(Path::to_path_buf).unwrap_or_else(|| {
-            self.config_agents_dir
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.home_dir.join(".config/anix"))
-                .join("config.toml")
-        });
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            let mut in_defaults = false;
-            for line in raw.lines() {
-                let t = line.split('#').next().unwrap_or("").trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if t.starts_with('[') {
-                    in_defaults = t == "[defaults]";
-                    continue;
-                }
-                if !in_defaults {
-                    continue;
-                }
-                if let Some((k, v)) = t.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                    match key {
-                        "model" if model.is_none() && !val.is_empty() => {
-                            model = Some(val.to_owned())
-                        }
-                        "provider" if provider.is_none() && !val.is_empty() => {
-                            provider = Some(val.to_owned())
-                        }
-                        "max_tokens" if max_tokens.is_none() => {
-                            max_tokens = val.replace('_', "").parse().ok()
-                        }
-                        _ => {}
-                    }
-                }
+        if model.is_none() {
+            model = default_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if provider.is_none() {
+            provider = default_provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if let Some(ref m) = model
+            && provider.is_none()
+        {
+            let (parsed_p, parsed_m) = parse_provider_model_spec(m, configured, None);
+            if parsed_p.is_some() {
+                provider = parsed_p;
+                model = Some(parsed_m);
             }
         }
 
@@ -850,4 +943,60 @@ fn sanitize_slug(s: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_provider_model_specs_and_dialects() {
+        let providers = vec![
+            ConfiguredProvider {
+                name: "ds".into(),
+                bin: Some("anix-provider-openai-compat".into()),
+                models: vec!["deepseek-v4.1".into(), "deepseek-r1".into()],
+            },
+            ConfiguredProvider {
+                name: "my-claude".into(),
+                bin: Some("anix-provider-anthropic".into()),
+                models: vec!["claude-sonnet-4-6".into(), "claude-opus-4-6".into()],
+            },
+            ConfiguredProvider {
+                name: "openrouter".into(),
+                bin: Some("anix-provider-openai-compat".into()),
+                models: vec!["anthropic/claude-opus-4-6".into()],
+            },
+        ];
+        assert_eq!(providers[0].inferred_dialect(), Some("openai-compat"));
+        assert_eq!(providers[1].inferred_dialect(), Some("anthropic"));
+
+        assert_eq!(
+            parse_provider_model_spec("my-claude/claude-opus-4-6", &providers, Some("ds")),
+            (Some("my-claude".into()), "claude-opus-4-6".into())
+        );
+        assert_eq!(
+            parse_provider_model_spec(
+                "openrouter/anthropic/claude-opus-4-6",
+                &providers,
+                Some("ds")
+            ),
+            (
+                Some("openrouter".into()),
+                "anthropic/claude-opus-4-6".into()
+            )
+        );
+        assert_eq!(
+            parse_provider_model_spec("claude-sonnet-4-6", &providers, Some("ds")),
+            (Some("my-claude".into()), "claude-sonnet-4-6".into())
+        );
+        assert_eq!(
+            format_provider_model(Some("ds"), "deepseek-v4.1"),
+            "ds/deepseek-v4.1"
+        );
+        assert_eq!(
+            format_provider_model(Some("ds"), "ds/deepseek-v4.1"),
+            "ds/deepseek-v4.1"
+        );
+    }
 }

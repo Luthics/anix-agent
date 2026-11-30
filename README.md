@@ -36,6 +36,10 @@ anix-agent -r
 # Start directly in Auto or Plan (read-only) approval mode
 anix-agent --mode auto
 anix-agent --mode plan
+
+# Update both anix-agent and the underlying anix runtime from GitHub Releases
+anix-agent update
+anix-agent update --check
 ```
 
 ## Slash Commands & Keybindings

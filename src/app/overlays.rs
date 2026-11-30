@@ -93,6 +93,7 @@ pub(super) struct ConfigPicker {
 
 pub(super) struct RewindPicker {
     pub(super) points: Vec<RewindPoint>,
+    pub(super) ckpt_leaves: std::collections::HashSet<Option<u64>>,
     pub(super) selected: usize,
     pub(super) scroll: usize,
     pub(super) choosing_action: bool,
@@ -131,6 +132,7 @@ pub(super) struct HistorySearchPicker {
 
 pub(super) struct ModelPicker {
     pub(super) query: String,
+    pub(super) provider_filter: Option<String>,
     pub(super) selected: usize,
     pub(super) effort: Option<String>,
     pub(super) status_msg: Option<String>,
@@ -467,6 +469,32 @@ impl Workbench {
                     hook_path: hp,
                     summary: "custom pre-context.d hook".into(),
                 });
+            }
+        }
+        // 4. Optional Layer 1 `pre-tool.d/` & `post-tool.d/` lifecycle hooks.
+        if let Some(hooks_root) = hooks_dir.parent() {
+            for (stage_dir, stage_desc) in [
+                ("pre-tool.d", "pre-tool gate/rewrite hook"),
+                ("post-tool.d", "post-tool feedback/lint hook"),
+            ] {
+                let dir = hooks_root.join(stage_dir);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    let mut names: Vec<String> = rd
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| !n.starts_with('.'))
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        let hp = dir.join(&name);
+                        items.push(MemoryEntryKind::PreContextHook {
+                            name: format!("{stage_dir}/{name}"),
+                            state: inspect_hook_state(&hp),
+                            hook_path: hp,
+                            summary: stage_desc.into(),
+                        });
+                    }
+                }
             }
         }
 
@@ -942,7 +970,7 @@ impl Workbench {
                             self.overlay = Overlay::Rewind(picker);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if picker.action_idx < 2 {
+                            if picker.action_idx < 3 {
                                 picker.action_idx += 1;
                             }
                             self.overlay = Overlay::Rewind(picker);
@@ -960,6 +988,11 @@ impl Workbench {
                         KeyCode::Char('3') => {
                             if let Some(pt) = picker.points.get(picker.selected).cloned() {
                                 self.apply_rewind_action(terminal, &pt, 2)?;
+                            }
+                        }
+                        KeyCode::Char('4') => {
+                            if let Some(pt) = picker.points.get(picker.selected).cloned() {
+                                self.apply_rewind_action(terminal, &pt, 3)?;
                             }
                         }
                         KeyCode::Enter => {
@@ -1043,9 +1076,13 @@ impl Workbench {
                         self.overlay = Overlay::Transcript(viewer);
                     }
                     KeyCode::Char('e') => {
-                        self.expand_details = !self.expand_details;
-                        self.agent_config.expand_details = self.expand_details;
-                        let _ = self.agent_config.save_to(&self.agent_config_path);
+                        let next = !self.expand_details;
+                        self.expand_details = next;
+                        let _ = self
+                            .agent_config
+                            .update_and_save(&self.agent_config_path, |c| {
+                                c.expand_details = next;
+                            });
                         viewer.status_msg = Some(format!(
                             "auto-expand default -> {}",
                             if self.expand_details { "on" } else { "off" }
@@ -1530,20 +1567,60 @@ type: project
             }
             Overlay::Models(mut picker) => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let items = self.filtered_models(&picker.query);
+                let items = self.filtered_models(&picker.query, picker.provider_filter.as_deref());
                 let highlighted_model = || {
                     items
                         .get(picker.selected)
                         .cloned()
                         .or_else(|| {
                             let q = picker.query.trim();
-                            (!q.is_empty()).then(|| q.to_owned())
+                            if q.is_empty() {
+                                None
+                            } else if let Some(ref pf) = picker.provider_filter {
+                                Some(format_provider_model(Some(pf), q))
+                            } else {
+                                Some(q.to_owned())
+                            }
                         })
-                        .unwrap_or_else(|| self.focused_model_and_effort().0)
+                        .unwrap_or_else(|| self.focused_canonical_model())
                 };
                 match key.code {
                     KeyCode::Esc => {}
+                    KeyCode::F(5) => {
+                        let pf = picker.provider_filter.clone();
+                        self.overlay = Overlay::Models(picker);
+                        self.start_models_refresh(pf.as_deref());
+                    }
+                    KeyCode::Char('r') if ctrl => {
+                        let pf = picker.provider_filter.clone();
+                        self.overlay = Overlay::Models(picker);
+                        self.start_models_refresh(pf.as_deref());
+                    }
+                    KeyCode::Tab => {
+                        let tabs = self.provider_filter_tabs();
+                        if tabs.len() > 1 {
+                            picker.provider_filter = match picker.provider_filter.as_deref() {
+                                None => tabs.first().cloned(),
+                                Some(cur) => tabs
+                                    .iter()
+                                    .position(|p| p.eq_ignore_ascii_case(cur))
+                                    .and_then(|idx| tabs.get(idx + 1).cloned()),
+                            };
+                            picker.selected = 0;
+                            picker.status_msg = None;
+                            self.sync_model_picker_effort(&mut picker);
+                        }
+                        self.overlay = Overlay::Models(picker);
+                    }
                     KeyCode::Up => {
+                        let prev = picker.selected;
+                        picker.selected = picker.selected.saturating_sub(1);
+                        if picker.selected != prev {
+                            self.sync_model_picker_effort(&mut picker);
+                        }
+                        self.overlay = Overlay::Models(picker);
+                    }
+                    KeyCode::Char('p') if ctrl => {
                         let prev = picker.selected;
                         picker.selected = picker.selected.saturating_sub(1);
                         if picker.selected != prev {
@@ -1561,9 +1638,37 @@ type: project
                         }
                         self.overlay = Overlay::Models(picker);
                     }
+                    KeyCode::Char('n') if ctrl => {
+                        let prev = picker.selected;
+                        if !items.is_empty() && picker.selected + 1 < items.len() {
+                            picker.selected += 1;
+                        }
+                        if picker.selected != prev {
+                            self.sync_model_picker_effort(&mut picker);
+                        }
+                        self.overlay = Overlay::Models(picker);
+                    }
+                    KeyCode::PageUp => {
+                        let prev = picker.selected;
+                        picker.selected = picker.selected.saturating_sub(8);
+                        if picker.selected != prev {
+                            self.sync_model_picker_effort(&mut picker);
+                        }
+                        self.overlay = Overlay::Models(picker);
+                    }
+                    KeyCode::PageDown => {
+                        let prev = picker.selected;
+                        if !items.is_empty() {
+                            picker.selected = (picker.selected + 8).min(items.len() - 1);
+                        }
+                        if picker.selected != prev {
+                            self.sync_model_picker_effort(&mut picker);
+                        }
+                        self.overlay = Overlay::Models(picker);
+                    }
                     KeyCode::Left | KeyCode::Right => {
                         let model_for_slider = highlighted_model();
-                        let profile = self.resolve_effort_profile_for(&model_for_slider);
+                        let profile = self.resolve_effort_profile_for_spec(&model_for_slider);
                         let levels = profile.levels_with_current(picker.effort.as_deref());
                         if !levels.is_empty() {
                             let cur_label = picker.effort.as_deref().unwrap_or("default");
@@ -1587,31 +1692,67 @@ type: project
                             .cloned()
                             .or_else(|| {
                                 let q = picker.query.trim();
-                                (!q.is_empty()).then(|| q.to_owned())
+                                if q.is_empty() {
+                                    None
+                                } else if let Some(ref pf) = picker.provider_filter {
+                                    Some(format_provider_model(Some(pf), q))
+                                } else {
+                                    Some(q.to_owned())
+                                }
                             })
                             .or_else(|| {
-                                let (active, _) = self.focused_model_and_effort();
+                                let active = self.focused_canonical_model();
                                 (!active.is_empty() && active != "default").then_some(active)
                             });
-                        if let Some(model_id) = chosen {
+                        if let Some(model_spec) = chosen {
                             self.switch_focused_model(
                                 terminal,
-                                &model_id,
+                                &model_spec,
                                 Some(picker.effort.as_deref()),
                             )?;
                         }
                     }
                     KeyCode::F(4) | KeyCode::Delete => {
-                        if let Some(m) = items.get(picker.selected)
-                            && self.agent_config.remove_recent_model(m)
-                        {
-                            let _ = self.agent_config.save_to(&self.agent_config_path);
-                            picker.status_msg = Some(format!("removed `{m}` from recent models"));
-                            let new_len = self.filtered_models(&picker.query).len();
-                            if picker.selected >= new_len {
-                                picker.selected = new_len.saturating_sub(1);
+                        if let Some(m) = items.get(picker.selected) {
+                            let active_prov = self.focused_provider();
+                            let (_, bare) = parse_provider_model_spec(
+                                m,
+                                &self.configured_providers,
+                                active_prov.as_deref(),
+                            );
+                            let m_owned = m.clone();
+                            let bare_owned = bare.clone();
+                            let had = self
+                                .agent_state
+                                .recent_models
+                                .iter()
+                                .any(|x| x == &m_owned || x == &bare_owned);
+                            if had {
+                                let _ = self.agent_state.update_and_save(
+                                    &self.agent_state_path,
+                                    |st| {
+                                        st.remove_recent_model(&m_owned);
+                                        st.remove_recent_model(&bare_owned);
+                                    },
+                                );
+                                picker.status_msg =
+                                    Some(format!("removed `{m}` from recent models"));
+                                let new_len = self
+                                    .filtered_models(
+                                        &picker.query,
+                                        picker.provider_filter.as_deref(),
+                                    )
+                                    .len();
+                                if picker.selected >= new_len {
+                                    picker.selected = new_len.saturating_sub(1);
+                                }
+                                self.sync_model_picker_effort(&mut picker);
+                            } else {
+                                picker.status_msg = Some(
+                                    "defined in ~/.config/anix/config.toml (edit config to remove)"
+                                        .into(),
+                                );
                             }
-                            self.sync_model_picker_effort(&mut picker);
                         }
                         self.overlay = Overlay::Models(picker);
                     }
@@ -1689,6 +1830,7 @@ type: project
                                 None,
                                 None,
                                 None,
+                                None,
                             )?;
                             self.push_notice(
                                 terminal,
@@ -1724,6 +1866,11 @@ type: project
             },
             Overlay::Workers { mut selected } => {
                 let ids: Vec<String> = self.workers.keys().cloned().collect();
+                let subs = self.all_active_subagents();
+                let total_rows = ids.len() + subs.len();
+                if total_rows > 0 && selected >= total_rows {
+                    selected = total_rows - 1;
+                }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {}
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -1731,7 +1878,7 @@ type: project
                         self.overlay = Overlay::Workers { selected };
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if selected + 1 < ids.len() {
+                        if selected + 1 < total_rows {
                             selected += 1;
                         }
                         self.overlay = Overlay::Workers { selected };
@@ -1744,6 +1891,16 @@ type: project
                                 Color::Cyan,
                                 format!("▶ switched focus to worker `{id}`"),
                             )?;
+                        } else if let Some((parent_wid, sub)) = subs.get(selected - ids.len()) {
+                            self.focused_worker = parent_wid.clone();
+                            self.push_notice(
+                                terminal,
+                                Color::Cyan,
+                                format!(
+                                    "⚡ sub-agent `{}` runs under `{parent_wid}` (press `x` to terminate)",
+                                    sub.id
+                                ),
+                            )?;
                         }
                     }
                     KeyCode::Char('x') | KeyCode::Delete => {
@@ -1752,8 +1909,10 @@ type: project
                                 self.hint_line = Some("cannot kill `main` worker".into());
                                 self.overlay = Overlay::Workers { selected };
                             } else {
+                                let mut iso = WorkerIsolation::Shared;
                                 if let Some(mut w) = self.workers.remove(id) {
                                     w.handle.stop(libc::SIGTERM);
+                                    iso = std::mem::take(&mut w.isolation);
                                 }
                                 if self.focused_worker == *id {
                                     self.focused_worker = "main".into();
@@ -1763,10 +1922,31 @@ type: project
                                     Color::Yellow,
                                     format!("■ stopped worker `{id}`"),
                                 )?;
+                                self.report_and_finalize_isolation(terminal, id, &iso)?;
                                 self.overlay = Overlay::Workers {
                                     selected: selected.saturating_sub(1),
                                 };
                             }
+                        } else if let Some((parent_wid, sub)) = subs.get(selected - ids.len()) {
+                            if let Some(pid) = sub.pid
+                                && pid > 0
+                            {
+                                // SAFETY: User explicitly requested terminating sub-agent PID via `^W` -> `x`.
+                                unsafe {
+                                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                }
+                            }
+                            if let Some(st) = self.workers.get_mut(parent_wid) {
+                                st.active_subagents.retain(|s| s.id != sub.id);
+                            }
+                            self.push_notice(
+                                terminal,
+                                Color::Yellow,
+                                format!("■ stopped sub-agent `{}`", sub.id),
+                            )?;
+                            self.overlay = Overlay::Workers {
+                                selected: selected.saturating_sub(1),
+                            };
                         }
                     }
                     _ => {
@@ -1961,6 +2141,10 @@ type: project
             "minimal".to_owned()
         } else if self.agent_config.status_bar == PRESET_FULL {
             "full".to_owned()
+        } else if self.agent_config.status_bar == PRESET_DSH {
+            "dsh".to_owned()
+        } else if self.agent_config.status_bar == PRESET_DSH2 {
+            "dsh2".to_owned()
         } else {
             "custom".to_owned()
         };
@@ -2012,66 +2196,74 @@ type: project
     }
 
     pub(super) fn toggle_config_setting(&mut self, idx: usize) -> String {
-        let summary = match idx {
-            0 => {
-                self.agent_config.bang_mode = match self.agent_config.bang_mode {
-                    BangMode::Silent => BangMode::Attach,
-                    BangMode::Attach => BangMode::Trigger,
-                    BangMode::Trigger => BangMode::Silent,
+        let mut summary = String::new();
+        let _ = self
+            .agent_config
+            .update_and_save(&self.agent_config_path, |cfg| {
+                summary = match idx {
+                    0 => {
+                        cfg.bang_mode = match cfg.bang_mode {
+                            BangMode::Silent => BangMode::Attach,
+                            BangMode::Attach => BangMode::Trigger,
+                            BangMode::Trigger => BangMode::Silent,
+                        };
+                        format!("bang_mode = {}", cfg.bang_mode.as_str())
+                    }
+                    1 => {
+                        cfg.default_mode = cfg.default_mode.cycle_next();
+                        format!("default_mode = {}", cfg.default_mode.as_str())
+                    }
+                    2 => {
+                        cfg.auto_resume_last = !cfg.auto_resume_last;
+                        format!("auto_resume_last = {}", cfg.auto_resume_last)
+                    }
+                    3 => {
+                        cfg.expand_details = !cfg.expand_details;
+                        format!("expand_details = {}", cfg.expand_details)
+                    }
+                    4 => {
+                        cfg.replay_turns = match cfg.replay_turns {
+                            0..=4 => 8,
+                            5..=8 => 16,
+                            9..=16 => 32,
+                            _ => 4,
+                        };
+                        format!("replay_turns = {}", cfg.replay_turns)
+                    }
+                    5 => {
+                        cfg.notify_after_secs = match cfg.notify_after_secs {
+                            0 => 5,
+                            1..=5 => 10,
+                            6..=10 => 30,
+                            11..=30 => 60,
+                            _ => 0,
+                        };
+                        format!("notify_after_secs = {}", cfg.notify_after_secs)
+                    }
+                    _ => {
+                        let next = if cfg.status_bar == DEFAULT_STATUS_BAR {
+                            ("minimal", PRESET_MINIMAL)
+                        } else if cfg.status_bar == PRESET_MINIMAL {
+                            ("full", PRESET_FULL)
+                        } else if cfg.status_bar == PRESET_FULL {
+                            ("dsh", PRESET_DSH)
+                        } else if cfg.status_bar == PRESET_DSH {
+                            ("dsh2", PRESET_DSH2)
+                        } else {
+                            ("default", DEFAULT_STATUS_BAR)
+                        };
+                        cfg.status_bar = next.1.to_owned();
+                        format!("status_bar preset = {}", next.0)
+                    }
                 };
-                format!("bang_mode = {}", self.agent_config.bang_mode.as_str())
-            }
-            1 => {
-                self.agent_config.default_mode = self.agent_config.default_mode.cycle_next();
-                self.policy = self.agent_config.default_mode;
-                self.meta.approval_policy = self.policy;
-                self.persist_meta_if_materialized();
-                format!("default_mode = {}", self.agent_config.default_mode.as_str())
-            }
-            2 => {
-                self.agent_config.auto_resume_last = !self.agent_config.auto_resume_last;
-                format!("auto_resume_last = {}", self.agent_config.auto_resume_last)
-            }
-            3 => {
-                self.agent_config.expand_details = !self.agent_config.expand_details;
-                self.expand_details = self.agent_config.expand_details;
-                format!("expand_details = {}", self.agent_config.expand_details)
-            }
-            4 => {
-                self.agent_config.replay_turns = match self.agent_config.replay_turns {
-                    0..=4 => 8,
-                    5..=8 => 16,
-                    9..=16 => 32,
-                    _ => 4,
-                };
-                format!("replay_turns = {}", self.agent_config.replay_turns)
-            }
-            5 => {
-                self.agent_config.notify_after_secs = match self.agent_config.notify_after_secs {
-                    0 => 5,
-                    1..=5 => 10,
-                    6..=10 => 30,
-                    11..=30 => 60,
-                    _ => 0,
-                };
-                format!(
-                    "notify_after_secs = {}",
-                    self.agent_config.notify_after_secs
-                )
-            }
-            _ => {
-                let next = if self.agent_config.status_bar == DEFAULT_STATUS_BAR {
-                    ("minimal", PRESET_MINIMAL)
-                } else if self.agent_config.status_bar == PRESET_MINIMAL {
-                    ("full", PRESET_FULL)
-                } else {
-                    ("default", DEFAULT_STATUS_BAR)
-                };
-                self.agent_config.status_bar = next.1.to_owned();
-                format!("status_bar preset = {}", next.0)
-            }
-        };
-        let _ = self.agent_config.save_to(&self.agent_config_path);
+            });
+        if idx == 1 {
+            self.policy = self.agent_config.default_mode;
+            self.meta.approval_policy = self.policy;
+            self.persist_meta_if_materialized();
+        } else if idx == 3 {
+            self.expand_details = self.agent_config.expand_details;
+        }
         summary
     }
 
@@ -2089,8 +2281,10 @@ type: project
                 }
                 let selected = points.len() - 1;
                 let scroll = selected.saturating_sub(5);
+                let ckpt_leaves = self.checkpoint_store().available_before_leaves();
                 self.overlay = Overlay::Rewind(RewindPicker {
                     points,
+                    ckpt_leaves,
                     selected,
                     scroll,
                     choosing_action: false,
@@ -2113,33 +2307,107 @@ type: project
         action_idx: usize,
     ) -> io::Result<()> {
         let wid = self.focused_worker.clone();
+        let restore_files_for_pt =
+            |this: &Self, terminal: &mut UiTerminal| -> io::Result<Option<String>> {
+                let store = this.checkpoint_store();
+                let Some(rec) = store.find_for_before_leaf(pt.before_leaf) else {
+                    return Ok(None);
+                };
+                match store.restore_tree(&rec.tree_sha) {
+                    Ok(sum) => {
+                        let safety_note = sum
+                            .safety_snapshot_sha
+                            .as_deref()
+                            .map(|s| format!(" · pre-rewind backup {}", &s[..s.len().min(7)]))
+                            .unwrap_or_default();
+                        Ok(Some(format!(
+                            "{} restored, {} removed{safety_note}",
+                            sum.restored_files, sum.deleted_files
+                        )))
+                    }
+                    Err(err) => {
+                        this.push_notice(
+                            terminal,
+                            Color::Red,
+                            format!("✗ file checkpoint restore failed: {err}"),
+                        )?;
+                        Ok(None)
+                    }
+                }
+            };
+
         match action_idx {
             0 => {
-                // Rewind conversation before this prompt & load prompt back into input to edit/resend.
+                // Rewind conversation + restore workspace files to pre-prompt checkpoint.
+                let file_note = restore_files_for_pt(self, terminal)?;
                 let target = pt.before_leaf.unwrap_or(pt.after_leaf);
-                self.respawn_worker(terminal, &wid, None, Some(Some(target)), None, None, None)?;
+                self.respawn_worker(
+                    terminal,
+                    &wid,
+                    None,
+                    Some(Some(target)),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
                 self.input.set_text(pt.prompt_text.clone());
+                let suffix = match file_note {
+                    Some(n) => format!(" · files: {n}"),
+                    None => " · no file checkpoint for this turn (chat rewound only)".into(),
+                };
                 self.push_notice(
                     terminal,
                     Color::Cyan,
                     format!(
-                        "⎿ rewound conversation to leaf #{target} before prompt #{} (original branch preserved in /tree)",
+                        "⎿ rewound to leaf #{target} before prompt #{}{suffix}",
                         pt.user_node_id
                     ),
                 )
             }
             1 => {
-                // Keep this turn & drop all later turns off the active branch.
-                let target = pt.after_leaf;
-                self.respawn_worker(terminal, &wid, None, Some(Some(target)), None, None, None)?;
+                // Rewind conversation only (keep workspace files as-is) & pre-fill prompt.
+                let target = pt.before_leaf.unwrap_or(pt.after_leaf);
+                self.respawn_worker(
+                    terminal,
+                    &wid,
+                    None,
+                    Some(Some(target)),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.input.set_text(pt.prompt_text.clone());
                 self.push_notice(
                     terminal,
                     Color::Cyan,
                     format!(
-                        "⎿ rewound conversation to end of turn #{} (leaf #{target}; original branch preserved in /tree)",
+                        "⎿ rewound conversation to leaf #{target} before prompt #{} (files untouched; original branch in /tree)",
                         pt.user_node_id
                     ),
                 )
+            }
+            2 => {
+                // Restore workspace files only (keep current conversation lineage).
+                match restore_files_for_pt(self, terminal)? {
+                    Some(note) => self.push_notice(
+                        terminal,
+                        Color::Green,
+                        format!(
+                            "⎿ restored workspace files to checkpoint before prompt #{} ({note})",
+                            pt.user_node_id
+                        ),
+                    ),
+                    None => self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        format!(
+                            "no file checkpoint recorded before prompt #{}",
+                            pt.user_node_id
+                        ),
+                    ),
+                }
             }
             _ => {
                 // Fork a fresh branch WAL right before this prompt and load prompt into input.

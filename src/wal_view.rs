@@ -36,11 +36,31 @@ pub struct WalGraph {
     pub rows: Vec<WalNodeRow>,
 }
 
-/// Compact replayed turn shown on session resume (`-r` / `/sessions`).
-#[derive(Debug, Clone)]
-pub struct ReplayTurn {
-    pub role: String,
-    pub text: String,
+/// Structured replayed conversation item shown on session resume (`-r` / `/resume`),
+/// preserving exact visual parity with live streaming (user prompts, collapsed thoughts,
+/// paired tool cards with outputs & exit codes, Markdown replies, and context folds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayEntry {
+    User {
+        text: String,
+    },
+    Thought {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        name: String,
+        cmd: String,
+        exit_code: Option<i32>,
+        output: Option<String>,
+    },
+    Fold {
+        from_turn: u64,
+        to_turn: u64,
+        summary: String,
+    },
 }
 
 /// Conversation rewind checkpoint corresponding to a user prompt along the active WAL lineage.
@@ -431,6 +451,60 @@ pub fn load_wal_usage_summary(
     (total_usage, ctx_tokens)
 }
 
+/// Read-only scan of provider-reported `usage.cost` (USD) persisted in raw WAL JSON lines.
+///
+/// Works seamlessly even when the linked `anix-proto` crate predates `TokenUsage.cost`.
+pub fn load_wal_reported_cost(wal_path: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(wal_path).ok()?;
+    let mut total: Option<f64> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("\"cost\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let ev_type = val.get("type").and_then(serde_json::Value::as_str);
+        match ev_type {
+            Some("checkpoint") => {
+                if let Some(c) = val
+                    .get("cumulative_usage")
+                    .and_then(|u| u.get("cost"))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                {
+                    total = Some(c);
+                }
+            }
+            Some("message") => {
+                if let Some(c) = val
+                    .get("usage")
+                    .and_then(|u| u.get("cost"))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                {
+                    total = Some(total.unwrap_or(0.0) + c);
+                }
+            }
+            Some("fold") => {
+                for key in ["fold_usage", "pruned_usage"] {
+                    if let Some(c) = val
+                        .get(key)
+                        .and_then(|u| u.get("cost"))
+                        .and_then(serde_json::Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                    {
+                        total = Some(total.unwrap_or(0.0) + c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
 /// Analyze token distribution along the active lineage of `wal_path` (strictly read-only,
 /// crossing `branch_base` files cleanly) and align total to `reported_tokens` when available.
 pub fn analyze_wal_context(
@@ -732,148 +806,146 @@ impl WalGraph {
     }
 }
 
-/// Extract recent human-readable `(role, text)` turns along the active lineage (crossing
-/// `branch_base` parent files read-only) for crisp session resume replay.
+/// Extract recent full-fidelity conversation entries along the active lineage (crossing
+/// `branch_base` parent files read-only) for live-equivalent session resume replay.
+///
+/// Slices cleanly at the last `max_turns` user-prompt boundaries so thoughts, paired tool calls
+/// with outputs/exit codes, Markdown replies, and folds are never chopped mid-turn.
 pub fn load_recent_replay(
     wal_path: &Path,
     active_leaf: Option<u64>,
     max_turns: usize,
-) -> Vec<ReplayTurn> {
-    let mut visited = HashSet::new();
-    let mut all = collect_lineage_turns(wal_path, active_leaf, &mut visited);
-    if all.len() > max_turns {
-        all.drain(..all.len() - max_turns);
-    }
-    all
-}
-
-fn collect_lineage_turns(
-    wal_path: &Path,
-    requested_leaf: Option<u64>,
-    visited: &mut HashSet<(PathBuf, u64)>,
-) -> Vec<ReplayTurn> {
-    let Ok(events) = read_wal_events(wal_path) else {
+) -> Vec<ReplayEntry> {
+    if !wal_path.is_file() || max_turns == 0 {
         return Vec::new();
-    };
+    }
+    let mut visited = HashSet::new();
+    let events = collect_lineage_events(wal_path, active_leaf, &mut visited);
     if events.is_empty() {
         return Vec::new();
     }
 
-    let is_tree = events.last().and_then(WalEvent::id).is_some();
-    if !is_tree {
-        let mut out = Vec::new();
-        for ev in &events {
-            if let Some(t) = wal_event_to_replay_turn(ev) {
-                out.push(t);
-            }
-        }
-        return out;
-    }
+    let mut entries: Vec<ReplayEntry> = Vec::new();
+    let mut pending_tool_idx: HashMap<String, usize> = HashMap::new();
 
-    let eof_id = events.last().and_then(WalEvent::id).unwrap_or(0);
-    let target = requested_leaf.unwrap_or(eof_id);
-    if target == 0 {
-        return Vec::new();
-    }
-    let canon = fs::canonicalize(wal_path).unwrap_or_else(|_| wal_path.to_path_buf());
-    if !visited.insert((canon, target)) {
-        return Vec::new();
-    }
-
-    let mut want = Some(target);
-    let mut rev_turns = Vec::new();
-    let mut parent_turns = Vec::new();
-
-    for ev in events.iter().rev() {
-        let Some(id) = ev.id() else { continue };
-        if Some(id) != want {
-            continue;
-        }
+    for ev in events {
         match ev {
-            WalEvent::SessionInit { .. } | WalEvent::Checkpoint { .. } => break,
-            WalEvent::BranchBase { base, .. } => {
-                if let Some((parent_path_s, leaf_s)) = base.rsplit_once('#')
-                    && let Ok(parent_leaf) = leaf_s.parse::<u64>()
-                {
-                    parent_turns =
-                        collect_lineage_turns(Path::new(parent_path_s), Some(parent_leaf), visited);
+            WalEvent::Message {
+                role,
+                text,
+                reasoning,
+                tool_calls,
+                tool_call_id,
+                is_error,
+                ..
+            } => match role {
+                WalRole::User => {
+                    let clean = unwrap_maildir_input(text.as_deref().unwrap_or(""));
+                    let t = clean.trim();
+                    if !t.is_empty() {
+                        entries.push(ReplayEntry::User { text: t.to_owned() });
+                    }
                 }
-                break;
-            }
-            other => {
-                if let Some(t) = wal_event_to_replay_turn(other) {
-                    rev_turns.push(t);
+                WalRole::Assistant => {
+                    if let Some(r) = reasoning
+                        && !r.trim().is_empty()
+                    {
+                        entries.push(ReplayEntry::Thought { text: r });
+                    }
+                    if let Some(t) = text
+                        && !t.trim().is_empty()
+                    {
+                        entries.push(ReplayEntry::Assistant {
+                            text: t.trim().to_owned(),
+                        });
+                    }
+                    for tc in tool_calls {
+                        let cmd = tc
+                            .arguments
+                            .get("cmd")
+                            .or_else(|| tc.arguments.get("command"))
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| tc.arguments.to_string());
+                        let idx = entries.len();
+                        entries.push(ReplayEntry::Tool {
+                            name: tc.name,
+                            cmd,
+                            exit_code: None,
+                            output: None,
+                        });
+                        pending_tool_idx.insert(tc.id, idx);
+                    }
                 }
-                want = other.parent_id();
+                WalRole::Tool => {
+                    let (rc, clean_out) =
+                        parse_anchored_tool_output(text.as_deref().unwrap_or(""), is_error);
+                    if let Some(idx) = tool_call_id
+                        .as_ref()
+                        .and_then(|id| pending_tool_idx.remove(id))
+                        && let Some(ReplayEntry::Tool {
+                            exit_code, output, ..
+                        }) = entries.get_mut(idx)
+                    {
+                        *exit_code = Some(rc);
+                        *output = Some(clean_out);
+                    } else {
+                        entries.push(ReplayEntry::Tool {
+                            name: "shell".into(),
+                            cmd: "(tool output)".into(),
+                            exit_code: Some(rc),
+                            output: Some(clean_out),
+                        });
+                    }
+                }
+                WalRole::System => {}
+            },
+            WalEvent::Fold {
+                from_turn,
+                to_turn,
+                summary,
+                ..
+            } => {
+                entries.push(ReplayEntry::Fold {
+                    from_turn,
+                    to_turn,
+                    summary,
+                });
             }
+            _ => {}
         }
     }
 
-    rev_turns.reverse();
-    parent_turns.extend(rev_turns);
-    parent_turns
+    // Keep the last `max_turns` user-prompt turns intact (never slicing in the middle of a turn).
+    let user_positions: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, ReplayEntry::User { .. }).then_some(i))
+        .collect();
+    if user_positions.len() > max_turns {
+        let start = user_positions[user_positions.len() - max_turns];
+        entries.drain(..start);
+    }
+
+    entries
 }
 
-fn wal_event_to_replay_turn(ev: &WalEvent) -> Option<ReplayTurn> {
-    match ev {
-        WalEvent::Message {
-            role: WalRole::User,
-            text,
-            ..
-        } => {
-            let clean = unwrap_maildir_input(text.as_deref().unwrap_or(""));
-            let t = clean.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(ReplayTurn {
-                    role: "user".into(),
-                    text: t.to_owned(),
-                })
-            }
+/// Strip `anix-core`'s `[t<turn_id>] exit=<code>\n` prefix from persisted WAL tool outputs so
+/// replayed tool cards match live `wire_shell_output` verbatim.
+fn parse_anchored_tool_output(raw: &str, is_error: bool) -> (i32, String) {
+    let fallback_rc = if is_error { 1 } else { 0 };
+    if let Some(rest) = raw.strip_prefix("[t") {
+        let (first_line, body) = match rest.split_once('\n') {
+            Some((l, b)) => (l, b),
+            None => (rest, ""),
+        };
+        if let Some((_, exit_part)) = first_line.split_once("] exit=")
+            && let Ok(rc) = exit_part.trim().parse::<i32>()
+        {
+            return (rc, body.to_owned());
         }
-        WalEvent::Message {
-            role: WalRole::Assistant,
-            text,
-            tool_calls,
-            ..
-        } => {
-            let t = text.as_deref().unwrap_or("").trim();
-            if !t.is_empty() {
-                Some(ReplayTurn {
-                    role: "assistant".into(),
-                    text: t.to_owned(),
-                })
-            } else if !tool_calls.is_empty() {
-                let cmds: Vec<String> = tool_calls
-                    .iter()
-                    .map(|tc| {
-                        tc.arguments
-                            .get("cmd")
-                            .and_then(|v| v.as_str())
-                            .map(|c| format!("{}: {}", tc.name, truncate_one_line(c, 60)))
-                            .unwrap_or_else(|| tc.name.clone())
-                    })
-                    .collect();
-                Some(ReplayTurn {
-                    role: "tool_call".into(),
-                    text: cmds.join("; "),
-                })
-            } else {
-                None
-            }
-        }
-        WalEvent::Fold {
-            from_turn,
-            to_turn,
-            summary,
-            ..
-        } => Some(ReplayTurn {
-            role: "fold".into(),
-            text: format!("turns {from_turn}..{to_turn}: {summary}"),
-        }),
-        _ => None,
     }
+    (fallback_rc, raw.to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1242,6 +1314,7 @@ mod tests {
                     cached_tokens: Some(8_000),
                     cache_write_tokens: None,
                     reasoning_tokens: Some(120),
+                    cost: None,
                 }),
                 message_ids: Vec::new(),
             })
@@ -1263,8 +1336,22 @@ mod tests {
 
         let replay = load_recent_replay(&tmp, None, 10);
         assert_eq!(replay.len(), 2);
-        assert_eq!(replay[0].text, "first");
-        assert_eq!(replay[1].text, "branch B");
+        assert_eq!(
+            replay[0],
+            ReplayEntry::User {
+                text: "first".into()
+            }
+        );
+        assert_eq!(
+            replay[1],
+            ReplayEntry::Assistant {
+                text: "branch B".into()
+            }
+        );
+
+        let (rc, body) = parse_anchored_tool_output("[t5] exit=0\nhello\nworld", false);
+        assert_eq!(rc, 0);
+        assert_eq!(body, "hello\nworld");
 
         let rps = graph.rewind_points();
         assert_eq!(rps.len(), 1);

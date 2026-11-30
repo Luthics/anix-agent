@@ -55,6 +55,8 @@ pub struct WorkerSpec {
     pub config_file: Option<PathBuf>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Optional resolved model context window (`--max-tokens <N>`) from `models.toml` / `/models` cache.
+    pub max_tokens: Option<u32>,
     /// Logical reasoning effort tier shown in UI/status bar (e.g. `"off"`, `"high"`, `"xhigh"`).
     pub reasoning_effort: Option<String>,
     /// Resolved wire `--param KEY=VALUE` pairs for the active reasoning effort mapping.
@@ -83,6 +85,7 @@ pub enum WorkerEvent {
         shell: String,
         leaf_id: Option<u64>,
         session_usage: Option<TokenUsage>,
+        session_cost_usd: Option<f64>,
         context: Option<ContextWatermark>,
     },
     CycleStart {
@@ -93,6 +96,13 @@ pub enum WorkerEvent {
     InboxSteered {
         worker_id: String,
         count: u64,
+    },
+    LlmRequestStart {
+        worker_id: String,
+    },
+    LlmResponse {
+        worker_id: String,
+        usage: Option<TokenUsage>,
     },
     ReasoningDelta {
         worker_id: String,
@@ -152,6 +162,17 @@ pub enum WorkerEvent {
         worker_id: String,
         steps: Vec<PlanStep>,
     },
+    SubagentUpdate {
+        worker_id: String,
+        id: String,
+        started: bool,
+        pid: Option<u32>,
+        agent: String,
+        model: String,
+        task: String,
+        is_async: bool,
+        exit_code: Option<i32>,
+    },
     CycleEnd {
         worker_id: String,
         cycle_id: u64,
@@ -161,6 +182,7 @@ pub enum WorkerEvent {
         turns: u32,
         cycle_usage: Option<TokenUsage>,
         session_usage: Option<TokenUsage>,
+        session_cost_usd: Option<f64>,
         context: Option<ContextWatermark>,
         leaf_id: Option<u64>,
     },
@@ -193,6 +215,8 @@ impl WorkerEvent {
             Self::RunStart { worker_id, .. }
             | Self::CycleStart { worker_id, .. }
             | Self::InboxSteered { worker_id, .. }
+            | Self::LlmRequestStart { worker_id }
+            | Self::LlmResponse { worker_id, .. }
             | Self::ReasoningDelta { worker_id, .. }
             | Self::TextDelta { worker_id, .. }
             | Self::ToolStart { worker_id, .. }
@@ -204,6 +228,7 @@ impl WorkerEvent {
             | Self::Compact { worker_id, .. }
             | Self::Fold { worker_id, .. }
             | Self::PlanUpdate { worker_id, .. }
+            | Self::SubagentUpdate { worker_id, .. }
             | Self::CycleEnd { worker_id, .. }
             | Self::Idle { worker_id, .. }
             | Self::ProviderError { worker_id, .. }
@@ -230,6 +255,18 @@ pub struct TrackedHold {
     pub deadline: Instant,
 }
 
+/// Active sub-agent spawned via `asub` and tracked live via `$ANIX_CTL` (`subagent_update`).
+#[derive(Debug, Clone)]
+pub struct TrackedSubagent {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub agent: String,
+    pub model: String,
+    pub task: String,
+    pub is_async: bool,
+    pub started_at: Instant,
+}
+
 /// Running `anix --inbox` process handle owned by `anix-agent`.
 #[derive(Debug)]
 pub struct WorkerHandle {
@@ -245,6 +282,7 @@ pub struct WorkerHandle {
     pub current_leaf: Option<u64>,
     pub context: Option<ContextWatermark>,
     pub session_usage: TokenUsage,
+    pub session_cost_usd: Option<f64>,
     pub holds: Vec<TrackedHold>,
 }
 
@@ -288,6 +326,9 @@ impl WorkerHandle {
         }
         if let Some(ref model) = spec.model {
             cmd.args(["--model", model]);
+        }
+        if let Some(max_tok) = spec.max_tokens {
+            cmd.args(["--max-tokens", &max_tok.to_string()]);
         }
         match spec.effort_params {
             Some(ref params) => {
@@ -455,6 +496,7 @@ impl WorkerHandle {
             busy: false,
             context: None,
             session_usage: TokenUsage::default(),
+            session_cost_usd: None,
             holds: Vec::new(),
         })
     }
@@ -520,6 +562,7 @@ impl WorkerHandle {
                 from: Some(from.to_owned()),
                 control: None,
                 exit_code: None,
+                media: Vec::new(),
             },
             body: text.to_owned(),
         };
@@ -556,6 +599,7 @@ impl WorkerHandle {
                 from: Some("anix-agent".into()),
                 control: Some("compact".into()),
                 exit_code: None,
+                media: Vec::new(),
             },
             body: String::new(),
         };
@@ -682,6 +726,11 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             session_usage: f
                 .get("session_usage")
                 .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
+            session_cost_usd: f
+                .get("session_usage")
+                .and_then(|v| v.get("cost"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0),
             context: f
                 .get("context")
                 .and_then(|v| serde_json::from_value::<ContextWatermark>(v.clone()).ok()),
@@ -694,6 +743,13 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
         "inbox_steered" => Some(WorkerEvent::InboxSteered {
             worker_id: wid,
             count: f.get("count").and_then(Value::as_u64).unwrap_or(1),
+        }),
+        "llm_request_start" => Some(WorkerEvent::LlmRequestStart { worker_id: wid }),
+        "llm_response" => Some(WorkerEvent::LlmResponse {
+            worker_id: wid,
+            usage: f
+                .get("usage")
+                .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
         }),
         "reasoning_delta" => Some(WorkerEvent::ReasoningDelta {
             worker_id: wid,
@@ -768,6 +824,25 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 steps,
             })
         }
+        "subagent_update" => {
+            let id = str_field(f.get("id"));
+            if id.is_empty() {
+                return None;
+            }
+            let status_str = str_field(f.get("status"));
+            let started = !status_str.eq_ignore_ascii_case("finished");
+            Some(WorkerEvent::SubagentUpdate {
+                worker_id: wid,
+                id,
+                started,
+                pid: f.get("child_pid").and_then(Value::as_u64).map(|p| p as u32),
+                agent: str_field(f.get("child_agent")),
+                model: str_field(f.get("model")),
+                task: str_field(f.get("task")),
+                is_async: f.get("is_async").and_then(Value::as_bool).unwrap_or(false),
+                exit_code: f.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
+            })
+        }
         "cycle_end" => Some(WorkerEvent::CycleEnd {
             worker_id: wid,
             cycle_id: f.get("cycle_id").and_then(Value::as_u64).unwrap_or(0),
@@ -781,6 +856,11 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             session_usage: f
                 .get("session_usage")
                 .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok()),
+            session_cost_usd: f
+                .get("session_usage")
+                .and_then(|v| v.get("cost"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0),
             context: f
                 .get("context")
                 .and_then(|v| serde_json::from_value::<ContextWatermark>(v.clone()).ok()),
@@ -876,6 +956,50 @@ mod tests {
                 assert_eq!(steps[1].title, "Implement");
                 assert_eq!(steps[1].status, PlanStepStatus::InProgress);
                 assert_eq!(steps[2].status, PlanStepStatus::Pending);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let sub_raw = r#"{"v":1,"ts":"2026-11-28T00:00:00Z","pid":123,"ppid":100,"agent":"anix-agent","type":"subagent_update","id":"sub-1a2b","status":"started","child_pid":4242,"child_agent":"default.agent","model":"ds/deepseek-v4.1","task":"check time","is_async":true}"#;
+        let sub_ev = parse_trace_line("main", sub_raw).expect("parse subagent_update");
+        match sub_ev {
+            WorkerEvent::SubagentUpdate {
+                worker_id,
+                id,
+                started,
+                pid,
+                model,
+                task,
+                is_async,
+                ..
+            } => {
+                assert_eq!(worker_id, "main");
+                assert_eq!(id, "sub-1a2b");
+                assert!(started);
+                assert_eq!(pid, Some(4242));
+                assert_eq!(model, "ds/deepseek-v4.1");
+                assert_eq!(task, "check time");
+                assert!(is_async);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_llm_request_start_and_response_trace_events() {
+        let req_raw = r#"{"v":1,"ts":"2026-11-30T03:00:00Z","pid":123,"ppid":100,"agent":"anix","type":"llm_request_start","provider":"openai-responses","model":"deepseek-v4.1-flash","attempt":1,"messages":4}"#;
+        match parse_trace_line("main", req_raw).expect("parse llm_request_start") {
+            WorkerEvent::LlmRequestStart { worker_id } => assert_eq!(worker_id, "main"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let resp_raw = r#"{"v":1,"ts":"2026-11-30T03:00:02Z","pid":123,"ppid":100,"agent":"anix","type":"llm_response","provider":"openai-responses","finish_reason":"tool_calls","tool_calls":1,"usage":{"input_tokens":1200,"output_tokens":180,"cached_input_tokens":800}}"#;
+        match parse_trace_line("main", resp_raw).expect("parse llm_response") {
+            WorkerEvent::LlmResponse { worker_id, usage } => {
+                assert_eq!(worker_id, "main");
+                let u = usage.expect("usage present");
+                assert_eq!(u.input_tokens, 1200);
+                assert_eq!(u.output_tokens, 180);
             }
             other => panic!("unexpected event: {other:?}"),
         }

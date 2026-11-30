@@ -83,7 +83,7 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         command: BuiltinSlashCommand::Context,
         name: "/context",
         args_hint: "",
-        description: "Visualize context token usage grid by category",
+        description: "Inspect context memory map, compact watermark, and cache telemetry",
         execute_on_enter: true,
     },
     SlashCommandSpec {
@@ -159,8 +159,8 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         command: BuiltinSlashCommand::Model,
         name: "/model",
-        args_hint: "[model_id] [effort]",
-        description: "Pick/switch model & reasoning effort (/model effort <lvl>)",
+        args_hint: "[provider/model] [effort]",
+        description: "Pick/switch provider/model & reasoning effort (/model effort <lvl>)",
         execute_on_enter: true,
     },
     SlashCommandSpec {
@@ -250,11 +250,11 @@ pub fn resolve_builtin_slash(cmd: &str) -> Option<BuiltinSlashCommand> {
         .map(|s| s.command)
 }
 
-use crate::config::AgentConfig;
-use crate::session::CustomSlashEntry;
+use crate::models::ModelsFile;
+use crate::session::{ConfiguredProvider, CustomSlashEntry, parse_provider_model_spec};
 
 /// Dynamic runtime context passed into live completion (cwd, discovered agents, active workers,
-/// saved sessions, recent models, and custom commands/skills).
+/// saved sessions, catalog/recent `provider/model` entries, and custom commands/skills).
 #[derive(Debug, Clone, Copy)]
 pub struct CompletionContext<'a> {
     pub cwd: &'a Path,
@@ -264,7 +264,8 @@ pub struct CompletionContext<'a> {
     pub sessions: &'a [(String, String)],
     pub models: &'a [String],
     pub provider: Option<&'a str>,
-    pub agent_config: Option<&'a AgentConfig>,
+    pub configured_providers: &'a [ConfiguredProvider],
+    pub models_file: Option<&'a ModelsFile>,
     pub custom_commands: &'a [CustomSlashEntry],
 }
 
@@ -1381,6 +1382,14 @@ fn compute_completion(
                 "full",
                 "Full telemetry bar (worker, dir, git, ctx, tokens, bang)",
             ),
+            (
+                "dsh",
+                "Single-line DSH telemetry (ctx_bar, TTFT, TPS, cache)",
+            ),
+            (
+                "dsh2",
+                "Two-line DSH Desktop dock + stats bar (TTFT, TPS, cpu/mem, time)",
+            ),
         ]
         .into_iter()
         .filter(|(v, _)| v.starts_with(&q))
@@ -1394,7 +1403,10 @@ fn compute_completion(
         .collect(),
         ("/statusbar", 0, _) => [
             ("vars", "List all {variables} with their live values"),
-            ("preset", "Switch preset: default | minimal | full"),
+            (
+                "preset",
+                "Switch preset: default | minimal | full | dsh | dsh2",
+            ),
             (
                 "edit",
                 "Pre-fill current status_bar template into input to edit live",
@@ -1417,6 +1429,14 @@ fn compute_completion(
             (
                 "full",
                 "Full telemetry bar (worker, dir, git, ctx, tokens, bang)",
+            ),
+            (
+                "dsh",
+                "Single-line DSH telemetry (ctx_bar, TTFT, TPS, cache)",
+            ),
+            (
+                "dsh2",
+                "Two-line DSH Desktop dock + stats bar (TTFT, TPS, cpu/mem, time)",
             ),
         ]
         .into_iter()
@@ -1441,18 +1461,42 @@ fn compute_completion(
                 append_space: false,
             })
             .collect(),
-        ("/spawn", 0, _) => ctx
-            .agents
-            .iter()
-            .filter(|a| a.to_ascii_lowercase().starts_with(&q))
-            .map(|a| CompletionItem {
-                label: a.clone(),
-                insert: a.clone(),
-                description: format!("Spawn background worker ({a}.agent)"),
-                execute_on_enter: false,
-                append_space: true,
-            })
-            .collect(),
+        ("/spawn", 0, _) => {
+            let mut out = Vec::new();
+            for (flag, desc) in [
+                ("--worktree", "Isolate worker in a detached git worktree"),
+                (
+                    "--copy",
+                    "Isolate worker in a bounded CoW directory copy (non-git)",
+                ),
+                ("--fork", "Fork active WAL context into the spawned worker"),
+                ("--keep", "Keep worker persistent instead of auto-exit"),
+            ] {
+                if flag.starts_with(&q) {
+                    out.push(CompletionItem {
+                        label: flag.to_owned(),
+                        insert: flag.to_owned(),
+                        description: desc.to_owned(),
+                        execute_on_enter: false,
+                        append_space: true,
+                    });
+                }
+            }
+            for a in ctx
+                .agents
+                .iter()
+                .filter(|a| a.to_ascii_lowercase().starts_with(&q))
+            {
+                out.push(CompletionItem {
+                    label: a.clone(),
+                    insert: a.clone(),
+                    description: format!("Spawn background worker ({a}.agent)"),
+                    execute_on_enter: false,
+                    append_space: true,
+                });
+            }
+            out
+        }
         ("/send", 0, _) => ctx
             .workers
             .iter()
@@ -1467,6 +1511,15 @@ fn compute_completion(
             .collect(),
         ("/model", 0, _) => {
             let mut out = Vec::new();
+            if "refresh".starts_with(&q) {
+                out.push(CompletionItem {
+                    label: "refresh".into(),
+                    insert: "refresh".into(),
+                    description: "Fetch live /v1/models catalog from configured providers".into(),
+                    execute_on_enter: true,
+                    append_space: false,
+                });
+            }
             if "effort".starts_with(&q) {
                 out.push(CompletionItem {
                     label: "effort".into(),
@@ -1484,7 +1537,7 @@ fn compute_completion(
                 out.push(CompletionItem {
                     label: m.clone(),
                     insert: m.clone(),
-                    description: "Recent / saved model".into(),
+                    description: "Catalog / recent provider/model".into(),
                     execute_on_enter: true,
                     append_space: false,
                 });
@@ -1492,14 +1545,27 @@ fn compute_completion(
             out
         }
         ("/model", 1, Some(first)) => {
-            let target_model = if first.eq_ignore_ascii_case("effort") {
+            let target_spec = if first.eq_ignore_ascii_case("effort") {
                 ctx.models.first().map(String::as_str).unwrap_or("")
             } else {
                 first
             };
-            let profile = match ctx.agent_config {
-                Some(cfg) => cfg.resolve_effort_profile(ctx.provider, target_model),
-                None => crate::config::builtin_effort_profile(ctx.provider, target_model),
+            let (target_prov, target_model) =
+                parse_provider_model_spec(target_spec, ctx.configured_providers, ctx.provider);
+            let dialect = target_prov.as_deref().and_then(|p| {
+                ctx.configured_providers
+                    .iter()
+                    .find(|cp| cp.name.eq_ignore_ascii_case(p))
+                    .and_then(ConfiguredProvider::inferred_dialect)
+            });
+            let profile = match ctx.models_file {
+                Some(mf) => {
+                    mf.resolve_effort_profile(target_prov.as_deref(), dialect, &target_model)
+                }
+                None => crate::config::builtin_effort_profile(
+                    dialect.or(target_prov.as_deref()),
+                    &target_model,
+                ),
             };
             let levels = profile.levels_with_current(None);
             levels
@@ -1876,7 +1942,8 @@ mod tests {
             sessions: &[],
             models: &[],
             provider: None,
-            agent_config: None,
+            configured_providers: &[],
+            models_file: None,
             custom_commands: &[],
         }
     }
@@ -2030,7 +2097,8 @@ mod tests {
             sessions: &[],
             models: &[],
             provider: None,
-            agent_config: None,
+            configured_providers: &[],
+            models_file: None,
             custom_commands: &[],
         };
 

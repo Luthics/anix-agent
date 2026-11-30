@@ -1,6 +1,6 @@
 [package]
 name = "anix-agent"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight POSIX-native interactive terminal workbench (Layer 3) for the Anix OS Agent kernel"
@@ -23,6 +23,7 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
+toml = "0.8"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 

@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anix_proto::provider::TokenUsage;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style};
@@ -26,8 +27,11 @@ use ratatui::widgets::{Paragraph, Widget};
 use crate::approve::{
     ApprovalResponseWire, ApprovalServer, PendingApproval, extract_argv0, try_auto_decide,
 };
+use crate::checkpoint::CheckpointStore;
 use crate::cli::{ApprovalPolicy, Cli};
-use crate::config::{AgentConfig, BangMode, ResolvedEffortProfile, normalize_effort_input};
+use crate::config::{
+    AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
+};
 use crate::import::{
     ExternalSessionSummary, ImportSource, discover_all_sessions, load_external_session,
     write_imported_wal,
@@ -40,22 +44,33 @@ use crate::markdown::{
     MarkdownStreamer, diff_line_style, extract_last_code_block, looks_like_unified_diff,
     render_diff_line, render_markdown, wrap_prefixed_lines,
 };
+use crate::models::{
+    CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, fmt_rate_short, fmt_usd_amount,
+    query_anix_models, resolve_context_window, resolve_cost_breakdown, resolve_model_price_hint,
+    resolve_session_cost,
+};
 use crate::session::{
-    CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore, SessionSummary,
-    format_relative_time, now_rfc3339, resolve_anix_bin, save_session_meta,
+    ConfiguredProvider, CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore,
+    SessionSummary, format_provider_model, format_relative_time, now_rfc3339,
+    parse_provider_model_spec, resolve_anix_bin, save_session_meta,
 };
 use crate::statusbar::{
-    AVAILABLE_VARS, DEFAULT_STATUS_BAR, PRESET_FULL, PRESET_MINIMAL, StatusVars, detect_git_branch,
-    render_status_bar, resolve_preset,
+    AVAILABLE_VARS, DEFAULT_STATUS_BAR, PRESET_DSH, PRESET_DSH2, PRESET_FULL, PRESET_MINIMAL,
+    StatusVars, SystemTelemetry, detect_git_branch, detect_git_dirty, detect_hostname,
+    local_time_hm_hms, render_status_bar_lines, resolve_preset, sample_system_telemetry,
+    status_bar_line_count,
 };
 use crate::wal_view::{
-    ContextBreakdown, DetailEntry, ExportMetadata, RewindPoint, WalGraph, analyze_wal_context,
-    export_wal_to_markdown, load_last_assistant_reply, load_recent_replay, load_wal_detail_entries,
-    load_wal_usage_summary,
+    ContextBreakdown, DetailEntry, ExportMetadata, ReplayEntry, RewindPoint, WalGraph,
+    analyze_wal_context, export_wal_to_markdown, load_last_assistant_reply, load_recent_replay,
+    load_wal_detail_entries, load_wal_reported_cost, load_wal_usage_summary,
 };
 use crate::worker::{
-    PlanStep, PlanStepStatus, TrackedHold, WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec,
-    ensure_maildir, run_anix_fork,
+    PlanStep, PlanStepStatus, TrackedHold, TrackedSubagent, WorkerEvent, WorkerHandle,
+    WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
+};
+use crate::worktree::{
+    IsolationExitStatus, WorkerIsolation, create_cow_copy, create_git_worktree, finalize_isolation,
 };
 
 use overlays::{
@@ -81,6 +96,15 @@ struct BangResult {
     override_mode: Option<BangMode>,
 }
 
+struct ModelSyncResult {
+    configured: Option<Vec<ConfiguredProvider>>,
+    default_provider: Option<String>,
+    default_model: Option<String>,
+    fetched: BTreeMap<String, Vec<CachedModel>>,
+    ok_providers: usize,
+    errors: Vec<String>,
+}
+
 enum AppEvent {
     Key(KeyEvent),
     Paste(String),
@@ -89,6 +113,7 @@ enum AppEvent {
     Worker(WorkerMessage),
     Approval(PendingApproval),
     BangDone(BangResult),
+    ModelsSynced(ModelSyncResult),
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +128,262 @@ struct ToolRunState {
     duration: Option<Duration>,
 }
 
+/// Tracks per-turn & per-cycle LLM throughput (TPS), TTFT, and non-overlapping LLM vs. tool
+/// durations so tool execution, interactive approval waits, and inter-turn gaps never drag down
+/// status bar TPS.
+#[derive(Debug, Default)]
+pub(super) struct TurnTpsTracker {
+    /// Start of the current LLM API request (`LlmRequestStart`).
+    llm_req_started_at: Option<Instant>,
+    /// Start of current TTFT wait (set on `CycleStart`, `LlmRequestStart`, and when all tools end).
+    turn_wait_since: Option<Instant>,
+    /// Start of the active LLM streaming window (only `Some` while receiving deltas for this turn).
+    stream_started_at: Option<Instant>,
+    /// Timestamp of the latest received delta in this turn (prevents live TPS decay while tool
+    /// call JSON arguments stream silently before `LlmResponse`).
+    stream_last_delta_at: Option<Instant>,
+    /// Streamed reasoning + text characters for the current LLM turn only.
+    stream_chars: usize,
+    /// Wall-clock start of the active tool execution span (`active_tools` transitioning `0 -> 1`).
+    tool_phase_started_at: Option<Instant>,
+    /// Accumulated LLM generation duration (ms) across completed turns in this cycle (excludes
+    /// tool execution, interactive approvals, and inter-turn TTFT gaps).
+    cycle_gen_ms: u64,
+    /// Accumulated LLM request duration (ms) across completed turns in this cycle.
+    cycle_llm_ms: u64,
+    /// Accumulated non-overlapping wall-clock tool execution duration (ms) in this cycle.
+    cycle_tool_ms: u64,
+    pub(super) last_ttft_ms: Option<u64>,
+    pub(super) last_tps: Option<f64>,
+    pub(super) last_llm_ms: Option<u64>,
+    pub(super) last_tool_ms: Option<u64>,
+    pub(super) last_elapsed_ms: Option<u64>,
+}
+
+impl TurnTpsTracker {
+    pub(super) fn on_cycle_start(&mut self, now: Instant) {
+        self.llm_req_started_at = None;
+        self.turn_wait_since = Some(now);
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.tool_phase_started_at = None;
+        self.cycle_gen_ms = 0;
+        self.cycle_llm_ms = 0;
+        self.cycle_tool_ms = 0;
+    }
+
+    pub(super) fn on_llm_request_start(&mut self, now: Instant) {
+        // Close any dangling tool span defensively before the next LLM request starts.
+        if let Some(phase_start) = self.tool_phase_started_at.take() {
+            self.cycle_tool_ms = self
+                .cycle_tool_ms
+                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+        }
+        self.llm_req_started_at = Some(now);
+        self.turn_wait_since = Some(now);
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+    }
+
+    pub(super) fn on_stream_delta(&mut self, char_count: usize, now: Instant) {
+        if let Some(since) = self.turn_wait_since.take() {
+            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
+        }
+        if self.stream_started_at.is_none() {
+            self.stream_started_at = Some(now);
+        }
+        self.stream_last_delta_at = Some(now);
+        self.stream_chars = self.stream_chars.saturating_add(char_count);
+    }
+
+    pub(super) fn on_llm_response(&mut self, usage: Option<&TokenUsage>, now: Instant) {
+        let req_ms = self
+            .llm_req_started_at
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let raw_gen_ms = self
+            .stream_started_at
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let wait_ms = self
+            .turn_wait_since
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        self.stream_last_delta_at = None;
+        let chars = std::mem::take(&mut self.stream_chars);
+
+        let turn_req_ms = req_ms.or(raw_gen_ms).or(wait_ms);
+        // Prefer pure decode duration (first delta -> llm_response) when streaming lasted >=100ms;
+        // fall back to full request duration for oneshot/single-chunk responses or silent tool calls.
+        let turn_gen_ms = match raw_gen_ms {
+            Some(g) if g >= 100 => Some(g),
+            _ => turn_req_ms
+                .filter(|&r| r > 0)
+                .or_else(|| raw_gen_ms.filter(|&g| g > 0)),
+        };
+
+        if let Some(r) = turn_req_ms {
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r);
+        }
+        if let Some(g) = turn_gen_ms {
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(g);
+        }
+
+        if let Some(u) = usage
+            && u.output_tokens > 0
+            && let Some(ms) = turn_gen_ms
+            && ms > 0
+        {
+            self.last_tps = Some(u.output_tokens as f64 / (ms as f64 / 1000.0));
+        } else if chars >= 8
+            && let Some(ms) = raw_gen_ms
+            && ms >= 250
+        {
+            self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+        }
+    }
+
+    pub(super) fn on_tool_start(&mut self, active_tools_before: usize, now: Instant) {
+        if let Some(since) = self.turn_wait_since.take() {
+            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
+        }
+        // Defensive fallback if a trace stream emits `ToolStart` without a preceding `LlmResponse`:
+        // freeze the current LLM stream window immediately so tool time is never counted in TPS.
+        let had_stream = self.stream_started_at.is_some();
+        if let Some(started) = self.stream_started_at.take() {
+            let end_at = self.stream_last_delta_at.take().unwrap_or(now);
+            let ms = end_at.saturating_duration_since(started).as_millis() as u64;
+            let wall_ms = now.saturating_duration_since(started).as_millis() as u64;
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(wall_ms);
+            let chars = std::mem::take(&mut self.stream_chars);
+            if chars >= 8 && ms >= 250 {
+                self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+            }
+        } else {
+            self.stream_last_delta_at = None;
+            self.stream_chars = 0;
+        }
+        if let Some(req_start) = self.llm_req_started_at.take() {
+            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
+            if !had_stream {
+                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            }
+        }
+        if active_tools_before == 0 && self.tool_phase_started_at.is_none() {
+            self.tool_phase_started_at = Some(now);
+        }
+    }
+
+    pub(super) fn on_tool_end(&mut self, active_tools_after: usize, now: Instant) {
+        if active_tools_after == 0 {
+            if let Some(phase_start) = self.tool_phase_started_at.take() {
+                self.cycle_tool_ms = self
+                    .cycle_tool_ms
+                    .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+            }
+            self.turn_wait_since = Some(now);
+        }
+    }
+
+    pub(super) fn on_cycle_end(
+        &mut self,
+        cycle_elapsed: Option<Duration>,
+        cycle_usage: Option<&TokenUsage>,
+        now: Instant,
+    ) {
+        if let Some(phase_start) = self.tool_phase_started_at.take() {
+            self.cycle_tool_ms = self
+                .cycle_tool_ms
+                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+        }
+        let had_stream = self.stream_started_at.is_some();
+        if let Some(started) = self.stream_started_at.take() {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(ms);
+        }
+        if let Some(req_start) = self.llm_req_started_at.take() {
+            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
+            if !had_stream {
+                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            }
+        }
+
+        let total_ms = cycle_elapsed.map(|d| d.as_millis() as u64);
+        let tool_ms = self.cycle_tool_ms;
+        let llm_ms = if self.cycle_llm_ms > 0 {
+            Some(self.cycle_llm_ms)
+        } else {
+            total_ms.map(|tot| tot.saturating_sub(tool_ms))
+        };
+
+        if let Some(tot) = total_ms {
+            self.last_elapsed_ms = Some(tot);
+        }
+        if let Some(llm) = llm_ms {
+            self.last_llm_ms = Some(llm);
+        }
+        self.last_tool_ms = Some(tool_ms);
+
+        if let Some(cu) = cycle_usage
+            && cu.output_tokens > 0
+        {
+            let denom_ms = if self.cycle_gen_ms >= 100 {
+                Some(self.cycle_gen_ms)
+            } else {
+                llm_ms
+                    .filter(|&ms| ms > 0)
+                    .or_else(|| (self.cycle_gen_ms > 0).then_some(self.cycle_gen_ms))
+            };
+            if let Some(ms) = denom_ms {
+                self.last_tps = Some(cu.output_tokens as f64 / (ms as f64 / 1000.0));
+            }
+        }
+
+        self.turn_wait_since = None;
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.llm_req_started_at = None;
+        self.tool_phase_started_at = None;
+    }
+
+    pub(super) fn on_abort_or_idle(&mut self) {
+        self.turn_wait_since = None;
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.llm_req_started_at = None;
+        self.tool_phase_started_at = None;
+    }
+
+    pub(super) fn live_tps(
+        &self,
+        busy: bool,
+        has_active_tools: bool,
+        awaiting_approval: bool,
+    ) -> Option<f64> {
+        if busy
+            && !has_active_tools
+            && !awaiting_approval
+            && let Some(since) = self.stream_started_at
+            && let Some(last_delta) = self.stream_last_delta_at
+            && self.stream_chars >= 8
+        {
+            let secs = last_delta.saturating_duration_since(since).as_secs_f64();
+            if secs >= 0.25 {
+                // Approximate ~3.5 chars/token over the exact [first_delta, last_delta] window
+                // until exact `llm_response` / `cycle_usage` arrives.
+                return Some((self.stream_chars as f64 / 3.5) / secs);
+            }
+        }
+        self.last_tps
+    }
+}
+
 struct WorkerUiState {
     handle: WorkerHandle,
     streaming_reasoning: String,
@@ -110,9 +391,15 @@ struct WorkerUiState {
     turn_reply_buf: String,
     last_assistant_reply: String,
     active_tools: Vec<ToolRunState>,
+    active_subagents: Vec<TrackedSubagent>,
     plan_steps: Vec<PlanStep>,
+    isolation: WorkerIsolation,
     awaiting_user_cycle: bool,
     busy_since: Option<Instant>,
+    tps: TurnTpsTracker,
+    total_turns: u64,
+    total_tools: u64,
+    last_exit_code: Option<i32>,
     queued_steering: Vec<String>,
     detail_log: Vec<DetailEntry>,
 }
@@ -126,10 +413,11 @@ impl WorkerUiState {
         if wal_usage.input_tokens > 0 || wal_usage.output_tokens > 0 {
             handle.session_usage = wal_usage;
         }
+        handle.session_cost_usd = load_wal_reported_cost(&handle.spec.wal_path);
         if let Some(tokens) = wal_ctx {
             handle.context = Some(anix_proto::trace::ContextWatermark {
                 tokens,
-                max_tokens: 256_000,
+                max_tokens: handle.spec.max_tokens.unwrap_or(256_000),
             });
         }
         Self {
@@ -139,9 +427,15 @@ impl WorkerUiState {
             turn_reply_buf: String::new(),
             last_assistant_reply: String::new(),
             active_tools: Vec::new(),
+            active_subagents: Vec::new(),
             plan_steps: Vec::new(),
+            isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
             busy_since: None,
+            tps: TurnTpsTracker::default(),
+            total_turns: 0,
+            total_tools: 0,
+            last_exit_code: None,
             queued_steering: Vec::new(),
             detail_log: Vec::new(),
         }
@@ -178,6 +472,15 @@ struct Workbench {
 
     agent_config_path: PathBuf,
     agent_config: AgentConfig,
+    agent_state_path: PathBuf,
+    agent_state: AgentState,
+    models_file_path: PathBuf,
+    models_file: ModelsFile,
+    models_cache: ModelsCacheFile,
+    configured_providers: Vec<ConfiguredProvider>,
+    kernel_default_provider: Option<String>,
+    kernel_default_model: Option<String>,
+    models_refreshing: bool,
 
     session_dir: PathBuf,
     meta: SessionMeta,
@@ -210,11 +513,28 @@ struct Workbench {
     overlay: Overlay,
 
     spinner_idx: usize,
+    hostname: String,
     git_branch: Option<String>,
+    git_dirty: bool,
+    sys_telemetry: SystemTelemetry,
     last_git_check: Instant,
     workspace_files: Vec<String>,
     workspace_files_refreshed: Option<Instant>,
     should_quit: bool,
+}
+
+/// Check whether a POSIX PID is still alive without signaling it (`kill(pid, 0)`).
+pub(super) fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs existence/permission check only and sends no signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
 }
 
 /// Boot and run the interactive `anix-agent` Inline TUI workbench.
@@ -222,7 +542,40 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cwd = std::env::current_dir()?;
     let store = SessionStore::open(&cwd)?;
     let anix_bin = resolve_anix_bin(cli.anix_bin.as_deref())?;
-    let (agent_config_path, agent_config) = AgentConfig::load_or_init();
+    let (agent_config_path, agent_config, config_warn) = AgentConfig::load_or_init();
+    let (agent_state_path, agent_state) = AgentState::load_default();
+    let (models_file_path, models_file, models_warn) = ModelsFile::load_default();
+    let models_cache = ModelsCacheFile::load_default();
+    let mut startup_warnings: Vec<String> = Vec::new();
+    if let Some(w) = config_warn {
+        startup_warnings.push(w);
+    }
+    if let Some(w) = models_warn {
+        startup_warnings.push(w);
+    }
+    let (configured_providers, kernel_default_provider, kernel_default_model) =
+        match query_anix_models(&anix_bin, cli.config.as_deref(), None, true) {
+            Ok(cat) => {
+                let configured = cat.to_configured_providers();
+                (configured, cat.default_provider, cat.default_model)
+            }
+            Err(err) => {
+                startup_warnings.push(err);
+                (Vec::new(), None, None)
+            }
+        };
+    if let Some(w) = models_file.check_dangling_providers(&configured_providers) {
+        startup_warnings.push(w);
+    }
+    let (cli_provider, cli_model) = match (&cli.provider, &cli.model) {
+        (Some(p), m) => (Some(p.clone()), m.clone()),
+        (None, Some(raw_m)) => {
+            let (parsed_p, parsed_m) =
+                parse_provider_model_spec(raw_m, &configured_providers, None);
+            (parsed_p, Some(parsed_m))
+        }
+        (None, None) => (None, None),
+    };
     let effective_mode = cli.mode.unwrap_or(agent_config.default_mode);
     let effective_resume = cli.resume.clone().or_else(|| {
         if agent_config.auto_resume_last {
@@ -238,10 +591,10 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 if let Some(ref a) = cli.agent {
                     m.agent_path = store.resolve_agent_path(Some(a))?;
                 }
-                if let Some(ref model) = cli.model {
+                if let Some(ref model) = cli_model {
                     m.model = Some(model.clone());
                 }
-                if let Some(ref prov) = cli.provider {
+                if let Some(ref prov) = cli_provider {
                     m.provider = Some(prov.clone());
                 }
                 if let Some(explicit_mode) = cli.mode {
@@ -253,8 +606,8 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 let agent_path = store.resolve_agent_path(cli.agent.as_deref())?;
                 let (dir, m) = store.draft_session(
                     agent_path,
-                    cli.model.clone(),
-                    cli.provider.clone(),
+                    cli_model.clone(),
+                    cli_provider.clone(),
                     effective_mode,
                 );
                 (dir, m, false)
@@ -262,12 +615,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     } else {
         let agent_path = store.resolve_agent_path(cli.agent.as_deref())?;
-        let (dir, m) = store.draft_session(
-            agent_path,
-            cli.model.clone(),
-            cli.provider.clone(),
-            effective_mode,
-        );
+        let (dir, m) = store.draft_session(agent_path, cli_model, cli_provider, effective_mode);
         (dir, m, false)
     };
 
@@ -348,10 +696,19 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         .iter()
         .cloned()
         .collect();
+    let hostname = detect_hostname();
     let git_branch = detect_git_branch(&store.cwd);
+    let git_dirty = git_branch
+        .as_ref()
+        .is_some_and(|_| detect_git_dirty(&store.cwd));
+    let sys_telemetry = sample_system_telemetry();
     let custom_commands = store.discover_custom_slash_entries();
-    let (cfg_model, cfg_provider, draft_max_tokens) =
-        store.preview_agent_defaults(&meta.agent_path, cli.config.as_deref());
+    let (cfg_model, cfg_provider, mut draft_max_tokens) = store.preview_agent_defaults(
+        &meta.agent_path,
+        kernel_default_provider.as_deref(),
+        kernel_default_model.as_deref(),
+        &configured_providers,
+    );
     let draft_model = meta
         .model
         .clone()
@@ -362,6 +719,14 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         .clone()
         .or(cfg_provider)
         .unwrap_or_else(|| "-".into());
+    if let Some(win) = resolve_context_window(
+        &models_file,
+        &models_cache,
+        Some(&draft_provider),
+        &draft_model,
+    ) {
+        draft_max_tokens = win.tokens;
+    }
     let history_entries = store.load_input_history(500);
     let mut input = InputBox::new();
     input.load_history(history_entries.iter().map(|e| e.text.clone()).collect());
@@ -376,6 +741,15 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         app_tx,
         agent_config_path,
         agent_config,
+        agent_state_path,
+        agent_state,
+        models_file_path,
+        models_file,
+        models_cache,
+        configured_providers,
+        kernel_default_provider,
+        kernel_default_model,
+        models_refreshing: false,
         session_dir,
         meta,
         session_persisted: is_resumed,
@@ -402,7 +776,10 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         active_approval: None,
         overlay: Overlay::None,
         spinner_idx: 0,
+        hostname,
         git_branch,
+        git_dirty,
+        sys_telemetry,
         last_git_check: Instant::now(),
         workspace_files: Vec::new(),
         workspace_files_refreshed: None,
@@ -424,6 +801,10 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             initial_prompt,
             Vec::new(),
         )?;
+    }
+
+    for warn in startup_warnings {
+        app.push_notice(&mut terminal, Color::Yellow, format!("⚠ {warn}"))?;
     }
 
     let init_sz = terminal.size().unwrap_or(Size::new(80, 24));
@@ -454,6 +835,9 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             AppEvent::BangDone(res) => {
                 app.handle_bang_done(&mut terminal, res)?;
             }
+            AppEvent::ModelsSynced(res) => {
+                app.handle_models_synced(res);
+            }
         }
         // Drain any immediately queued events before redrawing to keep streaming ultra-smooth.
         while !app.should_quit {
@@ -465,6 +849,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(AppEvent::Worker(w)) => app.handle_worker_event(&mut terminal, w)?,
                 Ok(AppEvent::Approval(a)) => app.handle_incoming_approval(&mut terminal, a)?,
                 Ok(AppEvent::BangDone(r)) => app.handle_bang_done(&mut terminal, r)?,
+                Ok(AppEvent::ModelsSynced(r)) => app.handle_models_synced(r),
                 Err(_) => break,
             }
         }
@@ -590,45 +975,80 @@ impl Workbench {
     }
 
     fn replay_active_wal(&self, terminal: &mut UiTerminal) -> io::Result<()> {
-        let turns = load_recent_replay(
+        let entries = load_recent_replay(
             &self.meta.active_wal,
             self.meta.active_leaf,
             self.agent_config.replay_turns,
         );
-        if turns.is_empty() {
+        if entries.is_empty() {
             return Ok(());
         }
+        let user_turns = entries
+            .iter()
+            .filter(|e| matches!(e, ReplayEntry::User { .. }))
+            .count();
+        let count_label = if user_turns > 0 {
+            format!("{user_turns} turn(s)")
+        } else {
+            format!("{} item(s)", entries.len())
+        };
         let width = self.term_width(terminal);
         let mut lines = vec![Line::from(Span::styled(
-            format!("─── resumed last {} turns ───", turns.len()),
+            format!("─── resumed last {count_label} ───"),
             Style::default().fg(Color::DarkGray),
         ))];
-        for turn in turns {
-            match turn.role.as_str() {
-                "user" => {
+        for entry in entries {
+            match entry {
+                ReplayEntry::User { text } => {
                     lines.extend(wrap_prefixed_lines(
-                        &turn.text,
-                        "› ",
+                        &text,
+                        "❯ ",
                         Style::default()
-                            .fg(Color::Green)
+                            .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
-                        Style::default().fg(Color::Gray),
+                        Style::default().fg(Color::White),
+                        width,
+                    ));
+                    lines.push(Line::default());
+                }
+                ReplayEntry::Thought { text } => {
+                    lines.extend(self.format_reasoning_lines(&text, width));
+                }
+                ReplayEntry::Tool {
+                    name,
+                    cmd,
+                    exit_code,
+                    output,
+                } => {
+                    lines.extend(self.format_tool_card_lines(
+                        &name,
+                        &cmd,
+                        exit_code.unwrap_or(0),
+                        None,
+                        output.as_deref(),
                         width,
                     ));
                 }
-                "assistant" => {
-                    lines.extend(render_markdown(&turn.text, width.saturating_sub(2)));
+                ReplayEntry::Assistant { text } => {
+                    lines.extend(render_markdown(&text, width.saturating_sub(2)));
+                    lines.push(Line::default());
                 }
-                other => {
+                ReplayEntry::Fold {
+                    from_turn,
+                    to_turn,
+                    summary,
+                } => {
                     lines.extend(wrap_prefixed_lines(
-                        &turn.text,
-                        &format!("[{other}] "),
+                        &format!("⊟ folded turns {from_turn}..{to_turn}: {summary}"),
+                        "  ",
                         Style::default().fg(Color::DarkGray),
                         Style::default().fg(Color::DarkGray),
                         width,
                     ));
                 }
             }
+        }
+        if !lines.last().is_some_and(|l| l.spans.is_empty()) {
             lines.push(Line::default());
         }
         self.push_lines(terminal, lines)
@@ -657,11 +1077,19 @@ impl Workbench {
             let p = self.draft_provider.trim();
             (!p.is_empty() && p != "-").then_some(p)
         });
-        let effort_params = Some(self.agent_config.resolve_effort_params(
+        let eff_dialect = self.dialect_for_provider(eff_provider);
+        let max_tokens = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
             eff_provider,
             eff_model,
-            reasoning_effort.as_deref(),
-        ));
+        )
+        .map(|w| w.tokens);
+        let effort_params = Some(
+            self.models_file
+                .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
+                .resolve_params(reasoning_effort.as_deref()),
+        );
         WorkerSpec {
             id,
             anix_bin: self.anix_bin.clone(),
@@ -673,6 +1101,7 @@ impl Workbench {
             config_file: self.config_file.clone(),
             provider,
             model,
+            max_tokens,
             reasoning_effort,
             effort_params,
             base_shell: self.base_shell.clone(),
@@ -684,10 +1113,28 @@ impl Workbench {
         }
     }
 
+    pub(super) fn reload_catalog_offline(&mut self) -> Option<String> {
+        let (mf, warn) = ModelsFile::load_at(&self.models_file_path);
+        self.models_file = mf;
+        if let Ok(cat) = query_anix_models(&self.anix_bin, self.config_file.as_deref(), None, true)
+        {
+            self.configured_providers = cat.to_configured_providers();
+            self.kernel_default_provider = cat.default_provider;
+            self.kernel_default_model = cat.default_model;
+        }
+        warn.or_else(|| {
+            self.models_file
+                .check_dangling_providers(&self.configured_providers)
+        })
+    }
+
     fn refresh_draft_defaults(&mut self) {
-        let (cfg_model, cfg_provider, max_tok) = self
-            .store
-            .preview_agent_defaults(&self.meta.agent_path, self.config_file.as_deref());
+        let (cfg_model, cfg_provider, max_tok) = self.store.preview_agent_defaults(
+            &self.meta.agent_path,
+            self.kernel_default_provider.as_deref(),
+            self.kernel_default_model.as_deref(),
+            &self.configured_providers,
+        );
         self.draft_model = self
             .meta
             .model
@@ -700,7 +1147,14 @@ impl Workbench {
             .clone()
             .or(cfg_provider)
             .unwrap_or_else(|| "-".into());
-        self.draft_max_tokens = max_tok;
+        self.draft_max_tokens = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
+            Some(&self.draft_provider),
+            &self.draft_model,
+        )
+        .map(|w| w.tokens)
+        .unwrap_or(max_tok);
     }
 
     fn persist_meta_if_materialized(&self) {
@@ -724,14 +1178,42 @@ impl Workbench {
         Ok(())
     }
 
+    pub(super) fn dialect_for_provider(&self, provider: Option<&str>) -> Option<&str> {
+        let p = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")?;
+        if let Some(cp) = self
+            .configured_providers
+            .iter()
+            .find(|cp| cp.name.eq_ignore_ascii_case(p))
+            && let Some(d) = cp.inferred_dialect()
+        {
+            return Some(d);
+        }
+        let low = p.to_ascii_lowercase();
+        if low.contains("anthropic") {
+            Some("anthropic")
+        } else if low.contains("responses") {
+            Some("openai-responses")
+        } else if low.contains("compat") {
+            Some("openai-compat")
+        } else {
+            None
+        }
+    }
+
     fn spawn_main_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         if let Some(mut old) = self.workers.remove("main") {
             old.handle.stop(libc::SIGTERM);
         }
         let eff_model = self.meta.model.as_deref().unwrap_or(&self.draft_model);
+        let eff_provider = self.meta.provider.as_deref().or_else(|| {
+            let p = self.draft_provider.trim();
+            (!p.is_empty() && p != "-").then_some(p)
+        });
         let effort = self.meta.reasoning_effort.clone().or_else(|| {
-            self.agent_config
-                .effort_for_model(eff_model)
+            self.agent_state
+                .effort_for_provider_model(eff_provider, eff_model)
                 .map(ToOwned::to_owned)
         });
         let spec = self.build_worker_spec(
@@ -770,6 +1252,7 @@ impl Workbench {
         worker_id: &str,
         new_wal: Option<PathBuf>,
         new_leaf: Option<Option<u64>>,
+        new_provider: Option<Option<String>>,
         new_model: Option<Option<String>>,
         new_agent: Option<PathBuf>,
         new_effort: Option<Option<String>>,
@@ -783,6 +1266,9 @@ impl Workbench {
                 }
                 if let Some(l) = new_leaf {
                     self.meta.active_leaf = l;
+                }
+                if let Some(p) = new_provider {
+                    self.meta.provider = p;
                 }
                 if let Some(m) = new_model {
                     self.meta.model = m;
@@ -812,6 +1298,9 @@ impl Workbench {
         if let Some(l) = new_leaf {
             spec.leaf = l;
         }
+        if let Some(p) = new_provider {
+            spec.provider = p;
+        }
         if let Some(m) = new_model {
             spec.model = m;
         }
@@ -826,15 +1315,24 @@ impl Workbench {
             let p = self.draft_provider.trim();
             (!p.is_empty() && p != "-").then_some(p)
         });
-        spec.effort_params = Some(self.agent_config.resolve_effort_params(
+        let eff_dialect = self.dialect_for_provider(eff_provider);
+        spec.max_tokens = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
             eff_provider,
             eff_model,
-            spec.reasoning_effort.as_deref(),
-        ));
+        )
+        .map(|w| w.tokens);
+        spec.effort_params = Some(
+            self.models_file
+                .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
+                .resolve_params(spec.reasoning_effort.as_deref()),
+        );
 
         if worker_id == "main" {
             self.meta.active_wal = spec.wal_path.clone();
             self.meta.active_leaf = spec.leaf;
+            self.meta.provider = spec.provider.clone();
             self.meta.model = spec.model.clone();
             self.meta.agent_path = spec.agent_path.clone();
             self.meta.reasoning_effort = spec.reasoning_effort.clone();
@@ -858,6 +1356,50 @@ impl Workbench {
         }
     }
 
+    fn checkpoint_store(&self) -> CheckpointStore {
+        CheckpointStore::new(
+            self.session_dir.clone(),
+            self.store.cwd.clone(),
+            self.store.home_dir.clone(),
+        )
+    }
+
+    fn report_and_finalize_isolation(
+        &self,
+        terminal: &mut UiTerminal,
+        worker_id: &str,
+        iso: &WorkerIsolation,
+    ) -> io::Result<()> {
+        match finalize_isolation(iso) {
+            IsolationExitStatus::None => Ok(()),
+            IsolationExitStatus::WorktreeCleaned => self.push_notice(
+                terminal,
+                Color::DarkGray,
+                format!("🧹 [{worker_id}] auto-removed clean git worktree"),
+            ),
+            IsolationExitStatus::WorktreePreserved {
+                path,
+                changed_files,
+                commits_ahead,
+            } => self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!(
+                    "⚡ [{worker_id}] preserved worktree ({changed_files} changed, {commits_ahead} commit(s)): {}",
+                    path.display()
+                ),
+            ),
+            IsolationExitStatus::CopyPreserved { path } => self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!(
+                    "⚡ [{worker_id}] preserved isolated copy: {}",
+                    path.display()
+                ),
+            ),
+        }
+    }
+
     fn shutdown_all_workers(&mut self) {
         if let Some(active) = self.active_approval.take() {
             active.pending.abort("workbench shutting down");
@@ -866,7 +1408,18 @@ impl Workbench {
             p.abort("workbench shutting down");
         }
         for (_, mut w) in std::mem::take(&mut self.workers) {
+            for sub in &w.active_subagents {
+                if let Some(pid) = sub.pid
+                    && pid > 0
+                {
+                    // SAFETY: Terminating child sub-agent during workbench shutdown.
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+            }
             w.handle.stop(libc::SIGTERM);
+            let _ = finalize_isolation(&w.isolation);
         }
     }
 
@@ -874,17 +1427,28 @@ impl Workbench {
         self.spinner_idx = (self.spinner_idx + 1) % SPINNER_FRAMES.len();
         if self.last_git_check.elapsed() >= Duration::from_secs(3) {
             self.last_git_check = Instant::now();
+            self.sys_telemetry = sample_system_telemetry();
             self.git_branch = detect_git_branch(&self.store.cwd);
+            let any_busy = self.workers.values().any(|w| w.handle.busy);
+            if !any_busy {
+                self.git_dirty = self
+                    .git_branch
+                    .as_ref()
+                    .is_some_and(|_| detect_git_dirty(&self.store.cwd));
+            }
         }
-        let mut exited = Vec::new();
+        let mut exited: Vec<(String, i32, WorkerIsolation)> = Vec::new();
         for (id, st) in &mut self.workers {
             if let Some(code) = st.handle.poll_exit() {
-                exited.push((id.clone(), code));
+                let iso = std::mem::take(&mut st.isolation);
+                exited.push((id.clone(), code, iso));
             }
             let now = Instant::now();
             st.handle.holds.retain(|h| h.deadline > now);
+            st.active_subagents
+                .retain(|s| s.pid.is_none_or(pid_is_alive));
         }
-        for (id, code) in exited {
+        for (id, code, iso) in exited {
             self.push_notice(
                 terminal,
                 if code == 0 {
@@ -894,6 +1458,7 @@ impl Workbench {
                 },
                 format!("worker `{id}` exited (code={code})"),
             )?;
+            self.report_and_finalize_isolation(terminal, &id, &iso)?;
         }
         self.promote_next_approval();
         Ok(())
@@ -973,11 +1538,20 @@ impl Workbench {
                 provider,
                 leaf_id,
                 session_usage,
+                session_cost_usd,
                 context,
                 ..
             } => {
-                if self.agent_config.record_recent_model(&model) {
-                    let _ = self.agent_config.save_to(&self.agent_config_path);
+                let canonical = format_provider_model(Some(&provider), &model);
+                if self.agent_state.recent_models.first().map(String::as_str)
+                    != Some(canonical.as_str())
+                {
+                    let c = canonical.clone();
+                    let _ = self
+                        .agent_state
+                        .update_and_save(&self.agent_state_path, |st| {
+                            st.record_recent_model(&c);
+                        });
                 }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.current_model = model;
@@ -987,6 +1561,9 @@ impl Workbench {
                     }
                     if let Some(u) = session_usage {
                         st.handle.session_usage = u;
+                    }
+                    if session_cost_usd.is_some() {
+                        st.handle.session_cost_usd = session_cost_usd;
                     }
                     if let Some(c) = context {
                         st.handle.context = Some(c);
@@ -1012,6 +1589,7 @@ impl Workbench {
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
                     }
+                    st.tps.on_cycle_start(Instant::now());
                     if !st.awaiting_user_cycle {
                         woke_async = true;
                     }
@@ -1036,13 +1614,25 @@ impl Workbench {
                     format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle"),
                 )?;
             }
+            WorkerEvent::LlmRequestStart { worker_id } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_llm_request_start(Instant::now());
+                }
+            }
+            WorkerEvent::LlmResponse { worker_id, usage } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_llm_response(usage.as_ref(), Instant::now());
+                }
+            }
             WorkerEvent::ReasoningDelta { worker_id, text } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_stream_delta(text.chars().count(), Instant::now());
                     st.streaming_reasoning.push_str(&text);
                 }
             }
             WorkerEvent::TextDelta { worker_id, text } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_stream_delta(text.chars().count(), Instant::now());
                     st.turn_reply_buf.push_str(&text);
                     st.text_streamer.push_delta(&text);
                 }
@@ -1058,6 +1648,9 @@ impl Workbench {
                     self.flush_focused_buffers(terminal, false)?;
                 }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
+                    let now = Instant::now();
+                    st.tps.on_tool_start(st.active_tools.len(), now);
+                    st.total_tools = st.total_tools.saturating_add(1);
                     if !st.turn_reply_buf.trim().is_empty() {
                         st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
                     } else {
@@ -1070,7 +1663,7 @@ impl Workbench {
                         output: None,
                         exit_code: None,
                         turn_id: None,
-                        started_at: Instant::now(),
+                        started_at: now,
                         duration: None,
                     });
                 }
@@ -1094,14 +1687,20 @@ impl Workbench {
                 ..
             } => {
                 let finished = self.workers.get_mut(&worker_id).and_then(|st| {
+                    // Clean up any sync sub-agent that may have exited abruptly before emitting `finished`.
+                    st.active_subagents
+                        .retain(|s| s.is_async || s.pid.is_some_and(pid_is_alive));
                     st.active_tools
                         .iter()
                         .position(|t| t.id == tool_call_id)
                         .map(|idx| {
                             let mut t = st.active_tools.remove(idx);
+                            let now = Instant::now();
+                            let dur = now.saturating_duration_since(t.started_at);
+                            st.tps.on_tool_end(st.active_tools.len(), now);
                             t.exit_code = Some(exit_code);
                             t.turn_id = Some(turn_id);
-                            t.duration = Some(t.started_at.elapsed());
+                            t.duration = Some(dur);
                             st.push_detail(DetailEntry::Tool {
                                 ts: now_rfc3339(),
                                 name: t.name.clone(),
@@ -1146,6 +1745,7 @@ impl Workbench {
             } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.holds.retain(|h| h.id != id);
+                    st.active_subagents.retain(|s| s.id != id);
                 }
                 self.push_notice(
                     terminal,
@@ -1160,6 +1760,7 @@ impl Workbench {
             } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.holds.retain(|h| h.id != id);
+                    st.active_subagents.retain(|s| s.id != id);
                 }
                 let lbl = label.unwrap_or(id);
                 self.push_notice(
@@ -1208,18 +1809,52 @@ impl Workbench {
                     st.plan_steps = steps;
                 }
             }
+            WorkerEvent::SubagentUpdate {
+                worker_id,
+                id,
+                started,
+                pid,
+                agent,
+                model,
+                task,
+                is_async,
+                ..
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.active_subagents.retain(|s| s.id != id);
+                    if started {
+                        st.active_subagents.push(TrackedSubagent {
+                            id,
+                            pid,
+                            agent,
+                            model,
+                            task,
+                            is_async,
+                            started_at: Instant::now(),
+                        });
+                    }
+                }
+            }
             WorkerEvent::CycleEnd {
                 worker_id,
                 reason,
+                exit_code,
                 turns,
+                cycle_usage,
                 session_usage,
+                session_cost_usd,
                 context,
                 leaf_id,
                 ..
             } => {
                 let mut cycle_elapsed: Option<Duration> = None;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
-                    cycle_elapsed = st.busy_since.map(|t| t.elapsed());
+                    let now = Instant::now();
+                    cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
+                    st.tps
+                        .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
+                    st.total_turns = st.total_turns.saturating_add(u64::from(turns));
+                    st.last_exit_code = Some(exit_code);
                     st.handle.busy = false;
                     st.busy_since = None;
                     st.queued_steering.clear();
@@ -1230,6 +1865,9 @@ impl Workbench {
                     }
                     if let Some(u) = session_usage {
                         st.handle.session_usage = u;
+                    }
+                    if session_cost_usd.is_some() {
+                        st.handle.session_cost_usd = session_cost_usd;
                     }
                     if context.is_some() {
                         st.handle.context = context;
@@ -1276,6 +1914,7 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
                 }
             }
@@ -1287,6 +1926,7 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
                 }
                 self.push_notice(
@@ -1313,11 +1953,14 @@ impl Workbench {
                 worker_id,
                 exit_code,
             } => {
+                let mut iso = WorkerIsolation::Shared;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.alive = false;
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
+                    iso = std::mem::take(&mut st.isolation);
                 }
                 self.push_notice(
                     terminal,
@@ -1328,6 +1971,7 @@ impl Workbench {
                     },
                     format!("● [{worker_id}] finished (exit={exit_code})"),
                 )?;
+                self.report_and_finalize_isolation(terminal, &worker_id, &iso)?;
             }
         }
         Ok(())
@@ -1452,13 +2096,32 @@ impl Workbench {
         tool: &ToolRunState,
         width: usize,
     ) -> io::Result<()> {
-        let rc = tool.exit_code.unwrap_or(0);
+        let lines = self.format_tool_card_lines(
+            &tool.name,
+            &tool.cmd,
+            tool.exit_code.unwrap_or(0),
+            tool.duration,
+            tool.output.as_deref(),
+            width,
+        );
+        self.push_lines(terminal, lines)
+    }
+
+    fn format_tool_card_lines(
+        &self,
+        name: &str,
+        cmd: &str,
+        rc: i32,
+        duration: Option<Duration>,
+        output: Option<&str>,
+        width: usize,
+    ) -> Vec<Line<'static>> {
         let dot_color = if rc == 0 { Color::Green } else { Color::Red };
-        let cmd_preview = truncate_single_line(&tool.cmd, width.saturating_sub(24));
+        let cmd_preview = truncate_single_line(cmd, width.saturating_sub(24));
         let mut header_spans = vec![
             Span::styled("● ", Style::default().fg(dot_color)),
             Span::styled(
-                format!("{}(", tool.name),
+                format!("{name}("),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -1478,10 +2141,10 @@ impl Workbench {
             ));
         }
         let mut meta_parts = Vec::new();
-        if let Some(dur) = tool.duration {
+        if let Some(dur) = duration {
             meta_parts.push(fmt_duration(dur));
         }
-        if let Some(ref raw) = tool.output {
+        if let Some(raw) = output {
             let n = raw.lines().count();
             if n > 0 {
                 meta_parts.push(if n == 1 {
@@ -1499,7 +2162,7 @@ impl Workbench {
         }
         let mut lines = vec![Line::from(header_spans)];
 
-        if let Some(ref raw) = tool.output {
+        if let Some(raw) = output {
             let out_lines: Vec<&str> = raw.lines().collect();
             let is_diff = looks_like_unified_diff(raw);
             if self.expand_details {
@@ -1548,7 +2211,7 @@ impl Workbench {
                 }
             }
         }
-        self.push_lines(terminal, lines)
+        lines
     }
 
     fn handle_key(&mut self, terminal: &mut UiTerminal, key: KeyEvent) -> io::Result<()> {
@@ -1737,7 +2400,8 @@ impl Workbench {
             sessions: &session_pairs,
             models: &models,
             provider: active_provider.as_deref(),
-            agent_config: Some(&self.agent_config),
+            configured_providers: &self.configured_providers,
+            models_file: Some(&self.models_file),
             custom_commands: &self.custom_commands,
         };
         match self.input.handle_key(key, comp_ctx) {
@@ -1902,7 +2566,8 @@ impl Workbench {
             sessions: &session_pairs,
             models: &models,
             provider: active_provider.as_deref(),
-            agent_config: Some(&self.agent_config),
+            configured_providers: &self.configured_providers,
+            models_file: Some(&self.models_file),
             custom_commands: &self.custom_commands,
         };
         if let Some(fold_hint) = self.input.handle_paste(&raw, comp_ctx) {
@@ -1969,6 +2634,44 @@ impl Workbench {
                             Color::Green,
                             format!("✓ [{wid}] always-allowed `{bin}` for this session"),
                         )?;
+                    }
+                    active.pending.allow(cmd);
+                    self.promote_next_approval();
+                    return Ok(());
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    let wid = active.pending.worker_id.clone();
+                    let cmd = active.pending.cmd.clone();
+                    if let Some(bin) = extract_argv0(&cmd) {
+                        self.always_allowed.insert(bin.clone());
+                        let bin_save = bin.clone();
+                        match self
+                            .agent_config
+                            .update_and_save(&self.agent_config_path, |cfg| {
+                                if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
+                                    cfg.always_allowed_commands.push(bin_save.clone());
+                                }
+                            }) {
+                            Ok(()) => {
+                                self.push_notice(
+                                    terminal,
+                                    Color::Green,
+                                    format!(
+                                        "✓ [{wid}] permanently allowed `{bin}` (saved to {})",
+                                        self.agent_config_path.display()
+                                    ),
+                                )?;
+                            }
+                            Err(err) => {
+                                self.push_notice(
+                                    terminal,
+                                    Color::Yellow,
+                                    format!(
+                                        "✓ [{wid}] allowed `{bin}` for this session (save failed: {err})"
+                                    ),
+                                )?;
+                            }
+                        }
                     }
                     active.pending.allow(cmd);
                     self.promote_next_approval();
@@ -2063,5 +2766,150 @@ impl Workbench {
         }
         self.active_approval = Some(active);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tps_tests {
+    use super::*;
+
+    fn usage_out(output_tokens: u64) -> TokenUsage {
+        TokenUsage {
+            output_tokens,
+            ..TokenUsage::default()
+        }
+    }
+
+    #[test]
+    fn tps_does_not_decay_during_tool_execution_or_inter_turn_wait() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        // Turn 1: 500ms TTFT, then streams 350 chars over 2.0s (~50 t/s), provider reports 120 out tokens.
+        t.on_llm_request_start(t0);
+        t.on_stream_delta(70, t0 + Duration::from_millis(500));
+        t.on_stream_delta(280, t0 + Duration::from_millis(2500));
+        assert_eq!(t.last_ttft_ms, Some(500));
+
+        let live_turn1 = t.live_tps(true, false, false).expect("live tps in turn 1");
+        assert!(
+            (live_turn1 - 50.0).abs() < 0.5,
+            "expected ~50 t/s, got {live_turn1}"
+        );
+
+        // Even if model spends 3s emitting silent tool_call JSON before llm_response, live TPS
+        // reflects [first_delta, last_delta] instead of ticking downward.
+        let live_before_resp = t.live_tps(true, false, false).expect("steady before resp");
+        assert!((live_before_resp - live_turn1).abs() < 1e-6);
+
+        // Turn 1 llm_response arrives at t0 + 2.5s -> exact 120 tokens / 2.0s = 60.0 t/s.
+        t.on_llm_response(Some(&usage_out(120)), t0 + Duration::from_millis(2500));
+        let frozen = t.last_tps.expect("frozen tps on llm_response");
+        assert!(
+            (frozen - 60.0).abs() < 0.1,
+            "expected 60.0 t/s, got {frozen}"
+        );
+
+        // Shell tool runs for 30 seconds: live TPS MUST stay frozen at 60.0 t/s!
+        t.on_tool_start(0, t0 + Duration::from_millis(2505));
+        assert_eq!(t.live_tps(true, true, false), Some(frozen));
+        assert_eq!(t.live_tps(true, true, true), Some(frozen));
+        t.on_tool_end(0, t0 + Duration::from_millis(32505));
+
+        // Waiting for Turn 2 first token (1.5s TTFT): still displays frozen 60.0 t/s!
+        t.on_llm_request_start(t0 + Duration::from_millis(32510));
+        assert_eq!(t.live_tps(true, false, false), Some(frozen));
+
+        // Turn 2: first delta at +1.5s, streams 700 chars over 2.0s (~100 t/s), reports 200 tokens.
+        t.on_stream_delta(140, t0 + Duration::from_millis(34010));
+        t.on_stream_delta(560, t0 + Duration::from_millis(36010));
+        assert_eq!(t.last_ttft_ms, Some(1500));
+        let live_turn2 = t.live_tps(true, false, false).expect("live tps in turn 2");
+        assert!(
+            (live_turn2 - 100.0).abs() < 0.5,
+            "expected ~100 t/s in turn 2, got {live_turn2}"
+        );
+
+        t.on_llm_response(Some(&usage_out(200)), t0 + Duration::from_millis(36010));
+        t.on_cycle_end(
+            Some(Duration::from_millis(36015)),
+            Some(&usage_out(320)),
+            t0 + Duration::from_millis(36015),
+        );
+
+        // Cycle total output = 320 tokens over 4.0s pure generation (2.0s + 2.0s) = 80.0 t/s.
+        // The 30s tool execution has ZERO effect on final TPS!
+        let final_tps = t.last_tps.expect("final tps");
+        assert!(
+            (final_tps - 80.0).abs() < 0.2,
+            "expected 80.0 t/s excluding 30s tool, got {final_tps}"
+        );
+        assert_eq!(t.last_tool_ms, Some(30_000));
+        assert_eq!(t.last_llm_ms, Some(6_000));
+        assert_eq!(t.last_elapsed_ms, Some(36_015));
+    }
+
+    #[test]
+    fn fallback_without_llm_response_freezes_tps_on_tool_start() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        t.on_stream_delta(70, t0 + Duration::from_millis(200));
+        t.on_stream_delta(280, t0 + Duration::from_millis(2200));
+
+        // Tool starts without a preceding `LlmResponse` event.
+        t.on_tool_start(0, t0 + Duration::from_millis(2200));
+        let frozen = t.live_tps(true, true, false).expect("frozen fallback tps");
+        assert!(
+            (frozen - 50.0).abs() < 0.5,
+            "expected ~50 t/s, got {frozen}"
+        );
+
+        // Tool runs for 60 seconds and finishes; cycle ends with 100 output tokens.
+        t.on_tool_end(0, t0 + Duration::from_millis(62_200));
+        t.on_cycle_end(
+            Some(Duration::from_millis(62_200)),
+            Some(&usage_out(100)),
+            t0 + Duration::from_millis(62_200),
+        );
+
+        let final_tps = t.last_tps.expect("final tps");
+        assert!(
+            (final_tps - 50.0).abs() < 0.5,
+            "expected ~50 t/s excluding 60s tool, got {final_tps}"
+        );
+        assert_eq!(t.last_tool_ms, Some(60_000));
+    }
+
+    #[test]
+    fn parallel_overlapping_tools_track_wall_clock_span_not_sum() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        t.on_llm_request_start(t0);
+        t.on_llm_response(Some(&usage_out(40)), t0 + Duration::from_millis(1000));
+
+        // Two overlapping tools: A=[1s..11s], B=[3s..13s] -> wall clock = 12s (NOT 20s).
+        t.on_tool_start(0, t0 + Duration::from_millis(1000));
+        t.on_tool_start(1, t0 + Duration::from_millis(3000));
+        t.on_tool_end(1, t0 + Duration::from_millis(11_000));
+        t.on_tool_end(0, t0 + Duration::from_millis(13_000));
+
+        t.on_cycle_end(
+            Some(Duration::from_millis(13_000)),
+            Some(&usage_out(40)),
+            t0 + Duration::from_millis(13_000),
+        );
+
+        assert_eq!(t.last_tool_ms, Some(12_000));
+        assert_eq!(t.last_llm_ms, Some(1_000));
+        let final_tps = t.last_tps.expect("final tps");
+        assert!(
+            (final_tps - 40.0).abs() < 0.2,
+            "expected 40.0 t/s, got {final_tps}"
+        );
     }
 }

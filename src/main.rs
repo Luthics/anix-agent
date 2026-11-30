@@ -6,13 +6,32 @@ use anix_agent::cli::{Cli, SubCommand};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Some(SubCommand::ApproveWrap {
-        ipc,
-        worker_id,
-        wrapped,
-    }) = cli.command
-    {
-        return anix_agent::approve::run_approve_wrap(&ipc, &worker_id, &wrapped);
+    match cli.command {
+        Some(SubCommand::ApproveWrap {
+            ipc,
+            worker_id,
+            wrapped,
+        }) => return anix_agent::approve::run_approve_wrap(&ipc, &worker_id, &wrapped),
+        Some(SubCommand::Update {
+            check,
+            version,
+            anix_version,
+            agent_only,
+            anix_only,
+            prefix,
+            force,
+        }) => {
+            return anix_agent::update::run_update(&anix_agent::update::UpdateOptions {
+                check,
+                version,
+                anix_version,
+                agent_only,
+                anix_only,
+                prefix,
+                force,
+            });
+        }
+        None => {}
     }
 
     match anix_agent::app::run_interactive(cli) {

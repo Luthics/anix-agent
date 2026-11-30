@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 use crate::cli::ApprovalPolicy;
 use crate::session::ensure_dir_0700;
-use crate::statusbar::{DEFAULT_STATUS_BAR, LEGACY_DEFAULT_STATUS_BAR, resolve_preset};
+use crate::statusbar::{
+    DEFAULT_STATUS_BAR, LEGACY_DEFAULT_STATUS_BAR, LEGACY_PRESET_FULL, PRESET_FULL, PRESET_MINIMAL,
+    PREV_DEFAULT_STATUS_BAR, PREV_PRESET_FULL, PREV_PRESET_MINIMAL, resolve_preset,
+};
 
 /// Behavior after an inline `! <cmd>` direct shell command completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -52,7 +55,12 @@ impl BangMode {
     }
 }
 
-/// Persistent Layer 3 user configuration stored at `~/.config/anix-agent/config.json`.
+/// Persistent Layer 3 user UI preferences stored at `~/.config/anix-agent/config.json`.
+///
+/// Only explicit preferences mutated via TUI commands (`/config`, `/statusbar`, `Always allow`)
+/// live here. Human-authored model pricing & effort profiles live in read-only
+/// `~/.config/anix-agent/models.toml`; incidental runtime state (`recent_models`, `model_efforts`)
+/// lives in `$XDG_STATE_HOME/anix-agent/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
@@ -70,22 +78,21 @@ pub struct AgentConfig {
     pub bang_shell: String,
     /// Persistent allowlist of command basenames auto-approved in `ask` mode.
     pub always_allowed_commands: Vec<String>,
-    /// Recently used LLM model IDs (newest first) surfaced by `/model` picker & Tab completion.
-    pub recent_models: Vec<String>,
-    /// Preferred `reasoning_effort` per model ID (omitted or `"default"` = use provider default).
-    #[serde(default)]
-    pub model_efforts: BTreeMap<String, String>,
-    /// Optional per-model reasoning effort mapping tables (`dsh`-inspired):
-    /// key = `"<provider>:<model>"` | `"<model>"` | `"<provider>:<glob>"` | `"<glob>"`,
-    /// value = map of logical tier (`"off"`, `"low"`, `"high"`, `"xhigh"`, `"max"`, ...)
-    /// to `null` (omit), `"<str>"` (`reasoning_effort=<str>`), or `{"param": <json>}` object.
-    #[serde(default)]
-    pub model_effort_profiles: BTreeMap<String, BTreeMap<String, EffortMappingTarget>>,
     /// Emit terminal bell + OSC 9 notification when a turn exceeds this many seconds or requires
     /// shell approval (`0` disables notifications, default `10`).
     pub notify_after_secs: u64,
     /// DIY status bar template rendered dynamically with `{var}` placeholders (see `/statusbar vars`).
     pub status_bar: String,
+}
+
+/// Machine-maintained incidental Layer 3 state stored at `$XDG_STATE_HOME/anix-agent/state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentState {
+    /// Recently used LLM `provider/model` IDs (newest first) surfaced by `/model` picker & completion.
+    pub recent_models: Vec<String>,
+    /// Last selected `reasoning_effort` per `provider/model` ID.
+    pub model_efforts: BTreeMap<String, String>,
 }
 
 impl Default for AgentConfig {
@@ -102,9 +109,6 @@ impl Default for AgentConfig {
             replay_turns: 8,
             bang_shell,
             always_allowed_commands: Vec::new(),
-            recent_models: Vec::new(),
-            model_efforts: BTreeMap::new(),
-            model_effort_profiles: BTreeMap::new(),
             notify_after_secs: 10,
             status_bar: DEFAULT_STATUS_BAR.to_owned(),
         }
@@ -398,7 +402,7 @@ pub fn builtin_effort_profile(provider: Option<&str>, model: &str) -> ResolvedEf
     }
 }
 
-fn effort_sort_rank(name: &str) -> u8 {
+pub(crate) fn effort_sort_rank(name: &str) -> u8 {
     match name.trim().to_ascii_lowercase().as_str() {
         "default" => 0,
         "off" | "none" | "disabled" => 1,
@@ -414,83 +418,92 @@ fn effort_sort_rank(name: &str) -> u8 {
     }
 }
 
-/// Simple case-insensitive glob matcher supporting `*` and `?`.
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 impl AgentConfig {
     /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent/config.json`.
     pub fn default_path() -> io::Result<PathBuf> {
-        let config_root = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => {
-                let home = env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .ok_or_else(|| io::Error::other("HOME environment variable is not set"))?;
-                home.join(".config")
-            }
-        };
-        Ok(config_root.join("anix-agent/config.json"))
+        Ok(crate::models::xdg_config_dir()?.join("config.json"))
     }
 
     /// Load config from `path`, or materialize defaults (chmod `0600`) if missing.
     pub fn load_or_init_at(path: &Path) -> io::Result<Self> {
+        Ok(Self::load_or_init_at_with_warning(path)?.0)
+    }
+
+    /// Load config from `path`, returning an optional deprecation notice when legacy
+    /// `model_prices` / `model_effort_profiles` keys are still present in `config.json`.
+    pub fn load_or_init_at_with_warning(path: &Path) -> io::Result<(Self, Option<String>)> {
         if path.is_file() {
             let raw = fs::read_to_string(path)?;
+            let legacy_keys = detect_legacy_model_keys(&raw);
             let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid JSON in `{}`: {e}", path.display()),
                 )
             })?;
-            // Gently upgrade unmodified built-in default template so `{effort}` appears cleanly.
-            if cfg.status_bar == LEGACY_DEFAULT_STATUS_BAR {
+            // Gently upgrade unmodified built-in presets so `{effort}` and `{subs}` appear cleanly.
+            if cfg.status_bar == LEGACY_DEFAULT_STATUS_BAR
+                || cfg.status_bar == PREV_DEFAULT_STATUS_BAR
+            {
                 cfg.status_bar = DEFAULT_STATUS_BAR.to_owned();
+            } else if cfg.status_bar == PREV_PRESET_MINIMAL {
+                cfg.status_bar = PRESET_MINIMAL.to_owned();
+            } else if cfg.status_bar == PREV_PRESET_FULL || cfg.status_bar == LEGACY_PRESET_FULL {
+                cfg.status_bar = PRESET_FULL.to_owned();
             }
-            return Ok(cfg);
+            let warn = if legacy_keys.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-agent/models.toml",
+                    legacy_keys.join("`, `")
+                ))
+            };
+            return Ok((cfg, warn));
         }
         let cfg = Self::default();
         cfg.save_to(path)?;
-        Ok(cfg)
+        Ok((cfg, None))
     }
 
-    /// Load or create the default user config file, returning `(path, config)`.
-    pub fn load_or_init() -> (PathBuf, Self) {
+    /// Load or create the default user config file, returning `(path, config, optional_warning)`.
+    pub fn load_or_init() -> (PathBuf, Self, Option<String>) {
         let Ok(path) = Self::default_path() else {
             return (
                 PathBuf::from("~/.config/anix-agent/config.json"),
                 Self::default(),
+                None,
             );
         };
-        match Self::load_or_init_at(&path) {
-            Ok(cfg) => (path, cfg),
-            Err(_) => (path, Self::default()),
+        match Self::load_or_init_at_with_warning(&path) {
+            Ok((cfg, warn)) => (path, cfg, warn),
+            Err(err) => (
+                path,
+                Self::default(),
+                Some(format!(
+                    "failed loading config.json (using defaults): {err}"
+                )),
+            ),
         }
+    }
+
+    /// Re-read the latest on-disk `config.json`, apply `patch` to both `latest` and `self`,
+    /// and atomically write back — avoiding lost updates when multiple TUI instances run.
+    pub fn update_and_save<F>(&mut self, path: &Path, mut patch: F) -> io::Result<()>
+    where
+        F: FnMut(&mut Self),
+    {
+        let mut latest = if path.is_file() {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+                .unwrap_or_else(|| self.clone())
+        } else {
+            self.clone()
+        };
+        patch(&mut latest);
+        patch(self);
+        latest.save_to(path)
     }
 
     /// Atomically write config JSON to `path` (`tmp -> fsync -> rename`, mode `0600`).
@@ -514,165 +527,6 @@ impl AgentConfig {
         fs::rename(&tmp, path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })
-    }
-
-    /// Record a model ID at the front of `recent_models` (deduped, capped at 20).
-    /// Returns `true` if `recent_models` changed.
-    pub fn record_recent_model(&mut self, model: &str) -> bool {
-        let trimmed = model.trim();
-        if trimmed.is_empty() || trimmed == "default" || trimmed == "-" {
-            return false;
-        }
-        if self.recent_models.first().map(String::as_str) == Some(trimmed) {
-            return false;
-        }
-        self.recent_models.retain(|m| m != trimmed);
-        self.recent_models.insert(0, trimmed.to_owned());
-        self.recent_models.truncate(20);
-        true
-    }
-
-    /// Remove a model ID from `recent_models`. Returns `true` if removed.
-    pub fn remove_recent_model(&mut self, model: &str) -> bool {
-        let before = self.recent_models.len();
-        self.recent_models.retain(|m| m != model);
-        self.recent_models.len() != before
-    }
-
-    /// Look up the saved reasoning effort for `model` (`None` = use model/provider default).
-    pub fn effort_for_model(&self, model: &str) -> Option<&str> {
-        let key = model.trim();
-        if key.is_empty() || key == "default" || key == "-" {
-            return None;
-        }
-        self.model_efforts
-            .get(key)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-    }
-
-    /// Save (or clear when `None`) the preferred reasoning effort for `model`.
-    /// Returns `true` if `model_efforts` changed.
-    pub fn set_model_effort(&mut self, model: &str, effort: Option<&str>) -> bool {
-        let key = model.trim();
-        if key.is_empty() || key == "default" || key == "-" {
-            return false;
-        }
-        match effort.and_then(normalize_effort_input) {
-            Some(norm) => {
-                if self.model_efforts.get(key).map(String::as_str) == Some(norm.as_str()) {
-                    return false;
-                }
-                self.model_efforts.insert(key.to_owned(), norm);
-                true
-            }
-            None => self.model_efforts.remove(key).is_some(),
-        }
-    }
-
-    /// Resolve the effective per-model reasoning effort mapping profile for `(provider, model)`.
-    ///
-    /// Precedence:
-    /// 1. User `model_effort_profiles`: exact `provider:model` > exact `model` > `provider:glob` > `glob`
-    /// 2. Built-in provider-aware + model-family default profile ([`builtin_effort_profile`]).
-    pub fn resolve_effort_profile(
-        &self,
-        provider: Option<&str>,
-        model: &str,
-    ) -> ResolvedEffortProfile {
-        let model_trimmed = model.trim();
-        let prov_trimmed = provider
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "-");
-
-        type ProfileMatch<'a> = (
-            (u8, usize),
-            &'a str,
-            &'a BTreeMap<String, EffortMappingTarget>,
-        );
-        let mut best: Option<ProfileMatch<'_>> = None;
-
-        for (raw_pat, mapping) in &self.model_effort_profiles {
-            let pat = raw_pat.trim();
-            if pat.is_empty() {
-                continue;
-            }
-            // Only interpret `<prefix>:<rest>` as a provider-qualified pattern when `<prefix>`
-            // matches the active provider or a known built-in dialect; otherwise preserve colons
-            // inside model IDs such as Ollama's `qwen3:32b` / `deepseek-r1:14b`.
-            let (has_prov, model_pat) = if let Some((pfx, rest)) = pat.split_once(':') {
-                let pfx_l = pfx.trim().to_ascii_lowercase();
-                let is_known_dialect = matches!(
-                    pfx_l.as_str(),
-                    "openai-compat" | "openai-responses" | "anthropic"
-                );
-                let matches_active_prov =
-                    prov_trimmed.is_some_and(|p| p.eq_ignore_ascii_case(&pfx_l));
-                if matches_active_prov {
-                    (true, rest.trim())
-                } else if is_known_dialect {
-                    // Explicitly qualified for a different provider dialect -> skip.
-                    continue;
-                } else {
-                    (false, pat)
-                }
-            } else {
-                (false, pat)
-            };
-
-            let is_glob = model_pat.contains('*') || model_pat.contains('?');
-            let matched = if is_glob {
-                glob_match_ci(model_pat, model_trimmed)
-            } else {
-                model_pat.eq_ignore_ascii_case(model_trimmed)
-            };
-            if !matched {
-                continue;
-            }
-
-            let rank_tier = match (has_prov, is_glob) {
-                (true, false) => 4,
-                (false, false) => 3,
-                (true, true) => 2,
-                (false, true) => 1,
-            };
-            let literal_len = model_pat.chars().filter(|&c| c != '*' && c != '?').count();
-            let score = (rank_tier, literal_len);
-            if best.as_ref().is_none_or(|(b_score, _, _)| score > *b_score) {
-                best = Some((score, pat, mapping));
-            }
-        }
-
-        if let Some((_, pat, mapping)) = best {
-            let mut tiers: Vec<(String, EffortMappingTarget)> = mapping
-                .iter()
-                .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("default"))
-                .map(|(k, v)| (k.trim().to_owned(), v.clone()))
-                .collect();
-            tiers.sort_by(|(a, _), (b, _)| {
-                effort_sort_rank(a)
-                    .cmp(&effort_sort_rank(b))
-                    .then_with(|| a.cmp(b))
-            });
-            return ResolvedEffortProfile {
-                source_label: format!("config: {pat}"),
-                tiers,
-            };
-        }
-
-        builtin_effort_profile(prov_trimmed, model_trimmed)
-    }
-
-    /// Resolve a logical reasoning effort level into concrete `anix --param` `(key, value)` pairs.
-    pub fn resolve_effort_params(
-        &self,
-        provider: Option<&str>,
-        model: &str,
-        effort: Option<&str>,
-    ) -> Vec<(String, serde_json::Value)> {
-        self.resolve_effort_profile(provider, model)
-            .resolve_params(effort)
     }
 
     /// Mutate a named configuration key via `/config <key> <value>`.
@@ -744,6 +598,164 @@ impl AgentConfig {
     }
 }
 
+impl AgentState {
+    /// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent/state.json`.
+    pub fn default_path() -> io::Result<PathBuf> {
+        Ok(crate::models::xdg_state_dir()?.join("state.json"))
+    }
+
+    /// Load state from `path` (missing or corrupt state gracefully falls back to empty defaults).
+    pub fn load_at(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn load_default() -> (PathBuf, Self) {
+        let Ok(path) = Self::default_path() else {
+            return (
+                PathBuf::from("~/.local/state/anix-agent/state.json"),
+                Self::default(),
+            );
+        };
+        let state = Self::load_at(&path);
+        (path, state)
+    }
+
+    /// Re-read latest on-disk `state.json`, apply `patch` to both `latest` and `self`, and save.
+    pub fn update_and_save<F>(&mut self, path: &Path, mut patch: F) -> io::Result<()>
+    where
+        F: FnMut(&mut Self),
+    {
+        let mut latest = if path.is_file() {
+            Self::load_at(path)
+        } else {
+            self.clone()
+        };
+        patch(&mut latest);
+        patch(self);
+        latest.save_to(path)
+    }
+
+    /// Atomically persist state JSON to `path` (`tmp -> fsync -> rename`, mode `0600`).
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let Some(parent) = path.parent() else {
+            return Err(io::Error::other("invalid state path"));
+        };
+        ensure_dir_0700(parent)?;
+        let tmp = parent.join(format!(".state_{}.tmp", Uuid::new_v4().simple()));
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        json.push('\n');
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_data()?;
+        drop(f);
+        fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+
+    /// Record a model ID at the front of `recent_models` (deduped, capped at 20).
+    /// Returns `true` if `recent_models` changed.
+    pub fn record_recent_model(&mut self, model: &str) -> bool {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == "default" || trimmed == "-" {
+            return false;
+        }
+        if self.recent_models.first().map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.recent_models.retain(|m| m != trimmed);
+        self.recent_models.insert(0, trimmed.to_owned());
+        self.recent_models.truncate(20);
+        true
+    }
+
+    /// Remove a model ID from `recent_models`. Returns `true` if removed.
+    pub fn remove_recent_model(&mut self, model: &str) -> bool {
+        let before = self.recent_models.len();
+        self.recent_models.retain(|m| m != model);
+        self.recent_models.len() != before
+    }
+
+    /// Look up the saved reasoning effort for `model` (`None` = use model/provider default).
+    pub fn effort_for_model(&self, model: &str) -> Option<&str> {
+        let key = model.trim();
+        if key.is_empty() || key == "default" || key == "-" {
+            return None;
+        }
+        self.model_efforts
+            .get(key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    }
+
+    /// Look up the saved reasoning effort preferring canonical `provider/model`, falling back to
+    /// bare `model` for backward compatibility.
+    pub fn effort_for_provider_model(&self, provider: Option<&str>, model: &str) -> Option<&str> {
+        let m = model.trim();
+        if let Some(p) = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+        {
+            let prefix = format!("{p}/");
+            let canonical =
+                if m.len() > prefix.len() && m[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+                    format!("{p}/{}", &m[prefix.len()..])
+                } else {
+                    format!("{p}/{m}")
+                };
+            if let Some(eff) = self.effort_for_model(&canonical) {
+                return Some(eff);
+            }
+        }
+        self.effort_for_model(m)
+    }
+
+    /// Save (or clear when `None`) the preferred reasoning effort for `model`.
+    /// Returns `true` if `model_efforts` changed.
+    pub fn set_model_effort(&mut self, model: &str, effort: Option<&str>) -> bool {
+        let key = model.trim();
+        if key.is_empty() || key == "default" || key == "-" {
+            return false;
+        }
+        match effort.and_then(normalize_effort_input) {
+            Some(norm) => {
+                if self.model_efforts.get(key).map(String::as_str) == Some(norm.as_str()) {
+                    return false;
+                }
+                self.model_efforts.insert(key.to_owned(), norm);
+                true
+            }
+            None => self.model_efforts.remove(key).is_some(),
+        }
+    }
+}
+
+fn detect_legacy_model_keys(raw_json: &str) -> Vec<&'static str> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for key in ["model_prices", "model_effort_profiles"] {
+        if let Some(val) = map.get(key) {
+            let non_empty = val.as_object().is_none_or(|o| !o.is_empty());
+            if non_empty {
+                found.push(key);
+            }
+        }
+    }
+    found
+}
+
 fn parse_bool(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -757,36 +769,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_round_trips_and_sets_bang_mode() {
+    fn config_round_trips_and_merges_concurrent_updates() {
         let dir = PathBuf::from(format!(
             "/tmp/ax-cfg-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let path = dir.join("config.json");
-        let mut cfg = AgentConfig::load_or_init_at(&path).unwrap();
-        assert_eq!(cfg.bang_mode, BangMode::Silent);
-        assert_eq!(cfg.default_mode, ApprovalPolicy::Ask);
-        assert_eq!(cfg.notify_after_secs, 10);
+        let mut cfg_a = AgentConfig::load_or_init_at(&path).unwrap();
+        let mut cfg_b = AgentConfig::load_or_init_at(&path).unwrap();
+        assert_eq!(cfg_a.bang_mode, BangMode::Silent);
+        assert_eq!(cfg_a.default_mode, ApprovalPolicy::Ask);
+        assert_eq!(cfg_a.notify_after_secs, 10);
 
-        cfg.set_field("bang_mode", "trigger").unwrap();
-        cfg.set_field("auto_resume_last", "true").unwrap();
-        cfg.set_field("notify_after_secs", "0").unwrap();
-        cfg.save_to(&path).unwrap();
+        cfg_a
+            .update_and_save(&path, |c| {
+                c.always_allowed_commands.push("cargo".into());
+            })
+            .unwrap();
+        cfg_b
+            .update_and_save(&path, |c| {
+                c.set_field("bang_mode", "trigger").unwrap();
+                c.set_field("auto_resume_last", "true").unwrap();
+                c.set_field("notify_after_secs", "0").unwrap();
+            })
+            .unwrap();
 
         let reloaded = AgentConfig::load_or_init_at(&path).unwrap();
+        assert_eq!(reloaded.always_allowed_commands, vec!["cargo"]);
         assert_eq!(reloaded.bang_mode, BangMode::Trigger);
         assert!(reloaded.auto_resume_last);
         assert_eq!(reloaded.notify_after_secs, 0);
+
+        fs::write(
+            &path,
+            r#"{"bang_mode":"silent","model_prices":{"ds/deepseek-chat":{"input_per_mtok":0.27,"output_per_mtok":1.1}}}"#,
+        )
+        .unwrap();
+        let (_, warn) = AgentConfig::load_or_init_at_with_warning(&path).unwrap();
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("model_prices") && w.contains("models.toml"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn model_effort_profiles_and_per_model_persistence() {
-        let mut cfg = AgentConfig::default();
-
-        // Built-in provider-aware profiles
-        let ds_compat = cfg.resolve_effort_profile(Some("openai-compat"), "deepseek-v4.1");
+    fn builtin_effort_profiles_and_state_persistence_work() {
+        let ds_compat = builtin_effort_profile(Some("openai-compat"), "deepseek-v4.1");
         assert_eq!(ds_compat.source_label, "builtin: deepseek-compat");
         assert_eq!(
             ds_compat.resolve_params(Some("off")),
@@ -800,14 +830,14 @@ mod tests {
             ]
         );
 
-        let ds_resp = cfg.resolve_effort_profile(Some("openai-responses"), "deepseek-v4.1");
+        let ds_resp = builtin_effort_profile(Some("openai-responses"), "deepseek-v4.1");
         assert_eq!(ds_resp.source_label, "builtin: deepseek-responses");
         assert_eq!(
             ds_resp.resolve_params(Some("off")),
             vec![("reasoning_effort".into(), serde_json::json!("none"))]
         );
 
-        let gpt = cfg.resolve_effort_profile(Some("openai-responses"), "gpt-5.4");
+        let gpt = builtin_effort_profile(Some("openai-responses"), "gpt-5.4");
         assert_eq!(
             gpt.levels_with_current(Some("minimal")),
             vec![
@@ -815,68 +845,33 @@ mod tests {
             ]
         );
 
-        let qwen = cfg.resolve_effort_profile(Some("openai-compat"), "qwen3-235b");
+        let qwen = builtin_effort_profile(Some("openai-compat"), "qwen3-235b");
         assert_eq!(
             qwen.resolve_params(Some("off")),
             vec![("enable_thinking".into(), serde_json::json!(false))]
         );
 
-        // User-defined `dsh`-style per-model mapping (null / shorthand / object) + precedence
-        let raw_profiles = serde_json::json!({
-            "deepseek-*": {
-                "off": null,
-                "low": "low",
-                "medium": "high",
-                "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
-            },
-            "openai-compat:deepseek-v4-pro": {
-                "off": { "thinking": { "type": "disabled" } },
-                "ultra": { "extra_body": { "reasoning_effort": "max" } }
-            },
-            "deepseek-r1:14b": {
-                "off": { "enable_thinking": false },
-                "high": "high"
-            }
-        });
-        cfg.model_effort_profiles = serde_json::from_value(raw_profiles).unwrap();
+        let dir = PathBuf::from(format!(
+            "/tmp/ax-state-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let path = dir.join("state.json");
+        let mut state = AgentState::default();
+        assert!(state.record_recent_model("ds/deepseek-v4.1"));
+        assert!(state.set_model_effort("deepseek-v4.1", Some("low")));
+        assert_eq!(
+            state.effort_for_provider_model(Some("ds"), "deepseek-v4.1"),
+            Some("low")
+        );
+        assert!(state.set_model_effort("ds/deepseek-v4.1", Some("xhigh")));
+        assert_eq!(
+            state.effort_for_provider_model(Some("ds"), "deepseek-v4.1"),
+            Some("xhigh")
+        );
+        state.save_to(&path).unwrap();
+        let reloaded = AgentState::load_at(&path);
+        assert_eq!(reloaded, state);
 
-        let glob_ds = cfg.resolve_effort_profile(Some("openai-compat"), "deepseek-flash");
-        assert_eq!(glob_ds.source_label, "config: deepseek-*");
-        assert_eq!(
-            glob_ds.levels_with_current(None),
-            vec!["default", "off", "low", "medium", "max"]
-        );
-        assert!(glob_ds.resolve_params(Some("off")).is_empty());
-        assert_eq!(
-            glob_ds.resolve_params(Some("medium")),
-            vec![("reasoning_effort".into(), serde_json::json!("high"))]
-        );
-
-        let exact_ds = cfg.resolve_effort_profile(Some("openai-compat"), "deepseek-v4-pro");
-        assert_eq!(
-            exact_ds.source_label,
-            "config: openai-compat:deepseek-v4-pro"
-        );
-        assert_eq!(
-            exact_ds.resolve_params(Some("ultra")),
-            vec![(
-                "extra_body".into(),
-                serde_json::json!({ "reasoning_effort": "max" })
-            )]
-        );
-
-        // Model ID containing a colon (Ollama style) still matches directly!
-        let ollama_ds = cfg.resolve_effort_profile(Some("openai-compat"), "deepseek-r1:14b");
-        assert_eq!(ollama_ds.source_label, "config: deepseek-r1:14b");
-        assert_eq!(
-            ollama_ds.resolve_params(Some("off")),
-            vec![("enable_thinking".into(), serde_json::json!(false))]
-        );
-
-        assert!(cfg.set_model_effort("deepseek-v4.1", Some("XHIGH")));
-        assert_eq!(cfg.effort_for_model("deepseek-v4.1"), Some("xhigh"));
-        assert!(!cfg.set_model_effort("deepseek-v4.1", Some("xhigh")));
-        assert!(cfg.set_model_effort("deepseek-v4.1", Some("default")));
-        assert_eq!(cfg.effort_for_model("deepseek-v4.1"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -69,7 +69,7 @@ pub struct Cli {
     #[arg(long = "provider")]
     pub provider: Option<String>,
 
-    /// Override LLM model ID forwarded to `anix --model`.
+    /// Override LLM model (`provider/model` or bare model ID) forwarded to `anix`.
     #[arg(long = "model")]
     pub model: Option<String>,
 
@@ -104,6 +104,31 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum SubCommand {
+    /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.
+    #[command(name = "update")]
+    Update {
+        /// Check for available updates without downloading or installing anything.
+        #[arg(long = "check")]
+        check: bool,
+        /// Pin a specific `anix-agent` release tag (e.g. `v0.0.2`). Defaults to latest release.
+        #[arg(long = "version", value_name = "TAG")]
+        version: Option<String>,
+        /// Pin a specific `anix` kernel release tag (e.g. `v0.0.10`). Defaults to latest release.
+        #[arg(long = "anix-version", value_name = "TAG")]
+        anix_version: Option<String>,
+        /// Only update `anix-agent` (skip updating the `anix` kernel/tools).
+        #[arg(long = "agent-only", conflicts_with = "anix_only")]
+        agent_only: bool,
+        /// Only update the `anix` kernel/tools (skip updating `anix-agent`).
+        #[arg(long = "anix-only", conflicts_with = "agent_only")]
+        anix_only: bool,
+        /// Install prefix (defaults to parent of current `anix-agent` binary, or `~/.local`).
+        #[arg(long = "prefix", value_name = "DIR")]
+        prefix: Option<PathBuf>,
+        /// Reinstall even if the installed version already matches the target release.
+        #[arg(long = "force")]
+        force: bool,
+    },
     /// Internal Layer 3 shell wrapper invoked by `anix` via `--shell "anix-agent approve-wrap --ipc <SOCK> -- <SHELL>"`.
     #[command(name = "approve-wrap")]
     ApproveWrap {

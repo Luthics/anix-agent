@@ -53,6 +53,7 @@ pub const DEFAULT_SAFE_COMMANDS: &[&str] = &[
     "aclr",
     "aview",
     "aplan",
+    "asub",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

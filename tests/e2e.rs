@@ -326,6 +326,7 @@ for line in sys.stdin:
             config_file: Some(cfg_path.clone()),
             provider: Some("mock".into()),
             model: Some("mock-v1".into()),
+            max_tokens: None,
             reasoning_effort: None,
             effort_params: None,
             base_shell: Some("/bin/sh".into()),
@@ -460,6 +461,7 @@ for line in sys.stdin:
             config_file: Some(cfg_path.clone()),
             provider: Some("mock".into()),
             model: Some("mock-v1".into()),
+            max_tokens: None,
             reasoning_effort: Some("xhigh".into()),
             effort_params: Some(vec![
                 ("reasoning_effort".into(), serde_json::json!("xhigh")),
