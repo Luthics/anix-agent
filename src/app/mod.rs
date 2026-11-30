@@ -64,6 +64,7 @@ use crate::wal_view::{
     ContextBreakdown, DetailEntry, ExportMetadata, ReplayEntry, RewindPoint, WalGraph,
     analyze_wal_context, export_wal_to_markdown, load_last_assistant_reply, load_recent_replay,
     load_wal_detail_entries, load_wal_reported_cost, load_wal_usage_summary,
+    resolve_resumable_leaf,
 };
 use crate::worker::{
     PlanStep, PlanStepStatus, TrackedHold, TrackedSubagent, WorkerEvent, WorkerHandle,
@@ -621,6 +622,13 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     if effective_mode != meta.approval_policy && !is_resumed {
         meta.approval_policy = effective_mode;
+    }
+    if is_resumed {
+        let safe_leaf = resolve_resumable_leaf(&meta.active_wal, meta.active_leaf);
+        if safe_leaf != meta.active_leaf {
+            meta.active_leaf = safe_leaf;
+            let _ = save_session_meta(&session_dir, &meta);
+        }
     }
 
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
@@ -1206,6 +1214,11 @@ impl Workbench {
         if let Some(mut old) = self.workers.remove("main") {
             old.handle.stop(libc::SIGTERM);
         }
+        let safe_leaf = resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
+        if safe_leaf != self.meta.active_leaf {
+            self.meta.active_leaf = safe_leaf;
+            self.persist_meta_if_materialized();
+        }
         let eff_model = self.meta.model.as_deref().unwrap_or(&self.draft_model);
         let eff_provider = self.meta.provider.as_deref().or_else(|| {
             let p = self.draft_provider.trim();
@@ -1310,6 +1323,7 @@ impl Workbench {
         if let Some(e) = new_effort {
             spec.reasoning_effort = e;
         }
+        spec.leaf = resolve_resumable_leaf(&spec.wal_path, spec.leaf);
         let eff_model = spec.model.as_deref().unwrap_or(&self.draft_model);
         let eff_provider = spec.provider.as_deref().or_else(|| {
             let p = self.draft_provider.trim();
@@ -1556,8 +1570,9 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.current_model = model;
                     st.handle.current_provider = provider;
-                    if leaf_id.is_some() {
-                        st.handle.current_leaf = leaf_id;
+                    if let Some(lid) = leaf_id {
+                        st.handle.current_leaf =
+                            resolve_resumable_leaf(&st.handle.spec.wal_path, Some(lid));
                     }
                     if let Some(u) = session_usage {
                         st.handle.session_usage = u;
@@ -1848,6 +1863,8 @@ impl Workbench {
                 ..
             } => {
                 let mut cycle_elapsed: Option<Duration> = None;
+                let mut resolved_leaf: Option<u64> = None;
+                let mut has_leaf_update = false;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     let now = Instant::now();
                     cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
@@ -1857,6 +1874,7 @@ impl Workbench {
                     st.last_exit_code = Some(exit_code);
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.active_tools.clear();
                     st.queued_steering.clear();
                     if !st.turn_reply_buf.trim().is_empty() {
                         st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
@@ -1873,12 +1891,15 @@ impl Workbench {
                         st.handle.context = context;
                     }
                     if leaf_id.is_some() {
-                        st.handle.current_leaf = leaf_id;
+                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
+                        st.handle.current_leaf = safe_leaf;
+                        resolved_leaf = safe_leaf;
+                        has_leaf_update = true;
                     }
                 }
                 if worker_id == "main" {
-                    if leaf_id.is_some() {
-                        self.meta.active_leaf = leaf_id;
+                    if has_leaf_update {
+                        self.meta.active_leaf = resolved_leaf;
                     }
                     self.meta.updated_at = now_rfc3339();
                     let _ = save_session_meta(&self.session_dir, &self.meta);
@@ -1958,9 +1979,21 @@ impl Workbench {
                     st.handle.alive = false;
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.active_tools.clear();
                     st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
                     iso = std::mem::take(&mut st.isolation);
+                }
+                if worker_id == "main" && exit_code != 0 {
+                    let safe_leaf =
+                        resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
+                    if safe_leaf != self.meta.active_leaf {
+                        self.meta.active_leaf = safe_leaf;
+                        if let Some(st) = self.workers.get_mut("main") {
+                            st.handle.current_leaf = safe_leaf;
+                        }
+                        self.persist_meta_if_materialized();
+                    }
                 }
                 self.push_notice(
                     terminal,

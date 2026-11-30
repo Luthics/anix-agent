@@ -748,6 +748,14 @@ impl WalGraph {
                 &mut rows,
             );
         }
+        if is_tree {
+            for row in &mut rows {
+                if row.selectable_leaf && row.kind == "tool" {
+                    row.selectable_leaf =
+                        resolve_resumable_leaf_in_map(&by_id, row.id) == Some(row.id);
+                }
+            }
+        }
 
         Ok(Self {
             path: wal_path.to_path_buf(),
@@ -1156,6 +1164,115 @@ fn summarize_event(ev: &WalEvent) -> EventSummary {
     }
 }
 
+/// Validate a candidate Tree WAL `--leaf` node ID against `wal_path` and walk back to the nearest
+/// closed, resumable ancestor if `candidate` points to an unclosed `assistant(tool_calls)` node,
+/// a partial/orphan `tool` run, an empty assistant turn, or a section header.
+///
+/// Mirrors `anix-core`'s `--leaf` closure rules so `anix-agent` never traps a session in an
+/// `invalid --leaf ... breaks tool-call closure` restart loop after a mid-tool `SIGINT` (`Esc`).
+pub fn resolve_resumable_leaf(wal_path: &Path, candidate: Option<u64>) -> Option<u64> {
+    let target = candidate?;
+    if !wal_path.is_file() {
+        return None;
+    }
+    let events = read_wal_events(wal_path).ok()?;
+    if events.is_empty() || events.last().and_then(WalEvent::id).is_none() {
+        return None;
+    }
+    let by_id: BTreeMap<u64, &WalEvent> = events
+        .iter()
+        .filter_map(|ev| ev.id().map(|id| (id, ev)))
+        .collect();
+    resolve_resumable_leaf_in_map(&by_id, target)
+}
+
+fn resolve_resumable_leaf_in_map(by_id: &BTreeMap<u64, &WalEvent>, target: u64) -> Option<u64> {
+    let mut cur = Some(target);
+    let mut visited: HashSet<u64> = HashSet::new();
+    while let Some(id) = cur {
+        if !visited.insert(id) {
+            return None;
+        }
+        let ev = by_id.get(&id).copied()?;
+        match ev {
+            WalEvent::SessionInit { .. } | WalEvent::Checkpoint { .. } => return None,
+            WalEvent::BranchBase { .. }
+            | WalEvent::RuntimeUpdate { .. }
+            | WalEvent::Fold { .. } => return Some(id),
+            WalEvent::Message {
+                role,
+                text,
+                tool_calls,
+                ..
+            } => match role {
+                WalRole::System | WalRole::User => return Some(id),
+                WalRole::Assistant => {
+                    let has_text = text.as_deref().is_some_and(|t| !t.is_empty());
+                    if !tool_calls.is_empty() || !has_text {
+                        cur = ev.parent_id();
+                        continue;
+                    }
+                    return Some(id);
+                }
+                WalRole::Tool => {
+                    let mut seen_call_ids: Vec<&str> = Vec::new();
+                    let mut scan = Some(id);
+                    let mut scan_visited: HashSet<u64> = HashSet::new();
+                    let mut anc: Option<(u64, &WalEvent)> = None;
+                    while let Some(sid) = scan {
+                        if !scan_visited.insert(sid) {
+                            return None;
+                        }
+                        let sev = by_id.get(&sid).copied()?;
+                        if let WalEvent::Message {
+                            role: WalRole::Tool,
+                            tool_call_id,
+                            ..
+                        } = sev
+                        {
+                            seen_call_ids.push(tool_call_id.as_deref().unwrap_or(""));
+                            scan = sev.parent_id();
+                        } else {
+                            anc = Some((sid, sev));
+                            break;
+                        }
+                    }
+
+                    if let Some((_anc_id, anc_ev)) = anc
+                        && let WalEvent::Message {
+                            role: WalRole::Assistant,
+                            tool_calls,
+                            ..
+                        } = anc_ev
+                        && !tool_calls.is_empty()
+                    {
+                        let expected: HashSet<&str> =
+                            tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+                        let mut matched: HashSet<&str> = HashSet::with_capacity(expected.len());
+                        let mut has_orphan = false;
+                        for cid in seen_call_ids {
+                            if expected.contains(cid) {
+                                matched.insert(cid);
+                            } else {
+                                has_orphan = true;
+                                break;
+                            }
+                        }
+                        if !has_orphan && matched.len() == expected.len() {
+                            return Some(id);
+                        }
+                        cur = anc_ev.parent_id();
+                        continue;
+                    }
+                    cur = anc.map(|(aid, _)| aid);
+                    continue;
+                }
+            },
+        }
+    }
+    None
+}
+
 fn read_wal_events(path: &Path) -> io::Result<Vec<WalEvent>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
@@ -1382,6 +1499,156 @@ mod tests {
         assert!(exported.contains("## Assistant"));
         assert!(exported.contains("branch B"));
         assert!(!exported.contains("branch A"));
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn resolve_resumable_leaf_heals_unclosed_and_partial_tool_call_leaves() {
+        use anix_proto::ir::ToolCall;
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-agent-safe-leaf-{}.wal.jsonl",
+            std::process::id()
+        ));
+        let mk_call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: json!({"cmd": "sleep 10"}),
+        };
+        let lines = [
+            serde_json::to_string(&WalEvent::SessionInit {
+                id: Some(1),
+                ir_version: 1,
+                session_id: Some("s-leaf".into()),
+                ts: "2026-11-30T04:00:00Z".into(),
+                config: WalConfigSnapshot::default(),
+            })
+            .unwrap(),
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(2),
+                parent_id: Some(1),
+                turn_id: 0,
+                role: WalRole::System,
+                ts: "2026-11-30T04:00:00Z".into(),
+                text: Some("sys".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(3),
+                parent_id: Some(2),
+                turn_id: 1,
+                role: WalRole::User,
+                ts: "2026-11-30T04:00:01Z".into(),
+                text: Some("clone repos".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+            // Node #4: unclosed single tool_call assistant (interrupted via Esc/SIGINT)
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(4),
+                parent_id: Some(3),
+                turn_id: 2,
+                role: WalRole::Assistant,
+                ts: "2026-11-30T04:00:02Z".into(),
+                text: None,
+                reasoning: Some("thinking".into()),
+                tool_calls: vec![mk_call("tc_single")],
+                tool_call_id: None,
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+            // Parallel branch off #3: #5 calls tc_a + tc_b, #6 answers tc_a (partial!), #7 answers tc_b (closed!)
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(5),
+                parent_id: Some(3),
+                turn_id: 3,
+                role: WalRole::Assistant,
+                ts: "2026-11-30T04:00:03Z".into(),
+                text: None,
+                reasoning: None,
+                tool_calls: vec![mk_call("tc_a"), mk_call("tc_b")],
+                tool_call_id: None,
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(6),
+                parent_id: Some(5),
+                turn_id: 4,
+                role: WalRole::Tool,
+                ts: "2026-11-30T04:00:04Z".into(),
+                text: Some("[t4] exit=0\nok".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("tc_a".into()),
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+            serde_json::to_string(&WalEvent::Message {
+                id: Some(7),
+                parent_id: Some(6),
+                turn_id: 5,
+                role: WalRole::Tool,
+                ts: "2026-11-30T04:00:05Z".into(),
+                text: Some("[t5] exit=0\nok".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("tc_b".into()),
+                is_error: false,
+                media: Vec::new(),
+                provider_opaque: None,
+                usage: None,
+                message_ids: Vec::new(),
+            })
+            .unwrap(),
+        ];
+        fs::write(&tmp, format!("{}\n", lines.join("\n"))).unwrap();
+
+        assert_eq!(resolve_resumable_leaf(&tmp, None), None);
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(1)), None);
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(999)), None);
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(3)), Some(3));
+        // Unclosed assistant (#4) heals back to #3.
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(4)), Some(3));
+        // Partial parallel tool (#6) heals past #5 back to #3.
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(6)), Some(3));
+        // Fully closed parallel tool (#7) stays #7.
+        assert_eq!(resolve_resumable_leaf(&tmp, Some(7)), Some(7));
+
+        let graph = WalGraph::load(&tmp, Some(7)).unwrap();
+        assert!(!graph.find_node(4).unwrap().selectable_leaf);
+        assert!(!graph.find_node(5).unwrap().selectable_leaf);
+        assert!(!graph.find_node(6).unwrap().selectable_leaf);
+        assert!(graph.find_node(7).unwrap().selectable_leaf);
 
         let _ = fs::remove_file(&tmp);
     }

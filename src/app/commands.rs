@@ -496,6 +496,11 @@ impl Workbench {
         self.session_dir = new_dir;
         self.policy = new_meta.approval_policy;
         self.meta = new_meta;
+        let safe_leaf = resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
+        if safe_leaf != self.meta.active_leaf {
+            self.meta.active_leaf = safe_leaf;
+            let _ = save_session_meta(&self.session_dir, &self.meta);
+        }
         self.session_persisted = true;
         self.focused_worker = "main".into();
         self.refresh_draft_defaults();
