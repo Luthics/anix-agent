@@ -44,7 +44,7 @@ pub fn render_markdown(md: &str, width: usize) -> Vec<Line<'static>> {
                 code_is_diff = true;
             }
             if code_is_diff {
-                out.extend(render_diff_line("│ ", "│ ", raw_line, width));
+                out.extend(render_diff_line("", "", raw_line, width));
             } else {
                 out.extend(render_code_block_line(raw_line, width));
             }
@@ -167,7 +167,7 @@ impl MarkdownStreamer {
         if self.in_code_block {
             if !cur.is_empty() && !cur.trim_start().starts_with("```") {
                 if self.code_is_diff || (self.code_lang_empty && is_strong_diff_marker_line(cur)) {
-                    out.extend(render_diff_line("│ ", "│ ", cur, width));
+                    out.extend(render_diff_line("", "", cur, width));
                 } else {
                     out.extend(render_code_block_line(cur, width));
                 }
@@ -301,7 +301,7 @@ impl MarkdownStreamer {
                     self.code_is_diff = true;
                 }
                 if self.code_is_diff {
-                    out.extend(render_diff_line("│ ", "│ ", raw_line, width));
+                    out.extend(render_diff_line("", "", raw_line, width));
                 } else {
                     out.extend(render_code_block_line(raw_line, width));
                 }
@@ -357,27 +357,21 @@ impl MarkdownStreamer {
 fn render_code_fence_open(fence_rest: &str) -> Line<'static> {
     let code_lang = fence_rest.trim();
     let header = if code_lang.is_empty() {
-        "╭─ code".to_owned()
+        "─── code ───".to_owned()
     } else {
-        format!("╭─ {code_lang}")
+        format!("─── {code_lang} ───")
     };
     Line::from(Span::styled(header, Style::default().fg(Color::DarkGray)))
 }
 
 fn render_code_fence_close() -> Line<'static> {
-    Line::from(Span::styled("╰─", Style::default().fg(Color::DarkGray)))
+    Line::from(Span::styled("───", Style::default().fg(Color::DarkGray)))
 }
 
 fn render_code_block_line(raw_line: &str, width: usize) -> Vec<Line<'static>> {
-    let code_width = width.saturating_sub(2).max(12);
-    wrap_plain_str(raw_line, code_width)
+    wrap_plain_str(raw_line, width)
         .into_iter()
-        .map(|chunk| {
-            Line::from(vec![
-                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(chunk, Style::default().fg(Color::Yellow)),
-            ])
-        })
+        .map(|chunk| Line::from(Span::styled(chunk, Style::default().fg(Color::Yellow))))
         .collect()
 }
 
@@ -457,19 +451,23 @@ pub fn render_diff_line(
     raw_line: &str,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let pfx_w = first_prefix.width().max(cont_prefix.width());
-    let body_w = width.saturating_sub(pfx_w).max(12);
+    let first_w = width.saturating_sub(first_prefix.width()).max(12);
+    let cont_w = width.saturating_sub(cont_prefix.width()).max(12);
     let style = diff_line_style(raw_line);
     let pfx_style = Style::default().fg(Color::DarkGray);
-    wrap_plain_str(raw_line, body_w)
+    wrap_plain_str_first_cont(raw_line, first_w, cont_w)
         .into_iter()
         .enumerate()
         .map(|(idx, chunk)| {
             let pfx = if idx == 0 { first_prefix } else { cont_prefix };
-            Line::from(vec![
-                Span::styled(pfx.to_owned(), pfx_style),
-                Span::styled(chunk, style),
-            ])
+            if pfx.is_empty() {
+                Line::from(Span::styled(chunk, style))
+            } else {
+                Line::from(vec![
+                    Span::styled(pfx.to_owned(), pfx_style),
+                    Span::styled(chunk, style),
+                ])
+            }
         })
         .collect()
 }
@@ -550,40 +548,44 @@ fn render_single_markdown_line(raw_line: &str, width: usize) -> Vec<Line<'static
         return out;
     }
 
-    // Blockquotes
-    if let Some(quote) = trimmed.strip_prefix("> ") {
+    // Blockquotes (styled italic gray without a left gutter bar so wrapped URLs copy cleanly)
+    if let Some(quote) = trimmed
+        .strip_prefix("> ")
+        .or_else(|| (trimmed == ">").then_some(""))
+    {
+        if quote.is_empty() {
+            out.push(Line::default());
+            return out;
+        }
         let base = Style::default()
             .fg(Color::Gray)
             .add_modifier(Modifier::ITALIC);
         let spans = parse_inline_spans(quote, base);
-        let wrapped = wrap_styled_spans(&spans, width.saturating_sub(2).max(12));
-        for mut line_spans in wrapped {
-            let mut full = vec![Span::styled("▎ ", Style::default().fg(Color::DarkGray))];
-            full.append(&mut line_spans);
-            out.push(Line::from(full));
+        for line_spans in wrap_styled_spans(&spans, width) {
+            out.push(Line::from(line_spans));
         }
         return out;
     }
 
-    // Bullet / numbered lists
+    // Bullet / numbered lists (bullet on first visual line only; wrapped continuations start at
+    // column 0 so copied wrapped URLs are never split by leading indent spaces)
     if let Some((indent_prefix, bullet, rest)) = parse_list_item(raw_line) {
         let prefix_str = format!("{indent_prefix}{bullet} ");
-        let cont_prefix = " ".repeat(prefix_str.width());
-        let body_w = width.saturating_sub(prefix_str.width()).max(12);
+        let first_w = width.saturating_sub(prefix_str.width()).max(12);
         let spans = parse_inline_spans(rest, Style::default());
-        let wrapped = wrap_styled_spans(&spans, body_w);
+        let wrapped = wrap_styled_spans_first_cont(&spans, first_w, width);
         for (line_idx, mut line_spans) in wrapped.into_iter().enumerate() {
-            let mut full = Vec::with_capacity(line_spans.len() + 1);
             if line_idx == 0 {
+                let mut full = Vec::with_capacity(line_spans.len() + 1);
                 full.push(Span::styled(
                     prefix_str.clone(),
                     Style::default().fg(Color::Cyan),
                 ));
+                full.append(&mut line_spans);
+                out.push(Line::from(full));
             } else {
-                full.push(Span::raw(cont_prefix.clone()));
+                out.push(Line::from(line_spans));
             }
-            full.append(&mut line_spans);
-            out.push(Line::from(full));
         }
         return out;
     }
@@ -596,7 +598,8 @@ fn render_single_markdown_line(raw_line: &str, width: usize) -> Vec<Line<'static
     out
 }
 
-/// Wrap plain text into styled `Line<'static>` rows with an optional prefix on every line.
+/// Wrap plain text into styled `Line<'static>` rows, emitting `prefix` only on the first visual
+/// line so wrapped continuations and subsequent lines start cleanly at column 0 without a left bar.
 pub fn wrap_prefixed_lines(
     text: &str,
     prefix: &str,
@@ -604,37 +607,57 @@ pub fn wrap_prefixed_lines(
     text_style: Style,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let body_w = width.saturating_sub(prefix.width()).max(12);
+    let first_w = width.saturating_sub(prefix.width()).max(12);
     let mut lines = Vec::new();
-    for raw in text.lines() {
-        for chunk in wrap_plain_str(raw, body_w) {
-            lines.push(Line::from(vec![
-                Span::styled(prefix.to_owned(), prefix_style),
-                Span::styled(chunk, text_style),
-            ]));
+    for (line_idx, raw) in text.lines().enumerate() {
+        let chunks = if line_idx == 0 && !prefix.is_empty() {
+            wrap_plain_str_first_cont(raw, first_w, width)
+        } else {
+            wrap_plain_str(raw, width)
+        };
+        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+            if line_idx == 0 && chunk_idx == 0 && !prefix.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled(prefix.to_owned(), prefix_style),
+                    Span::styled(chunk, text_style),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(chunk, text_style)));
+            }
         }
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled(prefix.to_owned(), prefix_style)));
+        if prefix.is_empty() {
+            lines.push(Line::default());
+        } else {
+            lines.push(Line::from(Span::styled(prefix.to_owned(), prefix_style)));
+        }
     }
     lines
 }
 
 /// Wrap plain text into display-width-bounded chunks (handles CJK double-width chars cleanly).
 pub fn wrap_plain_str(s: &str, max_width: usize) -> Vec<String> {
-    let max_width = max_width.max(4);
+    wrap_plain_str_first_cont(s, max_width, max_width)
+}
+
+fn wrap_plain_str_first_cont(s: &str, first_width: usize, cont_width: usize) -> Vec<String> {
+    let first_width = first_width.max(4);
+    let cont_width = cont_width.max(4);
     if s.is_empty() {
         return vec![String::new()];
     }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
+    let mut limit = first_width;
 
     for ch in s.chars() {
         let cw = ch.width().unwrap_or(0);
-        if cur_w + cw > max_width && !cur.is_empty() {
+        if cur_w + cw > limit && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
             cur_w = 0;
+            limit = cont_width;
         }
         cur.push(ch);
         cur_w += cw;
@@ -712,8 +735,9 @@ fn render_table(rows: &[&str], max_width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    // Overhead: `│ ` + ` │ ` * (cols - 1) + ` │` = 3 * cols + 1
-    let overhead = col_count * 3 + 1;
+    // Borderless booktabs layout: 2-space column gap, zero left/right vertical borders.
+    let col_gap = 2usize;
+    let overhead = col_count.saturating_sub(1) * col_gap;
     let budget = max_width.saturating_sub(overhead).max(col_count * 4);
     let total_natural: usize = col_widths.iter().sum();
     if total_natural > budget {
@@ -732,21 +756,19 @@ fn render_table(rows: &[&str], max_width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    let border_style = Style::default().fg(Color::DarkGray);
-    let make_border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::from(left);
+    let rule_style = Style::default().fg(Color::DarkGray);
+    let make_rule = || -> Line<'static> {
+        let mut s = String::new();
         for (idx, &w) in col_widths.iter().enumerate() {
-            s.push_str(&"─".repeat(w + 2));
+            s.push_str(&"─".repeat(w));
             if idx + 1 < col_widths.len() {
-                s.push_str(mid);
+                s.push_str("  ");
             }
         }
-        s.push_str(right);
-        Line::from(Span::styled(s, border_style))
+        Line::from(Span::styled(s, rule_style))
     };
 
     let mut out = Vec::new();
-    out.push(make_border("┌", "┬", "┐"));
 
     for (row_idx, row) in parsed.iter().enumerate() {
         let base_style = if row_idx == 0 {
@@ -769,33 +791,33 @@ fn render_table(rows: &[&str], max_width: usize) -> Vec<Line<'static>> {
         }
 
         for sub in 0..max_sub_rows {
-            let mut line_spans: Vec<Span<'static>> = vec![Span::styled("│ ", border_style)];
-            for (c, &col_w) in col_widths.iter().enumerate() {
-                let mut used_w = 0usize;
-                if let Some(cell_line) = wrapped_cols[c].get(sub) {
-                    for sp in cell_line {
-                        used_w += sp.content.width();
-                        line_spans.push(sp.clone());
+            let mut line_spans: Vec<Span<'static>> = Vec::new();
+            let last_nonempty = (0..col_count)
+                .rev()
+                .find(|&c| wrapped_cols[c].get(sub).is_some_and(|l| !l.is_empty()));
+            if let Some(last_col) = last_nonempty {
+                for (c, &col_w) in col_widths.iter().enumerate().take(last_col + 1) {
+                    let mut used_w = 0usize;
+                    if let Some(cell_line) = wrapped_cols[c].get(sub) {
+                        for sp in cell_line {
+                            used_w += sp.content.width();
+                            line_spans.push(sp.clone());
+                        }
                     }
-                }
-                if used_w < col_w {
-                    line_spans.push(Span::raw(" ".repeat(col_w - used_w)));
-                }
-                if c + 1 < col_count {
-                    line_spans.push(Span::styled(" │ ", border_style));
-                } else {
-                    line_spans.push(Span::styled(" │", border_style));
+                    if c < last_col {
+                        let pad = col_w.saturating_sub(used_w) + col_gap;
+                        line_spans.push(Span::raw(" ".repeat(pad)));
+                    }
                 }
             }
             out.push(Line::from(line_spans));
         }
 
         if row_idx == 0 {
-            out.push(make_border("├", "┼", "┤"));
+            out.push(make_rule());
         }
     }
 
-    out.push(make_border("└", "┴", "┘"));
     out
 }
 
@@ -911,21 +933,32 @@ fn find_single_star(slice: &[char]) -> Option<usize> {
 }
 
 fn wrap_styled_spans(spans: &[(String, Style)], max_width: usize) -> Vec<Vec<Span<'static>>> {
-    let max_width = max_width.max(4);
+    wrap_styled_spans_first_cont(spans, max_width, max_width)
+}
+
+fn wrap_styled_spans_first_cont(
+    spans: &[(String, Style)],
+    first_width: usize,
+    cont_width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let first_width = first_width.max(4);
+    let cont_width = cont_width.max(4);
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
     let mut cur_line: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
+    let mut limit = first_width;
 
     for (text, style) in spans {
         let mut chunk = String::new();
         for ch in text.chars() {
             let cw = ch.width().unwrap_or(0);
-            if cur_w + cw > max_width && (cur_w > 0 || !chunk.is_empty()) {
+            if cur_w + cw > limit && (cur_w > 0 || !chunk.is_empty()) {
                 if !chunk.is_empty() {
                     cur_line.push(Span::styled(std::mem::take(&mut chunk), *style));
                 }
                 lines.push(std::mem::take(&mut cur_line));
                 cur_w = 0;
+                limit = cont_width;
             }
             chunk.push(ch);
             cur_w += cw;
@@ -972,12 +1005,18 @@ let x = 1;
                 .iter()
                 .any(|l| l.contains("shell") && !l.contains('`') && !l.contains("**"))
         );
-        // Pipe table rendered as aligned Unicode box table
-        assert!(joined.iter().any(|l| l.starts_with('┌')));
+        // Pipe table rendered as clean borderless booktabs table without left/right vertical bars
+        assert!(joined.iter().any(|l| l.starts_with('─')));
         assert!(joined.iter().any(|l| l.contains("Tree WAL")));
-        assert!(joined.iter().any(|l| l.starts_with('└')));
-        // Fenced code block intact
-        assert!(joined.iter().any(|l| l.contains("╭─ rust")));
+        assert!(
+            joined
+                .iter()
+                .all(|l| !l.contains('│') && !l.contains('┌') && !l.contains('└'))
+        );
+        // Fenced code block uses horizontal delimiters with no left gutter
+        assert!(joined.iter().any(|l| l.contains("─── rust ───")));
+        assert!(joined.iter().any(|l| l == "let x = 1;"));
+        assert!(joined.iter().all(|l| !l.contains('╭') && !l.contains('╰')));
     }
 
     #[test]
@@ -1024,7 +1063,7 @@ let b = 2;
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            if preview.iter().any(|l| l.starts_with('┌')) {
+            if preview.iter().any(|l| l.starts_with('─')) {
                 saw_live_table_preview = true;
             }
         }
@@ -1106,5 +1145,78 @@ diff --git a/foo.rs b/foo.rs
         assert_eq!(find_fg(&streamed, "-let old"), Some(Color::Red));
         assert_eq!(find_fg(&streamed, "+let new"), Some(Color::Green));
         assert_eq!(find_fg(&streamed, "@@ -1,2"), Some(Color::Cyan));
+        assert!(
+            batch
+                .iter()
+                .chain(streamed.iter())
+                .map(ToString::to_string)
+                .all(|l| !l.contains('│') && !l.contains('╭') && !l.contains('╰'))
+        );
+    }
+
+    #[test]
+    fn renders_no_left_sidebar_so_wrapped_urls_copy_cleanly() {
+        let url = "https://github.com/Luthics/anix-agent/issues/2?param_one=abcdef1234567890&param_two=xyz9876543210";
+        let width = 40;
+
+        // 1. Fenced code block: concatenating content lines reproduces the exact URL.
+        let code_md = format!("```\n{url}\n```");
+        let code_lines: Vec<String> = render_markdown(&code_md, width)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(code_lines.first().map(String::as_str), Some("─── code ───"));
+        assert_eq!(code_lines.last().map(String::as_str), Some("───"));
+        let code_body = &code_lines[1..code_lines.len() - 1];
+        assert!(code_body.len() >= 2, "URL should wrap at width {width}");
+        assert_eq!(code_body.concat(), url);
+
+        // 2. Blockquote: no `▎ ` left bar; concatenating lines reproduces the exact URL.
+        let quote_md = format!("> {url}");
+        let quote_lines: Vec<String> = render_markdown(&quote_md, width)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(quote_lines.len() >= 2);
+        assert_eq!(quote_lines.concat(), url);
+
+        // 3. Bullet list: bullet only on line 0; continuations start at col 0 with no leading spaces.
+        let list_md = format!("- {url}");
+        let list_lines: Vec<String> = render_markdown(&list_md, width)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(list_lines.len() >= 2);
+        let list_joined = list_lines.concat();
+        assert_eq!(list_joined.strip_prefix("• "), Some(url));
+
+        // 4. `wrap_prefixed_lines`: prefix only on line 0; wrapped continuations have no prefix.
+        let prefixed: Vec<String> =
+            wrap_prefixed_lines(url, "❯ ", Style::default(), Style::default(), width)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        assert!(prefixed.len() >= 2);
+        assert_eq!(prefixed.concat().strip_prefix("❯ "), Some(url));
+        assert!(
+            prefixed[1..]
+                .iter()
+                .all(|l| !l.starts_with('❯') && !l.starts_with(' '))
+        );
+
+        // 5. Combined document including table + diff + code + quote: zero left-bar glyphs anywhere.
+        let combined_md = format!(
+            "| Col | Val |\n| --- | --- |\n| a | b |\n\n> {url}\n\n```diff\n+{url}\n```\n\n```\n{url}\n```"
+        );
+        let all_lines: Vec<String> = render_markdown(&combined_md, width)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for forbidden in ['│', '▎', '╭', '╰', '┌', '├', '└', '⎿'] {
+            assert!(
+                all_lines.iter().all(|l| !l.contains(forbidden)),
+                "rendered output must not contain `{forbidden}`, got: {all_lines:?}"
+            );
+        }
     }
 }

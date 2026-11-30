@@ -24,6 +24,54 @@ impl<W: io::Write> CjkSafeBackend<W> {
     fn new(writer: W) -> Self {
         Self { writer }
     }
+
+    /// Draw committed scrollback rows without emitting trailing default-styled padding spaces.
+    /// Each row ends with `Clear(UntilNewLine)` (after SGR reset) so copying wrapped URLs from
+    /// terminal scrollback never picks up phantom trailing spaces.
+    fn draw_scrollback_rows(
+        &mut self,
+        rows: &[Cell],
+        width: usize,
+        row_count: usize,
+        base_y: u16,
+    ) -> io::Result<()> {
+        use crossterm::cursor::MoveTo;
+        use crossterm::queue;
+        use crossterm::terminal::{Clear, ClearType as CT};
+
+        for r in 0..row_count {
+            let y = base_y.saturating_add(r as u16);
+            let row = &rows[r * width..(r + 1) * width];
+
+            let mut end_col = 0usize;
+            let mut x = 0usize;
+            while x < width {
+                let cell = &row[x];
+                let sym = cell.symbol();
+                let is_default_blank =
+                    !cell.skip && sym == " " && cell.bg == Color::Reset && cell.modifier.is_empty();
+                let cw = sym.width().max(1);
+                if !cell.skip && !is_default_blank {
+                    end_col = (x + cw).min(width);
+                }
+                x += if cell.skip { 1 } else { cw };
+            }
+
+            if end_col > 0 {
+                let iter = row[..end_col]
+                    .iter()
+                    .enumerate()
+                    .map(|(col, c)| (col as u16, y, c));
+                self.draw(iter)?;
+                if end_col < width {
+                    queue!(self.writer, Clear(CT::UntilNewLine))?;
+                }
+            } else {
+                queue!(self.writer, MoveTo(0, y), Clear(CT::UntilNewLine))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<W: io::Write> Backend for CjkSafeBackend<W> {
@@ -329,11 +377,7 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
             }
             let slice = &buf.content[row_start * w..(row_start + k) * w];
             let base_y = self.vp_top;
-            let iter = slice
-                .iter()
-                .enumerate()
-                .map(|(i, c)| ((i % w) as u16, base_y + (i / w) as u16, c));
-            self.backend.draw(iter)?;
+            self.backend.draw_scrollback_rows(slice, w, k, base_y)?;
             self.backend.flush()?;
 
             self.vp_top = self.vp_top.saturating_add(k_u16);
@@ -592,6 +636,44 @@ mod tests {
         assert!(
             out.contains("\x1b[1;1H"),
             "expected MoveTo(0,0), got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn draw_scrollback_rows_trims_trailing_spaces_for_clean_url_copy() {
+        let url_part = "https://github.com/Luthics/anix-agent/issues/2";
+        let cjk_line = "中文结尾核";
+        let width: u16 = 80;
+        let area = Rect::new(0, 0, width, 3);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(vec![
+            Line::from(url_part),
+            Line::default(),
+            Line::from(cjk_line),
+        ])
+        .render(area, &mut buf);
+
+        let mut backend = CjkSafeBackend::new(Vec::<u8>::new());
+        backend
+            .draw_scrollback_rows(&buf.content, width as usize, 3, 0)
+            .unwrap();
+        backend.flush().unwrap();
+
+        let rendered = String::from_utf8(backend.writer).unwrap();
+        assert!(rendered.contains(url_part));
+        assert!(rendered.contains(cjk_line));
+        // Must clear to EOL (`CSI K`) rather than printing trailing padding spaces after the URL.
+        assert!(
+            rendered.contains("\x1b[K"),
+            "expected CSI K to erase trailing cells without emitting spaces: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains(&format!("{url_part} ")),
+            "must NOT emit trailing spaces after URL content: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("   "),
+            "must NOT emit runs of trailing buffer padding spaces: {rendered:?}"
         );
     }
 }

@@ -685,7 +685,7 @@ impl Workbench {
                 } else if l.starts_with('-') && !l.starts_with("---") {
                     removed += 1;
                 }
-                lines.extend(render_diff_line("  ", "  ", l, width));
+                lines.extend(render_diff_line("", "", l, width));
             }
             files.push(DiffFileEntry {
                 path,
@@ -770,11 +770,10 @@ impl Workbench {
                             Style::default().fg(Color::DarkGray),
                         ),
                     ]));
-                    for (li, l) in text.trim().lines().enumerate() {
-                        let pfx = if li == 0 { "  ⎿ " } else { "    " };
+                    for l in text.trim().lines() {
                         lines.extend(wrap_prefixed_lines(
                             l,
-                            pfx,
+                            "",
                             Style::default().fg(Color::DarkGray),
                             Style::default()
                                 .fg(Color::Gray)
@@ -824,19 +823,18 @@ impl Workbench {
                     lines.push(Line::from(hdr));
                     if output.trim().is_empty() {
                         lines.push(Line::from(Span::styled(
-                            "  ⎿ (no output)",
+                            "(no output)",
                             Style::default().fg(Color::DarkGray),
                         )));
                     } else {
                         let is_diff = looks_like_unified_diff(output);
-                        for (li, l) in output.lines().enumerate() {
-                            let pfx = if li == 0 { "  ⎿ " } else { "    " };
+                        for l in output.lines() {
                             if is_diff {
-                                lines.extend(render_diff_line(pfx, "    ", l, width));
+                                lines.extend(render_diff_line("", "", l, width));
                             } else {
                                 lines.extend(wrap_prefixed_lines(
                                     l,
-                                    pfx,
+                                    "",
                                     Style::default().fg(Color::DarkGray),
                                     Style::default().fg(Color::White),
                                     width,

@@ -702,14 +702,13 @@ impl Workbench {
         let out_lines: Vec<&str> = res.output.lines().collect();
         let is_diff = looks_like_unified_diff(&res.output);
         let limit = if self.expand_details { 80 } else { 12 };
-        for (idx, l) in out_lines.iter().take(limit).enumerate() {
-            let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+        for l in out_lines.iter().take(limit) {
             if is_diff {
-                lines.extend(render_diff_line(pfx, "    ", l, width));
+                lines.extend(render_diff_line("", "", l, width));
             } else {
                 lines.extend(wrap_prefixed_lines(
                     l,
-                    pfx,
+                    "",
                     Style::default().fg(Color::DarkGray),
                     Style::default().fg(Color::Gray),
                     width,
@@ -718,10 +717,7 @@ impl Workbench {
         }
         if out_lines.len() > limit {
             lines.push(Line::from(Span::styled(
-                format!(
-                    "    … +{} lines (ctrl+o to expand)",
-                    out_lines.len() - limit
-                ),
+                format!("… +{} lines (ctrl+o to expand)", out_lines.len() - limit),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -1749,7 +1745,7 @@ impl Workbench {
         let width = self.term_width(terminal);
         let mut lines = vec![Line::from(vec![
             Span::styled(
-                format!("╭─ node #{} ", row.id),
+                format!("─── node #{} ", row.id),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -1771,13 +1767,13 @@ impl Workbench {
         ])];
         lines.extend(wrap_prefixed_lines(
             &row.full_text,
-            "│ ",
+            "",
             Style::default().fg(Color::DarkGray),
             Style::default().fg(Color::White),
             width,
         ));
         lines.push(Line::from(Span::styled(
-            "╰─",
+            "───",
             Style::default().fg(Color::DarkGray),
         )));
         self.push_lines(terminal, lines)

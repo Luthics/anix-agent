@@ -931,7 +931,7 @@ impl Workbench {
         let width = self.term_width(terminal);
         let lines = wrap_prefixed_lines(
             text.as_ref(),
-            "  ",
+            "",
             Style::default().fg(color),
             Style::default().fg(color),
             width,
@@ -1030,7 +1030,7 @@ impl Workbench {
                     ));
                 }
                 ReplayEntry::Assistant { text } => {
-                    lines.extend(render_markdown(&text, width.saturating_sub(2)));
+                    lines.extend(render_markdown(&text, width));
                     lines.push(Line::default());
                 }
                 ReplayEntry::Fold {
@@ -1040,7 +1040,7 @@ impl Workbench {
                 } => {
                     lines.extend(wrap_prefixed_lines(
                         &format!("⊟ folded turns {from_turn}..{to_turn}: {summary}"),
-                        "  ",
+                        "",
                         Style::default().fg(Color::DarkGray),
                         Style::default().fg(Color::DarkGray),
                         width,
@@ -1993,11 +1993,10 @@ impl Workbench {
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            for (idx, chunk_line) in trimmed_reason.lines().enumerate() {
-                let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+            for chunk_line in trimmed_reason.lines() {
                 lines.extend(wrap_prefixed_lines(
                     chunk_line,
-                    pfx,
+                    "",
                     Style::default().fg(Color::DarkGray),
                     Style::default()
                         .fg(Color::DarkGray)
@@ -2166,14 +2165,13 @@ impl Workbench {
             let out_lines: Vec<&str> = raw.lines().collect();
             let is_diff = looks_like_unified_diff(raw);
             if self.expand_details {
-                for (idx, l) in out_lines.iter().take(60).enumerate() {
-                    let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+                for l in out_lines.iter().take(60) {
                     if is_diff {
-                        lines.extend(render_diff_line(pfx, "    ", l, width));
+                        lines.extend(render_diff_line("", "", l, width));
                     } else {
                         lines.extend(wrap_prefixed_lines(
                             l,
-                            pfx,
+                            "",
                             Style::default().fg(Color::DarkGray),
                             Style::default().fg(Color::Gray),
                             width,
@@ -2182,30 +2180,26 @@ impl Workbench {
                 }
                 if out_lines.len() > 60 {
                     lines.push(Line::from(Span::styled(
-                        format!("    … +{} more lines", out_lines.len() - 60),
+                        format!("… +{} more lines", out_lines.len() - 60),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
             } else if !out_lines.is_empty() {
                 let shown = out_lines.len().min(3);
-                for (idx, l) in out_lines[..shown].iter().enumerate() {
-                    let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+                for l in &out_lines[..shown] {
                     let line_style = if is_diff {
                         diff_line_style(l)
                     } else {
                         Style::default().fg(Color::DarkGray)
                     };
-                    lines.push(Line::from(vec![
-                        Span::styled(pfx, Style::default().fg(Color::DarkGray)),
-                        Span::styled(truncate_single_line(l, width.saturating_sub(6)), line_style),
-                    ]));
+                    lines.push(Line::from(Span::styled(
+                        truncate_single_line(l, width.saturating_sub(1)),
+                        line_style,
+                    )));
                 }
                 if out_lines.len() > shown {
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "    … +{} lines (ctrl+o to expand)",
-                            out_lines.len() - shown
-                        ),
+                        format!("… +{} lines (ctrl+o to expand)", out_lines.len() - shown),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
