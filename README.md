@@ -12,9 +12,25 @@
 
 ## Requirements
 
-* `anix` (`v0.0.9+`) installed in `$PATH` or `~/.local/bin/anix` (from [Luthics/anix](https://github.com/Luthics/anix)).
+* `anix` (`v0.0.10+`) installed in `$PATH` or `~/.local/bin/anix` (automatically bootstrapped by `install.sh` from [Luthics/anix](https://github.com/Luthics/anix) if missing).
 
-## Build & Install
+## Install
+
+### One-Line Installer (Recommended)
+
+Downloads prebuilt static binaries (`macOS arm64/x86_64`, `Linux x86_64/arm64 musl`), verifies `SHA256SUMS.txt`, and bootstraps the `anix` runtime automatically if not yet installed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
+```
+
+Useful installer flags (pass via `sh -s -- ...`):
+* `--agent-only` — install `anix-agent` only (skip bootstrapping `anix`)
+* `--with-anix` — install or upgrade `anix` even if already present
+* `--version v0.0.3` / `--anix-version v0.0.11` — pin specific release tags
+* `--prefix ~/.local` — custom install prefix
+
+### Build from Source
 
 ```sh
 cargo build --release
