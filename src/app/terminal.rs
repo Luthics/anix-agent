@@ -2,7 +2,7 @@
 //! synchronized updates (`CSI ? 2026`), OSC 2 window title sync, BEL/OSC 9 alerts,
 //! and raw-mode / `FLUSHO` terminal guard.
 
-use std::io::{self, Stdout};
+use std::io::{self, BufWriter, Stdout};
 
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -170,27 +170,30 @@ impl<W: io::Write> Backend for CjkSafeBackend<W> {
             cursor_pos = Some((x.saturating_add(w), y));
         }
 
-        queue!(
-            writer,
-            SetForegroundColor(CColor::Reset),
-            SetBackgroundColor(CColor::Reset),
-            SetAttribute(Attribute::Reset),
-        )
+        if cursor_pos.is_some() {
+            queue!(
+                writer,
+                SetForegroundColor(CColor::Reset),
+                SetBackgroundColor(CColor::Reset),
+                SetAttribute(Attribute::Reset),
+            )?;
+        }
+        Ok(())
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
         for _ in 0..n {
             crossterm::queue!(self.writer, crossterm::style::Print("\n"))?;
         }
-        self.writer.flush()
+        Ok(())
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        crossterm::execute!(self.writer, crossterm::cursor::Hide)
+        crossterm::queue!(self.writer, crossterm::cursor::Hide)
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        crossterm::execute!(self.writer, crossterm::cursor::Show)
+        crossterm::queue!(self.writer, crossterm::cursor::Show)
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
@@ -199,7 +202,7 @@ impl<W: io::Write> Backend for CjkSafeBackend<W> {
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
         let p = position.into();
-        crossterm::execute!(self.writer, crossterm::cursor::MoveTo(p.x, p.y))
+        crossterm::queue!(self.writer, crossterm::cursor::MoveTo(p.x, p.y))
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -214,7 +217,7 @@ impl<W: io::Write> Backend for CjkSafeBackend<W> {
             ClearType::CurrentLine => crossterm::terminal::ClearType::CurrentLine,
             ClearType::UntilNewLine => crossterm::terminal::ClearType::UntilNewLine,
         };
-        crossterm::execute!(self.writer, crossterm::terminal::Clear(ct))
+        crossterm::queue!(self.writer, crossterm::terminal::Clear(ct))
     }
 
     fn size(&self) -> io::Result<Size> {
@@ -267,11 +270,15 @@ pub(super) struct DynamicInlineTerminal<W: io::Write> {
     vp_height: u16,
     prev_buf: Option<Buffer>,
     last_title: String,
+    last_cursor: Option<(u16, u16)>,
+    cursor_visible: bool,
+    sync_requested: bool,
+    sync_active: bool,
 }
 
-impl DynamicInlineTerminal<Stdout> {
+impl DynamicInlineTerminal<BufWriter<Stdout>> {
     pub(super) fn enter() -> io::Result<Self> {
-        let mut backend = CjkSafeBackend::new(io::stdout());
+        let mut backend = CjkSafeBackend::new(BufWriter::with_capacity(65_536, io::stdout()));
         let pos = backend.get_cursor_position().unwrap_or(Position::new(0, 0));
         let size = backend.size().unwrap_or(Size::new(80, 24));
         Ok(Self {
@@ -280,6 +287,10 @@ impl DynamicInlineTerminal<Stdout> {
             vp_height: 0,
             prev_buf: None,
             last_title: String::new(),
+            last_cursor: None,
+            cursor_visible: true,
+            sync_requested: false,
+            sync_active: false,
         })
     }
 }
@@ -289,8 +300,24 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         self.backend.size()
     }
 
+    fn ensure_sync_started(&mut self) -> io::Result<()> {
+        if self.sync_requested && !self.sync_active {
+            write!(self.backend.writer, "\x1b[?2026h")?;
+            self.sync_active = true;
+        }
+        Ok(())
+    }
+
+    fn flush_if_not_synced(&mut self) -> io::Result<()> {
+        if !self.sync_active {
+            self.backend.flush()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn on_resize(&mut self) {
         self.prev_buf = None;
+        self.last_cursor = None;
         if let Ok(sz) = self.backend.size() {
             self.vp_top = self.vp_top.min(sz.height.saturating_sub(1));
         }
@@ -305,6 +332,8 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
             self.prev_buf = None;
         }
         self.backend.show_cursor()?;
+        self.cursor_visible = true;
+        self.last_cursor = None;
         self.backend.flush()
     }
 
@@ -312,7 +341,7 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
     /// resetting the inline viewport anchor to row `0` so fresh session output starts cleanly at the top.
     pub(super) fn clear_screen(&mut self) -> io::Result<()> {
         self.backend.hide_cursor()?;
-        crossterm::execute!(
+        crossterm::queue!(
             self.backend.writer,
             crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             crossterm::terminal::Clear(crossterm::terminal::ClearType::Purge),
@@ -321,12 +350,16 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         self.vp_top = 0;
         self.vp_height = 0;
         self.prev_buf = None;
+        self.last_cursor = None;
+        self.cursor_visible = false;
         self.backend.flush()
     }
 
     pub(super) fn resync_after_external(&mut self) {
         self.prev_buf = None;
         self.vp_height = 0;
+        self.last_cursor = None;
+        self.cursor_visible = true;
         let sz = self.backend.size().unwrap_or(Size::new(80, 24));
         if let Ok(pos) = self.backend.get_cursor_position() {
             self.vp_top = pos.y.min(sz.height.saturating_sub(1));
@@ -346,9 +379,16 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         let screen_w = sz.width.max(20);
         let screen_h = sz.height.max(4);
 
+        self.ensure_sync_started()?;
+
+        if self.cursor_visible {
+            self.backend.hide_cursor()?;
+            self.cursor_visible = false;
+        }
+        self.last_cursor = None;
+
         // Clear any live viewport rows before writing committed scrollback lines.
         if self.vp_height > 0 {
-            self.backend.hide_cursor()?;
             self.backend
                 .set_cursor_position(Position::new(0, self.vp_top))?;
             self.backend.clear_region(ClearType::AfterCursor)?;
@@ -378,7 +418,6 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
             let slice = &buf.content[row_start * w..(row_start + k) * w];
             let base_y = self.vp_top;
             self.backend.draw_scrollback_rows(slice, w, k, base_y)?;
-            self.backend.flush()?;
 
             self.vp_top = self.vp_top.saturating_add(k_u16);
             if self.vp_top >= screen_h {
@@ -387,6 +426,7 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
                 self.backend.append_lines(1)?;
                 self.vp_top = screen_h.saturating_sub(1);
             }
+            self.flush_if_not_synced()?;
             row_start += k;
         }
         Ok(())
@@ -401,22 +441,8 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         let screen_h = sz.height.max(4);
         let h = desired_height.clamp(4, screen_h);
 
-        self.backend.hide_cursor()?;
-
-        if self.vp_top.saturating_add(h) > screen_h {
-            let scroll = self.vp_top.saturating_add(h) - screen_h;
-            self.backend
-                .set_cursor_position(Position::new(0, screen_h.saturating_sub(1)))?;
-            self.backend.append_lines(scroll)?;
-            self.vp_top = self.vp_top.saturating_sub(scroll);
-            self.prev_buf = None;
-        } else if h < self.vp_height {
-            self.backend
-                .set_cursor_position(Position::new(0, self.vp_top.saturating_add(h)))?;
-            self.backend.clear_region(ClearType::AfterCursor)?;
-            self.prev_buf = None;
-        }
-
+        // Render off-screen first so idle ticks with identical cells and cursor emit zero
+        // escape bytes and never hide/show the cursor (preventing ConPTY cursor flicker).
         let area = Rect::new(0, 0, screen_w, h);
         let mut new_buf = Buffer::empty(area);
         let mut target = RenderTarget {
@@ -427,11 +453,75 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         render_fn(&mut target);
         let cursor = target.cursor;
 
+        let scroll = self.vp_top.saturating_add(h).saturating_sub(screen_h);
+        let needs_shrink = scroll == 0 && h < self.vp_height;
+        let layout_changed = scroll > 0 || needs_shrink;
+        let target_vp_top = self.vp_top.saturating_sub(scroll);
+        let desired_abs_cursor = cursor.map(|(cx, cy)| (cx, target_vp_top.saturating_add(cy)));
+        let desired_cursor_visible = desired_abs_cursor.is_some();
+
+        let can_diff = !layout_changed
+            && self
+                .prev_buf
+                .as_ref()
+                .is_some_and(|old| old.area == area);
+
+        let diff_cells = if can_diff {
+            let old = self.prev_buf.as_ref().expect("checked above");
+            Some(old.diff(&new_buf))
+        } else {
+            None
+        };
+
+        let cells_changed = diff_cells.as_ref().is_none_or(|diff| !diff.is_empty());
+        let cursor_changed =
+            desired_abs_cursor != self.last_cursor || desired_cursor_visible != self.cursor_visible;
+
+        if !layout_changed && !cells_changed && !cursor_changed {
+            self.vp_height = h;
+            return Ok(());
+        }
+
+        self.ensure_sync_started()?;
+
+        if !layout_changed && !cells_changed {
+            if let Some((cx, cy)) = desired_abs_cursor {
+                if self.last_cursor != Some((cx, cy)) {
+                    self.backend.set_cursor_position(Position::new(cx, cy))?;
+                }
+                if !self.cursor_visible {
+                    self.backend.show_cursor()?;
+                }
+            } else if self.cursor_visible {
+                self.backend.hide_cursor()?;
+            }
+            self.last_cursor = desired_abs_cursor;
+            self.cursor_visible = desired_cursor_visible;
+            self.vp_height = h;
+            self.flush_if_not_synced()?;
+            return Ok(());
+        }
+
+        if self.cursor_visible {
+            self.backend.hide_cursor()?;
+            self.cursor_visible = false;
+        }
+
+        if scroll > 0 {
+            self.backend
+                .set_cursor_position(Position::new(0, screen_h.saturating_sub(1)))?;
+            self.backend.append_lines(scroll)?;
+            self.vp_top = target_vp_top;
+            self.prev_buf = None;
+        } else if needs_shrink {
+            self.backend
+                .set_cursor_position(Position::new(0, self.vp_top.saturating_add(h)))?;
+            self.backend.clear_region(ClearType::AfterCursor)?;
+            self.prev_buf = None;
+        }
+
         let base_y = self.vp_top;
-        if let Some(ref old) = self.prev_buf
-            && old.area == area
-        {
-            let diff = old.diff(&new_buf);
+        if let Some(diff) = diff_cells {
             let iter = diff.into_iter().map(|(x, y, c)| (x, base_y + y, c));
             self.backend.draw(iter)?;
         } else {
@@ -444,25 +534,33 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
             self.backend.draw(iter)?;
         }
 
-        if let Some((cx, cy)) = cursor {
-            self.backend
-                .set_cursor_position(Position::new(cx, base_y.saturating_add(cy)))?;
+        if let Some((cx, cy)) = desired_abs_cursor {
+            self.backend.set_cursor_position(Position::new(cx, cy))?;
             self.backend.show_cursor()?;
+            self.cursor_visible = true;
+        } else {
+            self.cursor_visible = false;
         }
-        self.backend.flush()?;
-
+        self.last_cursor = desired_abs_cursor;
         self.prev_buf = Some(new_buf);
         self.vp_height = h;
+        self.flush_if_not_synced()?;
         Ok(())
     }
 
     pub(super) fn begin_sync_update(&mut self) -> io::Result<()> {
-        write!(self.backend.writer, "\x1b[?2026h")
+        self.sync_requested = true;
+        Ok(())
     }
 
     pub(super) fn end_sync_update(&mut self) -> io::Result<()> {
-        write!(self.backend.writer, "\x1b[?2026l")?;
-        self.backend.flush()
+        self.sync_requested = false;
+        if self.sync_active {
+            self.sync_active = false;
+            write!(self.backend.writer, "\x1b[?2026l")?;
+            self.backend.flush()?;
+        }
+        Ok(())
     }
 
     /// Sync terminal / tmux window title via OSC 2 (`ESC ] 2 ; <title> BEL`), deduped so
@@ -487,6 +585,11 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
+        if self.sync_active {
+            let _ = write!(self.backend.writer, "\x1b[?2026l");
+            self.sync_active = false;
+        }
+        self.sync_requested = false;
         if !self.last_title.is_empty() {
             let _ = write!(self.backend.writer, "\x1b]2;\x07");
             self.last_title.clear();
@@ -500,11 +603,13 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
             .set_cursor_position(Position::new(0, bottom_y))?;
         self.backend.append_lines(1)?;
         self.backend.show_cursor()?;
+        self.cursor_visible = true;
+        self.last_cursor = None;
         self.backend.flush()
     }
 }
 
-pub(super) type UiTerminal = DynamicInlineTerminal<Stdout>;
+pub(super) type UiTerminal = DynamicInlineTerminal<BufWriter<Stdout>>;
 
 /// Clear macOS/BSD `FLUSHO` output-discard latch in case `Ctrl+O` (`VDISCARD`) was hit while in
 /// cooked mode (`$EDITOR` / `Ctrl+Z`), preventing silent stdout swallowing.
@@ -583,15 +688,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn osc_title_dedup_and_bell_osc9_alert_sequences() {
-        let mut term = DynamicInlineTerminal {
+    fn test_terminal() -> DynamicInlineTerminal<Vec<u8>> {
+        DynamicInlineTerminal {
             backend: CjkSafeBackend::new(Vec::<u8>::new()),
             vp_top: 0,
             vp_height: 0,
             prev_buf: None,
             last_title: String::new(),
-        };
+            last_cursor: None,
+            cursor_visible: true,
+            sync_requested: false,
+            sync_active: false,
+        }
+    }
+
+    #[test]
+    fn osc_title_dedup_and_bell_osc9_alert_sequences() {
+        let mut term = test_terminal();
         term.set_window_title("▶ anix-agent — demo\x07\n");
         let after_first = term.backend.writer.len();
         // Repeating the identical sanitized title must emit zero extra bytes.
@@ -606,23 +719,72 @@ mod tests {
 
     #[test]
     fn clear_screen_resets_viewport_and_emits_clear_sequences() {
-        let mut term = DynamicInlineTerminal {
-            backend: CjkSafeBackend::new(Vec::<u8>::new()),
-            vp_top: 12,
-            vp_height: 4,
-            prev_buf: Some(Buffer::empty(Rect::new(0, 0, 10, 4))),
-            last_title: String::new(),
-        };
+        let mut term = test_terminal();
+        term.vp_top = 12;
+        term.vp_height = 4;
+        term.prev_buf = Some(Buffer::empty(Rect::new(0, 0, 10, 4)));
         term.clear_screen().unwrap();
         assert_eq!(term.vp_top, 0);
         assert_eq!(term.vp_height, 0);
         assert!(term.prev_buf.is_none());
+        assert!(term.last_cursor.is_none());
+        assert!(!term.cursor_visible);
         let out = String::from_utf8(term.backend.writer).unwrap();
         assert!(out.contains("\x1b[2J"), "expected CSI 2 J, got: {out:?}");
         assert!(out.contains("\x1b[3J"), "expected CSI 3 J, got: {out:?}");
         assert!(
             out.contains("\x1b[1;1H"),
             "expected MoveTo(0,0), got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn idle_redraw_emits_zero_bytes_and_cursor_move_skips_hide() {
+        let mut term = test_terminal();
+        term.begin_sync_update().unwrap();
+        term.draw_dynamic(4, |f| {
+            let area = f.area();
+            f.render_widget(Paragraph::new(Line::from("> hello")), area);
+            f.set_cursor_position((7, 0));
+        })
+        .unwrap();
+        term.end_sync_update().unwrap();
+        assert!(!term.backend.writer.is_empty());
+
+        // Second identical tick must emit literally zero bytes (no Hide/Show flicker).
+        term.backend.writer.clear();
+        term.begin_sync_update().unwrap();
+        term.draw_dynamic(4, |f| {
+            let area = f.area();
+            f.render_widget(Paragraph::new(Line::from("> hello")), area);
+            f.set_cursor_position((7, 0));
+        })
+        .unwrap();
+        term.end_sync_update().unwrap();
+        assert!(
+            term.backend.writer.is_empty(),
+            "idle redraw must emit zero bytes, got: {:?}",
+            String::from_utf8_lossy(&term.backend.writer)
+        );
+
+        // Cursor-only movement must reposition cursor without hiding it first.
+        term.backend.writer.clear();
+        term.begin_sync_update().unwrap();
+        term.draw_dynamic(4, |f| {
+            let area = f.area();
+            f.render_widget(Paragraph::new(Line::from("> hello")), area);
+            f.set_cursor_position((3, 0));
+        })
+        .unwrap();
+        term.end_sync_update().unwrap();
+        let moved = String::from_utf8(term.backend.writer).unwrap();
+        assert!(
+            !moved.contains("\x1b[?25l"),
+            "cursor-only move must not emit HideCursor: {moved:?}"
+        );
+        assert!(
+            moved.contains("\x1b[1;4H"),
+            "expected MoveTo(3, 0) -> CSI 1;4H, got: {moved:?}"
         );
     }
 

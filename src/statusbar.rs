@@ -968,7 +968,10 @@ mod tests {
 
         // System telemetry sampling works natively without panicking.
         let sys = sample_system_telemetry();
+        #[cfg(unix)]
         assert!(sys.load_1m.is_some());
+        #[cfg(windows)]
+        assert!(sys.mem_pct.is_some());
         assert!(!detect_hostname().is_empty());
 
         // Multi-currency `{cost}` rendering (CNY renders `¥` without hardcoded `$`)

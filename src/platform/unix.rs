@@ -46,6 +46,10 @@ pub fn default_editor() -> &'static str {
     "vi"
 }
 
+pub fn canonicalize_display(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));

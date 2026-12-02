@@ -309,8 +309,8 @@ mod tests {
 
     #[test]
     fn git_worktree_isolates_subdir_auto_cleans_when_clean_and_preserves_when_dirty() {
-        let base = PathBuf::from(format!(
-            "/tmp/ax-wt-{}",
+        let base = std::env::temp_dir().join(format!(
+            "ax-wt-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let repo = base.join("repo");
@@ -376,8 +376,8 @@ mod tests {
 
     #[test]
     fn non_git_directory_rejects_worktree_and_supports_cow_copy() {
-        let base = PathBuf::from(format!(
-            "/tmp/ax-nogit-wt-{}",
+        let base = std::env::temp_dir().join(format!(
+            "ax-nogit-wt-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let plain = base.join("plain");

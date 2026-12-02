@@ -24,6 +24,7 @@ const ABORT_TEMPFAIL_EXIT: u8 = 75;
 /// Default read-only / inspection commands allowed automatically in `Ask` and `Plan` modes.
 pub const DEFAULT_SAFE_COMMANDS: &[&str] = &[
     "ls",
+    "dir",
     "cat",
     "head",
     "tail",
@@ -38,6 +39,11 @@ pub const DEFAULT_SAFE_COMMANDS: &[&str] = &[
     "stat",
     "file",
     "tree",
+    "Get-ChildItem",
+    "Get-Content",
+    "Select-String",
+    "Get-Location",
+    "Test-Path",
     "git status",
     "git diff",
     "git log",
@@ -296,9 +302,11 @@ fn resolve_shell_bin(spec: &str) -> PathBuf {
         if let Some(rest) = spec.strip_prefix("~/")
             && let Some(home) = platform::discover_home_dir()
         {
-            return home.join(rest);
+            let p = home.join(rest);
+            return platform::resolve_exe_candidate(&p).unwrap_or(p);
         }
-        return PathBuf::from(spec);
+        let p = PathBuf::from(spec);
+        return platform::resolve_exe_candidate(&p).unwrap_or(p);
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {

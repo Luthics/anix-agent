@@ -141,6 +141,16 @@ pub fn detect_target() -> Result<&'static str, String> {
         Ok("aarch64-apple-darwin")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Ok("x86_64-apple-darwin")
+    } else if cfg!(all(
+        target_os = "windows",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        Ok("x86_64-pc-windows-gnu")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok("x86_64-pc-windows-msvc")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Ok("aarch64-pc-windows-msvc")
     } else {
         Err(format!(
             "unsupported platform: {}-{}",
@@ -161,7 +171,7 @@ fn resolve_prefix(explicit: Option<&Path>) -> Result<PathBuf, String> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        let canon = crate::platform::canonicalize_display(&exe);
         if let Some(bin_dir) = canon.parent()
             && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
             && let Some(prefix) = bin_dir.parent()
@@ -241,11 +251,8 @@ pub fn parse_anix_version_output(stdout: &str) -> Option<String> {
 
 fn detect_installed_anix_version(prefix: &Path) -> Option<String> {
     let candidate = prefix.join("bin").join("anix");
-    let bin = if candidate.is_file() {
-        candidate
-    } else {
-        PathBuf::from("anix")
-    };
+    let bin = crate::platform::resolve_exe_candidate(&candidate)
+        .unwrap_or_else(|| PathBuf::from("anix"));
     let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
@@ -745,12 +752,24 @@ mod tests {
         assert!(prefix.join("bin/anix").is_file());
         assert!(prefix.join("libexec/anix/tools/asub").is_file());
         assert!(prefix.join("libexec/anix/tools/aedit").is_file());
-        assert!(
-            prefix
-                .join("libexec/anix/anix-provider-openai-responses")
-                .is_symlink()
-        );
-        assert!(cfg.join("hooks/pre-context.d/30-tips").is_symlink());
+        #[cfg(unix)]
+        {
+            assert!(
+                prefix
+                    .join("libexec/anix/anix-provider-openai-responses")
+                    .is_symlink()
+            );
+            assert!(cfg.join("hooks/pre-context.d/30-tips").is_symlink());
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                prefix
+                    .join("libexec/anix/anix-provider-openai-responses")
+                    .is_file()
+            );
+            assert!(cfg.join("hooks/pre-context.d/30-tips").is_file());
+        }
         assert!(cfg.join("agents/bash.agent").is_file());
 
         // Existing bash.agent must not be clobbered on subsequent updates.
