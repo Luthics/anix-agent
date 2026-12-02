@@ -137,16 +137,18 @@ pub fn is_executable(path: &Path) -> bool {
 }
 
 pub fn resolve_exe_candidate(candidate: &Path) -> Option<PathBuf> {
-    if candidate.extension().is_some() {
-        return is_executable(candidate).then(|| candidate.to_path_buf());
+    if is_executable(candidate) {
+        return Some(candidate.to_path_buf());
     }
-    for ext in ["exe", "cmd", "bat", "com"] {
-        let with_ext = candidate.with_extension(ext);
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        let mut s = candidate.as_os_str().to_os_string();
+        s.push(ext);
+        let with_ext = PathBuf::from(s);
         if with_ext.is_file() {
             return Some(with_ext);
         }
     }
-    is_executable(candidate).then(|| candidate.to_path_buf())
+    None
 }
 
 pub fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {
@@ -237,7 +239,9 @@ pub fn mask_hook(name: &str, hook_path: &Path) -> Result<String, String> {
     }
     let _ = fs::remove_file(hook_path);
     fs::write(hook_path, b"").map_err(|e| e.to_string())?;
-    Ok(format!("masked `{name}` (0-byte mask) — press c to /compact"))
+    Ok(format!(
+        "masked `{name}` (0-byte mask) — press c to /compact"
+    ))
 }
 
 pub fn enable_builtin_hook(hook_bin: &Path, hook_path: &Path) -> Result<(), String> {

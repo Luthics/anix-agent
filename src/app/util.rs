@@ -237,7 +237,11 @@ pub(super) fn write_clipboard_text(text: &str) -> Result<(), String> {
             Ok(())
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(format!("Set-Clipboard exited {}: {}", out.status, stderr.trim()))
+            Err(format!(
+                "Set-Clipboard exited {}: {}",
+                out.status,
+                stderr.trim()
+            ))
         }
     }
 

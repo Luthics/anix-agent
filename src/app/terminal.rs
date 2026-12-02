@@ -460,11 +460,8 @@ impl<W: io::Write> DynamicInlineTerminal<W> {
         let desired_abs_cursor = cursor.map(|(cx, cy)| (cx, target_vp_top.saturating_add(cy)));
         let desired_cursor_visible = desired_abs_cursor.is_some();
 
-        let can_diff = !layout_changed
-            && self
-                .prev_buf
-                .as_ref()
-                .is_some_and(|old| old.area == area);
+        let can_diff =
+            !layout_changed && self.prev_buf.as_ref().is_some_and(|old| old.area == area);
 
         let diff_cells = if can_diff {
             let old = self.prev_buf.as_ref().expect("checked above");

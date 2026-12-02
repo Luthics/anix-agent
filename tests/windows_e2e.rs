@@ -259,7 +259,9 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
     assert!(saw_idle, "expected Idle trace event over ANIX_TRACE_PIPE");
 
     // Verify wire enum is accessible.
-    let _ = ApprovalResponseWire::Deny { reason: "ok".into() };
+    let _ = ApprovalResponseWire::Deny {
+        reason: "ok".into(),
+    };
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -251,8 +251,8 @@ pub fn parse_anix_version_output(stdout: &str) -> Option<String> {
 
 fn detect_installed_anix_version(prefix: &Path) -> Option<String> {
     let candidate = prefix.join("bin").join("anix");
-    let bin = crate::platform::resolve_exe_candidate(&candidate)
-        .unwrap_or_else(|| PathBuf::from("anix"));
+    let bin =
+        crate::platform::resolve_exe_candidate(&candidate).unwrap_or_else(|| PathBuf::from("anix"));
     let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
