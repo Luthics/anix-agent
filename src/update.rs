@@ -639,10 +639,12 @@ fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Re
 
     let tools_src = libexec_src.join("tools");
     let tools_dst = libexec_dst.join("tools");
-    for tool in ["aview", "aclr", "aplan", "asub"] {
-        let src = tools_src.join(tool);
-        if src.is_file() {
-            atomic_install_exec(&src, &tools_dst.join(tool))?;
+    if let Ok(entries) = fs::read_dir(&tools_src) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if src.is_file() {
+                atomic_install_exec(&src, &tools_dst.join(entry.file_name()))?;
+            }
         }
     }
 
@@ -761,7 +763,7 @@ mod tests {
         for b in ["msh", "anix-approve", "anix-hook", "anix-provider"] {
             fs::write(anix_stage.join("libexec/anix").join(b), b.as_bytes()).expect("write");
         }
-        for t in ["aview", "aclr", "aplan", "asub"] {
+        for t in ["aview", "aclr", "aplan", "asub", "aedit"] {
             fs::write(anix_stage.join("libexec/anix/tools").join(t), t.as_bytes()).expect("write");
         }
         fs::write(
@@ -773,6 +775,7 @@ mod tests {
         install_anix_from_stage(&anix_stage, &prefix, &cfg).expect("install anix");
         assert!(prefix.join("bin/anix").is_file());
         assert!(prefix.join("libexec/anix/tools/asub").is_file());
+        assert!(prefix.join("libexec/anix/tools/aedit").is_file());
         assert!(
             prefix
                 .join("libexec/anix/anix-provider-openai-responses")
