@@ -554,6 +554,8 @@ struct Workbench {
     meta: SessionMeta,
     /// False for a fresh in-memory draft session until the user actually sends their first message.
     session_persisted: bool,
+    /// Circuit breaker: once a checkpoint capture errors (budget cap / timeout), stop retrying this session.
+    checkpoints_disabled: bool,
     /// Last persisted session `(id, title)` cleared via `/clear` or `/new`, shown at the top as `/resume <id>`.
     last_cleared_session: Option<(String, String)>,
     draft_model: String,
@@ -828,6 +830,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         session_dir,
         meta,
         session_persisted: is_resumed,
+        checkpoints_disabled: false,
         last_cleared_session: None,
         draft_model,
         draft_provider,

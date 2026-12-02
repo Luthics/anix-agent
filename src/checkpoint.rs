@@ -2,9 +2,17 @@
 //!
 //! Uses an isolated bare repository under `<session_dir>/checkpoints.git` with temporary
 //! `GIT_INDEX_FILE` + `GIT_DIR` + `GIT_WORK_TREE`, NEVER renaming or mutating the user's
-//! project `.git` directory, index, HEAD, or stash. Works identically inside Git repositories
-//! and plain non-Git directories (gracefully skipping if `git` is unavailable or `cwd` is `/`
-//! or `$HOME`).
+//! project `.git` directory, index, HEAD, or stash.
+//!
+//! Safety boundaries:
+//! - Enabled **only** inside a real Git repository (non-Git directories are skipped with
+//!   zero subprocesses and zero disk writes).
+//! - Refuses filesystem/drive roots (`/`, `C:\`, `\\?\C:\`, WSL `/mnt/<drive>`), `$HOME`,
+//!   and any ancestor of `$HOME` or `session_dir` (preventing recursive self-packing).
+//! - Pre-flights candidate files via read-only `git ls-files` before creating or writing
+//!   to `checkpoints.git`: skips individual files larger than `MAX_SINGLE_FILE_BYTES`,
+//!   ignores embedded repos/sockets/FIFOs, and aborts cleanly if file count or total
+//!   bytes exceed hard caps.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -22,25 +30,30 @@ use crate::session::{ensure_dir_0700, now_rfc3339};
 
 const GIT_OP_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_CHECKPOINT_RECORDS: usize = 100;
+const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+const MAX_SNAPSHOT_FILES: usize = 10_000;
+const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 
-const DEFAULT_EXCLUDES: &str = "\
-.git
-.git/
-target/
-node_modules/
-.next/
-.nuxt/
-dist/
-build/
-.venv/
-venv/
-__pycache__/
-.pytest_cache/
-.mypy_cache/
-.cache/
-*.sock
-*.pid
-";
+const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
+    ".git",
+    ".git/",
+    "checkpoints.git",
+    "checkpoints.git/",
+    "target/",
+    "node_modules/",
+    ".next/",
+    ".nuxt/",
+    "dist/",
+    "build/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".cache/",
+    "*.sock",
+    "*.pid",
+];
 
 /// Single workspace file-tree checkpoint linked to a conversation prompt boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,19 +102,33 @@ impl CheckpointStore {
         self.session_dir.join("checkpoints.git")
     }
 
-    fn excludes_path(&self) -> PathBuf {
-        self.session_dir.join("checkpoints.excludes")
-    }
-
     fn index_json_path(&self) -> PathBuf {
         self.session_dir.join("checkpoints.json")
     }
 
-    /// Guard against snapshotting `/` or the user's entire `$HOME` directory.
+    /// Check that `cwd` is inside a real Git repository and neither `cwd` nor its Git root
+    /// is a drive/filesystem root, `$HOME`, or an ancestor of `$HOME` / `session_dir`.
     pub fn is_safe_workspace(&self) -> bool {
-        let cwd_canon = fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
-        let home_canon = fs::canonicalize(&self.home_dir).unwrap_or_else(|_| self.home_dir.clone());
-        cwd_canon != Path::new("/") && cwd_canon != home_canon
+        let Some(git_root) = find_git_root(&self.cwd) else {
+            return false;
+        };
+        let cwd_canon = canonicalize_best_effort(&self.cwd);
+        let root_canon = canonicalize_best_effort(&git_root);
+        let home_canon = canonicalize_best_effort(&self.home_dir);
+        let session_canon = canonicalize_best_effort(&self.session_dir);
+
+        for candidate in [&cwd_canon, &root_canon] {
+            if is_root_or_mount_root(candidate) {
+                return false;
+            }
+            if path_starts_with_normalized(&home_canon, candidate) {
+                return false;
+            }
+            if path_starts_with_normalized(&session_canon, candidate) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Load all persisted checkpoints for this session (empty if none exist yet).
@@ -135,7 +162,8 @@ impl CheckpointStore {
 
     /// Capture a shadow Git tree snapshot of `cwd` and append it to `checkpoints.json`.
     ///
-    /// Returns `Ok(None)` when `cwd` is `/` or `$HOME` (deliberately skipped).
+    /// Returns `Ok(None)` when `cwd` is not a safe Git workspace (deliberately skipped with
+    /// zero disk writes).
     pub fn capture(
         &self,
         before_leaf: Option<u64>,
@@ -144,7 +172,6 @@ impl CheckpointStore {
         if !self.is_safe_workspace() {
             return Ok(None);
         }
-        self.ensure_shadow_repo()?;
         let tree_sha = self.snapshot_current_tree()?;
         let record = CheckpointRecord {
             id: format!("ck-{}", &Uuid::new_v4().simple().to_string()[..8]),
@@ -180,7 +207,7 @@ impl CheckpointStore {
     /// workspace files — never touching `.git/` or ignored build directories (`target/`, etc.).
     pub fn restore_tree(&self, target_tree_sha: &str) -> Result<RestoreSummary, String> {
         if !self.is_safe_workspace() {
-            return Err("refusing to restore files in `/` or `$HOME`".into());
+            return Err("refusing to restore files outside a safe Git workspace".into());
         }
         self.ensure_shadow_repo()?;
         let safety_rec = self.capture(None, "pre-rewind")?;
@@ -198,7 +225,7 @@ impl CheckpointStore {
             });
         }
 
-        let diff_bytes = self.run_git_raw(
+        let diff_bytes = self.run_shadow_git(
             &[
                 "diff-tree",
                 "-r",
@@ -209,19 +236,20 @@ impl CheckpointStore {
                 target_tree_sha,
             ],
             None,
+            None,
         )?;
         let (to_restore, to_delete) = parse_nul_diff_tree(&diff_bytes);
 
         if !to_restore.is_empty() {
             let tmp_idx = self.temp_index_path();
             let res = (|| -> Result<(), String> {
-                self.run_git_raw(&["read-tree", target_tree_sha], Some(&tmp_idx))?;
+                self.run_shadow_git(&["read-tree", target_tree_sha], Some(&tmp_idx), None)?;
                 for chunk in to_restore.chunks(200) {
                     let mut args: Vec<&str> = vec!["checkout-index", "-f", "--"];
                     for p in chunk {
                         args.push(p.as_str());
                     }
-                    self.run_git_raw(&args, Some(&tmp_idx))?;
+                    self.run_shadow_git(&args, Some(&tmp_idx), None)?;
                 }
                 Ok(())
             })();
@@ -268,15 +296,11 @@ impl CheckpointStore {
                     &shadow.display().to_string(),
                 ]),
                 GIT_OP_TIMEOUT,
+                None,
             )?;
             if !out.success {
                 return Err(format!("git init --bare failed: {}", out.stderr.trim()));
             }
-        }
-        let exc = self.excludes_path();
-        if !exc.is_file() {
-            fs::write(&exc, DEFAULT_EXCLUDES)
-                .map_err(|e| format!("failed writing excludes file: {e}"))?;
         }
         Ok(())
     }
@@ -288,11 +312,96 @@ impl CheckpointStore {
         ))
     }
 
+    /// List snapshotable files in `cwd` using the repo's own `.gitignore` (read-only) plus
+    /// default excludes and strict per-file / file-count / total-byte caps.
+    ///
+    /// Runs completely before touching `checkpoints.git`, so oversized workspaces leave
+    /// zero bytes on disk.
+    fn collect_snapshot_paths(&self) -> Result<Vec<String>, String> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ]);
+        for pat in DEFAULT_EXCLUDE_PATTERNS {
+            cmd.args(["-x", pat]);
+        }
+
+        let out = run_cmd_with_timeout(&mut cmd, GIT_OP_TIMEOUT, None)?;
+        if !out.success {
+            return Err(format!("git ls-files failed: {}", out.stderr.trim()));
+        }
+
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for raw in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let rel = String::from_utf8_lossy(raw).into_owned();
+            if rel.ends_with('/') || !is_safe_rel_path(&rel) || !seen.insert(rel.clone()) {
+                continue;
+            }
+            let full = self.cwd.join(&rel);
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
+                continue;
+            }
+            if ft.is_file() {
+                let len = meta.len();
+                if len > MAX_SINGLE_FILE_BYTES {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes > MAX_SNAPSHOT_TOTAL_BYTES {
+                    return Err(format!(
+                        "workspace exceeds {} MiB snapshot cap",
+                        MAX_SNAPSHOT_TOTAL_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+            paths.push(rel);
+            if paths.len() > MAX_SNAPSHOT_FILES {
+                return Err(format!(
+                    "workspace exceeds {MAX_SNAPSHOT_FILES} snapshotable files cap"
+                ));
+            }
+        }
+        Ok(paths)
+    }
+
     fn snapshot_current_tree(&self) -> Result<String, String> {
+        let paths = self.collect_snapshot_paths()?;
+        self.ensure_shadow_repo()?;
+
         let tmp_idx = self.temp_index_path();
         let res = (|| -> Result<String, String> {
-            self.run_git_raw(&["add", "-A", "--", "."], Some(&tmp_idx))?;
-            let out = self.run_git_raw(&["write-tree"], Some(&tmp_idx))?;
+            if !paths.is_empty() {
+                let mut stdin_buf = Vec::new();
+                for p in &paths {
+                    stdin_buf.extend_from_slice(p.as_bytes());
+                    stdin_buf.push(0);
+                }
+                self.run_shadow_git(
+                    &["update-index", "--add", "--replace", "-z", "--stdin"],
+                    Some(&tmp_idx),
+                    Some(&stdin_buf),
+                )?;
+            }
+            let out = self.run_shadow_git(&["write-tree"], Some(&tmp_idx), None)?;
             let sha = String::from_utf8_lossy(&out).trim().to_owned();
             if sha.len() < 7 {
                 return Err(format!("unexpected git write-tree output: `{sha}`"));
@@ -303,7 +412,12 @@ impl CheckpointStore {
         res
     }
 
-    fn run_git_raw(&self, args: &[&str], index_file: Option<&Path>) -> Result<Vec<u8>, String> {
+    fn run_shadow_git(
+        &self,
+        args: &[&str],
+        index_file: Option<&Path>,
+        stdin_bytes: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.cwd)
             .env("GIT_DIR", self.shadow_git_dir())
@@ -311,8 +425,6 @@ impl CheckpointStore {
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args([
-                "-c",
-                &format!("core.excludesFile={}", self.excludes_path().display()),
                 "-c",
                 "core.autocrlf=false",
                 "-c",
@@ -324,7 +436,7 @@ impl CheckpointStore {
         if let Some(idx) = index_file {
             cmd.env("GIT_INDEX_FILE", idx);
         }
-        let out = run_cmd_with_timeout(&mut cmd, GIT_OP_TIMEOUT)?;
+        let out = run_cmd_with_timeout(&mut cmd, GIT_OP_TIMEOUT, stdin_bytes)?;
         if !out.success {
             return Err(format!(
                 "git {} failed: {}",
@@ -358,19 +470,154 @@ impl CheckpointStore {
     }
 }
 
+/// Walk up from `dir` to locate the enclosing Git repository root (`.git` dir or worktree file).
+fn find_git_root(dir: &Path) -> Option<PathBuf> {
+    let start = canonicalize_best_effort(dir);
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Canonicalize `path` even when leaf components (like a brand-new `session_dir`) do not yet exist.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return strip_windows_verbatim(&c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            base = strip_windows_verbatim(&base);
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    strip_windows_verbatim(path)
+}
+
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Returns true for filesystem/drive roots (`/`, `C:\`, `\\?\C:\`), WSL drive roots (`/mnt/c`),
+/// and top-level macOS `/Volumes/<vol>` mount roots.
+fn is_root_or_mount_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let comps: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return true;
+    }
+    // WSL Windows drive mounts: `/mnt` or `/mnt/<single-letter>`
+    if comps[0] == "mnt"
+        && (comps.len() == 1
+            || (comps.len() == 2
+                && comps[1]
+                    .to_str()
+                    .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())))
+    {
+        return true;
+    }
+    // macOS volume roots: `/Volumes` or `/Volumes/<name>`
+    if comps[0] == "Volumes" && comps.len() <= 2 {
+        return true;
+    }
+    false
+}
+
+fn path_starts_with_normalized(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            let s = strip_windows_verbatim(p)
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            let trimmed = s.trim_end_matches('\\');
+            if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                format!("{trimmed}\\")
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let p = norm(path);
+        let b = norm(base);
+        if p == b {
+            return true;
+        }
+        let prefix = if b.ends_with('\\') {
+            b
+        } else {
+            format!("{b}\\")
+        };
+        p.starts_with(&prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
 struct CmdOut {
     success: bool,
     stdout: Vec<u8>,
     stderr: String,
 }
 
-fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOut, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<CmdOut, String> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning git: {e}"))?;
+
+    let in_h = if let Some(bytes) = stdin_bytes {
+        let mut in_pipe = child.stdin.take();
+        let owned = bytes.to_vec();
+        Some(thread::spawn(move || {
+            if let Some(ref mut p) = in_pipe {
+                let _ = p.write_all(&owned);
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_h = thread::spawn(move || {
@@ -392,6 +639,9 @@ fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOut, 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if let Some(h) = in_h {
+                    let _ = h.join();
+                }
                 let stdout = out_h.join().unwrap_or_default();
                 let stderr = err_h.join().unwrap_or_default();
                 return Ok(CmdOut {
@@ -404,6 +654,9 @@ fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOut, 
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = in_h {
+                        let _ = h.join();
+                    }
                     let _ = out_h.join();
                     let _ = err_h.join();
                     return Err(format!("git timed out after {}ms", timeout.as_millis()));
@@ -413,6 +666,9 @@ fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOut, 
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = in_h {
+                    let _ = h.join();
+                }
                 return Err(format!("git wait error: {e}"));
             }
         }
@@ -449,7 +705,7 @@ fn is_safe_rel_path(rel: &str) -> bool {
     for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
-                if seg == ".git" {
+                if seg == ".git" || seg == "checkpoints.git" {
                     return false;
                 }
             }
@@ -477,8 +733,8 @@ mod tests {
 
     #[test]
     fn shadow_git_checkpoint_restores_inside_real_git_repo_without_touching_dot_git() {
-        let base = PathBuf::from(format!(
-            "/tmp/ax-ckpt-git-{}",
+        let base = std::env::temp_dir().join(format!(
+            "ax-ckpt-git-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let repo = base.join("repo");
@@ -517,11 +773,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = CheckpointStore::new(
-            sess.clone(),
-            repo.clone(),
-            PathBuf::from("/nonexistent-home"),
-        );
+        let store = CheckpointStore::new(sess.clone(), repo.clone(), base.join("fake-home"));
         let ck1 = store
             .capture(Some(3), "prompt 1")
             .unwrap()
@@ -584,9 +836,9 @@ mod tests {
     }
 
     #[test]
-    fn shadow_git_checkpoint_works_in_plain_non_git_directory() {
-        let base = PathBuf::from(format!(
-            "/tmp/ax-ckpt-nogit-{}",
+    fn skips_non_git_directories_without_creating_shadow_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "ax-ckpt-nogit-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let work = base.join("plain");
@@ -594,23 +846,72 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         fs::write(work.join("notes.md"), "hello v1\n").unwrap();
 
-        let store = CheckpointStore::new(sess, work.clone(), PathBuf::from("/nonexistent-home"));
-        let ck = store.capture(None, "fresh").unwrap().expect("captured");
-
-        fs::write(work.join("notes.md"), "corrupted\n").unwrap();
-        fs::write(work.join("temp.txt"), "junk\n").unwrap();
-
-        let res = store.restore_tree(&ck.tree_sha).unwrap();
-        assert_eq!(res.restored_files, 1);
-        assert_eq!(res.deleted_files, 1);
-        assert_eq!(
-            fs::read_to_string(work.join("notes.md")).unwrap(),
-            "hello v1\n"
-        );
-        assert!(!work.join("temp.txt").exists());
+        let store = CheckpointStore::new(sess.clone(), work.clone(), base.join("fake-home"));
+        assert!(!store.is_safe_workspace());
+        assert!(store.capture(None, "fresh").unwrap().is_none());
         assert!(
-            !work.join(".git").exists(),
-            "must never create .git inside cwd"
+            !sess.join("checkpoints.git").exists(),
+            "must never create checkpoints.git outside a Git repo"
+        );
+        assert!(!work.join(".git").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blocks_unsafe_ancestors_and_skips_oversized_files() {
+        let base = std::env::temp_dir().join(format!(
+            "ax-ckpt-guard-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Self-contained session_dir inside cwd must be rejected even inside a Git repo.
+        let nested_sess = repo.join(".anix-sessions/s1");
+        let self_contained =
+            CheckpointStore::new(nested_sess.clone(), repo.clone(), base.join("fake-home"));
+        assert!(!self_contained.is_safe_workspace());
+        assert!(self_contained.capture(None, "blocked").unwrap().is_none());
+        assert!(!nested_sess.exists());
+
+        // Repo at `$HOME` (or ancestor of `$HOME`) must be rejected.
+        let home_inside_repo = repo.join("users/alice");
+        let ancestor_of_home =
+            CheckpointStore::new(base.join("sess-home"), repo.clone(), home_inside_repo);
+        assert!(!ancestor_of_home.is_safe_workspace());
+
+        // Root / WSL mount root guard.
+        assert!(is_root_or_mount_root(Path::new("/")));
+        assert!(is_root_or_mount_root(Path::new("/mnt/c")));
+        assert!(!is_root_or_mount_root(Path::new("/mnt/c/projects/app")));
+
+        // Oversized single file (> MAX_SINGLE_FILE_BYTES) is skipped cleanly and untouched on restore.
+        let sess = base.join("session");
+        fs::write(repo.join("small.txt"), "v1\n").unwrap();
+        let big_path = repo.join("huge.bin");
+        let big_file = fs::File::create(&big_path).unwrap();
+        big_file.set_len(MAX_SINGLE_FILE_BYTES + 1024).unwrap();
+        drop(big_file);
+
+        let store = CheckpointStore::new(sess.clone(), repo.clone(), base.join("fake-home"));
+        let ck = store.capture(Some(1), "with big file").unwrap().unwrap();
+        fs::write(repo.join("small.txt"), "v2\n").unwrap();
+        let sum = store.restore_tree(&ck.tree_sha).unwrap();
+        assert_eq!(sum.restored_files, 1);
+        assert_eq!(sum.deleted_files, 0);
+        assert_eq!(fs::read_to_string(repo.join("small.txt")).unwrap(), "v1\n");
+        assert!(
+            big_path.exists(),
+            "skipped large file must never be deleted during restore"
         );
 
         let _ = fs::remove_dir_all(&base);
