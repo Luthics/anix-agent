@@ -93,7 +93,6 @@ pub(super) struct ConfigPicker {
 
 pub(super) struct RewindPicker {
     pub(super) points: Vec<RewindPoint>,
-    pub(super) ckpt_leaves: std::collections::HashSet<Option<u64>>,
     pub(super) selected: usize,
     pub(super) scroll: usize,
     pub(super) choosing_action: bool,
@@ -968,7 +967,7 @@ impl Workbench {
                             self.overlay = Overlay::Rewind(picker);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if picker.action_idx < 3 {
+                            if picker.action_idx < 1 {
                                 picker.action_idx += 1;
                             }
                             self.overlay = Overlay::Rewind(picker);
@@ -981,16 +980,6 @@ impl Workbench {
                         KeyCode::Char('2') => {
                             if let Some(pt) = picker.points.get(picker.selected).cloned() {
                                 self.apply_rewind_action(terminal, &pt, 1)?;
-                            }
-                        }
-                        KeyCode::Char('3') => {
-                            if let Some(pt) = picker.points.get(picker.selected).cloned() {
-                                self.apply_rewind_action(terminal, &pt, 2)?;
-                            }
-                        }
-                        KeyCode::Char('4') => {
-                            if let Some(pt) = picker.points.get(picker.selected).cloned() {
-                                self.apply_rewind_action(terminal, &pt, 3)?;
                             }
                         }
                         KeyCode::Enter => {
@@ -1819,6 +1808,7 @@ type: project
                             };
                         } else {
                             let wid = self.focused_worker.clone();
+                            let (_, cur_leaf) = self.focused_wal_and_leaf();
                             let lid = row.id;
                             self.respawn_worker(
                                 terminal,
@@ -1830,6 +1820,9 @@ type: project
                                 None,
                                 None,
                             )?;
+                            if cur_leaf != Some(lid) {
+                                self.record_rewind_notice(cur_leaf, lid, false);
+                            }
                             self.push_notice(
                                 terminal,
                                 Color::Cyan,
@@ -1840,8 +1833,12 @@ type: project
                 }
                 KeyCode::Char('f') => {
                     if let Some(row) = graph.rows.get(selected) {
+                        let (_, cur_leaf) = self.focused_wal_and_leaf();
                         let lid = row.id;
                         self.fork_focused_wal(terminal, None, Some(lid))?;
+                        if cur_leaf != Some(lid) {
+                            self.record_rewind_notice(cur_leaf, lid, true);
+                        }
                     }
                 }
                 KeyCode::Char('i') => {
@@ -2289,10 +2286,8 @@ type: project
                 }
                 let selected = points.len() - 1;
                 let scroll = selected.saturating_sub(5);
-                let ckpt_leaves = self.checkpoint_store().available_before_leaves();
                 self.overlay = Overlay::Rewind(RewindPicker {
                     points,
-                    ckpt_leaves,
                     selected,
                     scroll,
                     choosing_action: false,
@@ -2315,40 +2310,12 @@ type: project
         action_idx: usize,
     ) -> io::Result<()> {
         let wid = self.focused_worker.clone();
-        let restore_files_for_pt =
-            |this: &Self, terminal: &mut UiTerminal| -> io::Result<Option<String>> {
-                let store = this.checkpoint_store();
-                let Some(rec) = store.find_for_before_leaf(pt.before_leaf) else {
-                    return Ok(None);
-                };
-                match store.restore_tree(&rec.tree_sha) {
-                    Ok(sum) => {
-                        let safety_note = sum
-                            .safety_snapshot_sha
-                            .as_deref()
-                            .map(|s| format!(" · pre-rewind backup {}", &s[..s.len().min(7)]))
-                            .unwrap_or_default();
-                        Ok(Some(format!(
-                            "{} restored, {} removed{safety_note}",
-                            sum.restored_files, sum.deleted_files
-                        )))
-                    }
-                    Err(err) => {
-                        this.push_notice(
-                            terminal,
-                            Color::Red,
-                            format!("✗ file checkpoint restore failed: {err}"),
-                        )?;
-                        Ok(None)
-                    }
-                }
-            };
+        let (_, cur_leaf) = self.focused_wal_and_leaf();
+        let target = pt.before_leaf.unwrap_or(pt.after_leaf);
 
         match action_idx {
             0 => {
-                // Rewind conversation + restore workspace files to pre-prompt checkpoint.
-                let file_note = restore_files_for_pt(self, terminal)?;
-                let target = pt.before_leaf.unwrap_or(pt.after_leaf);
+                // Rewind conversation (Tree WAL only; keep workspace files untouched) & pre-fill prompt.
                 self.respawn_worker(
                     terminal,
                     &wid,
@@ -2359,68 +2326,21 @@ type: project
                     None,
                     None,
                 )?;
-                self.input.set_text(pt.prompt_text.clone());
-                let suffix = match file_note {
-                    Some(n) => format!(" · files: {n}"),
-                    None => " · no file checkpoint for this turn (chat rewound only)".into(),
-                };
-                self.push_notice(
-                    terminal,
-                    Color::Cyan,
-                    format!(
-                        "⎿ rewound to leaf #{target} before prompt #{}{suffix}",
-                        pt.user_node_id
-                    ),
-                )
-            }
-            1 => {
-                // Rewind conversation only (keep workspace files as-is) & pre-fill prompt.
-                let target = pt.before_leaf.unwrap_or(pt.after_leaf);
-                self.respawn_worker(
-                    terminal,
-                    &wid,
-                    None,
-                    Some(Some(target)),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
+                self.record_rewind_notice(cur_leaf, target, false);
                 self.input.set_text(pt.prompt_text.clone());
                 self.push_notice(
                     terminal,
                     Color::Cyan,
                     format!(
-                        "⎿ rewound conversation to leaf #{target} before prompt #{} (files untouched; original branch in /tree)",
+                        "⎿ rewound conversation to leaf #{target} before prompt #{} (files untouched; agent will be notified on next prompt · original branch in /tree)",
                         pt.user_node_id
                     ),
                 )
-            }
-            2 => {
-                // Restore workspace files only (keep current conversation lineage).
-                match restore_files_for_pt(self, terminal)? {
-                    Some(note) => self.push_notice(
-                        terminal,
-                        Color::Green,
-                        format!(
-                            "⎿ restored workspace files to checkpoint before prompt #{} ({note})",
-                            pt.user_node_id
-                        ),
-                    ),
-                    None => self.push_notice(
-                        terminal,
-                        Color::Yellow,
-                        format!(
-                            "no file checkpoint recorded before prompt #{}",
-                            pt.user_node_id
-                        ),
-                    ),
-                }
             }
             _ => {
                 // Fork a fresh branch WAL right before this prompt and load prompt into input.
-                let target = pt.before_leaf.unwrap_or(pt.after_leaf);
                 self.fork_focused_wal(terminal, None, Some(target))?;
+                self.record_rewind_notice(cur_leaf, target, true);
                 self.input.set_text(pt.prompt_text.clone());
                 Ok(())
             }

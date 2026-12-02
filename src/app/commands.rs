@@ -502,7 +502,7 @@ impl Workbench {
             let _ = save_session_meta(&self.session_dir, &self.meta);
         }
         self.session_persisted = true;
-        self.checkpoints_disabled = false;
+        self.pending_rewind_notice = None;
         self.focused_worker = "main".into();
         self.refresh_draft_defaults();
         self.push_notice(
@@ -567,32 +567,23 @@ impl Workbench {
         lines.push(Line::default());
         self.push_lines(terminal, lines)?;
 
-        let payload = if self.pending_bang_context.is_empty() {
+        let mut prefix_blocks: Vec<String> = Vec::new();
+        if let Some(notice) = self.pending_rewind_notice.take() {
+            prefix_blocks.push(notice);
+        }
+        if !self.pending_bang_context.is_empty() {
+            prefix_blocks.extend(std::mem::take(&mut self.pending_bang_context));
+        }
+        let payload = if prefix_blocks.is_empty() {
             effective_payload_text
         } else {
-            let ctx_block = std::mem::take(&mut self.pending_bang_context).join("\n\n");
-            format!("{ctx_block}\n\n{effective_payload_text}")
+            format!("{}\n\n{effective_payload_text}", prefix_blocks.join("\n\n"))
         };
 
         let wid = self.focused_worker.clone();
         // Lazily materialize draft session & spawn `main` on the very first real user prompt.
         if wid == "main" {
             self.ensure_main_worker_ready(terminal)?;
-        }
-        // Capture a non-invasive shadow Git file checkpoint BEFORE delivering a fresh turn prompt
-        // so `/rewind` can restore disk files as well as conversation WAL state.
-        let main_idle = wid == "main" && self.workers.get("main").is_some_and(|st| !st.handle.busy);
-        if main_idle && !self.checkpoints_disabled {
-            let (_, before_leaf) = self.focused_wal_and_leaf();
-            let ckpt_label = truncate_single_line(&effective_display, 48);
-            if let Err(err) = self.checkpoint_store().capture(before_leaf, &ckpt_label) {
-                self.checkpoints_disabled = true;
-                let _ = self.push_notice(
-                    terminal,
-                    Color::DarkGray,
-                    format!("⎿ file checkpoints disabled for this session: {err}"),
-                );
-            }
         }
         if let Some(st) = self.workers.get_mut(&wid) {
             let was_busy = st.handle.busy;
@@ -1493,7 +1484,7 @@ impl Workbench {
                 self.session_dir = dir;
                 self.meta = meta;
                 self.session_persisted = false;
-                self.checkpoints_disabled = false;
+                self.pending_rewind_notice = None;
                 self.focused_worker = "main".into();
                 self.hint_line = None;
                 self.pending_bang_context.clear();

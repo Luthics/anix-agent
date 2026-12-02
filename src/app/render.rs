@@ -606,7 +606,7 @@ impl Workbench {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  (Tree WAL — prior branch stays safe in /tree; code rollback TODO)",
+                "  (Tree WAL — files stay untouched; agent is notified on next prompt)",
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
@@ -645,27 +645,13 @@ impl Workbench {
                     .before_leaf
                     .map(|l| format!("leaf #{l}"))
                     .unwrap_or_else(|| format!("leaf #{}", pt.after_leaf));
-                let has_ckpt = picker.ckpt_leaves.contains(&pt.before_leaf);
-                let ckpt_hint = if has_ckpt {
-                    "snapshot ready · auto-saves pre-rewind backup"
-                } else {
-                    "no file snapshot for this turn"
-                };
                 let actions = [
                     (
-                        "[1] Rewind chat + restore files",
-                        format!("restore {before_tag} & files ({ckpt_hint})"),
+                        "[1] Rewind conversation here",
+                        format!("restore {before_tag}, pre-fill prompt & notify agent"),
                     ),
                     (
-                        "[2] Rewind chat only (keep files)",
-                        format!("restore conversation to {before_tag} & pre-fill prompt"),
-                    ),
-                    (
-                        "[3] Restore files only (keep chat)",
-                        format!("revert disk files to pre-prompt state ({ckpt_hint})"),
-                    ),
-                    (
-                        "[4] Fork new branch from here",
+                        "[2] Fork new branch from here",
                         format!("run `anix fork --leaf` at {before_tag} & pre-fill prompt"),
                     ),
                 ];
@@ -707,7 +693,7 @@ impl Workbench {
             lines.push(Line::from(vec![
                 Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
                 Span::styled("Choose  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("enter / 1-4 ", Style::default().fg(Color::Cyan)),
+                Span::styled("enter / 1-2 ", Style::default().fg(Color::Cyan)),
                 Span::styled("Apply  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("esc ", Style::default().fg(Color::Cyan)),
                 Span::styled("Back", Style::default().fg(Color::DarkGray)),
@@ -723,7 +709,6 @@ impl Workbench {
                 .take(visible)
             {
                 let is_sel = idx == picker.selected;
-                let has_ckpt = picker.ckpt_leaves.contains(&pt.before_leaf);
                 let pfx = if is_sel { "> " } else { "  " };
                 let left = format!(
                     "#{:<3} ❯ {}",
@@ -749,11 +734,7 @@ impl Workbench {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(pfx, ps),
-                    Span::styled(pad_display_width(&left, width.saturating_sub(20)), ls),
-                    Span::styled(
-                        if has_ckpt { " [ckpt]" } else { "       " },
-                        Style::default().fg(Color::Green),
-                    ),
+                    Span::styled(pad_display_width(&left, width.saturating_sub(12)), ls),
                     Span::raw(" "),
                     Span::styled(format!("{:>8}", pt.ts), ts_style),
                 ]));
@@ -765,7 +746,7 @@ impl Workbench {
                 Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
                 Span::styled("Navigate  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("enter ", Style::default().fg(Color::Cyan)),
-                Span::styled("Select checkpoint  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Select turn  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("esc ", Style::default().fg(Color::Cyan)),
                 Span::styled("Cancel", Style::default().fg(Color::DarkGray)),
             ]));

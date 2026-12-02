@@ -27,7 +27,6 @@ use ratatui::widgets::{Paragraph, Widget};
 use crate::approve::{
     ApprovalResponseWire, ApprovalServer, PendingApproval, extract_argv0, try_auto_decide,
 };
-use crate::checkpoint::CheckpointStore;
 use crate::cli::{ApprovalPolicy, Cli};
 use crate::config::{
     AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
@@ -554,8 +553,9 @@ struct Workbench {
     meta: SessionMeta,
     /// False for a fresh in-memory draft session until the user actually sends their first message.
     session_persisted: bool,
-    /// Circuit breaker: once a checkpoint capture errors (budget cap / timeout), stop retrying this session.
-    checkpoints_disabled: bool,
+    /// One-shot `<system_notice type="conversation_rewind">` prepended to the next user prompt after
+    /// `/rewind` or switching to a historical `/tree` leaf (disk files are intentionally not reverted).
+    pending_rewind_notice: Option<String>,
     /// Last persisted session `(id, title)` cleared via `/clear` or `/new`, shown at the top as `/resume <id>`.
     last_cleared_session: Option<(String, String)>,
     draft_model: String,
@@ -830,7 +830,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         session_dir,
         meta,
         session_persisted: is_resumed,
-        checkpoints_disabled: false,
+        pending_rewind_notice: None,
         last_cleared_session: None,
         draft_model,
         draft_provider,
@@ -1448,12 +1448,13 @@ impl Workbench {
         }
     }
 
-    fn checkpoint_store(&self) -> CheckpointStore {
-        CheckpointStore::new(
-            self.session_dir.clone(),
-            self.store.cwd.clone(),
-            self.store.home_dir.clone(),
-        )
+    pub(super) fn record_rewind_notice(
+        &mut self,
+        from_leaf: Option<u64>,
+        to_leaf: u64,
+        forked: bool,
+    ) {
+        self.pending_rewind_notice = Some(format_rewind_notice(from_leaf, to_leaf, forked));
     }
 
     fn report_and_finalize_isolation(
@@ -3002,6 +3003,24 @@ impl Workbench {
     }
 }
 
+fn format_rewind_notice(from_leaf: Option<u64>, to_leaf: u64, forked: bool) -> String {
+    let from_desc = from_leaf
+        .map(|l| format!("leaf #{l}"))
+        .unwrap_or_else(|| "the previous branch".to_owned());
+    let action = if forked {
+        "forked a new conversation branch from"
+    } else {
+        "rewound this conversation to"
+    };
+    format!(
+        "<system_notice type=\"conversation_rewind\">\n\
+         The user {action} earlier leaf #{to_leaf} (from {from_desc}). \
+         Workspace files on disk were NOT reverted and may still contain edits from discarded turns. \
+         Re-inspect relevant files (or `git status` / `git diff`) before assuming their state.\n\
+         </system_notice>"
+    )
+}
+
 #[cfg(test)]
 mod tps_tests {
     use super::*;
@@ -3292,5 +3311,18 @@ mod tps_tests {
                 max_tokens: 200_000,
             })
         );
+    }
+
+    #[test]
+    fn rewind_notice_explains_disk_files_were_not_reverted() {
+        let rewound = format_rewind_notice(Some(18), 5, false);
+        assert!(rewound.contains("type=\"conversation_rewind\""));
+        assert!(rewound.contains("leaf #5"));
+        assert!(rewound.contains("leaf #18"));
+        assert!(rewound.contains("NOT reverted"));
+
+        let forked = format_rewind_notice(None, 3, true);
+        assert!(forked.contains("forked a new conversation branch"));
+        assert!(forked.contains("leaf #3"));
     }
 }
