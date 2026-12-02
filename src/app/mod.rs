@@ -401,6 +401,8 @@ struct WorkerUiState {
     busy_since: Option<Instant>,
     tps: TurnTpsTracker,
     total_turns: u64,
+    /// Turns already counted live via `LlmResponse` within the active cycle (reconciled on `CycleEnd`).
+    cycle_turns_seen: u64,
     total_tools: u64,
     last_exit_code: Option<i32>,
     queued_steering: Vec<String>,
@@ -448,6 +450,7 @@ impl WorkerUiState {
             busy_since: None,
             tps: TurnTpsTracker::default(),
             total_turns: 0,
+            cycle_turns_seen: 0,
             total_tools: 0,
             last_exit_code: None,
             queued_steering: Vec::new(),
@@ -462,6 +465,56 @@ impl WorkerUiState {
             self.detail_log.drain(0..self.detail_log.len() - 60);
         }
     }
+}
+
+/// Apply per-turn `LlmResponse` telemetry live to the focused worker's session usage, context
+/// watermark, and turn counter so the status bar stays accurate throughout long multi-tool cycles
+/// before `CycleEnd` arrives with the kernel's authoritative snapshot.
+fn apply_live_llm_response_stats(
+    session_usage: &mut TokenUsage,
+    session_cost_usd: &mut Option<f64>,
+    context: &mut Option<anix_proto::trace::ContextWatermark>,
+    fallback_max_tokens: u32,
+    total_turns: &mut u64,
+    cycle_turns_seen: &mut u64,
+    usage: Option<&TokenUsage>,
+) {
+    *total_turns = total_turns.saturating_add(1);
+    *cycle_turns_seen = cycle_turns_seen.saturating_add(1);
+    if let Some(u) = usage {
+        session_usage.add_assign(u);
+        if let Some(c) = u.cost.filter(|v| v.is_finite() && *v >= 0.0) {
+            *session_cost_usd = Some(session_cost_usd.unwrap_or(0.0) + c);
+        }
+        let ctx_tokens = u.input_tokens.saturating_add(u.output_tokens);
+        if ctx_tokens > 0 {
+            let max_tokens = context
+                .as_ref()
+                .map(|c| c.max_tokens)
+                .filter(|&m| m > 0)
+                .unwrap_or(if fallback_max_tokens > 0 {
+                    fallback_max_tokens
+                } else {
+                    256_000
+                });
+            *context = Some(anix_proto::trace::ContextWatermark {
+                tokens: ctx_tokens,
+                max_tokens,
+            });
+        }
+    }
+}
+
+/// Reconcile `CycleEnd.turns` against turns already counted live on `LlmResponse` so turns are
+/// neither missed (when a trace omits `llm_response`) nor double-counted.
+fn reconcile_cycle_end_turns(
+    total_turns: &mut u64,
+    cycle_turns_seen: &mut u64,
+    reported_turns: u32,
+) {
+    let remaining = u64::from(reported_turns).saturating_sub(*cycle_turns_seen);
+    *total_turns = total_turns.saturating_add(remaining);
+    *cycle_turns_seen = 0;
 }
 
 enum ApprovalSubMode {
@@ -1639,6 +1692,7 @@ impl Workbench {
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
                     }
+                    st.cycle_turns_seen = 0;
                     st.tps.on_cycle_start(Instant::now());
                     if !st.awaiting_user_cycle {
                         woke_async = true;
@@ -1676,6 +1730,21 @@ impl Workbench {
             } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_llm_response(usage.as_ref(), Instant::now());
+                    let fallback_max = st
+                        .handle
+                        .spec
+                        .max_tokens
+                        .filter(|&m| m > 0)
+                        .unwrap_or(self.draft_max_tokens);
+                    apply_live_llm_response_stats(
+                        &mut st.handle.session_usage,
+                        &mut st.handle.session_cost_usd,
+                        &mut st.handle.context,
+                        fallback_max,
+                        &mut st.total_turns,
+                        &mut st.cycle_turns_seen,
+                        usage.as_ref(),
+                    );
                     if let Some(u) = usage {
                         let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
                         let prov = (!st.handle.current_provider.is_empty())
@@ -1987,7 +2056,7 @@ impl Workbench {
                     cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
                     st.tps
                         .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
-                    st.total_turns = st.total_turns.saturating_add(u64::from(turns));
+                    reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
                     st.last_exit_code = Some(exit_code);
                     st.handle.busy = false;
                     st.busy_since = None;
@@ -2054,6 +2123,7 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.cycle_turns_seen = 0;
                     st.compacting = false;
                     st.tps.on_abort_or_idle();
                     st.queued_steering.clear();
@@ -2067,6 +2137,7 @@ impl Workbench {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.cycle_turns_seen = 0;
                     st.compacting = false;
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
@@ -2104,6 +2175,7 @@ impl Workbench {
                     st.handle.alive = false;
                     st.handle.busy = false;
                     st.busy_since = None;
+                    st.cycle_turns_seen = 0;
                     st.compacting = false;
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
@@ -3068,6 +3140,154 @@ mod tps_tests {
         assert!(
             (final_tps - 40.0).abs() < 0.2,
             "expected 40.0 t/s, got {final_tps}"
+        );
+    }
+
+    #[test]
+    fn live_llm_response_updates_usage_context_and_reconciles_turns_without_double_count() {
+        let mut session_usage = TokenUsage::default();
+        let mut session_cost_usd = None;
+        let mut context = Some(anix_proto::trace::ContextWatermark {
+            tokens: 0,
+            max_tokens: 128_000,
+        });
+        let mut total_turns = 0;
+        let mut cycle_turns_seen = 0;
+
+        let u1 = TokenUsage {
+            input_tokens: 4_000,
+            output_tokens: 500,
+            cached_tokens: Some(1_000),
+            cache_write_tokens: Some(200),
+            reasoning_tokens: Some(150),
+            cost: Some(0.012),
+        };
+        apply_live_llm_response_stats(
+            &mut session_usage,
+            &mut session_cost_usd,
+            &mut context,
+            256_000,
+            &mut total_turns,
+            &mut cycle_turns_seen,
+            Some(&u1),
+        );
+        assert_eq!(total_turns, 1);
+        assert_eq!(cycle_turns_seen, 1);
+        assert_eq!(session_usage.input_tokens, 4_000);
+        assert_eq!(session_usage.output_tokens, 500);
+        assert_eq!(session_usage.cached(), 1_000);
+        assert_eq!(session_usage.reasoning(), 150);
+        assert!((session_cost_usd.unwrap() - 0.012).abs() < 1e-9);
+        assert_eq!(
+            context,
+            Some(anix_proto::trace::ContextWatermark {
+                tokens: 4_500,
+                max_tokens: 128_000,
+            })
+        );
+
+        let u2 = TokenUsage {
+            input_tokens: 12_000,
+            output_tokens: 800,
+            cached_tokens: Some(4_000),
+            cache_write_tokens: Some(0),
+            reasoning_tokens: Some(250),
+            cost: Some(0.025),
+        };
+        apply_live_llm_response_stats(
+            &mut session_usage,
+            &mut session_cost_usd,
+            &mut context,
+            256_000,
+            &mut total_turns,
+            &mut cycle_turns_seen,
+            Some(&u2),
+        );
+        assert_eq!(total_turns, 2);
+        assert_eq!(cycle_turns_seen, 2);
+        assert_eq!(session_usage.input_tokens, 16_000);
+        assert_eq!(session_usage.output_tokens, 1_300);
+        assert_eq!(session_usage.cached(), 5_000);
+        assert_eq!(session_usage.reasoning(), 400);
+        assert!((session_cost_usd.unwrap() - 0.037).abs() < 1e-9);
+        assert_eq!(
+            context,
+            Some(anix_proto::trace::ContextWatermark {
+                tokens: 12_800,
+                max_tokens: 128_000,
+            })
+        );
+
+        // CycleEnd reports 2 turns: must NOT double-count, and resets cycle_turns_seen.
+        reconcile_cycle_end_turns(&mut total_turns, &mut cycle_turns_seen, 2);
+        assert_eq!(total_turns, 2);
+        assert_eq!(cycle_turns_seen, 0);
+
+        // Second cycle where trace omitted LlmResponse (e.g. legacy kernel): CycleEnd adds all 3.
+        reconcile_cycle_end_turns(&mut total_turns, &mut cycle_turns_seen, 3);
+        assert_eq!(total_turns, 5);
+        assert_eq!(cycle_turns_seen, 0);
+    }
+
+    #[test]
+    fn live_llm_response_zero_or_missing_usage_preserves_context_and_fallback_max() {
+        let mut session_usage = TokenUsage::default();
+        let mut session_cost_usd = None;
+        let mut context = None;
+        let mut total_turns = 0;
+        let mut cycle_turns_seen = 0;
+
+        // First response with real usage seeds context using fallback_max_tokens.
+        let u1 = TokenUsage {
+            input_tokens: 9_000,
+            output_tokens: 1_000,
+            ..TokenUsage::default()
+        };
+        apply_live_llm_response_stats(
+            &mut session_usage,
+            &mut session_cost_usd,
+            &mut context,
+            200_000,
+            &mut total_turns,
+            &mut cycle_turns_seen,
+            Some(&u1),
+        );
+        assert_eq!(
+            context,
+            Some(anix_proto::trace::ContextWatermark {
+                tokens: 10_000,
+                max_tokens: 200_000,
+            })
+        );
+
+        // Subsequent response with missing or zero usage increments turns but keeps context intact.
+        apply_live_llm_response_stats(
+            &mut session_usage,
+            &mut session_cost_usd,
+            &mut context,
+            200_000,
+            &mut total_turns,
+            &mut cycle_turns_seen,
+            None,
+        );
+        apply_live_llm_response_stats(
+            &mut session_usage,
+            &mut session_cost_usd,
+            &mut context,
+            200_000,
+            &mut total_turns,
+            &mut cycle_turns_seen,
+            Some(&TokenUsage::default()),
+        );
+        assert_eq!(total_turns, 3);
+        assert_eq!(cycle_turns_seen, 3);
+        assert_eq!(session_cost_usd, None);
+        assert_eq!(
+            context,
+            Some(anix_proto::trace::ContextWatermark {
+                tokens: 10_000,
+                max_tokens: 200_000,
+            })
         );
     }
 }
