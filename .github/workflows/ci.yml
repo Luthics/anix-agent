@@ -10,6 +10,7 @@ env:
 
 jobs:
   check:
+    name: Check (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,3 +21,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --lib
+
+  windows:
+    name: Clippy & Test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      # Runs unit tests plus tests/windows_e2e.rs (approve-wrap loopback IPC, platform helpers;
+      # the real-`anix.exe` trace test self-skips when Layer 1 is not installed).
+      - name: Test
+        run: cargo test
