@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -40,9 +39,9 @@ pub fn xdg_config_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("HOME environment variable is not set"))?;
+            let home = crate::platform::discover_home_dir().ok_or_else(|| {
+                io::Error::other("home directory environment variable is not set")
+            })?;
             home.join(".config")
         }
     };
@@ -54,9 +53,9 @@ pub fn xdg_cache_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("HOME environment variable is not set"))?;
+            let home = crate::platform::discover_home_dir().ok_or_else(|| {
+                io::Error::other("home directory environment variable is not set")
+            })?;
             home.join(".cache")
         }
     };
@@ -68,9 +67,9 @@ pub fn xdg_state_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("HOME environment variable is not set"))?;
+            let home = crate::platform::discover_home_dir().ok_or_else(|| {
+                io::Error::other("home directory environment variable is not set")
+            })?;
             home.join(".local/state")
         }
     };
@@ -404,11 +403,9 @@ impl ModelsCacheFile {
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         json.push('\n');
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_data()?;
         drop(f);
@@ -1108,11 +1105,7 @@ pub fn fmt_rate_short(rate: f64) -> String {
 }
 
 fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    Ok(())
+    crate::platform::ensure_dir_0700(dir)
 }
 
 #[cfg(test)]

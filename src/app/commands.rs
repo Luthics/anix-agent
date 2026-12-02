@@ -951,8 +951,8 @@ impl Workbench {
                     self.store.cwd.join(&default_name)
                 } else {
                     let expanded = if let Some(after) = rest.strip_prefix("~/") {
-                        std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join(after))
+                        crate::platform::discover_home_dir()
+                            .map(|h| h.join(after))
                             .unwrap_or_else(|| PathBuf::from(rest))
                     } else {
                         let p = PathBuf::from(rest);
@@ -1928,7 +1928,7 @@ impl Workbench {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             })
-            .unwrap_or_else(|| "vi".into());
+            .unwrap_or_else(|| crate::platform::default_editor().to_owned());
 
         if !path.exists() {
             if let Some(parent) = path.parent()
@@ -1945,15 +1945,7 @@ impl Workbench {
         let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
 
-        let status = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!(
-                    "{editor} \"{}\"",
-                    path.display().to_string().replace('"', "\\\"")
-                ),
-            ])
-            .status();
+        let status = crate::platform::run_external_editor(&editor, path);
 
         clear_tty_flusho();
         let _ = enable_raw_mode();
@@ -1977,7 +1969,7 @@ impl Workbench {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             })
-            .unwrap_or_else(|| "vi".into());
+            .unwrap_or_else(|| crate::platform::default_editor().to_owned());
 
         let tmp_path = std::env::temp_dir().join(format!(
             "anix-edit-{}.md",
@@ -1985,12 +1977,9 @@ impl Workbench {
         ));
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut f = crate::platform::open_private_file(&mut opts, &tmp_path)?;
             f.write_all(self.input.expanded_text().as_bytes())?;
             f.flush()?;
         }
@@ -2002,9 +1991,7 @@ impl Workbench {
         let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
 
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("{editor} \"{}\"", tmp_path.display())])
-            .status();
+        let status = crate::platform::run_external_editor(&editor, &tmp_path);
 
         clear_tty_flusho();
         let _ = enable_raw_mode();
@@ -2035,16 +2022,17 @@ impl Workbench {
     }
 
     pub(super) fn suspend_to_shell(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        if !crate::platform::supports_job_suspend() {
+            self.hint_line = Some("Ctrl+Z shell suspend is only supported on Unix".into());
+            return Ok(());
+        }
         self.reader_paused.store(true, Ordering::Release);
         thread::sleep(Duration::from_millis(75));
         let _ = terminal.clear_viewport_for_external();
         let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
 
-        // SAFETY: Standard POSIX job-control suspend; resumes cleanly when user runs `fg`.
-        unsafe {
-            libc::raise(libc::SIGTSTP);
-        }
+        crate::platform::suspend_self_to_shell();
 
         clear_tty_flusho();
         let _ = enable_raw_mode();

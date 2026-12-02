@@ -752,19 +752,7 @@ fn parse_offset_str(raw: &str) -> Option<i32> {
 }
 
 fn local_tz_offset_secs(unix_secs: i64) -> i32 {
-    #[cfg(unix)]
-    {
-        #[allow(deprecated)]
-        let t = unix_secs as libc::time_t;
-        // SAFETY: `tm` is zero-initialized and passed exclusively to POSIX `localtime_r`.
-        unsafe {
-            let mut tm: libc::tm = std::mem::zeroed();
-            if !libc::localtime_r(&t, &mut tm).is_null() {
-                return tm.tm_gmtoff as i32;
-            }
-        }
-    }
-    0
+    crate::platform::local_tz_offset_secs(unix_secs)
 }
 
 /// Resolve a timezone specifier into seconds east of UTC.

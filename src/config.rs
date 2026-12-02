@@ -5,10 +5,8 @@
 //! providers, models, and API keys in `~/.config/anix/config.toml`).
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -103,10 +101,7 @@ pub struct AgentState {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        let bang_shell = env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
+        let bang_shell = crate::platform::default_shell();
         Self {
             default_mode: ApprovalPolicy::Ask,
             bang_mode: BangMode::Attach,
@@ -524,11 +519,9 @@ impl AgentConfig {
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         json.push('\n');
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_data()?;
         drop(f);
@@ -691,11 +684,9 @@ impl AgentState {
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         json.push('\n');
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_data()?;
         drop(f);

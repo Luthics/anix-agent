@@ -533,42 +533,20 @@ impl Workbench {
         hook_path: &std::path::Path,
         current: HookState,
     ) -> Result<String, String> {
-        use std::os::unix::fs::symlink;
-
-        if let Some(parent) = hook_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         match current {
-            HookState::Enabled => {
-                // Only mask with `/dev/null` when safe (symlink or replaceable); refuse clobbering
-                // non-symlink custom script silently.
-                let is_symlink = std::fs::symlink_metadata(hook_path)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if !is_symlink {
-                    return Err(format!(
-                        "`{name}` is a custom file (not a symlink); edit or mask manually"
-                    ));
-                }
-                let _ = std::fs::remove_file(hook_path);
-                symlink("/dev/null", hook_path).map_err(|e| e.to_string())?;
-                Ok(format!("masked `{name}` (/dev/null) — press c to /compact"))
-            }
+            HookState::Enabled => crate::platform::mask_hook(name, hook_path),
             HookState::Masked | HookState::Missing => {
                 let is_standard =
                     matches!(name, "10-agents-md" | "15-memory" | "20-skills" | "30-tips");
                 if !is_standard {
                     return Err(format!(
-                        "cannot auto-restore non-builtin hook `{name}`; symlink your script manually"
+                        "cannot auto-restore non-builtin hook `{name}`; install your script manually"
                     ));
                 }
                 let Some(hook_bin) = resolve_anix_hook_bin(&self.anix_bin) else {
                     return Err("could not locate `anix-hook` binary in libexec/anix/".into());
                 };
-                if hook_path.exists() || std::fs::symlink_metadata(hook_path).is_ok() {
-                    let _ = std::fs::remove_file(hook_path);
-                }
-                symlink(&hook_bin, hook_path).map_err(|e| e.to_string())?;
+                crate::platform::enable_builtin_hook(&hook_bin, hook_path)?;
                 Ok(format!("enabled `{name}` — press c to /compact"))
             }
         }
@@ -1906,7 +1884,7 @@ type: project
                             } else {
                                 let mut iso = WorkerIsolation::Shared;
                                 if let Some(mut w) = self.workers.remove(id) {
-                                    w.handle.stop(libc::SIGTERM);
+                                    w.handle.stop(crate::platform::StopSignal::Terminate);
                                     iso = std::mem::take(&mut w.isolation);
                                 }
                                 if self.focused_worker == *id {
@@ -1926,10 +1904,10 @@ type: project
                             if let Some(pid) = sub.pid
                                 && pid > 0
                             {
-                                // SAFETY: User explicitly requested terminating sub-agent PID via `^W` -> `x`.
-                                unsafe {
-                                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                                }
+                                crate::platform::signal_pid(
+                                    pid,
+                                    crate::platform::StopSignal::Terminate,
+                                );
                             }
                             if let Some(st) = self.workers.get_mut(parent_wid) {
                                 st.active_subagents.retain(|s| s.id != sub.id);
@@ -2349,13 +2327,10 @@ type: project
 }
 
 fn inspect_hook_state(path: &std::path::Path) -> HookState {
-    if let Ok(target) = std::fs::read_link(path)
-        && target == std::path::Path::new("/dev/null")
-    {
+    if crate::platform::is_hook_masked(path) {
         return HookState::Masked;
     }
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => HookState::Masked,
         Ok(meta) if meta.is_file() => HookState::Enabled,
         _ => HookState::Missing,
     }

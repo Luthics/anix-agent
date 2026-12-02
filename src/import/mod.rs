@@ -9,7 +9,6 @@ mod codex;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -269,11 +268,9 @@ pub fn write_imported_wal(
     }
     let tmp_path = wal_path.with_extension(format!("wal.tmp.{}", uuid::Uuid::new_v4().simple()));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = crate::platform::open_private_file(&mut opts, &tmp_path)
             .map_err(|e| format!("open temp wal failed: {e}"))?;
         for ev in &events {
             let line =
@@ -425,18 +422,7 @@ This conversation was imported from {}. Earlier tool calls from {} are summarize
 }
 
 fn is_hook_mask_or_non_exec(path: &Path) -> bool {
-    if let Ok(target) = fs::read_link(path)
-        && target == Path::new("/dev/null")
-    {
-        return true;
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return true;
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return true;
-    }
-    (meta.permissions().mode() & 0o111) == 0
+    crate::platform::is_hook_masked(path) || !crate::platform::is_executable(path)
 }
 
 fn run_hook_fail_open(path: &Path, stdin_data: &str, cwd: &Path) -> io::Result<String> {

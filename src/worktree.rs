@@ -295,10 +295,8 @@ fn copy_tree_bounded(
             // `copy_file_range` on Linux when supported.
             fs::copy(&src_path, &dst_path)
                 .map_err(|e| format!("failed copying `{}`: {e}", src_path.display()))?;
-        } else if ft.is_symlink()
-            && let Ok(target) = fs::read_link(&src_path)
-        {
-            let _ = std::os::unix::fs::symlink(target, &dst_path);
+        } else if ft.is_symlink() {
+            let _ = crate::platform::copy_or_symlink(&src_path, &dst_path);
         }
     }
     Ok(())

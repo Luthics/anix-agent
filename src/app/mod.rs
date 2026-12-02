@@ -593,18 +593,9 @@ struct Workbench {
     should_quit: bool,
 }
 
-/// Check whether a POSIX PID is still alive without signaling it (`kill(pid, 0)`).
+/// Check whether an OS PID is still alive without signaling it.
 pub(super) fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` performs existence/permission check only and sends no signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
+    crate::platform::pid_is_alive(pid)
 }
 
 /// Boot and run the interactive `anix-agent` Inline TUI workbench.
@@ -1282,7 +1273,7 @@ impl Workbench {
 
     fn spawn_main_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         if let Some(mut old) = self.workers.remove("main") {
-            old.handle.stop(libc::SIGTERM);
+            old.handle.stop(crate::platform::StopSignal::Terminate);
         }
         let safe_leaf = resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
         if safe_leaf != self.meta.active_leaf {
@@ -1378,7 +1369,7 @@ impl Workbench {
         } else {
             Vec::new()
         };
-        old.handle.stop(libc::SIGTERM);
+        old.handle.stop(crate::platform::StopSignal::Terminate);
         let mut spec = old.handle.spec.clone();
         if let Some(w) = new_wal {
             spec.wal_path = w;
@@ -1505,13 +1496,10 @@ impl Workbench {
                 if let Some(pid) = sub.pid
                     && pid > 0
                 {
-                    // SAFETY: Terminating child sub-agent during workbench shutdown.
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                    }
+                    crate::platform::signal_pid(pid, crate::platform::StopSignal::Terminate);
                 }
             }
-            w.handle.stop(libc::SIGTERM);
+            w.handle.stop(crate::platform::StopSignal::Terminate);
             let _ = finalize_isolation(&w.isolation);
         }
     }
@@ -2679,15 +2667,12 @@ impl Workbench {
             .workers
             .get(&wid)
             .filter(|st| st.handle.busy)
-            .map(|st| st.handle.pid as libc::pid_t);
+            .map(|st| st.handle.pid);
         let Some(pid) = pid else {
             return Ok(false);
         };
         if pid > 0 {
-            // SAFETY: Forwarding SIGINT to active direct child `anix`.
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
+            crate::platform::signal_pid(pid, crate::platform::StopSignal::Interrupt);
         }
         if let Some(st) = self.workers.get_mut(&wid) {
             st.queued_steering.clear();

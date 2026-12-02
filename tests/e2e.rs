@@ -540,8 +540,8 @@ for line in sys.stdin:
 
     // Drain any buffered events before intentional stop, then verify stop(SIGTERM) emits no exit=143.
     while ev_rx.try_recv().is_ok() {}
-    w1.stop(libc::SIGTERM);
-    main_worker.stop(libc::SIGTERM);
+    w1.stop(anix_agent::platform::StopSignal::Terminate);
+    main_worker.stop(anix_agent::platform::StopSignal::Terminate);
     let drain_deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < drain_deadline {
         if let Ok(msg) = ev_rx.recv_timeout(Duration::from_millis(50)) {

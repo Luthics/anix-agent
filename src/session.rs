@@ -4,7 +4,6 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -209,9 +208,8 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn open(cwd: &Path) -> io::Result<Self> {
-        let home_dir = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("HOME environment variable is not set"))?;
+        let home_dir = crate::platform::discover_home_dir()
+            .ok_or_else(|| io::Error::other("home directory environment variable is not set"))?;
 
         let data_dir = env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
@@ -221,11 +219,7 @@ impl SessionStore {
 
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir).join("anix-agent"),
-            None => {
-                // SAFETY: `geteuid(2)` cannot fail.
-                let uid = unsafe { libc::geteuid() };
-                PathBuf::from(format!("/tmp/anix-agent-{uid}"))
-            }
+            None => crate::platform::default_runtime_dir(),
         };
 
         let config_agents_dir = env::var_os("XDG_CONFIG_HOME")
@@ -261,12 +255,9 @@ impl SessionStore {
             .map(|existing| existing != BUILTIN_DEFAULT_AGENT)
             .unwrap_or(true);
         if needs_write {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o755)
-                .open(&dest)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            let mut f = crate::platform::open_exec_file(&mut opts, &dest)?;
             f.write_all(BUILTIN_DEFAULT_AGENT.as_bytes())?;
             f.flush()?;
         }
@@ -570,11 +561,9 @@ impl SessionStore {
             text: trimmed.to_owned(),
         };
         let line = serde_json::to_string(&entry).map_err(io::Error::other)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        let mut f = crate::platform::open_private_file(&mut opts, &path)?;
         writeln!(f, "{line}")?;
         Ok(())
     }
@@ -621,11 +610,9 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
     let tmp = session_dir.join(format!(".meta_{}.tmp", Uuid::new_v4().simple()));
     let json = serde_json::to_string_pretty(meta)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
     f.write_all(json.as_bytes())?;
     f.sync_data()?;
     drop(f);
@@ -637,8 +624,8 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
 /// Resolve the Layer 1 `anix` executable path (`--anix-bin` > `$ANIX_BIN` > `$PATH` > `~/.local/bin/anix` > sibling).
 pub fn resolve_anix_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(p) = explicit {
-        if is_executable(p) {
-            return Ok(p.to_path_buf());
+        if let Some(found) = crate::platform::resolve_exe_candidate(p) {
+            return Ok(found);
         }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -649,31 +636,27 @@ pub fn resolve_anix_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
         && !env_p.trim().is_empty()
     {
         let p = PathBuf::from(env_p.trim());
-        if is_executable(&p) {
-            return Ok(p);
+        if let Some(found) = crate::platform::resolve_exe_candidate(&p) {
+            return Ok(found);
         }
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join("anix");
-            if is_executable(&cand) {
-                return Ok(cand);
+            if let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix")) {
+                return Ok(found);
             }
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/anix");
-        if is_executable(&local) {
-            return Ok(local);
-        }
+    if let Some(home) = crate::platform::discover_home_dir()
+        && let Some(found) = crate::platform::resolve_exe_candidate(&home.join(".local/bin/anix"))
+    {
+        return Ok(found);
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
+        && let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix"))
     {
-        let sibling = dir.join("anix");
-        if is_executable(&sibling) {
-            return Ok(sibling);
-        }
+        return Ok(found);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -897,15 +880,11 @@ fn first_meaningful_line(body: &str) -> Option<String> {
 }
 
 pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    crate::platform::ensure_dir_0700(dir)
 }
 
 pub fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable(path)
 }
 
 fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {

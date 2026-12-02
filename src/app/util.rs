@@ -455,9 +455,7 @@ pub(super) fn project_memory_key(cwd: &std::path::Path) -> String {
 }
 
 pub(super) fn anix_config_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = crate::platform::discover_home_dir().unwrap_or_else(std::env::temp_dir);
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -473,9 +471,7 @@ pub(super) fn anix_hooks_pre_context_dir() -> PathBuf {
 }
 
 pub(super) fn anix_memory_dir(cwd: &std::path::Path) -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = crate::platform::discover_home_dir().unwrap_or_else(std::env::temp_dir);
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -494,11 +490,13 @@ pub(super) fn resolve_anix_hook_bin(anix_bin: &std::path::Path) -> Option<PathBu
     {
         candidates.push(prefix.join("libexec/anix/anix-hook"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/libexec/anix/anix-hook"));
+    if let Some(home) = crate::platform::discover_home_dir() {
+        candidates.push(home.join(".local/libexec/anix/anix-hook"));
     }
     candidates.push(PathBuf::from("/usr/local/libexec/anix/anix-hook"));
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find_map(|p| crate::platform::resolve_exe_candidate(&p))
 }
 
 pub(super) fn parse_memory_frontmatter_type(raw: &str) -> Option<String> {

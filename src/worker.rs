@@ -1,11 +1,8 @@
 //! Layer 3 supervisor driving `anix` v0.4.0 worker processes strictly through external POSIX
 //! protocols: `--inbox`, `--trace-fd`, `-c`/`--leaf`, `anix fork`, `--notify`, and Maildir envelopes.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{FromRawFd, RawFd};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
 
 /// Status of an ephemeral live progress checklist step published via `aplan` / `plan_update`.
@@ -293,11 +291,9 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Spawn a persistent `anix --inbox` child attached to a private `--trace-fd 9` pipe.
+    /// Spawn a persistent `anix --inbox` child attached to a private OS trace channel.
     pub fn spawn(spec: WorkerSpec, tx: mpsc::Sender<WorkerMessage>) -> io::Result<Self> {
         ensure_maildir(&spec.inbox_dir)?;
-
-        let (trace_r, trace_w) = create_pipe_cloexec()?;
 
         let mut cmd = Command::new(&spec.anix_bin);
         let idle_timeout_s = spec.idle_timeout_secs.to_string();
@@ -309,8 +305,6 @@ impl WorkerHandle {
                 &idle_timeout_s,
                 "--inbox-debounce-ms",
                 "50",
-                "--trace-fd",
-                "9",
                 "--stderr",
                 "explicit",
                 "-c",
@@ -381,50 +375,11 @@ impl WorkerHandle {
 
         cmd.arg(&spec.agent_path);
 
-        // SAFETY: `pre_exec` invokes only async-signal-safe `dup2` / `fcntl` / `close`.
-        // Isolates FDs `3..=8` so inherited host descriptors are never misread as `anix` extra input FDs.
-        unsafe {
-            cmd.pre_exec(move || {
-                if trace_w != 9 {
-                    if libc::dup2(trace_w, 9) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if trace_w > 9 {
-                        let _ = libc::close(trace_w);
-                    }
-                } else {
-                    let flags = libc::fcntl(9, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(9, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                if trace_r > 9 {
-                    let _ = libc::close(trace_r);
-                }
-                for fd in 3..=8 {
-                    let _ = libc::close(fd);
-                }
-                Ok(())
-            });
-        }
-
+        let mut prepared_trace = PreparedTrace::prepare(&mut cmd)?;
         let spawn_res = cmd.spawn();
-        // Parent MUST close write end of trace pipe immediately so reader sees EOF on child exit.
-        // SAFETY: `trace_w` is owned by parent.
-        unsafe {
-            libc::close(trace_w);
-        }
+        prepared_trace.after_spawn_close_child_end();
 
-        let mut child = match spawn_res {
-            Ok(c) => c,
-            Err(err) => {
-                // SAFETY: `trace_r` owned by parent on error path.
-                unsafe {
-                    libc::close(trace_r);
-                }
-                return Err(err);
-            }
-        };
+        let mut child = spawn_res?;
         let pid = child.id();
         let instance_id = NEXT_WORKER_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let silenced = Arc::new(AtomicBool::new(false));
@@ -432,28 +387,13 @@ impl WorkerHandle {
         // Spawn trace JSONL reader thread.
         let worker_id_trace = spec.id.clone();
         let tx_trace = tx.clone();
-        let silenced_trace = Arc::clone(&silenced);
-        // SAFETY: `trace_r` is exclusively owned by this thread.
-        let trace_file = unsafe { File::from_raw_fd(trace_r) };
-        thread::spawn(move || {
-            let reader = BufReader::new(trace_file);
-            for line_res in reader.lines() {
-                if silenced_trace.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(line) = line_res else { break };
-                if silenced_trace.load(Ordering::Acquire) {
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(event) = parse_trace_line(&worker_id_trace, trimmed)
-                    && tx_trace.send(WorkerMessage { instance_id, event }).is_err()
-                {
-                    break;
-                }
+        prepared_trace.start_reader(Arc::clone(&silenced), move |line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(event) = parse_trace_line(&worker_id_trace, trimmed) {
+                let _ = tx_trace.send(WorkerMessage { instance_id, event });
             }
         });
 
@@ -614,8 +554,8 @@ impl WorkerHandle {
         Ok(())
     }
 
-    /// Gracefully stop the worker (`SIGINT` or `SIGTERM` -> up to 3.5s grace -> `SIGKILL`).
-    pub fn stop(&mut self, sig: libc::c_int) {
+    /// Gracefully stop the worker (`Interrupt` or `Terminate` -> up to 3.5s grace -> kill).
+    pub fn stop(&mut self, sig: StopSignal) {
         // Silence trace/stderr forwarding BEFORE signaling so intentional restarts never leak a
         // trailing `run_end` (`exit=143`) into the UI or corrupt a newly spawned replacement.
         self.silenced.store(true, Ordering::SeqCst);
@@ -624,13 +564,7 @@ impl WorkerHandle {
             self.busy = false;
             return;
         };
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            // SAFETY: Delivering signal to owned direct child PID.
-            unsafe {
-                libc::kill(pid, sig);
-            }
-        }
+        platform::signal_pid(child.id(), sig);
         let deadline = Instant::now() + Duration::from_millis(3500);
         loop {
             match child.try_wait() {
@@ -652,7 +586,7 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        self.stop(libc::SIGTERM);
+        self.stop(StopSignal::Terminate);
     }
 }
 
@@ -696,11 +630,9 @@ fn deliver_maildir_raw(dir: &Path, encoded: &str) -> io::Result<String> {
     let tmp_path = dir.join("tmp").join(&filename);
     let new_path = dir.join("new").join(&filename);
 
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut f = platform::open_private_file(&mut opts, &tmp_path)?;
     f.write_all(encoded.as_bytes())?;
     f.sync_data()?;
     drop(f);
@@ -911,27 +843,6 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
 
 fn str_field(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or("").to_owned()
-}
-
-fn create_pipe_cloexec() -> io::Result<(RawFd, RawFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-int buffer for `pipe(2)`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for &fd in &fds {
-        // SAFETY: Standard `fcntl(F_GETFD/F_SETFD)` on newly created pipe FDs.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
-            return Err(err);
-        }
-    }
-    Ok((fds[0], fds[1]))
 }
 
 fn env_self_exe() -> PathBuf {

@@ -1907,7 +1907,7 @@ fn detect_dragged_files(raw: &str, cwd: &Path) -> Option<Vec<DraggedFile>> {
             || cleaned.starts_with("./")
             || cleaned.starts_with("../");
         let candidate = if let Some(rest) = cleaned.strip_prefix("~/") {
-            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            let home = crate::platform::discover_home_dir()?;
             home.join(rest)
         } else {
             let p = PathBuf::from(&cleaned);

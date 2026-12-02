@@ -7,21 +7,16 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::cli::ApprovalPolicy;
-use crate::session::is_executable;
+use crate::platform::{self, LocalIpcServer, LocalIpcStream};
 
 const DENY_TO_MODEL_EXIT: u8 = 126;
 const ABORT_TEMPFAIL_EXIT: u8 = 75;
@@ -107,7 +102,7 @@ impl PendingApproval {
 /// Session-scoped Unix domain socket server accepting approval queries from `approve-wrap`.
 #[derive(Debug)]
 pub struct ApprovalServer {
-    socket_path: PathBuf,
+    ipc: LocalIpcServer,
 }
 
 impl ApprovalServer {
@@ -115,83 +110,51 @@ impl ApprovalServer {
         runtime_dir: &Path,
         on_request: impl Fn(PendingApproval) + Send + 'static,
     ) -> io::Result<Self> {
-        let short_name = format!(
-            "ap-{}-{}.sock",
-            std::process::id(),
-            &Uuid::new_v4().simple().to_string()[..6]
-        );
-        // macOS `sun_path` limit is 104 bytes; fall back to `/tmp/anix-agent-<uid>` if needed.
-        let base_dir = if runtime_dir.join(&short_name).as_os_str().len() < 96 {
-            runtime_dir.to_path_buf()
-        } else {
-            // SAFETY: `geteuid(2)` cannot fail.
-            let uid = unsafe { libc::geteuid() };
-            PathBuf::from(format!("/tmp/anix-agent-{uid}"))
-        };
-        fs::create_dir_all(&base_dir)?;
-        let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
-        let socket_path = base_dir.join(&short_name);
-        let _ = fs::remove_file(&socket_path);
-
-        let listener = UnixListener::bind(&socket_path)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
-
-        thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(stream) = conn else {
-                    break;
-                };
-                let (reply_tx, reply_rx) = mpsc::sync_channel::<ApprovalResponseWire>(1);
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                });
-                let mut line = String::new();
-                if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
-                    continue;
-                }
-                let Ok(req) = serde_json::from_str::<ApprovalRequestWire>(line.trim()) else {
-                    let _ = write_response(
-                        stream,
-                        &ApprovalResponseWire::Abort {
-                            reason: "malformed approval request".into(),
-                        },
-                    );
-                    continue;
-                };
-
-                on_request(PendingApproval {
-                    worker_id: req.worker_id,
-                    cmd: req.cmd,
-                    cwd: req.cwd,
-                    reply_tx: Some(reply_tx),
-                });
-
-                // Respond on a lightweight detached thread so concurrent workers never head-of-line block.
-                thread::spawn(move || {
-                    let resp = reply_rx.recv().unwrap_or(ApprovalResponseWire::Abort {
-                        reason: "approval session closed".into(),
-                    });
-                    let _ = write_response(stream, &resp);
-                });
+        let ipc = LocalIpcServer::bind(runtime_dir, "ap", move |stream| {
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<ApprovalResponseWire>(1);
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => return,
+            });
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
+                return;
             }
-        });
+            let Ok(req) = serde_json::from_str::<ApprovalRequestWire>(line.trim()) else {
+                let _ = write_response(
+                    stream,
+                    &ApprovalResponseWire::Abort {
+                        reason: "malformed approval request".into(),
+                    },
+                );
+                return;
+            };
 
-        Ok(Self { socket_path })
+            on_request(PendingApproval {
+                worker_id: req.worker_id,
+                cmd: req.cmd,
+                cwd: req.cwd,
+                reply_tx: Some(reply_tx),
+            });
+
+            // Respond on a lightweight detached thread so concurrent workers never head-of-line block.
+            thread::spawn(move || {
+                let resp = reply_rx.recv().unwrap_or(ApprovalResponseWire::Abort {
+                    reason: "approval session closed".into(),
+                });
+                let _ = write_response(stream, &resp);
+            });
+        })?;
+
+        Ok(Self { ipc })
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.ipc.endpoint_path()
     }
 }
 
-impl Drop for ApprovalServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
-    }
-}
-
-fn write_response(mut stream: UnixStream, resp: &ApprovalResponseWire) -> io::Result<()> {
+fn write_response(mut stream: LocalIpcStream, resp: &ApprovalResponseWire) -> io::Result<()> {
     let mut line =
         serde_json::to_string(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     line.push('\n');
@@ -263,7 +226,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
-    let mut stream = match UnixStream::connect(ipc) {
+    let mut stream = match LocalIpcStream::connect(ipc) {
         Ok(s) => s,
         Err(err) => {
             eprintln!(
@@ -315,12 +278,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
             let mut exec_args = shell_args;
             exec_args[cmd_idx] = final_cmd;
             let resolved_shell = resolve_shell_bin(shell_spec);
-            let err = Command::new(&resolved_shell).args(&exec_args).exec();
-            eprintln!(
-                "anix-agent approve-wrap: failed to exec `{}`: {err}",
-                resolved_shell.display()
-            );
-            ExitCode::FAILURE
+            platform::exec_or_run_command(&resolved_shell, &exec_args)
         }
         ApprovalResponseWire::Deny { reason } => {
             println!("Error: {reason}");
@@ -334,35 +292,32 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
 }
 
 fn resolve_shell_bin(spec: &str) -> PathBuf {
-    if spec.contains('/') {
+    if spec.contains('/') || spec.contains('\\') {
         if let Some(rest) = spec.strip_prefix("~/")
-            && let Some(home) = env::var_os("HOME")
+            && let Some(home) = platform::discover_home_dir()
         {
-            return PathBuf::from(home).join(rest);
+            return home.join(rest);
         }
         return PathBuf::from(spec);
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            let cand = dir.join(spec);
-            if is_executable(&cand) {
-                return cand;
+            if let Some(found) = platform::resolve_exe_candidate(&dir.join(spec)) {
+                return found;
             }
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let libexec = PathBuf::from(home).join(".local/libexec/anix").join(spec);
-        if is_executable(&libexec) {
-            return libexec;
-        }
+    if let Some(home) = platform::discover_home_dir()
+        && let Some(found) =
+            platform::resolve_exe_candidate(&home.join(".local/libexec/anix").join(spec))
+    {
+        return found;
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
+        && let Some(found) = platform::resolve_exe_candidate(&dir.join(spec))
     {
-        let sibling = dir.join(spec);
-        if is_executable(&sibling) {
-            return sibling;
-        }
+        return found;
     }
     PathBuf::from(spec)
 }

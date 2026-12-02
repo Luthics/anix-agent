@@ -3,7 +3,6 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -170,8 +169,9 @@ fn resolve_prefix(explicit: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(prefix.to_path_buf());
         }
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
-    Ok(PathBuf::from(home).join(".local"))
+    let home = crate::platform::discover_home_dir()
+        .ok_or_else(|| "home directory is not set".to_owned())?;
+    Ok(home.join(".local"))
 }
 
 fn resolve_config_dir() -> Result<PathBuf, String> {
@@ -180,8 +180,9 @@ fn resolve_config_dir() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(xdg).join("anix"));
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
-    Ok(PathBuf::from(home).join(".config").join("anix"))
+    let home = crate::platform::discover_home_dir()
+        .ok_or_else(|| "home directory is not set".to_owned())?;
+    Ok(home.join(".config").join("anix"))
 }
 
 pub fn normalize_tag(raw: &str) -> String {
@@ -278,7 +279,7 @@ fn resolve_latest_tag(repo: &str) -> Result<String, String> {
         .args([
             "-fsSL",
             "-o",
-            "/dev/null",
+            crate::platform::null_device(),
             "-w",
             "%{url_effective}",
             &latest_url,
@@ -507,41 +508,14 @@ fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically installs an executable file (`0755`) via a sibling temp file + `rename` so replacing
-/// a running binary on Linux never hits `ETXTBSY`.
+/// Atomically installs an executable file via a sibling temp file + `rename` so replacing
+/// a running binary never hits `ETXTBSY`.
 fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst
-        .parent()
-        .ok_or_else(|| format!("invalid destination path: {}", dst.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
-    let tmp = parent.join(format!(".{name}.update.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    fs::copy(src, &tmp)
-        .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("failed to chmod {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to move {} -> {}: {e}", tmp.display(), dst.display())
-    })?;
-    Ok(())
+    crate::platform::atomic_install_exec(src, dst)
 }
 
 fn force_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-    }
-    let _ = fs::remove_file(link_path);
-    symlink(target, link_path).map_err(|e| {
-        format!(
-            "failed to create symlink {} -> {}: {e}",
-            link_path.display(),
-            target.display()
-        )
-    })
+    crate::platform::link_or_copy_alias(target, link_path)
 }
 
 struct TempDirGuard(PathBuf);
@@ -657,7 +631,7 @@ fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Re
         for hook_name in ["10-agents-md", "15-memory", "20-skills", "30-tips"] {
             let link = hooks_dir.join(hook_name);
             if fs::symlink_metadata(&link).is_err() {
-                symlink(&hook_bin, &link).map_err(|e| {
+                crate::platform::enable_builtin_hook(&hook_bin, &link).map_err(|e| {
                     format!(
                         "failed to link hook {} -> {}: {e}",
                         link.display(),
@@ -745,14 +719,9 @@ mod tests {
             fs::read(prefix.join("bin/anix-agent")).expect("read"),
             b"agent-bin"
         );
-        assert_eq!(
-            fs::metadata(prefix.join("bin/anix-agent"))
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
+        assert!(crate::platform::is_executable(
+            &prefix.join("bin/anix-agent")
+        ));
 
         // Stage anix full FHS layout including asub
         let anix_stage = tmp.path().join("anix-stage");

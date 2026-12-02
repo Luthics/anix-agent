@@ -8,6 +8,7 @@ pub mod import;
 pub mod input;
 pub mod markdown;
 pub mod models;
+pub mod platform;
 pub mod pricing;
 pub mod session;
 pub mod statusbar;

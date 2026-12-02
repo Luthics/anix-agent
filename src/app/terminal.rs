@@ -509,20 +509,7 @@ pub(super) type UiTerminal = DynamicInlineTerminal<Stdout>;
 /// Clear macOS/BSD `FLUSHO` output-discard latch in case `Ctrl+O` (`VDISCARD`) was hit while in
 /// cooked mode (`$EDITOR` / `Ctrl+Z`), preventing silent stdout swallowing.
 pub(super) fn clear_tty_flusho() {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    unsafe {
-        let mut tio: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDOUT_FILENO, &mut tio) == 0 && (tio.c_lflag & libc::FLUSHO) != 0
-        {
-            tio.c_lflag &= !libc::FLUSHO;
-            let _ = libc::tcsetattr(libc::STDOUT_FILENO, libc::TCSANOW, &tio);
-        }
-    }
+    crate::platform::clear_tty_flusho();
 }
 
 pub(super) struct TerminalGuard;
