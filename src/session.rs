@@ -231,7 +231,7 @@ impl SessionStore {
         ensure_dir_0700(&data_dir)?;
         ensure_dir_0700(&runtime_dir)?;
 
-        let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let canonical_cwd = crate::platform::canonicalize_display(cwd);
         let project_slug = compute_project_slug(&canonical_cwd);
 
         Ok(Self {
@@ -272,12 +272,12 @@ impl SessionStore {
 
         let expanded = expand_tilde(raw, &self.home_dir);
         if expanded.is_file() {
-            return Ok(fs::canonicalize(&expanded).unwrap_or(expanded));
+            return Ok(crate::platform::canonicalize_display(&expanded));
         }
 
         let rel_cwd = self.cwd.join(&expanded);
         if rel_cwd.is_file() {
-            return Ok(fs::canonicalize(&rel_cwd).unwrap_or(rel_cwd));
+            return Ok(crate::platform::canonicalize_display(&rel_cwd));
         }
 
         for cand in [
@@ -285,7 +285,7 @@ impl SessionStore {
             self.config_agents_dir.join(format!("{raw}.agent")),
         ] {
             if cand.is_file() {
-                return Ok(fs::canonicalize(&cand).unwrap_or(cand));
+                return Ok(crate::platform::canonicalize_display(&cand));
             }
         }
 

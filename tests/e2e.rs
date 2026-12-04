@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end integration tests for `anix-agent` (Layer 3):
 //! 1. Always-on `approve-wrap` + 0600 UDS `ApprovalServer` IPC tests (Allow, Edit, Deny exit 126,
 //!    Fail-Closed exit 75).

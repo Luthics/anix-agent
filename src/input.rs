@@ -1814,7 +1814,14 @@ fn split_dragged_path_tokens(raw: &str) -> Vec<String> {
                 if c == q {
                     quote = None;
                 } else if q == '"' && c == '\\' {
-                    if let Some(next) = chars.next() {
+                    if cfg!(windows) {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                            cur.push('"');
+                        } else {
+                            cur.push(c);
+                        }
+                    } else if let Some(next) = chars.next() {
                         cur.push(next);
                     }
                 } else {
@@ -1897,15 +1904,27 @@ fn detect_dragged_files(raw: &str, cwd: &Path) -> Option<Vec<DraggedFile>> {
     if tokens.is_empty() || tokens.len() > 32 {
         return None;
     }
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_canon = crate::platform::canonicalize_display(cwd);
     let mut out = Vec::with_capacity(tokens.len());
 
     for tok in tokens {
         let cleaned = decode_file_uri(&tok).unwrap_or(tok);
+        let looks_like_windows_drive = {
+            let b = cleaned.as_bytes();
+            b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+        };
         let looks_like_explicit_path = cleaned.starts_with('/')
             || cleaned.starts_with("~/")
             || cleaned.starts_with("./")
-            || cleaned.starts_with("../");
+            || cleaned.starts_with("../")
+            || (cfg!(windows)
+                && (looks_like_windows_drive
+                    || cleaned.starts_with(".\\")
+                    || cleaned.starts_with("..\\")
+                    || cleaned.starts_with("\\\\")));
         let candidate = if let Some(rest) = cleaned.strip_prefix("~/") {
             let home = crate::platform::discover_home_dir()?;
             home.join(rest)
@@ -1921,7 +1940,7 @@ fn detect_dragged_files(raw: &str, cwd: &Path) -> Option<Vec<DraggedFile>> {
         if candidate.is_file()
             && let Some(mime) = image_mime_for_path(&candidate)
         {
-            let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
+            let canonical = crate::platform::canonicalize_display(&candidate);
             out.push(DraggedFile::Image {
                 mime: mime.to_owned(),
                 path: canonical,
@@ -1935,9 +1954,16 @@ fn detect_dragged_files(raw: &str, cwd: &Path) -> Option<Vec<DraggedFile>> {
             return None;
         }
         let is_dir = candidate.is_dir();
-        let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
+        let canonical = crate::platform::canonicalize_display(&candidate);
         let rel_display = match canonical.strip_prefix(&cwd_canon) {
-            Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+            Ok(rel) if !rel.as_os_str().is_empty() => {
+                let s = rel.display().to_string();
+                if cfg!(windows) {
+                    s.replace('\\', "/")
+                } else {
+                    s
+                }
+            }
             _ => canonical.display().to_string(),
         };
         let suffix = if is_dir && !rel_display.ends_with('/') {

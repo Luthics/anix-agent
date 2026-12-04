@@ -122,7 +122,29 @@ pub(super) fn capture_clipboard_image(
         Ok(None)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let dest_ps = dest.display().to_string().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+             if ($null -ne $img) {{ $img.Save('{dest_ps}', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' }}"
+        );
+        if let Ok(out) = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+            && dest.is_file()
+            && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 0
+        {
+            return Ok(Some(("image/png".into(), dest)));
+        }
+        let _ = std::fs::remove_file(&dest);
+        Ok(None)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         for (bin, args) in [
             ("wl-paste", vec!["--no-newline", "--type", "image/png"]),
@@ -144,71 +166,129 @@ pub(super) fn capture_clipboard_image(
 }
 
 pub(super) fn read_clipboard_text() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
-    #[cfg(not(target_os = "macos"))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-paste", &["--no-newline"]),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-    ];
-    for &(bin, args) in candidates {
-        if let Ok(out) = std::process::Command::new(bin).args(args).output()
-            && out.status.success()
-        {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).into_owned();
             if !s.is_empty() {
                 return Some(s);
             }
         }
+        None
     }
-    None
+
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
+        #[cfg(not(target_os = "macos"))]
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+        ];
+        for &(bin, args) in candidates {
+            if let Ok(out) = std::process::Command::new(bin).args(args).output()
+                && out.status.success()
+            {
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn write_clipboard_text(text: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::Stdio;
 
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(not(target_os = "macos"))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard", "-i"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-
-    let mut last_err = String::from("no clipboard utility available");
-    for &(bin, args) in candidates {
-        match std::process::Command::new(bin)
-            .args(args)
+    #[cfg(windows)]
+    {
+        let mut child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-        {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take()
-                    && let Err(e) = stdin.write_all(text.as_bytes())
-                {
-                    last_err = format!("{bin} write failed: {e}");
-                    let _ = child.wait();
-                    continue;
-                }
-                match child.wait_with_output() {
-                    Ok(out) if out.status.success() => return Ok(()),
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        last_err = format!("{bin} exited {}: {}", out.status, stderr.trim());
-                    }
-                    Err(e) => last_err = format!("{bin} wait failed: {e}"),
-                }
-            }
-            Err(e) => {
-                last_err = format!("{bin}: {e}");
-            }
+            .map_err(|e| format!("powershell.exe: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Set-Clipboard write failed: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Set-Clipboard wait failed: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "Set-Clipboard exited {}: {}",
+                out.status,
+                stderr.trim()
+            ))
         }
     }
-    Err(last_err)
+
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+        #[cfg(not(target_os = "macos"))]
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard", "-i"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+
+        let mut last_err = String::from("no clipboard utility available");
+        for &(bin, args) in candidates {
+            match std::process::Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take()
+                        && let Err(e) = stdin.write_all(text.as_bytes())
+                    {
+                        last_err = format!("{bin} write failed: {e}");
+                        let _ = child.wait();
+                        continue;
+                    }
+                    match child.wait_with_output() {
+                        Ok(out) if out.status.success() => return Ok(()),
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            last_err = format!("{bin} exited {}: {}", out.status, stderr.trim());
+                        }
+                        Err(e) => last_err = format!("{bin} wait failed: {e}"),
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("{bin}: {e}");
+                }
+            }
+        }
+        Err(last_err)
+    }
 }
 
 /// Build a flat relative file list for `@` recursive fuzzy path completion.
@@ -273,7 +353,12 @@ fn walk_workspace_dir(
         } else if ft.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
-            out.push(rel.display().to_string());
+            let rel_s = rel.display().to_string();
+            out.push(if cfg!(windows) {
+                rel_s.replace('\\', "/")
+            } else {
+                rel_s
+            });
         }
     }
 }
@@ -483,15 +568,19 @@ pub(super) fn anix_memory_dir(cwd: &std::path::Path) -> PathBuf {
 pub(super) fn resolve_anix_hook_bin(anix_bin: &std::path::Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(prefix) = std::env::var_os("ANIX_PREFIX").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(prefix).join("libexec/anix/anix-hook"));
+        candidates.push(PathBuf::from(&prefix).join("libexec/anix/anix-hook"));
+        candidates.push(PathBuf::from(&prefix).join("libexec/anix/tools/anix-hook"));
     }
-    if let Some(bin_dir) = anix_bin.parent()
-        && let Some(prefix) = bin_dir.parent()
-    {
-        candidates.push(prefix.join("libexec/anix/anix-hook"));
+    if let Some(bin_dir) = anix_bin.parent() {
+        candidates.push(bin_dir.join("anix-hook"));
+        if let Some(prefix) = bin_dir.parent() {
+            candidates.push(prefix.join("libexec/anix/anix-hook"));
+            candidates.push(prefix.join("libexec/anix/tools/anix-hook"));
+        }
     }
     if let Some(home) = crate::platform::discover_home_dir() {
         candidates.push(home.join(".local/libexec/anix/anix-hook"));
+        candidates.push(home.join(".local/libexec/anix/tools/anix-hook"));
     }
     candidates.push(PathBuf::from("/usr/local/libexec/anix/anix-hook"));
     candidates

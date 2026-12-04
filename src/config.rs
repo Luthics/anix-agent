@@ -804,8 +804,8 @@ mod tests {
 
     #[test]
     fn config_round_trips_and_merges_concurrent_updates() {
-        let dir = PathBuf::from(format!(
-            "/tmp/ax-cfg-{}",
+        let dir = std::env::temp_dir().join(format!(
+            "ax-cfg-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let path = dir.join("config.json");
@@ -889,8 +889,8 @@ mod tests {
             vec![("enable_thinking".into(), serde_json::json!(false))]
         );
 
-        let dir = PathBuf::from(format!(
-            "/tmp/ax-state-{}",
+        let dir = std::env::temp_dir().join(format!(
+            "ax-state-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
         let path = dir.join("state.json");
