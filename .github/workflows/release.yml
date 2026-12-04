@@ -23,15 +23,23 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             musl: true
+            windows: false
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             musl: true
+            windows: false
           - target: aarch64-apple-darwin
             os: macos-latest
             musl: false
+            windows: false
           - target: x86_64-apple-darwin
             os: macos-latest
             musl: false
+            windows: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            musl: false
+            windows: true
     steps:
       - uses: actions/checkout@v4
 
@@ -63,7 +71,8 @@ jobs:
             exit 1
           fi
 
-      - name: Package archive
+      - name: Package archive (Unix)
+        if: "!matrix.windows"
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -80,10 +89,33 @@ jobs:
           mkdir -p artifacts
           tar -C dist -czf "artifacts/anix-agent-${TAG}-${{ matrix.target }}.tar.gz" "anix-agent-${TAG}-${{ matrix.target }}"
 
+      - name: Package archive & standalone binary (Windows)
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $dirName = "anix-agent-$tag-${{ matrix.target }}"
+          $stage = Join-Path "dist" $dirName
+          $binDir = "target/${{ matrix.target }}/release"
+
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "artifacts" | Out-Null
+          Copy-Item "$binDir/anix-agent.exe" "$stage/bin/anix-agent.exe"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+
+          & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+          Copy-Item "$binDir/anix-agent.exe" "artifacts/$dirName.exe"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: artifacts/*.tar.gz
+          path: |
+            artifacts/*.tar.gz
+            artifacts/*.exe
 
   publish:
     name: Publish GitHub Release
@@ -100,7 +132,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.exe > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -108,4 +140,5 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
+            artifacts/*.exe
             artifacts/SHA256SUMS.txt

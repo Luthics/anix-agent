@@ -564,15 +564,38 @@ fn update_agent_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> R
     install_agent_from_stage(&stage, prefix)
 }
 
+fn exe_name(base: &str) -> String {
+    format!("{base}{}", std::env::consts::EXE_SUFFIX)
+}
+
+const STARTER_ANIX_CONFIG: &str = r#"[defaults]
+provider = "openai-responses"
+model = "deepseek-v4.1-flash"
+shell = "msh"
+max_turns = 100
+max_tokens = 256000
+compact_threshold = 0.8
+output = "reply"
+stderr = "auto"
+
+[providers.openai-responses]
+bin = "anix-provider-openai-responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+# api_key = "sk-..."   # Optional static key (api_key_env takes precedence when set)
+timeout_sec = 120
+"#;
+
 fn install_agent_from_stage(stage: &Path, prefix: &Path) -> Result<(), String> {
-    let src = stage.join("bin").join("anix-agent");
+    let agent_bin = exe_name("anix-agent");
+    let src = stage.join("bin").join(&agent_bin);
     if !src.is_file() {
         return Err(format!(
             "unexpected archive layout: missing {}",
             src.display()
         ));
     }
-    atomic_install_exec(&src, &prefix.join("bin").join("anix-agent"))
+    atomic_install_exec(&src, &prefix.join("bin").join(&agent_bin))
 }
 
 fn update_anix_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> Result<(), String> {
@@ -591,30 +614,34 @@ fn update_anix_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> Re
 }
 
 fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Result<(), String> {
-    let anix_src = stage.join("bin").join("anix");
+    let anix_bin = exe_name("anix");
+    let anix_src = stage.join("bin").join(&anix_bin);
     if !anix_src.is_file() {
         return Err(format!(
             "unexpected archive layout: missing {}",
             anix_src.display()
         ));
     }
-    atomic_install_exec(&anix_src, &prefix.join("bin").join("anix"))?;
+    atomic_install_exec(&anix_src, &prefix.join("bin").join(&anix_bin))?;
 
     let libexec_src = stage.join("libexec").join("anix");
     let libexec_dst = prefix.join("libexec").join("anix");
-    for bin in ["msh", "anix-approve", "anix-hook", "anix-provider"] {
-        let src = libexec_src.join(bin);
+    for base in ["msh", "anix-approve", "anix-hook", "anix-provider"] {
+        let bin = exe_name(base);
+        let src = libexec_src.join(&bin);
         if src.is_file() {
-            atomic_install_exec(&src, &libexec_dst.join(bin))?;
+            atomic_install_exec(&src, &libexec_dst.join(&bin))?;
         }
     }
-    if libexec_dst.join("anix-provider").is_file() {
-        for alias in [
+    let provider_bin = exe_name("anix-provider");
+    if libexec_dst.join(&provider_bin).is_file() {
+        for base in [
             "anix-provider-openai-responses",
             "anix-provider-openai-compat",
             "anix-provider-anthropic",
         ] {
-            force_symlink(Path::new("anix-provider"), &libexec_dst.join(alias))?;
+            let alias = exe_name(base);
+            force_symlink(Path::new(&provider_bin), &libexec_dst.join(&alias))?;
         }
     }
 
@@ -631,12 +658,13 @@ fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Re
 
     // Ensure default Layer 2 pre-context.d hooks are present without clobbering user masks.
     let hooks_dir = config_dir.join("hooks").join("pre-context.d");
-    let hook_bin = libexec_dst.join("anix-hook");
+    let hook_bin = libexec_dst.join(exe_name("anix-hook"));
     if hook_bin.is_file() {
         fs::create_dir_all(&hooks_dir)
             .map_err(|e| format!("failed to create {}: {e}", hooks_dir.display()))?;
-        for hook_name in ["10-agents-md", "15-memory", "20-skills", "30-tips"] {
-            let link = hooks_dir.join(hook_name);
+        for base in ["10-agents-md", "15-memory", "20-skills", "30-tips"] {
+            let hook_name = exe_name(base);
+            let link = hooks_dir.join(&hook_name);
             if fs::symlink_metadata(&link).is_err() {
                 crate::platform::enable_builtin_hook(&hook_bin, &link).map_err(|e| {
                     format!(
@@ -646,6 +674,19 @@ fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Re
                     )
                 })?;
             }
+        }
+    }
+
+    // Create starter config.toml only on fresh installs (never overwrite existing user config).
+    let config_file = config_dir.join("config.toml");
+    if !config_file.exists() {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Ok(mut f) = crate::platform::open_private_file(&mut opts, &config_file) {
+            use std::io::Write as _;
+            let _ = f.write_all(STARTER_ANIX_CONFIG.as_bytes());
         }
     }
 
@@ -720,27 +761,37 @@ mod tests {
         // Stage anix-agent
         let agent_stage = tmp.path().join("agent-stage");
         fs::create_dir_all(agent_stage.join("bin")).expect("mkdir");
-        fs::write(agent_stage.join("bin/anix-agent"), b"agent-bin").expect("write");
+        let agent_bin = exe_name("anix-agent");
+        fs::write(agent_stage.join("bin").join(&agent_bin), b"agent-bin").expect("write");
         install_agent_from_stage(&agent_stage, &prefix).expect("install agent");
         assert_eq!(
-            fs::read(prefix.join("bin/anix-agent")).expect("read"),
+            fs::read(prefix.join("bin").join(&agent_bin)).expect("read"),
             b"agent-bin"
         );
         assert!(crate::platform::is_executable(
-            &prefix.join("bin/anix-agent")
+            &prefix.join("bin").join(&agent_bin)
         ));
 
-        // Stage anix full FHS layout including asub
+        // Stage anix full FHS layout including asub & aedit
         let anix_stage = tmp.path().join("anix-stage");
         fs::create_dir_all(anix_stage.join("bin")).expect("mkdir");
         fs::create_dir_all(anix_stage.join("libexec/anix/tools")).expect("mkdir");
         fs::create_dir_all(anix_stage.join("examples")).expect("mkdir");
-        fs::write(anix_stage.join("bin/anix"), b"anix-bin").expect("write");
+        let anix_bin = exe_name("anix");
+        fs::write(anix_stage.join("bin").join(&anix_bin), b"anix-bin").expect("write");
         for b in ["msh", "anix-approve", "anix-hook", "anix-provider"] {
-            fs::write(anix_stage.join("libexec/anix").join(b), b.as_bytes()).expect("write");
+            fs::write(
+                anix_stage.join("libexec/anix").join(exe_name(b)),
+                b.as_bytes(),
+            )
+            .expect("write");
         }
         for t in ["aview", "aclr", "aplan", "asub", "aedit"] {
-            fs::write(anix_stage.join("libexec/anix/tools").join(t), t.as_bytes()).expect("write");
+            fs::write(
+                anix_stage.join("libexec/anix/tools").join(exe_name(t)),
+                t.as_bytes(),
+            )
+            .expect("write");
         }
         fs::write(
             anix_stage.join("examples/bash.agent"),
@@ -749,32 +800,44 @@ mod tests {
         .expect("write");
 
         install_anix_from_stage(&anix_stage, &prefix, &cfg).expect("install anix");
-        assert!(prefix.join("bin/anix").is_file());
-        assert!(prefix.join("libexec/anix/tools/asub").is_file());
-        assert!(prefix.join("libexec/anix/tools/aedit").is_file());
+        assert!(prefix.join("bin").join(&anix_bin).is_file());
+        assert!(
+            prefix
+                .join("libexec/anix/tools")
+                .join(exe_name("asub"))
+                .is_file()
+        );
+        assert!(
+            prefix
+                .join("libexec/anix/tools")
+                .join(exe_name("aedit"))
+                .is_file()
+        );
+        let prov_alias = prefix
+            .join("libexec/anix")
+            .join(exe_name("anix-provider-openai-responses"));
+        let tips_hook = cfg.join("hooks/pre-context.d").join(exe_name("30-tips"));
         #[cfg(unix)]
         {
-            assert!(
-                prefix
-                    .join("libexec/anix/anix-provider-openai-responses")
-                    .is_symlink()
-            );
-            assert!(cfg.join("hooks/pre-context.d/30-tips").is_symlink());
+            assert!(prov_alias.is_symlink());
+            assert!(tips_hook.is_symlink());
         }
         #[cfg(windows)]
         {
-            assert!(
-                prefix
-                    .join("libexec/anix/anix-provider-openai-responses")
-                    .is_file()
-            );
-            assert!(cfg.join("hooks/pre-context.d/30-tips").is_file());
+            assert!(prov_alias.is_file());
+            assert!(tips_hook.is_file());
         }
+        assert!(cfg.join("config.toml").is_file());
         assert!(cfg.join("agents/bash.agent").is_file());
 
-        // Existing bash.agent must not be clobbered on subsequent updates.
+        // Existing bash.agent and config.toml must not be clobbered on subsequent updates.
+        fs::write(cfg.join("config.toml"), b"# custom\n").expect("customize cfg");
         fs::write(cfg.join("agents/bash.agent"), b"custom-agent").expect("customize");
         install_anix_from_stage(&anix_stage, &prefix, &cfg).expect("reinstall anix");
+        assert_eq!(
+            fs::read(cfg.join("config.toml")).expect("read cfg"),
+            b"# custom\n"
+        );
         assert_eq!(
             fs::read(cfg.join("agents/bash.agent")).expect("read"),
             b"custom-agent"

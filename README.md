@@ -18,17 +18,27 @@
 
 ### One-Line Installer (Recommended)
 
-Downloads prebuilt static binaries (`macOS arm64/x86_64`, `Linux x86_64/arm64 musl`), verifies `SHA256SUMS.txt`, and bootstraps the `anix` runtime automatically if not yet installed:
+Downloads prebuilt static binaries (`macOS arm64/x86_64`, `Linux x86_64/arm64 musl`, `Windows 10 1809+ / 11 x86_64`), verifies `SHA256SUMS.txt`, and bootstraps the `anix` runtime automatically via `anix-agent update --anix-only` if not yet installed:
+
+**Linux / macOS:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
 ```
 
-Useful installer flags (pass via `sh -s -- ...`):
-* `--agent-only` — install `anix-agent` only (skip bootstrapping `anix`)
-* `--with-anix` — install or upgrade `anix` even if already present
-* `--version v0.0.3` / `--anix-version v0.0.11` — pin specific release tags
-* `--prefix ~/.local` — custom install prefix
+**Windows (PowerShell 5.1 / PowerShell 7):**
+
+```powershell
+irm https://raw.githubusercontent.com/Luthics/anix-agent/main/install.ps1 | iex
+```
+
+> Standalone Windows binaries (`anix-agent-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to GitHub Releases alongside the `.tar.gz` archives.
+
+Useful installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -AgentOnly` or `$env:ANIX_*`):
+* `--agent-only` / `-AgentOnly` — install `anix-agent` only (skip bootstrapping `anix`)
+* `--with-anix` / `-WithAnix` — install or upgrade `anix` even if already present
+* `--version v0.0.3` / `--anix-version v0.0.12` — pin specific release tags
+* `--prefix ~/.local` / `-Prefix $HOME\.local` — custom install prefix
 
 ### Build from Source
 

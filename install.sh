@@ -187,28 +187,6 @@ download_release_assets() {
   die "failed to download ${archive_name} from ${REPO} (${VERSION}). If the repo is private, log in with 'gh auth login' or export GITHUB_TOKEN."
 }
 
-download_repo_file() {
-  target_repo="$1"
-  repo_path="$2"
-  dest="$3"
-  ref="${4:-main}"
-
-  if fetch "https://raw.githubusercontent.com/${target_repo}/${ref}/${repo_path}" "$dest" 2>/dev/null; then
-    return 0
-  fi
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    gh api "repos/${target_repo}/contents/${repo_path}?ref=${ref}" \
-      -H "Accept: application/vnd.github.raw" > "$dest" 2>/dev/null && return 0
-  fi
-  if [ -n "$TOKEN" ] && command -v curl >/dev/null 2>&1; then
-    curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
-      -H "Accept: application/vnd.github.raw" \
-      "https://api.github.com/repos/${target_repo}/contents/${repo_path}?ref=${ref}" \
-      -o "$dest" 2>/dev/null && return 0
-  fi
-  return 1
-}
-
 verify_sha256() {
   archive_path="$1"
   sums_path="$2"
@@ -239,27 +217,6 @@ ARCHIVE="anix-agent-${VERSION}-${TARGET}.tar.gz"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/anix-agent-install.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-# Bootstrap underlying `anix` runtime if absent (or explicitly requested via --with-anix).
-if [ "$AGENT_ONLY" != "1" ]; then
-  HAS_ANIX=0
-  if [ -x "${PREFIX}/bin/anix" ] || command -v anix >/dev/null 2>&1; then
-    HAS_ANIX=1
-  fi
-  if [ "$HAS_ANIX" = "0" ] || [ "$WITH_ANIX" = "1" ]; then
-    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) ..."
-    ANIX_INSTALLER="${TMP_DIR}/anix-install.sh"
-    if ! download_repo_file "${ANIX_REPO}" "install.sh" "${ANIX_INSTALLER}" "main"; then
-      die "failed to download Anix installer from ${ANIX_REPO} (use --agent-only to skip)"
-    fi
-    if [ -n "$ANIX_VERSION" ]; then
-      ANIX_REPO="${ANIX_REPO}" sh "${ANIX_INSTALLER}" --prefix "${PREFIX}" --version "${ANIX_VERSION}"
-    else
-      ANIX_REPO="${ANIX_REPO}" sh "${ANIX_INSTALLER}" --prefix "${PREFIX}"
-    fi
-    say ""
-  fi
-fi
-
 say "==> Installing anix-agent ${VERSION} (${TARGET})"
 download_release_assets "${TMP_DIR}" "${ARCHIVE}"
 
@@ -275,6 +232,25 @@ mkdir -p "${PREFIX}/bin"
 TMP_BIN="${PREFIX}/bin/.anix-agent.new.$$"
 install -m 0755 "${STAGE}/bin/anix-agent" "${TMP_BIN}"
 mv -f "${TMP_BIN}" "${PREFIX}/bin/anix-agent"
+
+# Bootstrap underlying `anix` runtime via `anix-agent update --anix-only` (unified Rust installer).
+if [ "$AGENT_ONLY" != "1" ]; then
+  HAS_ANIX=0
+  if [ -x "${PREFIX}/bin/anix" ] || command -v anix >/dev/null 2>&1; then
+    HAS_ANIX=1
+  fi
+  if [ "$HAS_ANIX" = "0" ] || [ "$WITH_ANIX" = "1" ]; then
+    say ""
+    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) via anix-agent update ..."
+    if [ -n "$ANIX_VERSION" ]; then
+      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-agent" update --anix-only --prefix "${PREFIX}" --anix-version "${ANIX_VERSION}"
+    elif [ "$WITH_ANIX" = "1" ]; then
+      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-agent" update --anix-only --prefix "${PREFIX}" --force
+    else
+      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-agent" update --anix-only --prefix "${PREFIX}"
+    fi
+  fi
+fi
 
 say ""
 say "Installed anix-agent successfully:"

@@ -278,6 +278,7 @@ pub(super) struct DynamicInlineTerminal<W: io::Write> {
 
 impl DynamicInlineTerminal<BufWriter<Stdout>> {
     pub(super) fn enter() -> io::Result<Self> {
+        crate::platform::init_console();
         let mut backend = CjkSafeBackend::new(BufWriter::with_capacity(65_536, io::stdout()));
         let pos = backend.get_cursor_position().unwrap_or(Position::new(0, 0));
         let size = backend.size().unwrap_or(Size::new(80, 24));

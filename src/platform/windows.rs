@@ -23,6 +23,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile,
 };
+use windows_sys::Win32::System::Console::{
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+    SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -370,6 +374,25 @@ pub fn supports_job_suspend() -> bool {
 pub fn suspend_self_to_shell() {}
 
 pub fn clear_tty_flusho() {}
+
+/// Ensure UTF-8 codepage (`65001`) and ANSI VT processing on legacy Windows `conhost.exe`.
+pub fn init_console() {
+    const CP_UTF8: u32 = 65001;
+    // SAFETY: Configuring console UTF-8 codepages and enabling VT output processing is safe
+    // and silently ignored when stdout is redirected or already configured (e.g. Windows Terminal).
+    unsafe {
+        let _ = SetConsoleCP(CP_UTF8);
+        let _ = SetConsoleOutputCP(CP_UTF8);
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let mut mode: u32 = 0;
+            if GetConsoleMode(h, &mut mode) != 0 && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
+            {
+                let _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Local IPC Transport (ApprovalServer <-> approve-wrap via Authenticated Loopback TCP)
