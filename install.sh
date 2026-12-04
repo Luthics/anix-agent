@@ -7,8 +7,8 @@
 #   gh api repos/Luthics/anix-agent/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 #
 # Options / environment overrides:
-#   --version vX.Y.Z          / ANIX_AGENT_VERSION=v0.0.3   Pin anix-agent release tag (default: latest)
-#   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.11        Pin anix runtime release tag when bootstrapping anix
+#   --version vX.Y.Z          / ANIX_AGENT_VERSION=v0.0.4   Pin anix-agent release tag (default: latest)
+#   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.13        Pin anix runtime release tag when bootstrapping anix
 #   --prefix DIR              / ANIX_PREFIX=$HOME/.local    Install prefix (default: ~/.local)
 #   --agent-only              / ANIX_AGENT_ONLY=1           Install anix-agent only (do not bootstrap anix)
 #   --with-anix               / ANIX_WITH_ANIX=1            Install/upgrade anix even if already present
@@ -137,7 +137,7 @@ resolve_latest_version() {
       v*) printf '%s' "$tag"; return 0 ;;
     esac
   fi
-  printf '%s' "v0.0.3"
+  printf '%s' "v0.0.4"
 }
 
 download_release_assets() {
