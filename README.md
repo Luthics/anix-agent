@@ -1,118 +1,133 @@
+<div align="center">
+
 # anix-tui
 
-**Lightweight cross-platform interactive terminal workbench (Layer 3)** for the [Anix](https://github.com/Luthics/anix) OS Agent kernel.
+**A lightweight, POSIX-native terminal coding workbench for [Anix](https://github.com/Luthics/anix).**
 
-`anix-tui` is the official terminal surface for Anix (alongside future `anix-web` and `anix-gui` frontends). It strictly obeys the Layer 3 boundary: it never embeds LLM SDKs, WAL storage engines, or shell executors. Instead, it drives the pure 3-primitive `anix` kernel (`*.agent` + Tree WAL + Maildir) exclusively through documented external wire protocols across **Linux, macOS, and Windows**:
+[![Release](https://img.shields.io/github/v/release/Luthics/anix-tui?style=flat-square)](https://github.com/Luthics/anix-tui/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-tui/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-tui/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-* **Borderless inline streaming terminal (`CjkSafeBackend` + `DynamicInlineTerminal`)**: zero Alt-Screen hijack, preserving native terminal scrollback and clean URL/text copy (no left gutters), CJK-safe rendering, tree-style streaming (`❯`, `○ Thought`, `● shell(...)` + `⎿`), live Markdown & unified-diff highlighting, live `aplan` progress checklists, and a DIY variable-interpolated status bar (`/statusbar`).
-* **Non-conflicting interactive approval (`approve-wrap`)**: wraps the kernel's `--shell` chain (`anix-tui approve-wrap --ipc <endpoint> -- msh`) over a private Unix domain socket (Unix) or token-authenticated loopback IPC (Windows) so interactive `[y] Allow / [a] Always / [n] Deny / [e] Edit` and `Shift+Tab` mode switching (`ask` / `auto` / `plan`) work cleanly without fighting over `/dev/tty`.
-* **Tree WAL branching, rewind & session tools**: `/tree` renders the full Tree WAL graph (including cross-file `branch_base` chains) to switch `--leaf <id>` or spawn parallel branches via `anix fork`; `/rewind` (or double-`Esc` on empty prompt) rewinds conversation turns via Tree WAL leaves; `/resume` provides a searchable multi-project conversation picker (`F2` rename, `F4` delete); `/import` imports existing Claude Code, Codex, or Antigravity sessions into Tree WAL; `/export` and `/copy` export Markdown/code; `/compact` triggers online compaction via `Anix-Control: compact`; `/context` displays a Unix token meter, compact watermark, and cache telemetry.
-* **Model catalog, reasoning effort & multi-currency billing**: `/model [provider/model] [effort]` switches models and per-model reasoning effort levels; `~/.config/anix-tui/models.toml` supports custom context windows, effort profiles, and per-turn tiered / time-scheduled / expression pricing with multi-currency FX conversion and live TPS tracking.
-* **Direct shell, multimodal & Unix input ergonomics**: `! <cmd>` / `!!<cmd>` execute shell commands directly (`attach` [default] / `trigger` / `silent` in `~/.config/anix-tui/config.json`); `Ctrl+R` reverse-searches persistent prompt history (`~/.local/share/anix-tui/history.jsonl`); `Ctrl+V` pastes clipboard images and drag-and-drop attaches local `.png/.jpg/.webp/.gif` paths via `Anix-Media:` headers; alongside `/config`, `/diff`, `/memory`, `Ctrl+G` (`$EDITOR`), `Ctrl+S` prompt stash, `Ctrl+Z` POSIX suspend, `\Enter` newline, `?` shortcut help, and `/` + `@path` live completion.
-* **Multi-agent Maildir orchestration & worktree isolation**: `/spawn <agent> [--fork [<leaf>]] [prompt]` launches parallel `--inbox` workers with `--notify` callbacks and optional Git worktree isolation; `/workers` (`Ctrl+W`) monitors workers and active `hold` leases, letting you switch focus or dispatch messages via Maildir.
+</div>
 
-## Requirements
+`anix-tui` is the official interactive terminal interface (Layer 3) for the **[Anix](https://github.com/Luthics/anix)** agent kernel. It ships as a single static Rust binary for **Linux, macOS, and Windows** — zero Node.js, zero Alt-Screen hijack, and zero coupling to any LLM SDK or database.
 
-* `anix` (`v0.0.14+` recommended) installed in `$PATH` or `~/.local/bin/anix` (automatically bootstrapped by the installer from [Luthics/anix](https://github.com/Luthics/anix) if missing).
+---
 
-## Install
+## Quickstart
 
-### One-Line Installer (Recommended)
+### Install
 
-Downloads prebuilt static binaries (`macOS arm64/x86_64`, `Linux x86_64/arm64 musl`, `Windows 10 1809+ / 11 x86_64`), verifies `SHA256SUMS.txt`, and bootstraps the `anix` runtime automatically via `anix-tui update --anix-only` if not yet installed:
+The installer verifies `SHA256SUMS.txt` and automatically bootstraps the `anix` runtime if it is not yet installed.
 
-**Linux / macOS:**
+**macOS / Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Luthics/anix-tui/main/install.sh | sh
 ```
 
-**Windows (PowerShell 5.1 / PowerShell 7):**
+**Windows (PowerShell 5.1 / 7):**
 
 ```powershell
 irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
 ```
 
-> Standalone Windows binaries (`anix-tui-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to GitHub Releases alongside the `.tar.gz` archives.
+### Run
 
-Useful installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -TuiOnly` or `$env:ANIX_*`):
-* `--tui-only` / `-TuiOnly` — install `anix-tui` only (skip bootstrapping `anix`)
-* `--with-anix` / `-WithAnix` — install or upgrade `anix` even if already present
-* `--version v0.0.5` / `--anix-version v0.0.14` — pin specific release tags
-* `--prefix ~/.local` / `-Prefix $HOME\.local` — custom install prefix
-
-### Build from Source
+Navigate to your project directory and launch:
 
 ```sh
+cd /path/to/project
+anix-tui
+```
+
+Common launch flags:
+
+```sh
+anix-tui -r                                           # Resume latest session for this project
+anix-tui --model openai-responses/gpt-5.4             # Override <provider>/<model> or [routes] alias
+anix-tui --mode auto                                  # Start in ask | auto | plan approval mode
+anix-tui ~/.config/anix/agents/bash.agent             # Launch with a specific *.agent script
+anix-tui update                                       # Self-update both anix-tui and anix
+```
+
+---
+
+## Highlights
+
+- **Borderless inline streaming** — Never hijacks your terminal's alternate screen. Preserves native scrollback and clean wrapped-URL copy, renders live Markdown & unified diffs with CJK-safe alignment, displays ephemeral `aplan` checklists, and supports a customizable `/statusbar`.
+- **Non-conflicting approval (`approve-wrap`)** — Wraps the kernel shell chain over a private Unix socket / loopback IPC so `[y] Allow / [a] Always / [n] Deny / [e] Edit` and live `Shift+Tab` mode switching (`ask` / `auto` / `plan`) never fight over `/dev/tty`.
+- **Tree WAL branching, rewind & import** — Visualize and jump across branches with `/tree`, rewind turns with `/rewind` (or double-`Esc`), search multi-project history with `/resume`, and `/import` existing **Claude Code**, **Codex**, or **Antigravity** sessions into Anix Tree WALs.
+- **Multi-agent Maildir workers & worktrees** — Spawn parallel background workers (`/spawn --fork`) with optional Git worktree isolation and monitor live `hold` leases in `/workers` (`Ctrl+W`).
+- **Multi-provider catalog & billing** — Switch `<provider>/<model>` targets and reasoning effort with `/model`, paste images with `Ctrl+V`, and configure custom context windows and multi-currency tiered/scheduled pricing in `~/.config/anix-tui/models.toml`.
+
+---
+
+## Essential Commands & Shortcuts
+
+| Command / Key | Action |
+| :--- | :--- |
+| `/help` · `?` | Show commands and shortcut cheatsheet |
+| `/model [target] [effort]` | Switch `<provider>/<model>`, route alias, or reasoning effort |
+| `/mode <ask\|auto\|plan>` · `Shift+Tab` | Toggle shell approval mode live |
+| `/resume` | Search & resume sessions across projects (`Tab` scope, `F2` rename, `F4` delete) |
+| `/tree` · `/fork` · `/rewind` | Browse Tree WAL branches, fork parallel branches, or rewind turns |
+| `/spawn` · `/workers` (`Ctrl+W`) | Launch and manage parallel Maildir workers |
+| `/diff` · `/compact` · `/context` | Inspect git diff, compact context, or view token/cache telemetry |
+| `! <cmd>` · `!!<cmd>` | Run shell commands directly (`attach` / `trigger` / `silent`) |
+| `Ctrl+R` · `Ctrl+V` · `Tab` | Reverse history search · paste image · autocomplete `/` & `@path` |
+
+<details>
+<summary>All slash commands & keybindings</summary>
+
+| Command / Key | Action |
+| :--- | :--- |
+| `/agent <name\|path>` | Switch focused worker `*.agent` script |
+| `/send <worker> <msg>` | Deliver a Maildir message to a running worker |
+| `/import [claude\|codex\|antigravity\|<path>]` | Import an external session into an Anix Tree WAL |
+| `/export [path.md\|clipboard]` | Export active conversation branch to Markdown |
+| `/copy [code\|all]` | Copy last reply or last fenced code block to clipboard |
+| `/memory [consolidate]` | Inspect & edit project rules, auto-memory, and `pre-context.d` hooks |
+| `/config [key] [value]` | Interactive settings panel (`Settings` / `Status` / `Usage`) |
+| `/statusbar [vars\|preset\|<tpl>]` | Live status bar template editor (`default` / `minimal` / `full`) |
+| `/inspect <node_id>` | Print full committed Tree WAL node payload into scrollback |
+| `/new` · `/clear` | Start a new session (`/clear` also clears the screen) |
+| `/quit` · `/exit` · `Ctrl+D` | Gracefully stop managed workers and exit |
+| `Ctrl+O` | Toggle expanded/compact tool & thinking output |
+| `Ctrl+G` · `Ctrl+S` · `Ctrl+Z` | Edit prompt in `$EDITOR` · stash/pop prompt · POSIX suspend (`SIGTSTP`) |
+| `Esc` · `Ctrl+C` | Close overlay, interrupt active turn, or double-`Esc` to clear / rewind |
+| `\Enter` · `Alt+Enter` · `Ctrl+J` | Insert newline in input box |
+
+</details>
+
+---
+
+## Installer Options & Source Build
+
+Installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -TuiOnly` or `$env:ANIX_*`):
+
+- `--tui-only` / `-TuiOnly` — install `anix-tui` without bootstrapping `anix`
+- `--with-anix` / `-WithAnix` — install or upgrade `anix` even if already present
+- `--version v0.0.5` / `--anix-version v0.0.14` — pin specific release tags
+- `--prefix ~/.local` / `-Prefix $HOME\.local` — custom install prefix
+
+Standalone Windows executables (`anix-tui-<tag>-x86_64-pc-windows-msvc.exe`) are also published directly on [GitHub Releases](https://github.com/Luthics/anix-tui/releases).
+
+```sh
+# Build from source (requires anix v0.0.14+ on $PATH or ~/.local/bin/anix)
 cargo build --release
 install -m 0755 target/release/anix-tui ~/.local/bin/anix-tui
 ```
 
-## Quick Start
-
-```sh
-# Launch interactive workbench in current directory
-anix-tui
-
-# Launch with a specific *.agent script or model override
-anix-tui ~/.config/anix/agents/bash.agent --model deepseek-v4.1-flash
-
-# Resume the most recent session for this project
-anix-tui -r
-
-# Start directly in Auto or Plan (read-only) approval mode
-anix-tui --mode auto
-anix-tui --mode plan
-
-# Update both anix-tui and the underlying anix runtime from GitHub Releases
-anix-tui update
-anix-tui update --check
-```
-
-## Slash Commands & Keybindings
-
-| Command / Key | Action |
-| :--- | :--- |
-| `/help` / `?` | Show available commands and 3-column shortcut cheatsheet |
-| `! <cmd>` / `!!<cmd>` | Run direct shell command (`!` follows `bang_mode`: `attach` [default]/`trigger`/`silent`; `!!` forces model trigger) |
-| `/resume` / `/sessions` | Searchable multi-project conversation picker (`Tab` Project/All, `F2` rename, `F4` delete) |
-| `/rewind` / `/undo` | Rewind conversation via Tree WAL leaves (or press `Esc` twice on an empty prompt) |
-| `/tree` | Browse Tree WAL branch graph (`Enter`: switch `--leaf`, `f`: `anix fork`) |
-| `/fork [name]` | Fork current branch into an independent WAL branch |
-| `/compact` | Trigger online context compaction via Maildir (`Anix-Control: compact`) |
-| `/context` | Inspect context memory map, compact watermark, and cache telemetry |
-| `/diff [staged\|path]` | Inspect interactive colorized `git diff` overlay |
-| `/copy [code\|all]` | Copy last assistant reply (or last code block) to clipboard |
-| `/export [path.md\|clipboard]` | Export active conversation branch to Markdown |
-| `/import [claude\|codex\|antigravity\|<path>]` | Import an external session into an Anix Tree WAL |
-| `/memory [consolidate]` | Inspect & edit project rules, auto-memory, and `pre-context.d` hooks |
-| `/config [key] [value]` | Interactive settings panel (`Settings` / `Status` / `Usage`), saved to `~/.config/anix-tui/config.json` |
-| `/statusbar [vars\|preset\|<tpl>]` | DIY live variable-interpolated status bar editor (`default` / `minimal` / `full`) |
-| `/model [provider/model] [effort]` | Switch provider/model and reasoning effort (`/model effort <lvl>`) |
-| `/agent <name\|path>` | Switch focused worker `*.agent` script |
-| `/mode <ask\|auto\|plan>` / `Shift+Tab` | Switch approval policy live without restarting `anix` |
-| `/spawn <agent> [prompt]` | Spawn a parallel Maildir worker (`--notify` wired to main inbox) |
-| `/workers` / `Ctrl+W` | Open worker & active `hold` lease drawer (`Enter`: focus, `k`: stop) |
-| `/send <worker> <msg>` | Deliver a Maildir message to a running worker |
-| `/inspect <node_id>` | Print full committed Tree WAL node payload into terminal scrollback |
-| `/new` / `/clear` | Start a brand-new session (`/clear` also clears the screen) |
-| `/quit` / `/exit` / `Ctrl+D` | Gracefully stop managed workers and exit |
-| `Ctrl+R` | Reverse incremental search over persistent prompt history |
-| `Ctrl+V` | Paste clipboard image as an `[Image #N]` attachment |
-| `Ctrl+O` | Toggle expanded/compact tool & thinking output |
-| `Ctrl+G` / `Ctrl+S` / `Ctrl+Z` | Edit prompt in `$EDITOR` / stash & pop prompt / POSIX suspend (`SIGTSTP`) |
-| `Esc` / `Ctrl+C` | Close overlay, interrupt active turn, or double-`Esc` to clear input / open `/rewind` |
-| `\Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in input box |
-| `Tab` | Autocomplete `/` slash commands, custom commands/skills, or `@path` files |
-
 ## Configuration & Data Paths
 
-* `~/.config/anix-tui/config.json` — TUI preferences (status bar, approval default, bang mode, currency/FX, notifications)
-* `~/.config/anix-tui/models.toml` — Optional user-authored model catalog, effort profiles, and tiered/scheduled pricing rules
-* `~/.cache/anix-tui/models-cache.json` — Cached `/models` discovery metadata
-* `~/.local/state/anix-tui/state.json` — Recent models and per-model effort selections
-* `~/.local/share/anix-tui/` — Saved session metadata, Tree WALs, and `history.jsonl`
+| Path | Purpose |
+| :--- | :--- |
+| `~/.config/anix/config.toml` | Kernel providers, `[routes]`, and defaults (managed by `anix`) |
+| `~/.config/anix-tui/config.json` | TUI preferences (status bar, approval mode, bang mode, currency/FX) |
+| `~/.config/anix-tui/models.toml` | Optional custom context windows, effort profiles, and pricing rules |
+| `~/.local/share/anix-tui/` | Saved sessions, Tree WALs, and persistent `history.jsonl` |
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE).
