@@ -10,8 +10,8 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "anix-proto"
-version = "0.0.11"
-source = "git+https://github.com/Luthics/anix.git?branch=main#d4c35bee328ae4002a2aa445deb6ce3c3393223e"
+version = "0.0.14"
+source = "git+https://github.com/Luthics/anix.git?branch=main#69854c55295712305a067ae96c92af51fb240791"
 dependencies = [
  "serde",
  "serde_json",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "anix-tui"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anix-proto",
  "clap",

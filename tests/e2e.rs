@@ -279,7 +279,7 @@ for line in sys.stdin:
     fs::write(
         &cfg_path,
         format!(
-            "[defaults]\nprovider = \"mock\"\nmodel = \"mock-v1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
+            "[defaults]\nmodel = \"mock/mock-v1\"\n\n[providers.mock]\nbin = \"{}\"\nmode = \"coprocess\"\napi_key_env = \"\"\n",
             mock_prov.display()
         ),
     )

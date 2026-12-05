@@ -60,20 +60,22 @@ pub struct ConfiguredProvider {
 impl ConfiguredProvider {
     /// Infer wire dialect (`anthropic` | `openai-responses` | `openai-compat`) from `bin` or `name`.
     pub fn inferred_dialect(&self) -> Option<&'static str> {
-        let hint = self
-            .bin
-            .as_deref()
-            .unwrap_or(&self.name)
-            .to_ascii_lowercase();
-        if hint.contains("anthropic") {
-            Some("anthropic")
-        } else if hint.contains("responses") {
-            Some("openai-responses")
-        } else if hint.contains("compat") {
-            Some("openai-compat")
-        } else {
-            None
+        for raw in [self.bin.as_deref(), Some(self.name.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            let hint = raw.to_ascii_lowercase();
+            if hint.contains("anthropic") {
+                return Some("anthropic");
+            }
+            if hint.contains("responses") {
+                return Some("openai-responses");
+            }
+            if hint.contains("compat") {
+                return Some("openai-compat");
+            }
         }
+        None
     }
 }
 

@@ -13,7 +13,7 @@
 
 ## Requirements
 
-* `anix` (`v0.0.13+` recommended) installed in `$PATH` or `~/.local/bin/anix` (automatically bootstrapped by the installer from [Luthics/anix](https://github.com/Luthics/anix) if missing).
+* `anix` (`v0.0.14+` recommended) installed in `$PATH` or `~/.local/bin/anix` (automatically bootstrapped by the installer from [Luthics/anix](https://github.com/Luthics/anix) if missing).
 
 ## Install
 
@@ -38,7 +38,7 @@ irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
 Useful installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -TuiOnly` or `$env:ANIX_*`):
 * `--tui-only` / `-TuiOnly` — install `anix-tui` only (skip bootstrapping `anix`)
 * `--with-anix` / `-WithAnix` — install or upgrade `anix` even if already present
-* `--version v0.0.4` / `--anix-version v0.0.13` — pin specific release tags
+* `--version v0.0.5` / `--anix-version v0.0.14` — pin specific release tags
 * `--prefix ~/.local` / `-Prefix $HOME\.local` — custom install prefix
 
 ### Build from Source

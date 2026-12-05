@@ -443,6 +443,8 @@ pub struct AnixModelsCatalog {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub routes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub providers: Vec<AnixProviderReport>,
 }
 
@@ -470,6 +472,31 @@ pub struct AnixDiscoveredModel {
 }
 
 impl AnixModelsCatalog {
+    /// Split `default_model = "<provider>/<model>"` (from `anix v0.0.14+`) into
+    /// `(default_provider, default_model)` when `default_provider` is absent.
+    pub fn normalize_defaults(&mut self) {
+        if self.default_provider.is_some() {
+            return;
+        }
+        let Some(raw) = self.default_model.as_deref().map(str::trim) else {
+            return;
+        };
+        if let Some((head, tail)) = raw.split_once('/') {
+            let head = head.trim();
+            let tail = tail.trim();
+            if !head.is_empty()
+                && !tail.is_empty()
+                && let Some(prov) = self
+                    .providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(head))
+            {
+                self.default_provider = Some(prov.id.clone());
+                self.default_model = Some(tail.to_owned());
+            }
+        }
+    }
+
     /// Convert kernel provider reports into lightweight Layer 3 [`ConfiguredProvider`] entries.
     pub fn to_configured_providers(&self) -> Vec<ConfiguredProvider> {
         self.providers
@@ -532,7 +559,7 @@ pub fn query_anix_models(
         });
     }
 
-    let catalog: AnixModelsCatalog = serde_json::from_slice(&out.stdout)
+    let mut catalog: AnixModelsCatalog = serde_json::from_slice(&out.stdout)
         .map_err(|err| format!("invalid JSON from `anix models --json`: {err}"))?;
     if catalog.schema != ANIX_MODELS_WIRE_SCHEMA {
         return Err(format!(
@@ -540,6 +567,7 @@ pub fn query_anix_models(
             catalog.schema
         ));
     }
+    catalog.normalize_defaults();
     Ok(catalog)
 }
 
@@ -1475,5 +1503,22 @@ output = 32.0
         assert_eq!(ds_usd.currency, "USD");
         assert!(!ds_usd.estimated);
         assert!((ds_usd.total - (3.0 / 7.20)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalizes_unified_provider_model_defaults_from_anix_v0_0_14() {
+        let raw = r#"{
+            "schema": 1,
+            "default_model": "openai-responses/gpt-5.4",
+            "routes": { "fast": ["openai-responses/gpt-5.4"] },
+            "providers": [
+                { "id": "openai-responses", "bin": "anix-provider", "ok": true, "models": [] }
+            ]
+        }"#;
+        let mut cat: AnixModelsCatalog = serde_json::from_str(raw).expect("parse catalog");
+        cat.normalize_defaults();
+        assert_eq!(cat.default_provider.as_deref(), Some("openai-responses"));
+        assert_eq!(cat.default_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(cat.routes.get("fast").map(Vec::len), Some(1));
     }
 }

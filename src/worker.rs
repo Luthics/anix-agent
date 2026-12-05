@@ -321,11 +321,9 @@ impl WorkerHandle {
         if let Some(ref cfg) = spec.config_file {
             cmd.args(["--config", &cfg.display().to_string()]);
         }
-        if let Some(ref prov) = spec.provider {
-            cmd.args(["--provider", prov]);
-        }
         if let Some(ref model) = spec.model {
-            cmd.args(["--model", model]);
+            let target = crate::session::format_provider_model(spec.provider.as_deref(), model);
+            cmd.args(["--model", &target]);
         }
         if let Some(max_tok) = spec.max_tokens {
             cmd.args(["--max-tokens", &max_tok.to_string()]);
@@ -504,11 +502,8 @@ impl WorkerHandle {
             headers: MaildirHeaders {
                 message_id: Some(msg_id.clone()),
                 reply_to: reply_to.map(|p| p.display().to_string()),
-                in_reply_to: None,
                 from: Some(from.to_owned()),
-                control: None,
-                exit_code: None,
-                media: Vec::new(),
+                ..Default::default()
             },
             body: text.to_owned(),
         };
@@ -540,12 +535,9 @@ impl WorkerHandle {
         let env = MaildirEnvelope {
             headers: MaildirHeaders {
                 message_id: Some(format!("ctl_{}", Uuid::new_v4().simple())),
-                reply_to: None,
-                in_reply_to: None,
                 from: Some("anix-tui".into()),
                 control: Some("compact".into()),
-                exit_code: None,
-                media: Vec::new(),
+                ..Default::default()
             },
             body: String::new(),
         };

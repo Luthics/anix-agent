@@ -97,24 +97,6 @@ pub fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
-pub fn link_or_copy_alias(target: &Path, link_path: &Path) -> Result<(), String> {
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
-    }
-    if fs::symlink_metadata(link_path).is_ok() {
-        fs::remove_file(link_path)
-            .map_err(|e| format!("failed to remove old link `{}`: {e}", link_path.display()))?;
-    }
-    symlink(target, link_path).map_err(|e| {
-        format!(
-            "failed to symlink `{}` -> `{}`: {e}",
-            link_path.display(),
-            target.display()
-        )
-    })
-}
-
 pub fn copy_or_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     let target = fs::read_link(src)?;
     symlink(target, dst)

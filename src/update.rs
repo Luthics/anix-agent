@@ -520,10 +520,6 @@ fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {
     crate::platform::atomic_install_exec(src, dst)
 }
 
-fn force_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
-    crate::platform::link_or_copy_alias(target, link_path)
-}
-
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -568,8 +564,7 @@ fn exe_name(base: &str) -> String {
 }
 
 const STARTER_ANIX_CONFIG: &str = r#"[defaults]
-provider = "openai-responses"
-model = "deepseek-v4.1-flash"
+model = "openai-responses/deepseek-v4.1-flash"
 shell = "msh"
 max_turns = 100
 max_tokens = 256000
@@ -578,7 +573,9 @@ output = "reply"
 stderr = "auto"
 
 [providers.openai-responses]
-bin = "anix-provider-openai-responses"
+bin = "anix-provider"
+args = ["openai-responses"]
+mode = "coprocess"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 # api_key = "sk-..."   # Optional static key (api_key_env takes precedence when set)
@@ -630,17 +627,6 @@ fn install_anix_from_stage(stage: &Path, prefix: &Path, config_dir: &Path) -> Re
         let src = libexec_src.join(&bin);
         if src.is_file() {
             atomic_install_exec(&src, &libexec_dst.join(&bin))?;
-        }
-    }
-    let provider_bin = exe_name("anix-provider");
-    if libexec_dst.join(&provider_bin).is_file() {
-        for base in [
-            "anix-provider-openai-responses",
-            "anix-provider-openai-compat",
-            "anix-provider-anthropic",
-        ] {
-            let alias = exe_name(base);
-            force_symlink(Path::new(&provider_bin), &libexec_dst.join(&alias))?;
         }
     }
 
@@ -812,18 +798,19 @@ mod tests {
                 .join(exe_name("aedit"))
                 .is_file()
         );
-        let prov_alias = prefix
-            .join("libexec/anix")
-            .join(exe_name("anix-provider-openai-responses"));
+        assert!(
+            prefix
+                .join("libexec/anix")
+                .join(exe_name("anix-provider"))
+                .is_file()
+        );
         let tips_hook = cfg.join("hooks/pre-context.d").join(exe_name("30-tips"));
         #[cfg(unix)]
         {
-            assert!(prov_alias.is_symlink());
             assert!(tips_hook.is_symlink());
         }
         #[cfg(windows)]
         {
-            assert!(prov_alias.is_file());
             assert!(tips_hook.is_file());
         }
         assert!(cfg.join("config.toml").is_file());

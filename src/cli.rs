@@ -65,11 +65,11 @@ pub struct Cli {
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Override LLM provider name forwarded to `anix --provider`.
+    /// Override LLM provider name (combined into `anix --model <provider>/<model>`).
     #[arg(long = "provider")]
     pub provider: Option<String>,
 
-    /// Override LLM model (`provider/model` or bare model ID) forwarded to `anix`.
+    /// Override LLM model (`<provider>/<model>`, `[routes]` alias, or bare model ID) forwarded to `anix`.
     #[arg(long = "model")]
     pub model: Option<String>,
 
@@ -113,7 +113,7 @@ pub enum SubCommand {
         /// Pin a specific `anix-tui` release tag (e.g. `v0.0.5`). Defaults to latest release.
         #[arg(long = "version", value_name = "TAG")]
         version: Option<String>,
-        /// Pin a specific `anix` kernel release tag (e.g. `v0.0.13`). Defaults to latest release.
+        /// Pin a specific `anix` kernel release tag (e.g. `v0.0.14`). Defaults to latest release.
         #[arg(long = "anix-version", value_name = "TAG")]
         anix_version: Option<String>,
         /// Only update `anix-tui` (skip updating the `anix` kernel/tools).

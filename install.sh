@@ -7,8 +7,8 @@
 #   gh api repos/Luthics/anix-tui/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 #
 # Options / environment overrides:
-#   --version vX.Y.Z          / ANIX_TUI_VERSION=v0.0.4     Pin anix-tui release tag (default: latest)
-#   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.13        Pin anix runtime release tag when bootstrapping anix
+#   --version vX.Y.Z          / ANIX_TUI_VERSION=v0.0.5     Pin anix-tui release tag (default: latest)
+#   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.14        Pin anix runtime release tag when bootstrapping anix
 #   --prefix DIR              / ANIX_PREFIX=$HOME/.local    Install prefix (default: ~/.local)
 #   --tui-only                / ANIX_TUI_ONLY=1             Install anix-tui only (do not bootstrap anix)
 #   --with-anix               / ANIX_WITH_ANIX=1            Install/upgrade anix even if already present
@@ -137,7 +137,7 @@ resolve_latest_version() {
       v*) printf '%s' "$tag"; return 0 ;;
     esac
   fi
-  printf '%s' "v0.0.4"
+  printf '%s' "v0.0.5"
 }
 
 download_release_assets() {

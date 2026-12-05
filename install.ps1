@@ -5,8 +5,8 @@
 #   irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
 #
 # Environment overrides (for `irm ... | iex`):
-#   $env:ANIX_TUI_VERSION    = "v0.0.4"          # Pin anix-tui release tag (default: latest)
-#   $env:ANIX_VERSION        = "v0.0.13"         # Pin underlying anix runtime tag
+#   $env:ANIX_TUI_VERSION    = "v0.0.5"          # Pin anix-tui release tag (default: latest)
+#   $env:ANIX_VERSION        = "v0.0.14"         # Pin underlying anix runtime tag
 #   $env:ANIX_PREFIX         = "$HOME\.local"    # Install prefix (default: %USERPROFILE%\.local)
 #   $env:ANIX_TUI_ONLY       = "1"               # Install anix-tui only (skip bootstrapping anix)
 #   $env:ANIX_WITH_ANIX      = "1"               # Force install/upgrade anix even if already present
