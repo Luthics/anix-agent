@@ -4,15 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-tui/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-tui/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-`anix-tui` is the interactive terminal workbench (Layer 3) for the [Anix](https://github.com/Luthics/anix) agent kernel. It ships as a single static Rust binary for Linux, macOS, and Windows and drives `anix` over external wire protocols without embedding an LLM SDK or storage engine.
+`anix-tui` is the interactive terminal interface for [Anix](https://github.com/Luthics/anix). It ships as a single static binary for Linux, macOS, and Windows, and streams replies inline so your terminal's native scrollback and text selection keep working.
 
-## Overview
-
-The UI streams output inline instead of switching to the terminal alternate screen, so native scrollback and wrapped-URL copying keep working. It handles CJK width cleanly, renders Markdown and unified diffs as they stream, displays live `aplan` progress checklists, and lets you customize the status bar with `/statusbar`.
-
-Shell approvals run through `approve-wrap` over a private Unix socket on Unix or a token-authenticated loopback socket on Windows. That keeps `[y] Allow`, `[a] Always`, `[n] Deny`, `[e] Edit`, and live `Shift+Tab` mode switching (`ask`, `auto`, `plan`) out of `/dev/tty` conflicts with child processes.
-
-Sessions sit on Anix Tree WALs and Maildir queues. You can inspect or jump across branches with `/tree`, rewind turns with `/rewind` (or double-`Esc`), search sessions across projects with `/resume`, and import existing Claude Code, Codex, or Antigravity conversations via `/import`. `/spawn --fork` starts parallel Maildir workers with optional Git worktree isolation, and `/workers` (`Ctrl+W`) tracks active `hold` leases. `/model` switches `<provider>/<model>` targets, route aliases, and reasoning effort; `Ctrl+V` pastes clipboard images; `~/.config/anix-tui/models.toml` holds custom context windows and multi-currency pricing rules.
+Shell command approvals (`ask`, `auto`, `plan`) run over a local IPC channel so they never fight with child processes over the terminal. Conversation history is stored in shared Anix session files under `~/.local/share/anix/sessions/`, supporting branching, rewinding, parallel workers, and importing sessions from Claude Code, Codex, and Antigravity.
 
 ## Getting started
 
