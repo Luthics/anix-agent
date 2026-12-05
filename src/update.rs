@@ -1,4 +1,4 @@
-//! Self-updater for `anix-agent` (Layer 3) and the underlying `anix` runtime (Layers 1–2)
+//! Self-updater for `anix-tui` (Layer 3) and the underlying `anix` runtime (Layers 1–2)
 //! via GitHub Releases with mandatory SHA-256 verification and atomic binary replacement.
 
 use std::fs::{self, File};
@@ -9,27 +9,27 @@ use std::process::{Command, ExitCode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const DEFAULT_AGENT_REPO: &str = "Luthics/anix-agent";
+const DEFAULT_TUI_REPO: &str = "Luthics/anix-tui";
 const DEFAULT_ANIX_REPO: &str = "Luthics/anix";
 
-/// Options for `anix-agent update`.
+/// Options for `anix-tui update`.
 #[derive(Debug, Clone)]
 pub struct UpdateOptions {
     pub check: bool,
     pub version: Option<String>,
     pub anix_version: Option<String>,
-    pub agent_only: bool,
+    pub tui_only: bool,
     pub anix_only: bool,
     pub prefix: Option<PathBuf>,
     pub force: bool,
 }
 
-/// Entrypoint for the `anix-agent update` CLI subcommand.
+/// Entrypoint for the `anix-tui update` CLI subcommand.
 pub fn run_update(opts: &UpdateOptions) -> ExitCode {
     match run_update_inner(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("anix-agent update: {err}");
+            eprintln!("anix-tui update: {err}");
             ExitCode::FAILURE
         }
     }
@@ -38,12 +38,11 @@ pub fn run_update(opts: &UpdateOptions) -> ExitCode {
 fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
     let target = detect_target()?;
     let prefix = resolve_prefix(opts.prefix.as_deref())?;
-    let agent_repo =
-        std::env::var("ANIX_AGENT_REPO").unwrap_or_else(|_| DEFAULT_AGENT_REPO.to_owned());
+    let tui_repo = std::env::var("ANIX_TUI_REPO").unwrap_or_else(|_| DEFAULT_TUI_REPO.to_owned());
     let anix_repo = std::env::var("ANIX_REPO").unwrap_or_else(|_| DEFAULT_ANIX_REPO.to_owned());
 
-    let update_anix = !opts.agent_only;
-    let update_agent = !opts.anix_only;
+    let update_anix = !opts.tui_only;
+    let update_tui = !opts.anix_only;
 
     println!("Target: {target}");
     println!("Prefix: {}", prefix.display());
@@ -94,34 +93,34 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
         }
     }
 
-    if update_agent {
-        let current_agent = env!("CARGO_PKG_VERSION");
+    if update_tui {
+        let current_tui = env!("CARGO_PKG_VERSION");
         let target_tag = match opts.version.as_deref() {
             Some(v) => normalize_tag(v),
-            None => resolve_latest_tag(&agent_repo)?,
+            None => resolve_latest_tag(&tui_repo)?,
         };
-        let current_label = normalize_tag(current_agent);
+        let current_label = normalize_tag(current_tui);
         let pinned = opts.version.is_some();
         let up_to_date = !opts.force
             && if pinned {
-                versions_match(current_agent, &target_tag)
+                versions_match(current_tui, &target_tag)
             } else {
-                is_current_at_least(current_agent, &target_tag)
+                is_current_at_least(current_tui, &target_tag)
             };
 
         if up_to_date {
-            let note = if versions_match(current_agent, &target_tag) {
+            let note = if versions_match(current_tui, &target_tag) {
                 "up to date".to_owned()
             } else {
                 format!("ahead of latest {target_tag}")
             };
-            println!("anix-agent: {current_label} ({note})");
+            println!("anix-tui:   {current_label} ({note})");
         } else if opts.check {
-            println!("anix-agent: {current_label} -> {target_tag} (update available)");
+            println!("anix-tui:   {current_label} -> {target_tag} (update available)");
         } else {
-            println!("==> Updating anix-agent: {current_label} -> {target_tag}");
-            update_agent_release(&agent_repo, &target_tag, target, &prefix)?;
-            println!("✓ anix-agent updated to {target_tag}");
+            println!("==> Updating anix-tui: {current_label} -> {target_tag}");
+            update_tui_release(&tui_repo, &target_tag, target, &prefix)?;
+            println!("✓ anix-tui updated to {target_tag}");
             any_updated = true;
         }
     }
@@ -550,9 +549,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn update_agent_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> Result<(), String> {
-    let tmp = TempDirGuard::new("anix-agent-update")?;
-    let archive_name = format!("anix-agent-{tag}-{target}.tar.gz");
+fn update_tui_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> Result<(), String> {
+    let tmp = TempDirGuard::new("anix-tui-update")?;
+    let archive_name = format!("anix-tui-{tag}-{target}.tar.gz");
     download_release_assets(repo, tag, &archive_name, tmp.path())?;
     verify_sha256(
         &tmp.path().join(&archive_name),
@@ -560,8 +559,8 @@ fn update_agent_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> R
     )?;
     extract_tar_gz(&tmp.path().join(&archive_name), tmp.path())?;
 
-    let stage = tmp.path().join(format!("anix-agent-{tag}-{target}"));
-    install_agent_from_stage(&stage, prefix)
+    let stage = tmp.path().join(format!("anix-tui-{tag}-{target}"));
+    install_tui_from_stage(&stage, prefix)
 }
 
 fn exe_name(base: &str) -> String {
@@ -586,16 +585,16 @@ api_key_env = "OPENAI_API_KEY"
 timeout_sec = 120
 "#;
 
-fn install_agent_from_stage(stage: &Path, prefix: &Path) -> Result<(), String> {
-    let agent_bin = exe_name("anix-agent");
-    let src = stage.join("bin").join(&agent_bin);
+fn install_tui_from_stage(stage: &Path, prefix: &Path) -> Result<(), String> {
+    let tui_bin = exe_name("anix-tui");
+    let src = stage.join("bin").join(&tui_bin);
     if !src.is_file() {
         return Err(format!(
             "unexpected archive layout: missing {}",
             src.display()
         ));
     }
-    atomic_install_exec(&src, &prefix.join("bin").join(&agent_bin))
+    atomic_install_exec(&src, &prefix.join("bin").join(&tui_bin))
 }
 
 fn update_anix_release(repo: &str, tag: &str, target: &str, prefix: &Path) -> Result<(), String> {
@@ -721,12 +720,12 @@ mod tests {
         );
         assert_eq!(
             extract_tag_from_redirect_url(
-                "https://github.com/Luthics/anix-agent/releases/tag/v0.0.2"
+                "https://github.com/Luthics/anix-tui/releases/tag/v0.0.2"
             ),
             Some("v0.0.2".to_owned())
         );
         assert_eq!(
-            extract_tag_from_redirect_url("https://github.com/Luthics/anix-agent/releases"),
+            extract_tag_from_redirect_url("https://github.com/Luthics/anix-tui/releases"),
             None
         );
         assert!(detect_target().is_ok());
@@ -735,17 +734,17 @@ mod tests {
     #[test]
     fn verifies_sha256_and_rejects_tampered_archives() {
         let tmp = TempDirGuard::new("anix-update-sha").expect("tmp dir");
-        let archive = tmp.path().join("anix-agent-v0.0.2-test.tar.gz");
+        let archive = tmp.path().join("anix-tui-v0.0.2-test.tar.gz");
         let sums = tmp.path().join("SHA256SUMS.txt");
-        fs::write(&archive, b"hello anix-agent release").expect("write archive");
+        fs::write(&archive, b"hello anix-tui release").expect("write archive");
 
-        let digest = Sha256::digest(b"hello anix-agent release");
+        let digest = Sha256::digest(b"hello anix-tui release");
         let mut hex = String::new();
         for b in digest {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        fs::write(&sums, format!("{hex}  anix-agent-v0.0.2-test.tar.gz\n")).expect("write sums");
+        fs::write(&sums, format!("{hex}  anix-tui-v0.0.2-test.tar.gz\n")).expect("write sums");
         verify_sha256(&archive, &sums).expect("valid checksum");
 
         fs::write(&archive, b"tampered payload").expect("tamper");
@@ -758,18 +757,18 @@ mod tests {
         let prefix = tmp.path().join("prefix");
         let cfg = tmp.path().join("config");
 
-        // Stage anix-agent
-        let agent_stage = tmp.path().join("agent-stage");
-        fs::create_dir_all(agent_stage.join("bin")).expect("mkdir");
-        let agent_bin = exe_name("anix-agent");
-        fs::write(agent_stage.join("bin").join(&agent_bin), b"agent-bin").expect("write");
-        install_agent_from_stage(&agent_stage, &prefix).expect("install agent");
+        // Stage anix-tui
+        let tui_stage = tmp.path().join("tui-stage");
+        fs::create_dir_all(tui_stage.join("bin")).expect("mkdir");
+        let tui_bin = exe_name("anix-tui");
+        fs::write(tui_stage.join("bin").join(&tui_bin), b"tui-bin").expect("write");
+        install_tui_from_stage(&tui_stage, &prefix).expect("install tui");
         assert_eq!(
-            fs::read(prefix.join("bin").join(&agent_bin)).expect("read"),
-            b"agent-bin"
+            fs::read(prefix.join("bin").join(&tui_bin)).expect("read"),
+            b"tui-bin"
         );
         assert!(crate::platform::is_executable(
-            &prefix.join("bin").join(&agent_bin)
+            &prefix.join("bin").join(&tui_bin)
         ));
 
         // Stage anix full FHS layout including asub & aedit
@@ -850,7 +849,7 @@ mod tests {
         use clap::Parser;
 
         let cli = Cli::try_parse_from([
-            "anix-agent",
+            "anix-tui",
             "update",
             "--check",
             "--version",
@@ -865,7 +864,7 @@ mod tests {
                 check,
                 version,
                 anix_version,
-                agent_only,
+                tui_only,
                 anix_only,
                 force,
                 ..
@@ -873,7 +872,7 @@ mod tests {
                 assert!(check);
                 assert_eq!(version.as_deref(), Some("v0.0.2"));
                 assert_eq!(anix_version.as_deref(), Some("v0.0.10"));
-                assert!(!agent_only);
+                assert!(!tui_only);
                 assert!(!anix_only);
                 assert!(force);
             }

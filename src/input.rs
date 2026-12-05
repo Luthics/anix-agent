@@ -76,7 +76,7 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         command: BuiltinSlashCommand::Config,
         name: "/config",
         args_hint: "[key] [value]",
-        description: "Interactive settings panel & ~/.config/anix-agent/config.json",
+        description: "Interactive settings panel & ~/.config/anix-tui/config.json",
         execute_on_enter: true,
     },
     SlashCommandSpec {

@@ -598,7 +598,7 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
     crate::platform::pid_is_alive(pid)
 }
 
-/// Boot and run the interactive `anix-agent` Inline TUI workbench.
+/// Boot and run the interactive `anix-tui` Inline TUI workbench.
 pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cwd = std::env::current_dir()?;
     let store = SessionStore::open(&cwd)?;
@@ -956,11 +956,11 @@ impl Workbench {
                 .get(&self.focused_worker)
                 .is_some_and(|w| w.handle.busy);
         let title = if self.active_approval.is_some() {
-            format!("⚠ anix-agent [approve] — {dir}")
+            format!("⚠ anix-tui [approve] — {dir}")
         } else if is_busy {
-            format!("▶ anix-agent — {dir}")
+            format!("▶ anix-tui — {dir}")
         } else {
-            format!("anix-agent — {dir}")
+            format!("anix-tui — {dir}")
         };
         terminal.set_window_title(&title);
     }
@@ -1018,7 +1018,7 @@ impl Workbench {
         let tag = if resumed { "resumed" } else { "new" };
         let header = Line::from(vec![
             Span::styled(
-                "◈ anix-agent ",
+                "◈ anix-tui ",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -1595,7 +1595,7 @@ impl Workbench {
         self.promote_next_approval();
         if !had_active && self.active_approval.is_some() && self.agent_config.notify_after_secs > 0
         {
-            terminal.notify_user(&format!("anix-agent: approval required — {cmd_preview}"));
+            terminal.notify_user(&format!("anix-tui: approval required — {cmd_preview}"));
         }
         Ok(())
     }
@@ -2106,7 +2106,7 @@ impl Workbench {
                     && elapsed >= Duration::from_secs(self.agent_config.notify_after_secs)
                 {
                     terminal.notify_user(&format!(
-                        "anix-agent: [{worker_id}] finished ({})",
+                        "anix-tui: [{worker_id}] finished ({})",
                         fmt_duration(elapsed)
                     ));
                 }

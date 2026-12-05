@@ -1,4 +1,4 @@
-//! Unix (Linux / macOS / BSD) implementation of the `anix-agent` platform boundary.
+//! Unix (Linux / macOS / BSD) implementation of the `anix-tui` platform boundary.
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -32,7 +32,7 @@ pub fn discover_home_dir() -> Option<PathBuf> {
 pub fn default_runtime_dir() -> PathBuf {
     // SAFETY: `geteuid(2)` cannot fail.
     let uid = unsafe { libc::geteuid() };
-    env::temp_dir().join(format!("anix-agent-{uid}"))
+    env::temp_dir().join(format!("anix-tui-{uid}"))
 }
 
 pub fn default_shell() -> String {
@@ -199,7 +199,7 @@ pub fn signal_pid(pid: u32, sig: StopSignal) {
 pub fn exec_or_run_command(program: &Path, args: &[String]) -> ExitCode {
     let err = Command::new(program).args(args).exec();
     eprintln!(
-        "anix-agent approve-wrap: failed exec `{}`: {err}",
+        "anix-tui approve-wrap: failed exec `{}`: {err}",
         program.display()
     );
     ExitCode::from(1)

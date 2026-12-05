@@ -9,7 +9,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
-name = "anix-agent"
+name = "anix-proto"
+version = "0.0.11"
+source = "git+https://github.com/Luthics/anix.git?branch=main#d4c35bee328ae4002a2aa445deb6ce3c3393223e"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "anix-tui"
 version = "0.0.4"
 dependencies = [
  "anix-proto",
@@ -26,16 +36,6 @@ dependencies = [
  "unicode-width 0.2.0",
  "uuid",
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "anix-proto"
-version = "0.0.11"
-source = "git+https://github.com/Luthics/anix.git?branch=main#d4c35bee328ae4002a2aa445deb6ce3c3393223e"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

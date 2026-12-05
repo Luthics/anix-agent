@@ -1,15 +1,15 @@
 [package]
-name = "anix-agent"
+name = "anix-tui"
 version = "0.0.4"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight POSIX-native interactive terminal workbench (Layer 3) for the Anix OS Agent kernel"
 license = "Apache-2.0"
-repository = "https://github.com/Luthics/anix-agent"
+repository = "https://github.com/Luthics/anix-tui"
 authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 
 [[bin]]
-name = "anix-agent"
+name = "anix-tui"
 path = "src/main.rs"
 
 [dependencies]

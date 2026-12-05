@@ -1,4 +1,4 @@
-//! Layer 3 persistent user configuration (`${XDG_CONFIG_HOME:-~/.config}/anix-agent/config.json`),
+//! Layer 3 persistent user configuration (`${XDG_CONFIG_HOME:-~/.config}/anix-tui/config.json`),
 //! analogous to `~/.claude.json` / `~/.claude/settings.json`.
 //!
 //! Strictly scoped to interactive Layer 3 UX preferences (leaving Layer 1 kernel settings such as
@@ -53,12 +53,12 @@ impl BangMode {
     }
 }
 
-/// Persistent Layer 3 user UI preferences stored at `~/.config/anix-agent/config.json`.
+/// Persistent Layer 3 user UI preferences stored at `~/.config/anix-tui/config.json`.
 ///
 /// Only explicit preferences mutated via TUI commands (`/config`, `/statusbar`, `Always allow`)
 /// live here. Human-authored model pricing & effort profiles live in read-only
-/// `~/.config/anix-agent/models.toml`; incidental runtime state (`recent_models`, `model_efforts`)
-/// lives in `$XDG_STATE_HOME/anix-agent/state.json`.
+/// `~/.config/anix-tui/models.toml`; incidental runtime state (`recent_models`, `model_efforts`)
+/// lives in `$XDG_STATE_HOME/anix-tui/state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
@@ -68,7 +68,7 @@ pub struct AgentConfig {
     pub bang_mode: BangMode,
     /// Whether thinking blocks and tool outputs start expanded (`Ctrl+O`).
     pub expand_details: bool,
-    /// Whether bare `anix-agent` automatically resumes the most recent session in `cwd`.
+    /// Whether bare `anix-tui` automatically resumes the most recent session in `cwd`.
     pub auto_resume_last: bool,
     /// Number of recent turns replayed on `-r` / `/resume`.
     pub replay_turns: usize,
@@ -89,7 +89,7 @@ pub struct AgentConfig {
     pub status_bar: String,
 }
 
-/// Machine-maintained incidental Layer 3 state stored at `$XDG_STATE_HOME/anix-agent/state.json`.
+/// Machine-maintained incidental Layer 3 state stored at `$XDG_STATE_HOME/anix-tui/state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentState {
@@ -120,7 +120,7 @@ impl Default for AgentConfig {
 
 /// Target wire mapping for a single logical reasoning effort tier in `model_effort_profiles`.
 ///
-/// Supports three ergonomic JSON forms in `~/.config/anix-agent/config.json`:
+/// Supports three ergonomic JSON forms in `~/.config/anix-tui/config.json`:
 /// - `null` -> omit effort params (use provider default / strip override)
 /// - `"high"` -> shorthand for `{"reasoning_effort": "high"}`
 /// - `{"thinking": {"type": "disabled"}}` -> arbitrary `anix --param KEY=VALUE` JSON pairs
@@ -422,7 +422,7 @@ pub(crate) fn effort_sort_rank(name: &str) -> u8 {
 }
 
 impl AgentConfig {
-    /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent/config.json`.
+    /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-tui/config.json`.
     pub fn default_path() -> io::Result<PathBuf> {
         Ok(crate::models::xdg_config_dir()?.join("config.json"))
     }
@@ -458,7 +458,7 @@ impl AgentConfig {
                 None
             } else {
                 Some(format!(
-                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-agent/models.toml",
+                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-tui/models.toml",
                     legacy_keys.join("`, `")
                 ))
             };
@@ -473,7 +473,7 @@ impl AgentConfig {
     pub fn load_or_init() -> (PathBuf, Self, Option<String>) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.config/anix-agent/config.json"),
+                PathBuf::from("~/.config/anix-tui/config.json"),
                 Self::default(),
                 None,
             );
@@ -635,7 +635,7 @@ impl AgentConfig {
 }
 
 impl AgentState {
-    /// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent/state.json`.
+    /// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-tui/state.json`.
     pub fn default_path() -> io::Result<PathBuf> {
         Ok(crate::models::xdg_state_dir()?.join("state.json"))
     }
@@ -651,7 +651,7 @@ impl AgentState {
     pub fn load_default() -> (PathBuf, Self) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.local/state/anix-agent/state.json"),
+                PathBuf::from("~/.local/state/anix-tui/state.json"),
                 Self::default(),
             );
         };

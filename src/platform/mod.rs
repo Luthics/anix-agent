@@ -1,4 +1,4 @@
-//! Cross-platform OS abstraction boundary for `anix-agent` (Layer 3).
+//! Cross-platform OS abstraction boundary for `anix-tui` (Layer 3).
 //!
 //! All OS-specific primitives — filesystem permissions/symlinks, paths, signals/processes,
 //! local IPC (`ApprovalServer`/`approve-wrap`), `anix` trace streaming (`--trace-fd` / Named Pipe),

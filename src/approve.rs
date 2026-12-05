@@ -1,8 +1,8 @@
-//! Layer 3 shell approval wrapper (`anix-agent approve-wrap`) and parent Unix domain socket
+//! Layer 3 shell approval wrapper (`anix-tui approve-wrap`) and parent Unix domain socket
 //! approval broker.
 //!
 //! By routing approval prompts over a private `0600` Unix domain socket instead of opening
-//! `/dev/tty` directly, `anix-agent` preserves full ownership of the interactive terminal while
+//! `/dev/tty` directly, `anix-tui` preserves full ownership of the interactive terminal while
 //! staying 100% compliant with `anix-core`'s `--shell` wrapper chain contract (RFC §6.1).
 
 use std::collections::HashSet;
@@ -209,10 +209,10 @@ pub fn try_auto_decide(
     }
 }
 
-/// Entry point for `anix-agent approve-wrap --ipc <SOCK> --worker-id <ID> -- <SHELL> ... -c <CMD>`.
+/// Entry point for `anix-tui approve-wrap --ipc <SOCK> --worker-id <ID> -- <SHELL> ... -c <CMD>`.
 pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> ExitCode {
     if wrapped.is_empty() {
-        eprintln!("anix-agent approve-wrap: missing wrapped shell command");
+        eprintln!("anix-tui approve-wrap: missing wrapped shell command");
         return ExitCode::from(2);
     }
     let shell_spec = &wrapped[0];
@@ -224,7 +224,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         }
     }
     let Some(cmd_idx) = cmd_idx else {
-        eprintln!("anix-agent approve-wrap: wrapped command must contain `-c <CMD>`");
+        eprintln!("anix-tui approve-wrap: wrapped command must contain `-c <CMD>`");
         return ExitCode::from(2);
     };
     let cmd_str = shell_args[cmd_idx].clone();
@@ -236,7 +236,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         Ok(s) => s,
         Err(err) => {
             eprintln!(
-                "anix-agent approve-wrap: failed connecting to `{}`: {err}",
+                "anix-tui approve-wrap: failed connecting to `{}`: {err}",
                 ipc.display()
             );
             return ExitCode::from(ABORT_TEMPFAIL_EXIT);
@@ -249,7 +249,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         cwd,
     };
     let Ok(mut payload) = serde_json::to_string(&req) else {
-        eprintln!("anix-agent approve-wrap: failed serializing approval request");
+        eprintln!("anix-tui approve-wrap: failed serializing approval request");
         return ExitCode::from(ABORT_TEMPFAIL_EXIT);
     };
     payload.push('\n');
@@ -257,7 +257,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         .write_all(payload.as_bytes())
         .and_then(|_| stream.flush())
     {
-        eprintln!("anix-agent approve-wrap: failed writing approval request: {err}");
+        eprintln!("anix-tui approve-wrap: failed writing approval request: {err}");
         return ExitCode::from(ABORT_TEMPFAIL_EXIT);
     }
 
@@ -265,7 +265,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
     let mut resp_line = String::new();
     match reader.read_line(&mut resp_line) {
         Ok(0) | Err(_) => {
-            eprintln!("anix-agent approve-wrap: approval broker closed connection (Fail-Closed)");
+            eprintln!("anix-tui approve-wrap: approval broker closed connection (Fail-Closed)");
             return ExitCode::from(ABORT_TEMPFAIL_EXIT);
         }
         Ok(_) => {}
@@ -274,7 +274,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
     let resp: ApprovalResponseWire = match serde_json::from_str(resp_line.trim()) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("anix-agent approve-wrap: invalid approval response: {err}");
+            eprintln!("anix-tui approve-wrap: invalid approval response: {err}");
             return ExitCode::from(ABORT_TEMPFAIL_EXIT);
         }
     };
@@ -291,7 +291,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
             ExitCode::from(DENY_TO_MODEL_EXIT)
         }
         ApprovalResponseWire::Abort { reason } => {
-            eprintln!("anix-agent approve-wrap: {reason}");
+            eprintln!("anix-tui approve-wrap: {reason}");
             ExitCode::from(ABORT_TEMPFAIL_EXIT)
         }
     }

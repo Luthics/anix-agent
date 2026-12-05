@@ -77,7 +77,7 @@ impl Workbench {
         }
         push_unique(format_provider_model(draft_prov, &self.draft_model));
 
-        // 4. Recently used models from `$XDG_STATE_HOME/anix-agent/state.json`.
+        // 4. Recently used models from `$XDG_STATE_HOME/anix-tui/state.json`.
         for raw in &self.agent_state.recent_models {
             let r = raw.trim();
             if r.is_empty() || r == "default" || r == "-" {
@@ -125,7 +125,7 @@ impl Workbench {
             }
         }
 
-        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
+        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-tui/models-cache.json`.
         for cp in &self.configured_providers {
             if let Some(models) = self.models_cache.providers.get(&cp.name) {
                 for m in models {
@@ -1385,7 +1385,7 @@ impl Workbench {
                             terminal,
                             Color::Gray,
                             format!(
-                                "current: {active_canon} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-agent/models.toml)",
+                                "current: {active_canon} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-tui/models.toml)",
                                 profile.source_label,
                                 levels.join("|")
                             ),

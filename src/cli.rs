@@ -1,10 +1,10 @@
-//! CLI parsing for `anix-agent` interactive workbench and internal `approve-wrap` subcommand.
+//! CLI parsing for `anix-tui` interactive workbench and internal `approve-wrap` subcommand.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Live approval policy enforced by `anix-agent`'s Layer 3 `approve-wrap` + UDS server.
+/// Live approval policy enforced by `anix-tui`'s Layer 3 `approve-wrap` + UDS server.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize,
 )]
@@ -48,7 +48,7 @@ impl ApprovalPolicy {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "anix-agent",
+    name = "anix-tui",
     version,
     about = "Lightweight POSIX-native interactive terminal workbench (Layer 3) for Anix",
     args_conflicts_with_subcommands = true
@@ -77,7 +77,7 @@ pub struct Cli {
     #[arg(long = "shell")]
     pub shell: Option<String>,
 
-    /// Initial approval policy (`ask`, `auto`, or `plan`). Defaults to `~/.config/anix-agent/config.json`.
+    /// Initial approval policy (`ask`, `auto`, or `plan`). Defaults to `~/.config/anix-tui/config.json`.
     #[arg(long = "mode", value_enum)]
     pub mode: Option<ApprovalPolicy>,
 
@@ -104,35 +104,35 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum SubCommand {
-    /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.
+    /// Update `anix-tui` (and the underlying `anix` runtime) from GitHub Releases.
     #[command(name = "update")]
     Update {
         /// Check for available updates without downloading or installing anything.
         #[arg(long = "check")]
         check: bool,
-        /// Pin a specific `anix-agent` release tag (e.g. `v0.0.2`). Defaults to latest release.
+        /// Pin a specific `anix-tui` release tag (e.g. `v0.0.5`). Defaults to latest release.
         #[arg(long = "version", value_name = "TAG")]
         version: Option<String>,
-        /// Pin a specific `anix` kernel release tag (e.g. `v0.0.10`). Defaults to latest release.
+        /// Pin a specific `anix` kernel release tag (e.g. `v0.0.13`). Defaults to latest release.
         #[arg(long = "anix-version", value_name = "TAG")]
         anix_version: Option<String>,
-        /// Only update `anix-agent` (skip updating the `anix` kernel/tools).
-        #[arg(long = "agent-only", conflicts_with = "anix_only")]
-        agent_only: bool,
-        /// Only update the `anix` kernel/tools (skip updating `anix-agent`).
-        #[arg(long = "anix-only", conflicts_with = "agent_only")]
+        /// Only update `anix-tui` (skip updating the `anix` kernel/tools).
+        #[arg(long = "tui-only", conflicts_with = "anix_only")]
+        tui_only: bool,
+        /// Only update the `anix` kernel/tools (skip updating `anix-tui`).
+        #[arg(long = "anix-only", conflicts_with = "tui_only")]
         anix_only: bool,
-        /// Install prefix (defaults to parent of current `anix-agent` binary, or `~/.local`).
+        /// Install prefix (defaults to parent of current `anix-tui` binary, or `~/.local`).
         #[arg(long = "prefix", value_name = "DIR")]
         prefix: Option<PathBuf>,
         /// Reinstall even if the installed version already matches the target release.
         #[arg(long = "force")]
         force: bool,
     },
-    /// Internal Layer 3 shell wrapper invoked by `anix` via `--shell "anix-agent approve-wrap --ipc <SOCK> -- <SHELL>"`.
+    /// Internal Layer 3 shell wrapper invoked by `anix` via `--shell "anix-tui approve-wrap --ipc <SOCK> -- <SHELL>"`.
     #[command(name = "approve-wrap")]
     ApproveWrap {
-        /// Path to the parent `anix-agent` Unix domain socket.
+        /// Path to the parent `anix-tui` Unix domain socket.
         #[arg(long = "ipc", value_name = "SOCK")]
         ipc: PathBuf,
         /// Worker identifier shown in approval prompts.

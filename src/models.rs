@@ -1,5 +1,5 @@
-//! Layer 3 model catalog (`~/.config/anix-agent/models.toml`), XDG cache
-//! (`$XDG_CACHE_HOME/anix-agent/models-cache.json`), `anix models --json` client,
+//! Layer 3 model catalog (`~/.config/anix-tui/models.toml`), XDG cache
+//! (`$XDG_CACHE_HOME/anix-tui/models-cache.json`), `anix models --json` client,
 //! and cost calculation precedence chain.
 
 use std::collections::BTreeMap;
@@ -23,9 +23,9 @@ pub use crate::pricing::{
 };
 use crate::session::ConfiguredProvider;
 
-/// Current supported schema version for `~/.config/anix-agent/models.toml`.
+/// Current supported schema version for `~/.config/anix-tui/models.toml`.
 pub const MODELS_FILE_VERSION: u32 = 1;
-/// Current supported schema version for `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
+/// Current supported schema version for `$XDG_CACHE_HOME/anix-tui/models-cache.json`.
 pub const MODELS_CACHE_SCHEMA: u32 = 1;
 /// Expected wire schema version from `anix models --json`.
 pub const ANIX_MODELS_WIRE_SCHEMA: u32 = 1;
@@ -34,7 +34,7 @@ fn default_models_version() -> u32 {
     MODELS_FILE_VERSION
 }
 
-/// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent` (strict XDG, even on macOS).
+/// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-tui` (strict XDG, even on macOS).
 pub fn xdg_config_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -45,10 +45,10 @@ pub fn xdg_config_dir() -> io::Result<PathBuf> {
             home.join(".config")
         }
     };
-    Ok(root.join("anix-agent"))
+    Ok(root.join("anix-tui"))
 }
 
-/// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-agent` (strict XDG, even on macOS).
+/// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-tui` (strict XDG, even on macOS).
 pub fn xdg_cache_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -59,10 +59,10 @@ pub fn xdg_cache_dir() -> io::Result<PathBuf> {
             home.join(".cache")
         }
     };
-    Ok(root.join("anix-agent"))
+    Ok(root.join("anix-tui"))
 }
 
-/// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent` (strict XDG, even on macOS).
+/// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-tui` (strict XDG, even on macOS).
 pub fn xdg_state_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -73,7 +73,7 @@ pub fn xdg_state_dir() -> io::Result<PathBuf> {
             home.join(".local/state")
         }
     };
-    Ok(root.join("anix-agent"))
+    Ok(root.join("anix-tui"))
 }
 
 /// Optional provider-level pricing defaults declared under `[providers.<name>]` in `models.toml`.
@@ -101,7 +101,7 @@ pub struct ModelEntry {
     pub effort_profile: Option<String>,
 }
 
-/// Human-authored, TUI-read-only model catalog stored at `~/.config/anix-agent/models.toml`.
+/// Human-authored, TUI-read-only model catalog stored at `~/.config/anix-tui/models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelsFile {
@@ -134,16 +134,16 @@ impl Default for ModelsFile {
 }
 
 impl ModelsFile {
-    /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent/models.toml`.
+    /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-tui/models.toml`.
     pub fn default_path() -> io::Result<PathBuf> {
         Ok(xdg_config_dir()?.join("models.toml"))
     }
 
-    /// Load `~/.config/anix-agent/models.toml` read-only, returning `(catalog, optional_warning)`.
+    /// Load `~/.config/anix-tui/models.toml` read-only, returning `(path, catalog, optional_warning)`.
     pub fn load_default() -> (PathBuf, Self, Option<String>) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.config/anix-agent/models.toml"),
+                PathBuf::from("~/.config/anix-tui/models.toml"),
                 Self::default(),
                 None,
             );
@@ -339,7 +339,7 @@ pub struct CachedModelPricing {
     pub cache_write: Option<f64>,
 }
 
-/// Cached discovered model entry stored under `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
+/// Cached discovered model entry stored under `$XDG_CACHE_HOME/anix-tui/models-cache.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CachedModel {
     pub id: String,
@@ -349,7 +349,7 @@ pub struct CachedModel {
     pub pricing: Option<CachedModelPricing>,
 }
 
-/// Regenerable `/models` discovery cache (`$XDG_CACHE_HOME/anix-agent/models-cache.json`).
+/// Regenerable `/models` discovery cache (`$XDG_CACHE_HOME/anix-tui/models-cache.json`).
 /// Never stores user overrides from `models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelsCacheFile {
@@ -371,7 +371,7 @@ impl Default for ModelsCacheFile {
 }
 
 impl ModelsCacheFile {
-    /// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-agent/models-cache.json`.
+    /// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-tui/models-cache.json`.
     pub fn default_path() -> io::Result<PathBuf> {
         Ok(xdg_cache_dir()?.join("models-cache.json"))
     }
@@ -721,7 +721,7 @@ fn resolve_target_currency(
 ///
 /// Precedence per turn:
 /// 1. Provider-reported `usage.cost` (exact)
-/// 2. Explicit `price` in `~/.config/anix-agent/models.toml` (exact unless checkpoint aggregate on non-linear rule)
+/// 2. Explicit `price` in `~/.config/anix-tui/models.toml` (exact unless checkpoint aggregate on non-linear rule)
 /// 3. Cached `/models` `pricing` in `models-cache.json` (estimated `~`)
 /// 4. Unknown -> skipped (`None` if no turn has known pricing)
 #[allow(clippy::too_many_arguments)]
@@ -1003,8 +1003,8 @@ pub fn evaluate_session_cost(
 /// Compute detailed session cost breakdown from aggregated session totals (used when per-turn
 /// usage history is unavailable) strictly following precedence:
 /// 1. Provider-reported actual `usage.cost` (exact)
-/// 2. Explicit `price` in `~/.config/anix-agent/models.toml`
-/// 3. Cached `/models` `pricing` from `$XDG_CACHE_HOME/anix-agent/models-cache.json` (estimated `~`)
+/// 2. Explicit `price` in `~/.config/anix-tui/models.toml`
+/// 3. Cached `/models` `pricing` from `$XDG_CACHE_HOME/anix-tui/models-cache.json` (estimated `~`)
 /// 4. Unknown -> `None` (never guess)
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_cost_breakdown(

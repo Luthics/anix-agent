@@ -1260,7 +1260,7 @@ fn summarize_event(ev: &WalEvent) -> EventSummary {
 /// closed, resumable ancestor if `candidate` points to an unclosed `assistant(tool_calls)` node,
 /// a partial/orphan `tool` run, an empty assistant turn, or a section header.
 ///
-/// Mirrors `anix-core`'s `--leaf` closure rules so `anix-agent` never traps a session in an
+/// Mirrors `anix-core`'s `--leaf` closure rules so `anix-tui` never traps a session in an
 /// `invalid --leaf ... breaks tool-call closure` restart loop after a mid-tool `SIGINT` (`Esc`).
 pub fn resolve_resumable_leaf(wal_path: &Path, candidate: Option<u64>) -> Option<u64> {
     let target = candidate?;
@@ -1443,7 +1443,7 @@ mod tests {
     #[test]
     fn builds_branching_tree_graph_and_active_lineage() {
         let tmp =
-            std::env::temp_dir().join(format!("anix-agent-walview-{}.jsonl", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("anix-tui-walview-{}.jsonl", uuid::Uuid::new_v4()));
         let lines = [
             serde_json::to_string(&WalEvent::SessionInit {
                 id: Some(1),
@@ -1601,7 +1601,7 @@ mod tests {
         use serde_json::json;
 
         let tmp = std::env::temp_dir().join(format!(
-            "anix-agent-safe-leaf-{}.wal.jsonl",
+            "anix-tui-safe-leaf-{}.wal.jsonl",
             std::process::id()
         ));
         let mk_call = |id: &str| ToolCall {

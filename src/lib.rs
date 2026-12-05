@@ -1,4 +1,4 @@
-//! `anix-agent` — Lightweight Layer 3 POSIX interactive workbench for the Anix OS Agent kernel.
+//! `anix-tui` — Lightweight Layer 3 POSIX interactive terminal workbench for the Anix OS Agent kernel.
 
 pub mod app;
 pub mod approve;

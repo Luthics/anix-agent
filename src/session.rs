@@ -17,13 +17,13 @@ use crate::cli::ApprovalPolicy;
 const BUILTIN_DEFAULT_AGENT: &str = "\
 #!/usr/bin/env anix
 ---
-name: anix-agent
+name: anix-tui
 shell: msh
 output: reply
 stderr: auto
 max_turns: 40
 ---
-You are an expert POSIX systems and software engineering agent running inside the interactive `anix-agent` TUI workbench.
+You are an expert POSIX systems and software engineering agent running inside the interactive `anix-tui` TUI workbench.
 Be concise, accurate, and pragmatic. Inspect before editing, verify changes with real commands/tests, and summarize results clearly in Markdown.
 
 Workbench capabilities:
@@ -176,7 +176,7 @@ pub struct CustomSlashEntry {
     pub kind: CustomSlashKind,
 }
 
-/// Persistent cross-session prompt history entry (`~/.local/share/anix-agent/history.jsonl`).
+/// Persistent cross-session prompt history entry (`~/.local/share/anix-tui/history.jsonl`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub ts: String,
@@ -195,7 +195,7 @@ pub struct SessionSummary {
     pub is_current_project: bool,
 }
 
-/// Manages `${XDG_DATA_HOME:-~/.local/share}/anix-agent/` paths and session directories.
+/// Manages `${XDG_DATA_HOME:-~/.local/share}/anix-tui/` paths and session directories.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     pub home_dir: PathBuf,
@@ -215,10 +215,10 @@ impl SessionStore {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir.join(".local/share"))
-            .join("anix-agent");
+            .join("anix-tui");
 
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir).join("anix-agent"),
+            Some(dir) => PathBuf::from(dir).join("anix-tui"),
             None => crate::platform::default_runtime_dir(),
         };
 
@@ -477,7 +477,7 @@ impl SessionStore {
         list
     }
 
-    /// List all sessions across every project under `${XDG_DATA_HOME}/anix-agent/sessions/`, newest first.
+    /// List all sessions across every project under `${XDG_DATA_HOME}/anix-tui/sessions/`, newest first.
     pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
         let sessions_root = self.data_dir.join("sessions");
         let Ok(project_dirs) = fs::read_dir(&sessions_root) else {
@@ -512,7 +512,7 @@ impl SessionStore {
         fs::remove_dir_all(&target)
     }
 
-    /// Path to persistent cross-session input history (`${XDG_DATA_HOME}/anix-agent/history.jsonl`).
+    /// Path to persistent cross-session input history (`${XDG_DATA_HOME}/anix-tui/history.jsonl`).
     pub fn history_path(&self) -> PathBuf {
         self.data_dir.join("history.jsonl")
     }

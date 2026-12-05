@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use anix_agent::cli::{Cli, SubCommand};
+use anix_tui::cli::{Cli, SubCommand};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -11,21 +11,21 @@ fn main() -> ExitCode {
             ipc,
             worker_id,
             wrapped,
-        }) => return anix_agent::approve::run_approve_wrap(&ipc, &worker_id, &wrapped),
+        }) => return anix_tui::approve::run_approve_wrap(&ipc, &worker_id, &wrapped),
         Some(SubCommand::Update {
             check,
             version,
             anix_version,
-            agent_only,
+            tui_only,
             anix_only,
             prefix,
             force,
         }) => {
-            return anix_agent::update::run_update(&anix_agent::update::UpdateOptions {
+            return anix_tui::update::run_update(&anix_tui::update::UpdateOptions {
                 check,
                 version,
                 anix_version,
-                agent_only,
+                tui_only,
                 anix_only,
                 prefix,
                 force,
@@ -34,10 +34,10 @@ fn main() -> ExitCode {
         None => {}
     }
 
-    match anix_agent::app::run_interactive(cli) {
+    match anix_tui::app::run_interactive(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("anix-agent: {err}");
+            eprintln!("anix-tui: {err}");
             ExitCode::FAILURE
         }
     }
