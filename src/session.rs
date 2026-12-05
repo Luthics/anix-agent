@@ -197,10 +197,12 @@ pub struct SessionSummary {
     pub is_current_project: bool,
 }
 
-/// Manages `${XDG_DATA_HOME:-~/.local/share}/anix-tui/` paths and session directories.
+/// Manages shared Anix session storage (`${XDG_DATA_HOME:-~/.local/share}/anix/sessions/`)
+/// and TUI-local runtime data (`${XDG_DATA_HOME:-~/.local/share}/anix-tui/`).
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     pub home_dir: PathBuf,
+    pub sessions_dir: PathBuf,
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub config_agents_dir: PathBuf,
@@ -213,11 +215,13 @@ impl SessionStore {
         let home_dir = crate::platform::discover_home_dir()
             .ok_or_else(|| io::Error::other("home directory environment variable is not set"))?;
 
-        let data_dir = env::var_os("XDG_DATA_HOME")
+        let xdg_data_root = env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir.join(".local/share"))
-            .join("anix-tui");
+            .unwrap_or_else(|| home_dir.join(".local/share"));
+
+        let sessions_dir = xdg_data_root.join("anix/sessions");
+        let data_dir = xdg_data_root.join("anix-tui");
 
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir).join("anix-tui"),
@@ -230,6 +234,7 @@ impl SessionStore {
             .unwrap_or_else(|| home_dir.join(".config"))
             .join("anix/agents");
 
+        ensure_dir_0700(&sessions_dir)?;
         ensure_dir_0700(&data_dir)?;
         ensure_dir_0700(&runtime_dir)?;
 
@@ -238,6 +243,7 @@ impl SessionStore {
 
         Ok(Self {
             home_dir,
+            sessions_dir,
             data_dir,
             runtime_dir,
             config_agents_dir,
@@ -247,7 +253,7 @@ impl SessionStore {
     }
 
     pub fn project_sessions_dir(&self) -> PathBuf {
-        self.data_dir.join("sessions").join(&self.project_slug)
+        self.sessions_dir.join(&self.project_slug)
     }
 
     /// Ensure the built-in v0.4.0 default `*.agent` script exists and return its path.
@@ -479,10 +485,9 @@ impl SessionStore {
         list
     }
 
-    /// List all sessions across every project under `${XDG_DATA_HOME}/anix-tui/sessions/`, newest first.
+    /// List all sessions across every project under `${XDG_DATA_HOME}/anix/sessions/`, newest first.
     pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
-        let sessions_root = self.data_dir.join("sessions");
-        let Ok(project_dirs) = fs::read_dir(&sessions_root) else {
+        let Ok(project_dirs) = fs::read_dir(&self.sessions_dir) else {
             return Vec::new();
         };
         let mut list = Vec::new();
@@ -501,9 +506,9 @@ impl SessionStore {
         list
     }
 
-    /// Delete a saved session directory safely (verifying it lives under `data_dir/sessions/`).
+    /// Delete a saved session directory safely (verifying it lives under `sessions_dir`).
     pub fn delete_session(&self, session_dir: &Path) -> io::Result<()> {
-        let root = fs::canonicalize(self.data_dir.join("sessions"))?;
+        let root = fs::canonicalize(&self.sessions_dir)?;
         let target = fs::canonicalize(session_dir)?;
         if !target.starts_with(&root) || target == root {
             return Err(io::Error::new(
