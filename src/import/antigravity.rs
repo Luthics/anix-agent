@@ -1,10 +1,11 @@
 //! Import adapter for Antigravity CLI transcripts
 //! (`~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -44,10 +45,13 @@ impl ImportAdapter for AntigravityAdapter {
     }
 
     fn discover(&self, home: &Path, current_cwd: &Path) -> Vec<ExternalSessionSummary> {
-        let brain_dir = home.join(".gemini/antigravity-cli/brain");
+        let agy_root = home.join(".gemini/antigravity-cli");
+        let brain_dir = agy_root.join("brain");
         let Ok(entries) = fs::read_dir(&brain_dir) else {
             return Vec::new();
         };
+        let annotations_dir = agy_root.join("annotations");
+        let db_meta = load_agy_db_summaries(&agy_root.join("conversation_summaries.db"));
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let conv_dir = entry.path();
@@ -59,7 +63,20 @@ impl ImportAdapter for AntigravityAdapter {
                 continue;
             }
             let conv_id = entry.file_name().to_string_lossy().into_owned();
-            if let Some(summary) = scan_agy_summary(&transcript, &conv_id, current_cwd) {
+            let ann_title =
+                read_agy_annotation_title(&annotations_dir.join(format!("{conv_id}.pbtxt")));
+            let db_row = db_meta.get(&conv_id);
+            let title_override = ann_title
+                .as_deref()
+                .or_else(|| db_row.and_then(|r| r.title.as_deref()));
+            let cwd_override = db_row.and_then(|r| r.cwd.as_deref());
+            if let Some(summary) = scan_agy_summary(
+                &transcript,
+                &conv_id,
+                current_cwd,
+                title_override,
+                cwd_override,
+            ) {
                 out.push(summary);
             }
         }
@@ -175,8 +192,12 @@ impl ImportAdapter for AntigravityAdapter {
         if turns.is_empty() {
             return Err("no user/assistant messages found in Antigravity transcript".into());
         }
-        let title = first_user_prompt
+        let annotation_title = infer_agy_root(path).and_then(|root| {
+            read_agy_annotation_title(&root.join("annotations").join(format!("{conv_id}.pbtxt")))
+        });
+        let title = annotation_title
             .as_deref()
+            .or(first_user_prompt.as_deref())
             .map(|t| normalize_title(t, &conv_id))
             .unwrap_or_else(|| conv_id.clone());
 
@@ -217,16 +238,225 @@ fn infer_agy_conv_id(path: &Path) -> String {
         .to_owned()
 }
 
+fn infer_agy_root(path: &Path) -> Option<&Path> {
+    // Expected: `.../.gemini/antigravity-cli/brain/<conv_id>/.system_generated/logs/transcript.jsonl`
+    let brain = path.parent()?.parent()?.parent()?.parent()?;
+    if brain.file_name().and_then(|s| s.to_str()) == Some("brain") {
+        brain.parent()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct AgyDbMeta {
+    title: Option<String>,
+    cwd: Option<String>,
+}
+
+/// Bulk-load Antigravity conversation titles & workspace URIs from `conversation_summaries.db`
+/// in a single fast read-only `sqlite3 -json` invocation (gracefully skipped if `sqlite3` is absent).
+fn load_agy_db_summaries(db_path: &Path) -> HashMap<String, AgyDbMeta> {
+    let mut out = HashMap::new();
+    if !db_path.is_file() {
+        return out;
+    }
+    let output = Command::new("sqlite3")
+        .args(["-readonly", "-cmd", ".timeout 200", "-json"])
+        .arg(db_path)
+        .arg("SELECT conversation_id, title, workspace_uris FROM conversation_summaries;")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return out;
+    };
+    if !output.status.success() {
+        return out;
+    }
+    let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return out;
+    };
+    for row in rows {
+        let Some(cid) = row.get("conversation_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if cid.is_empty() {
+            continue;
+        }
+        let title = row
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cwd = row
+            .get("workspace_uris")
+            .and_then(Value::as_str)
+            .and_then(extract_first_workspace_cwd);
+        out.insert(cid.to_owned(), AgyDbMeta { title, cwd });
+    }
+    out
+}
+
+fn extract_first_workspace_cwd(raw_json: &str) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+        for item in arr {
+            if let Some(uri) = item.as_str()
+                && let Some(path) = decode_file_uri(uri)
+            {
+                return Some(path);
+            }
+        }
+    }
+    decode_file_uri(trimmed)
+}
+
+pub(super) fn decode_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let mut s = String::from_utf8(decoded).ok()?;
+    // Normalize Windows `file:///C:/...` -> `C:/...`.
+    if s.len() >= 3
+        && s.as_bytes()[0] == b'/'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        s.remove(0);
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Read the `title:"..."` field from `~/.gemini/antigravity-cli/annotations/<conv_id>.pbtxt`.
+fn read_agy_annotation_title(pbtxt_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(pbtxt_path).ok()?;
+    parse_pbtxt_title(&raw)
+}
+
+pub(super) fn parse_pbtxt_title(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let rest = &raw[idx..];
+        if let Some(after_key) = rest.strip_prefix("title:") {
+            let prev_ok = idx == 0
+                || bytes[idx - 1].is_ascii_whitespace()
+                || matches!(bytes[idx - 1], b'{' | b',' | b';');
+            if prev_ok {
+                let s = after_key.trim_start();
+                if let Some(val) = parse_pbtxt_quoted(s) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        // Advance to next char boundary.
+        idx += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn parse_pbtxt_quoted(s: &str) -> Option<String> {
+    let quote = *s.as_bytes().first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let b = &s.as_bytes()[1..];
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == quote {
+            return String::from_utf8(out).ok();
+        }
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 1;
+            match b[i] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'\\' | b'"' | b'\'' => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = b[i] - b'0';
+                    let mut consumed = 1;
+                    while consumed < 3 && i + consumed < b.len() {
+                        let next = b[i + consumed];
+                        if (b'0'..=b'7').contains(&next) {
+                            val = val.wrapping_mul(8).wrapping_add(next - b'0');
+                            consumed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(val);
+                    i += consumed;
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    None
+}
+
 fn scan_agy_summary(
     path: &Path,
     conv_id: &str,
     current_cwd: &Path,
+    title_override: Option<&str>,
+    cwd_override: Option<&str>,
 ) -> Option<ExternalSessionSummary> {
     let f = File::open(path).ok()?;
     let reader = BufReader::new(f);
     let mut first_prompt: Option<String> = None;
     let mut last_ts: Option<String> = None;
-    let mut cwd: Option<String> = None;
+    let mut cwd: Option<String> = cwd_override.map(ToOwned::to_owned);
     let mut turns = 0usize;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -281,7 +511,12 @@ fn scan_agy_summary(
     } else {
         conv_id
     };
-    let title = normalize_title(first_prompt.as_deref().unwrap_or(short_id), short_id);
+    let title = normalize_title(
+        title_override
+            .or(first_prompt.as_deref())
+            .unwrap_or(short_id),
+        short_id,
+    );
     let matches = cwd_matches(cwd.as_deref(), current_cwd);
     Some(ExternalSessionSummary {
         source: ImportSource::Antigravity,

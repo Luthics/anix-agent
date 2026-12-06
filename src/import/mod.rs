@@ -746,6 +746,37 @@ mod tests {
         assert_eq!(discovered[0].id, full_uuid);
         assert_eq!(discovered[0].title, "Hello ACP");
 
+        // Annotation pbtxt title (`annotations/<uuid>.pbtxt`) takes precedence over raw first prompt.
+        let annotations_dir = tmp.join(".gemini/antigravity-cli/annotations");
+        fs::create_dir_all(&annotations_dir).unwrap();
+        fs::write(
+            annotations_dir.join(format!("{full_uuid}.pbtxt")),
+            "title:\"anix-hive-dev\"  plan_execute:true\n",
+        )
+        .unwrap();
+        let discovered_titled = discover_all_sessions(&tmp, &tmp, Some(ImportSource::Antigravity));
+        assert_eq!(discovered_titled[0].title, "anix-hive-dev");
+
+        let loaded = load_external_session(&transcript, Some(ImportSource::Antigravity))
+            .expect("load antigravity with annotation title");
+        assert_eq!(loaded.title, "anix-hive-dev");
+
+        assert_eq!(
+            antigravity::parse_pbtxt_title(
+                r#"title:"查看 \"Spark\" 狀態"  last_user_view_time:{seconds:1}"#
+            )
+            .as_deref(),
+            Some("查看 \"Spark\" 狀態")
+        );
+        assert_eq!(
+            antigravity::decode_file_uri("file:///Users/wenl/my%20works/anix").as_deref(),
+            Some("/Users/wenl/my works/anix")
+        );
+        assert_eq!(
+            antigravity::decode_file_uri("file:///C:/Users/demo/repo").as_deref(),
+            Some("C:/Users/demo/repo")
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
