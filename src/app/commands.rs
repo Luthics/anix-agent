@@ -1951,6 +1951,9 @@ impl Workbench {
             match tokens.len() {
                 1 => return self.open_import_overlay(terminal, ImportTab::All),
                 2 => {
+                    if tokens[1].eq_ignore_ascii_case("all") {
+                        return self.open_import_overlay(terminal, ImportTab::All);
+                    }
                     if let Some(src) = ImportSource::parse_filter(tokens[1]) {
                         let tab = match src {
                             ImportSource::Claude => ImportTab::Claude,
