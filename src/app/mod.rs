@@ -1817,6 +1817,16 @@ impl Workbench {
                         .filter(|&m| m > 0)
                         .or_else(|| st.handle.spec.max_tokens.filter(|&m| m > 0))
                         .unwrap_or(self.draft_max_tokens);
+                    // For ACP workers, `context_update` (driven by ACP `usage_update`) reports the
+                    // authoritative active context window; don't overwrite it with a multi-step
+                    // summed `llm_response` token total.
+                    let preserve_acp_ctx =
+                        st.handle.spec.acp_profile.is_some() && st.handle.context.is_some();
+                    let saved_acp_ctx = if preserve_acp_ctx {
+                        st.handle.context
+                    } else {
+                        None
+                    };
                     apply_live_llm_response_stats(
                         &mut st.handle.session_usage,
                         &mut st.handle.session_cost_usd,
@@ -1826,6 +1836,9 @@ impl Workbench {
                         &mut st.cycle_turns_seen,
                         usage.as_ref(),
                     );
+                    if preserve_acp_ctx {
+                        st.handle.context = saved_acp_ctx;
+                    }
                     if let Some(u) = usage {
                         let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
                         let prov = (!st.handle.current_provider.is_empty())
