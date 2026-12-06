@@ -51,7 +51,7 @@ use crate::models::{
 use crate::session::{
     ConfiguredProvider, CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore,
     SessionSummary, format_provider_model, format_relative_time, now_rfc3339,
-    parse_provider_model_spec, resolve_anix_bin, save_session_meta,
+    parse_provider_model_spec, resolve_anix_acp_bin, resolve_anix_bin, save_session_meta,
 };
 use crate::statusbar::{
     AVAILABLE_VARS, DEFAULT_STATUS_BAR, PRESET_DSH, PRESET_DSH2, PRESET_FULL, PRESET_MINIMAL,
@@ -530,6 +530,11 @@ struct ActiveApproval {
 struct Workbench {
     store: SessionStore,
     anix_bin: PathBuf,
+    acp_bin: Option<PathBuf>,
+    acp_available_models: Vec<String>,
+    acp_thought_config_id: Option<String>,
+    acp_thought_levels: Vec<String>,
+    acp_replay_pending: bool,
     config_file: Option<PathBuf>,
     base_shell: Option<String>,
     sandbox: Option<String>,
@@ -603,6 +608,12 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cwd = std::env::current_dir()?;
     let store = SessionStore::open(&cwd)?;
     let anix_bin = resolve_anix_bin(cli.anix_bin.as_deref())?;
+    let acp_bin_explicit = cli.acp_bin.clone();
+    let acp_bin = if cli.acp.is_some() || acp_bin_explicit.is_some() {
+        Some(resolve_anix_acp_bin(acp_bin_explicit.as_deref())?)
+    } else {
+        resolve_anix_acp_bin(None).ok()
+    };
     let (agent_config_path, agent_config, config_warn) = AgentConfig::load_or_init();
     let (agent_state_path, agent_state) = AgentState::load_default();
     let (models_file_path, models_file, models_warn) = ModelsFile::load_default();
@@ -680,6 +691,17 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         (dir, m, false)
     };
 
+    if let Some(ref acp_prof) = cli.acp {
+        let trimmed = acp_prof.trim();
+        if !trimmed.is_empty() {
+            let changed = meta.acp_profile.as_deref() != Some(trimmed);
+            meta.acp_profile = Some(trimmed.to_owned());
+            meta.provider = Some(format!("acp:{trimmed}"));
+            if changed {
+                meta.acp_session_id = None;
+            }
+        }
+    }
     if effective_mode != meta.approval_policy && !is_resumed {
         meta.approval_policy = effective_mode;
     }
@@ -801,6 +823,11 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let mut app = Workbench {
         store,
         anix_bin,
+        acp_bin,
+        acp_available_models: Vec::new(),
+        acp_thought_config_id: None,
+        acp_thought_levels: Vec::new(),
+        acp_replay_pending: is_resumed && meta.acp_profile.is_some(),
         config_file: cli.config,
         base_shell: cli.shell,
         sandbox: cli.sandbox,
@@ -857,7 +884,11 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     app.print_banner(&mut terminal, is_resumed)?;
     if is_resumed {
-        app.replay_active_wal(&mut terminal)?;
+        if app.meta.acp_profile.is_none() {
+            app.replay_active_wal(&mut terminal)?;
+        }
+        app.spawn_main_worker(&mut terminal)?;
+    } else if app.meta.acp_profile.is_some() {
         app.spawn_main_worker(&mut terminal)?;
     }
 
@@ -1159,6 +1190,7 @@ impl Workbench {
                 .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
                 .resolve_params(reasoning_effort.as_deref()),
         );
+        let is_main = id == "main";
         WorkerSpec {
             id,
             anix_bin: self.anix_bin.clone(),
@@ -1179,6 +1211,22 @@ impl Workbench {
             notify_dir,
             idle_timeout_secs,
             self_exe: None,
+            acp_profile: if is_main {
+                self.meta.acp_profile.clone()
+            } else {
+                None
+            },
+            acp_bin: self.acp_bin.clone(),
+            acp_resume_session: if is_main {
+                self.meta.acp_session_id.clone()
+            } else {
+                None
+            },
+            acp_log_path: if is_main && self.meta.acp_profile.is_some() {
+                Some(self.session_dir.join("acp-bridge.jsonl"))
+            } else {
+                None
+            },
         }
     }
 
@@ -1410,6 +1458,14 @@ impl Workbench {
         );
 
         if worker_id == "main" {
+            spec.acp_profile = self.meta.acp_profile.clone();
+            spec.acp_bin = self.acp_bin.clone();
+            spec.acp_resume_session = self.meta.acp_session_id.clone();
+            spec.acp_log_path = self
+                .meta
+                .acp_profile
+                .as_ref()
+                .map(|_| self.session_dir.join("acp-bridge.jsonl"));
             self.meta.active_wal = spec.wal_path.clone();
             self.meta.active_leaf = spec.leaf;
             self.meta.provider = spec.provider.clone();
@@ -1621,11 +1677,38 @@ impl Workbench {
                 session_usage,
                 session_cost_usd,
                 context,
+                acp_meta,
                 ..
             } => {
+                if worker_id == "main"
+                    && let Some(meta) = acp_meta
+                {
+                    if let Some(ref sid) = meta.session_id {
+                        self.meta.acp_session_id = Some(sid.clone());
+                        self.persist_meta_if_materialized();
+                    }
+                    if !meta.available_models.is_empty() {
+                        self.acp_available_models = meta.available_models;
+                    }
+                    if meta.thought_config_id.is_some() {
+                        self.acp_thought_config_id = meta.thought_config_id;
+                    }
+                    if !meta.available_thought_levels.is_empty() {
+                        self.acp_thought_levels = meta.available_thought_levels;
+                    }
+                    if let Some(ref lvl) = meta.thought_level {
+                        if let Some(st) = self.workers.get_mut(&worker_id) {
+                            st.handle.spec.reasoning_effort = Some(lvl.clone());
+                        }
+                        if self.meta.reasoning_effort.is_none() {
+                            self.meta.reasoning_effort = Some(lvl.clone());
+                        }
+                    }
+                }
                 let canonical = format_provider_model(Some(&provider), &model);
-                if self.agent_state.recent_models.first().map(String::as_str)
-                    != Some(canonical.as_str())
+                if !provider.starts_with("acp:")
+                    && self.agent_state.recent_models.first().map(String::as_str)
+                        != Some(canonical.as_str())
                 {
                     let c = canonical.clone();
                     let _ = self
@@ -1724,9 +1807,11 @@ impl Workbench {
                     st.tps.on_llm_response(usage.as_ref(), Instant::now());
                     let fallback_max = st
                         .handle
-                        .spec
-                        .max_tokens
+                        .context
+                        .as_ref()
+                        .map(|c| c.max_tokens)
                         .filter(|&m| m > 0)
+                        .or_else(|| st.handle.spec.max_tokens.filter(|&m| m > 0))
                         .unwrap_or(self.draft_max_tokens);
                     apply_live_llm_response_stats(
                         &mut st.handle.session_usage,
@@ -2150,6 +2235,53 @@ impl Workbench {
                     Color::Yellow,
                     format!("⚠ [{worker_id}] {message}"),
                 )?;
+            }
+            WorkerEvent::ContextUpdate { worker_id, context } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.context = Some(context);
+                }
+            }
+            WorkerEvent::SessionReplay {
+                worker_id,
+                messages,
+            } => {
+                if worker_id == "main" && self.acp_replay_pending {
+                    self.acp_replay_pending = false;
+                    let keep = self.agent_config.replay_turns.saturating_mul(2).max(2);
+                    let slice = if messages.len() > keep {
+                        &messages[messages.len() - keep..]
+                    } else {
+                        &messages[..]
+                    };
+                    let user_turns = slice.iter().filter(|(r, _)| r == "user").count();
+                    let count_label = if user_turns > 0 {
+                        format!("{user_turns} turn(s)")
+                    } else {
+                        format!("{} msg(s)", slice.len())
+                    };
+                    let mut lines = vec![Line::from(Span::styled(
+                        format!("─── resumed ACP session ({count_label}) ───"),
+                        Style::default().fg(Color::DarkGray),
+                    ))];
+                    for (role, text) in slice {
+                        if role == "user" {
+                            lines.extend(wrap_prefixed_lines(
+                                text,
+                                "❯ ",
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                                Style::default().fg(Color::White),
+                                width,
+                            ));
+                            lines.push(Line::default());
+                        } else {
+                            lines.extend(render_markdown(text, width));
+                            lines.push(Line::default());
+                        }
+                    }
+                    self.push_lines(terminal, lines)?;
+                }
             }
             WorkerEvent::StderrLine { worker_id, line } => {
                 self.push_notice(

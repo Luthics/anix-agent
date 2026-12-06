@@ -1299,12 +1299,12 @@ impl Workbench {
         lines.push(Line::from(vec![
             Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
             Span::styled("Select  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("←/→ ", Style::default().fg(Color::Cyan)),
-            Span::styled("Page  ", Style::default().fg(Color::DarkGray)),
             Span::styled("tab ", Style::default().fg(Color::Cyan)),
             Span::styled("Source  ", Style::default().fg(Color::DarkGray)),
             Span::styled("enter ", Style::default().fg(Color::Cyan)),
-            Span::styled("Import & open  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Import(WAL)  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("^L ", Style::default().fg(Color::Magenta)),
+            Span::styled("Load(ACP)  ", Style::default().fg(Color::DarkGray)),
             Span::styled("esc ", Style::default().fg(Color::Cyan)),
             Span::styled("Cancel", Style::default().fg(Color::DarkGray)),
         ]));

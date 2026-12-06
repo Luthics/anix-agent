@@ -71,6 +71,25 @@ pub struct WorkerSpec {
     pub idle_timeout_secs: u64,
     /// Optional explicit path to `anix-tui` binary for `approve-wrap` (defaults to `current_exe()`).
     pub self_exe: Option<PathBuf>,
+    /// Optional ACP profile (`agy`, `claude`, `codex`, `gemini`, or `.toml` path). When set,
+    /// `WorkerHandle::spawn` launches `anix-acp bridge` instead of `anix`.
+    pub acp_profile: Option<String>,
+    /// Resolved `anix-acp` binary path (used when `acp_profile` is `Some`).
+    pub acp_bin: Option<PathBuf>,
+    /// Optional existing ACP session ID to resume via `session/load`.
+    pub acp_resume_session: Option<String>,
+    /// Optional JSONL observation log path for the ACP bridge.
+    pub acp_log_path: Option<PathBuf>,
+}
+
+/// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
+#[derive(Debug, Clone)]
+pub struct AcpRunStartMeta {
+    pub session_id: Option<String>,
+    pub available_models: Vec<String>,
+    pub thought_level: Option<String>,
+    pub thought_config_id: Option<String>,
+    pub available_thought_levels: Vec<String>,
 }
 
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.
@@ -85,6 +104,7 @@ pub enum WorkerEvent {
         session_usage: Option<TokenUsage>,
         session_cost_usd: Option<f64>,
         context: Option<ContextWatermark>,
+        acp_meta: Option<Box<AcpRunStartMeta>>,
     },
     CycleStart {
         worker_id: String,
@@ -203,6 +223,14 @@ pub enum WorkerEvent {
         worker_id: String,
         message: String,
     },
+    ContextUpdate {
+        worker_id: String,
+        context: ContextWatermark,
+    },
+    SessionReplay {
+        worker_id: String,
+        messages: Vec<(String, String)>,
+    },
     StderrLine {
         worker_id: String,
         line: String,
@@ -237,6 +265,8 @@ impl WorkerEvent {
             | Self::Idle { worker_id, .. }
             | Self::ProviderError { worker_id, .. }
             | Self::Warning { worker_id, .. }
+            | Self::ContextUpdate { worker_id, .. }
+            | Self::SessionReplay { worker_id, .. }
             | Self::StderrLine { worker_id, .. }
             | Self::Exited { worker_id, .. } => worker_id,
         }
@@ -291,87 +321,147 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Spawn a persistent `anix --inbox` child attached to a private OS trace channel.
+    /// Spawn a persistent `anix --inbox` (or `anix-acp bridge`) child attached to a private OS trace channel.
     pub fn spawn(spec: WorkerSpec, tx: mpsc::Sender<WorkerMessage>) -> io::Result<Self> {
         ensure_maildir(&spec.inbox_dir)?;
 
-        let mut cmd = Command::new(&spec.anix_bin);
-        let idle_timeout_s = spec.idle_timeout_secs.to_string();
-        cmd.current_dir(&spec.cwd)
-            .args([
-                "--inbox",
-                &spec.inbox_dir.display().to_string(),
-                "--idle-timeout",
-                &idle_timeout_s,
-                "--inbox-debounce-ms",
-                "50",
-                "--stderr",
-                "explicit",
-                "-c",
-                &spec.wal_path.display().to_string(),
-            ])
-            .env("ANIX_TRACE_LEVEL", "wire")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        let mut cmd = if let Some(ref acp_profile) = spec.acp_profile {
+            let acp_bin = spec.acp_bin.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "anix-acp binary not configured")
+            })?;
+            let mut c = Command::new(acp_bin);
+            c.current_dir(&spec.cwd)
+                .args([
+                    "bridge",
+                    "--profile",
+                    acp_profile,
+                    "--inbox",
+                    &spec.inbox_dir.display().to_string(),
+                    "--cwd",
+                    &spec.cwd.display().to_string(),
+                    "--approve-ipc",
+                    &spec.approve_sock.display().to_string(),
+                    "--worker-id",
+                    &spec.id,
+                    "--permission",
+                    "readonly",
+                    "--poll-ms",
+                    "50",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
 
-        if let Some(leaf_id) = spec.leaf {
-            cmd.args(["--leaf", &leaf_id.to_string()]);
-        }
-        if let Some(ref cfg) = spec.config_file {
-            cmd.args(["--config", &cfg.display().to_string()]);
-        }
-        if let Some(ref model) = spec.model {
-            let target = crate::session::format_provider_model(spec.provider.as_deref(), model);
-            cmd.args(["--model", &target]);
-        }
-        if let Some(max_tok) = spec.max_tokens {
-            cmd.args(["--max-tokens", &max_tok.to_string()]);
-        }
-        match spec.effort_params {
-            Some(ref params) => {
-                for (k, v) in params {
-                    cmd.args(["--param", &format_cli_param(k, v)]);
-                }
+            if let Some(ref model) = spec.model
+                && !model.trim().is_empty()
+                && model.trim() != "default"
+            {
+                let bare_model = model
+                    .split_once('/')
+                    .filter(|(p, _)| p.starts_with("acp:"))
+                    .map(|(_, m)| m)
+                    .unwrap_or(model.as_str());
+                c.args(["--model", bare_model]);
             }
-            None => {
-                if let Some(ref effort) = spec.reasoning_effort {
-                    let eff = effort.trim();
-                    if !eff.is_empty() && !eff.eq_ignore_ascii_case("default") {
-                        cmd.args(["--param", &format!("reasoning_effort={eff}")]);
+            if let Some(ref effort) = spec.reasoning_effort
+                && !effort.trim().is_empty()
+                && !effort.trim().eq_ignore_ascii_case("default")
+            {
+                c.args(["--effort", effort.trim()]);
+            }
+            if let Some(ref resume_sid) = spec.acp_resume_session
+                && !resume_sid.trim().is_empty()
+            {
+                c.args(["--resume-session", resume_sid]);
+            }
+            if let Some(ref log_path) = spec.acp_log_path {
+                c.args(["--log", &log_path.display().to_string()]);
+            }
+            if let Some(ref notify) = spec.notify_dir {
+                c.args(["--notify", &notify.display().to_string()]);
+            }
+            c
+        } else {
+            let mut c = Command::new(&spec.anix_bin);
+            let idle_timeout_s = spec.idle_timeout_secs.to_string();
+            c.current_dir(&spec.cwd)
+                .args([
+                    "--inbox",
+                    &spec.inbox_dir.display().to_string(),
+                    "--idle-timeout",
+                    &idle_timeout_s,
+                    "--inbox-debounce-ms",
+                    "50",
+                    "--stderr",
+                    "explicit",
+                    "-c",
+                    &spec.wal_path.display().to_string(),
+                ])
+                .env("ANIX_TRACE_LEVEL", "wire")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            if let Some(leaf_id) = spec.leaf {
+                c.args(["--leaf", &leaf_id.to_string()]);
+            }
+            if let Some(ref cfg) = spec.config_file {
+                c.args(["--config", &cfg.display().to_string()]);
+            }
+            if let Some(ref model) = spec.model {
+                let prov = spec.provider.as_deref().filter(|p| !p.starts_with("acp:"));
+                let target = crate::session::format_provider_model(prov, model);
+                c.args(["--model", &target]);
+            }
+            if let Some(max_tok) = spec.max_tokens {
+                c.args(["--max-tokens", &max_tok.to_string()]);
+            }
+            match spec.effort_params {
+                Some(ref params) => {
+                    for (k, v) in params {
+                        c.args(["--param", &format_cli_param(k, v)]);
+                    }
+                }
+                None => {
+                    if let Some(ref effort) = spec.reasoning_effort {
+                        let eff = effort.trim();
+                        if !eff.is_empty() && !eff.eq_ignore_ascii_case("default") {
+                            c.args(["--param", &format!("reasoning_effort={eff}")]);
+                        }
                     }
                 }
             }
-        }
-        if let Some(ref sb) = spec.sandbox {
-            cmd.arg(format!("--sandbox={sb}"));
-        }
-        if let Some(ref notify) = spec.notify_dir {
-            cmd.args([
-                "--notify",
-                &notify.display().to_string(),
-                "--notify-id",
-                &spec.id,
-            ]);
-        }
+            if let Some(ref sb) = spec.sandbox {
+                c.arg(format!("--sandbox={sb}"));
+            }
+            if let Some(ref notify) = spec.notify_dir {
+                c.args([
+                    "--notify",
+                    &notify.display().to_string(),
+                    "--notify-id",
+                    &spec.id,
+                ]);
+            }
 
-        // Compose Layer 3 shell wrapper chain unless user requested `shell=none`.
-        let base_shell = spec.base_shell.as_deref().unwrap_or("msh");
-        if base_shell.eq_ignore_ascii_case("none") {
-            cmd.args(["--shell", "none"]);
-        } else {
-            let self_exe = spec.self_exe.clone().unwrap_or_else(env_self_exe);
-            let shell_chain = format!(
-                "{} approve-wrap --ipc {} --worker-id {} -- {}",
-                shell_quote(&self_exe.display().to_string()),
-                shell_quote(&spec.approve_sock.display().to_string()),
-                shell_quote(&spec.id),
-                base_shell
-            );
-            cmd.args(["--shell", &shell_chain]);
-        }
+            // Compose Layer 3 shell wrapper chain unless user requested `shell=none`.
+            let base_shell = spec.base_shell.as_deref().unwrap_or("msh");
+            if base_shell.eq_ignore_ascii_case("none") {
+                c.args(["--shell", "none"]);
+            } else {
+                let self_exe = spec.self_exe.clone().unwrap_or_else(env_self_exe);
+                let shell_chain = format!(
+                    "{} approve-wrap --ipc {} --worker-id {} -- {}",
+                    shell_quote(&self_exe.display().to_string()),
+                    shell_quote(&spec.approve_sock.display().to_string()),
+                    shell_quote(&spec.id),
+                    base_shell
+                );
+                c.args(["--shell", &shell_chain]);
+            }
 
-        cmd.arg(&spec.agent_path);
+            c.arg(&spec.agent_path);
+            c
+        };
 
         let mut prepared_trace = PreparedTrace::prepare(&mut cmd)?;
         let spawn_res = cmd.spawn();
@@ -664,6 +754,57 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             context: f
                 .get("context")
                 .and_then(|v| serde_json::from_value::<ContextWatermark>(v.clone()).ok()),
+            acp_meta: {
+                let session_id = f
+                    .get("acp_session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let available_models: Vec<String> = f
+                    .get("available_models")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let thought_level = f
+                    .get("thought_level")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let thought_config_id = f
+                    .get("thought_config_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let available_thought_levels: Vec<String> = f
+                    .get("available_thought_levels")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if session_id.is_some()
+                    || !available_models.is_empty()
+                    || thought_level.is_some()
+                    || thought_config_id.is_some()
+                    || !available_thought_levels.is_empty()
+                {
+                    Some(Box::new(AcpRunStartMeta {
+                        session_id,
+                        available_models,
+                        thought_level,
+                        thought_config_id,
+                        available_thought_levels,
+                    }))
+                } else {
+                    None
+                }
+            },
         }),
         "cycle_start" => Some(WorkerEvent::CycleStart {
             worker_id: wid,
@@ -825,6 +966,37 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             worker_id: wid,
             message: str_field(f.get("message")),
         }),
+        "context_update" => {
+            let context = f
+                .get("context")
+                .and_then(|v| serde_json::from_value::<ContextWatermark>(v.clone()).ok())?;
+            Some(WorkerEvent::ContextUpdate {
+                worker_id: wid,
+                context,
+            })
+        }
+        "session_replay" => {
+            let messages: Vec<(String, String)> = f
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            let role = m.get("role")?.as_str()?.to_owned();
+                            let text = m.get("text")?.as_str()?.to_owned();
+                            Some((role, text))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if messages.is_empty() {
+                return None;
+            }
+            Some(WorkerEvent::SessionReplay {
+                worker_id: wid,
+                messages,
+            })
+        }
         "run_end" => Some(WorkerEvent::Exited {
             worker_id: wid,
             exit_code: f.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32,

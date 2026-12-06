@@ -1398,6 +1398,7 @@ type: project
             }
             Overlay::Import(mut picker) => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Tab => {
@@ -1458,7 +1459,23 @@ type: project
                         picker.clamp_selection();
                         self.overlay = Overlay::Import(picker);
                     }
-                    KeyCode::Char(c) if !ctrl => {
+                    KeyCode::Char('l') if ctrl => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            self.load_external_via_acp(terminal, &item)?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Enter if alt => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            self.load_external_via_acp(terminal, &item)?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
                         picker.query.push(c);
                         picker.selected = 0;
                         picker.status_msg = None;

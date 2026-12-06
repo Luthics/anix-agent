@@ -28,7 +28,7 @@ Be concise, accurate, and pragmatic. Inspect before editing, verify changes with
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-acp list` & `anix-acp run --profile <agy|codex|claude> [--workspace readonly|worktree] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -44,6 +44,10 @@ pub struct SessionMeta {
     pub provider: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -380,6 +384,8 @@ impl SessionStore {
             model,
             provider,
             reasoning_effort: None,
+            acp_profile: None,
+            acp_session_id: None,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -668,6 +674,50 @@ pub fn resolve_anix_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "Layer 1 `anix` binary not found in $PATH or ~/.local/bin/anix (install from https://github.com/Luthics/anix or pass --anix-bin)",
+    ))
+}
+
+/// Locate the Layer 4 `anix-acp` executable (explicit flag -> `$ANIX_ACP_BIN` -> `$PATH` -> `~/.local/bin/anix-acp` -> sibling of `anix-tui`).
+pub fn resolve_anix_acp_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    if let Some(p) = explicit {
+        if let Some(found) = crate::platform::resolve_exe_candidate(p) {
+            return Ok(found);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("explicit --acp-bin `{}` is not executable", p.display()),
+        ));
+    }
+    if let Ok(env_p) = env::var("ANIX_ACP_BIN")
+        && !env_p.trim().is_empty()
+    {
+        let p = PathBuf::from(env_p.trim());
+        if let Some(found) = crate::platform::resolve_exe_candidate(&p) {
+            return Ok(found);
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix-acp")) {
+                return Ok(found);
+            }
+        }
+    }
+    if let Some(home) = crate::platform::discover_home_dir()
+        && let Some(found) =
+            crate::platform::resolve_exe_candidate(&home.join(".local/bin/anix-acp"))
+    {
+        return Ok(found);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix-acp"))
+    {
+        return Ok(found);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Layer 4 `anix-acp` binary not found in $PATH or ~/.local/bin/anix-acp (build/install anix-acp or pass --acp-bin)",
     ))
 }
 

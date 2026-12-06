@@ -15,6 +15,9 @@ use super::*;
 
 impl Workbench {
     pub(super) fn provider_filter_tabs(&self) -> Vec<String> {
+        if let Some(ref prof) = self.meta.acp_profile {
+            return vec![format!("acp:{prof}")];
+        }
         let mut tabs = Vec::new();
         for cp in &self.configured_providers {
             if !tabs
@@ -56,6 +59,17 @@ impl Workbench {
         let active_canon = self.focused_canonical_model();
         push_unique(active_canon);
 
+        // 1b. Live models advertised by the active ACP session (e.g. `acp:agy/claude-opus-5-5-high`).
+        if let Some(ref prof) = self.meta.acp_profile {
+            let acp_prov = format!("acp:{prof}");
+            for m in &self.acp_available_models {
+                push_unique(format_provider_model(Some(&acp_prov), m));
+            }
+            if !self.acp_available_models.is_empty() {
+                return out;
+            }
+        }
+
         // 2. Static models from `anix models --json --offline` + explicit entries in `models.toml`.
         for cp in &self.configured_providers {
             for m in &cp.models {
@@ -80,7 +94,7 @@ impl Workbench {
         // 4. Recently used models from `$XDG_STATE_HOME/anix-tui/state.json`.
         for raw in &self.agent_state.recent_models {
             let r = raw.trim();
-            if r.is_empty() || r == "default" || r == "-" {
+            if r.is_empty() || r == "default" || r == "-" || r.starts_with("acp:") {
                 continue;
             }
             if !r.contains('/') {
@@ -191,6 +205,27 @@ impl Workbench {
     }
 
     pub(super) fn resolve_effort_profile_for_spec(&self, spec: &str) -> ResolvedEffortProfile {
+        if let Some(ref prof) = self.meta.acp_profile
+            && !self.acp_thought_levels.is_empty()
+        {
+            let cfg_id = self
+                .acp_thought_config_id
+                .as_deref()
+                .unwrap_or("thought_level");
+            let tiers = self
+                .acp_thought_levels
+                .iter()
+                .map(|lvl| {
+                    let mut map = BTreeMap::new();
+                    map.insert(cfg_id.to_owned(), serde_json::Value::String(lvl.clone()));
+                    (lvl.clone(), crate::config::EffortMappingTarget::Params(map))
+                })
+                .collect();
+            return ResolvedEffortProfile {
+                source_label: format!("acp: {prof}"),
+                tiers,
+            };
+        }
         let active_prov = self.focused_provider();
         let (prov, model) =
             parse_provider_model_spec(spec, &self.configured_providers, active_prov.as_deref());
@@ -449,7 +484,9 @@ impl Workbench {
         let _ = self
             .agent_state
             .update_and_save(&self.agent_state_path, |st| {
-                st.record_recent_model(&canon_for_state);
+                if !canon_for_state.starts_with("acp:") {
+                    st.record_recent_model(&canon_for_state);
+                }
                 if write_effort {
                     st.set_model_effort(&canon_for_state, eff_for_state.as_deref());
                 }
@@ -466,10 +503,7 @@ impl Workbench {
             None,
             Some(final_effort.clone()),
         )?;
-        let dialect = self.dialect_for_provider(target_prov.as_deref());
-        let profile =
-            self.models_file
-                .resolve_effort_profile(target_prov.as_deref(), dialect, &target_model);
+        let profile = self.resolve_effort_profile_for_spec(&canonical);
         let wire = profile.wire_preview(final_effort.as_deref());
         let msg = if same_target {
             let eff_label = final_effort.as_deref().unwrap_or("default");
@@ -504,6 +538,10 @@ impl Workbench {
         self.session_persisted = true;
         self.pending_rewind_notice = None;
         self.focused_worker = "main".into();
+        self.acp_available_models.clear();
+        self.acp_thought_config_id = None;
+        self.acp_thought_levels.clear();
+        self.acp_replay_pending = self.meta.acp_profile.is_some();
         self.refresh_draft_defaults();
         self.push_notice(
             terminal,
@@ -513,7 +551,9 @@ impl Workbench {
                 self.meta.id, self.meta.title
             ),
         )?;
-        self.replay_active_wal(terminal)?;
+        if self.meta.acp_profile.is_none() {
+            self.replay_active_wal(terminal)?;
+        }
         self.spawn_main_worker(terminal)
     }
 
@@ -828,6 +868,7 @@ impl Workbench {
         };
 
         match builtin {
+            BuiltinSlashCommand::Acp => self.cmd_acp(terminal, rest),
             BuiltinSlashCommand::Copy => {
                 let mode = rest.trim().to_ascii_lowercase();
                 if !matches!(mode.as_str(), "" | "all" | "code") {
@@ -1155,6 +1196,13 @@ impl Workbench {
                 Ok(())
             }
             BuiltinSlashCommand::Tree => {
+                if self.meta.acp_profile.is_some() {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "ACP sessions manage their own conversation history; /tree is only available on native `anix` sessions.",
+                    );
+                }
                 let (wal_path, leaf) = self.focused_wal_and_leaf();
                 match WalGraph::load(&wal_path, leaf) {
                     Ok(graph) if !graph.rows.is_empty() => {
@@ -1184,6 +1232,13 @@ impl Workbench {
                 }
             }
             BuiltinSlashCommand::Fork => {
+                if self.meta.acp_profile.is_some() {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "ACP sessions manage their own conversation history; /fork is only available on native `anix` sessions.",
+                    );
+                }
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
                 let mut name: Option<String> = None;
                 let mut leaf: Option<u64> = None;
@@ -1474,21 +1529,39 @@ impl Workbench {
                 };
                 self.last_cleared_session = prev_session.clone();
 
+                let prev_acp_profile = self.meta.acp_profile.clone();
+                let next_provider = if let Some(ref prof) = prev_acp_profile {
+                    Some(format!("acp:{prof}"))
+                } else {
+                    self.meta
+                        .provider
+                        .clone()
+                        .filter(|p| !p.starts_with("acp:"))
+                };
                 self.shutdown_all_workers();
-                let (dir, meta) = self.store.draft_session(
+                let (dir, mut meta) = self.store.draft_session(
                     self.meta.agent_path.clone(),
                     self.meta.model.clone(),
-                    self.meta.provider.clone(),
+                    next_provider,
                     self.policy,
                 );
+                meta.acp_profile = prev_acp_profile.clone();
+                meta.acp_session_id = None;
                 self.session_dir = dir;
                 self.meta = meta;
                 self.session_persisted = false;
+                self.acp_replay_pending = false;
                 self.pending_rewind_notice = None;
                 self.focused_worker = "main".into();
                 self.hint_line = None;
                 self.pending_bang_context.clear();
                 self.refresh_draft_defaults();
+                if let Some(ref prof) = prev_acp_profile {
+                    self.draft_provider = format!("acp:{prof}");
+                    if self.draft_model == "default" {
+                        self.draft_model = prof.clone();
+                    }
+                }
 
                 terminal.clear_screen()?;
                 if let Some((prev_id, prev_title)) = prev_session {
@@ -1510,7 +1583,11 @@ impl Workbench {
                     ]);
                     self.push_lines(terminal, vec![resume_line])?;
                 }
-                self.print_banner(terminal, false)
+                self.print_banner(terminal, false)?;
+                if prev_acp_profile.is_some() {
+                    self.spawn_main_worker(terminal)?;
+                }
+                Ok(())
             }
         }
     }
@@ -1805,6 +1882,201 @@ impl Workbench {
             Style::default().fg(Color::DarkGray),
         )));
         self.push_lines(terminal, lines)
+    }
+
+    fn ensure_acp_profile_ready(
+        &mut self,
+        terminal: &mut UiTerminal,
+        profile: &str,
+    ) -> io::Result<bool> {
+        if self.acp_bin.is_none() {
+            match crate::session::resolve_anix_acp_bin(None) {
+                Ok(bin) => self.acp_bin = Some(bin),
+                Err(err) => {
+                    self.push_notice(terminal, Color::Red, format!("✗ {err}"))?;
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(ref acp_bin) = self.acp_bin {
+            match std::process::Command::new(acp_bin)
+                .args(["check", profile])
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let msg = if detail.is_empty() {
+                        format!("✗ ACP profile `{profile}` is not available on $PATH")
+                    } else {
+                        format!("✗ {detail}")
+                    };
+                    self.push_notice(terminal, Color::Red, msg)?;
+                    return Ok(false);
+                }
+                Err(err) => {
+                    self.push_notice(
+                        terminal,
+                        Color::Red,
+                        format!("✗ failed running `anix-acp check {profile}`: {err}"),
+                    )?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn cmd_acp(&mut self, terminal: &mut UiTerminal, rest: &str) -> io::Result<()> {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.is_empty() {
+            let cur = match (&self.meta.acp_profile, &self.meta.acp_session_id) {
+                (Some(p), Some(sid)) => format!("acp:{p} (session={sid})"),
+                (Some(p), None) => format!("acp:{p} (connecting)"),
+                (None, _) => "native anix kernel".to_owned(),
+            };
+            return self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!(
+                    "backend: {cur}\n\
+                     usage: /acp <agy|claude|codex|gemini|path.toml|off> [session_id]\n\
+                     tip:   /acp load [agy|claude|codex] opens the session picker (press Ctrl+L / Alt+Enter to session/load)"
+                ),
+            );
+        }
+
+        // `/acp load [profile] [session_id]` convenience form.
+        let (profile, resume_id, open_picker) = if tokens[0].eq_ignore_ascii_case("load") {
+            match tokens.len() {
+                1 => return self.open_import_overlay(terminal, ImportTab::All),
+                2 => {
+                    if let Some(src) = ImportSource::parse_filter(tokens[1]) {
+                        let tab = match src {
+                            ImportSource::Claude => ImportTab::Claude,
+                            ImportSource::Codex => ImportTab::Codex,
+                            ImportSource::Antigravity => ImportTab::Antigravity,
+                        };
+                        return self.open_import_overlay(terminal, tab);
+                    }
+                    // Treat `/acp load <session_id>` as loading on the active ACP profile (or `agy`).
+                    let prof = self.meta.acp_profile.as_deref().unwrap_or("agy");
+                    (prof.to_owned(), Some(tokens[1].to_owned()), false)
+                }
+                _ => (tokens[1].to_owned(), Some(tokens[2].to_owned()), false),
+            }
+        } else if tokens[0].eq_ignore_ascii_case("off") || tokens[0].eq_ignore_ascii_case("anix") {
+            self.meta.acp_profile = None;
+            self.meta.acp_session_id = None;
+            self.meta.provider = None;
+            self.meta.model = None;
+            self.meta.reasoning_effort = None;
+            self.acp_available_models.clear();
+            self.acp_thought_config_id = None;
+            self.acp_thought_levels.clear();
+            self.refresh_draft_defaults();
+            self.persist_meta_if_materialized();
+            self.spawn_main_worker(terminal)?;
+            return self.push_notice(
+                terminal,
+                Color::Green,
+                "◈ switched backend -> native `anix` kernel",
+            );
+        } else {
+            let prof = tokens[0].to_owned();
+            let rest_arg = match tokens.get(1).copied() {
+                None => (None, false),
+                Some("--pick") | Some("load") => (None, true),
+                Some("--resume") | Some("-r") => (tokens.get(2).map(|s| (*s).to_owned()), false),
+                Some(sid) => (Some(sid.to_owned()), false),
+            };
+            (prof, rest_arg.0, rest_arg.1)
+        };
+
+        if open_picker {
+            let tab = ImportSource::parse_filter(&profile)
+                .map(|src| match src {
+                    ImportSource::Claude => ImportTab::Claude,
+                    ImportSource::Codex => ImportTab::Codex,
+                    ImportSource::Antigravity => ImportTab::Antigravity,
+                })
+                .unwrap_or(ImportTab::All);
+            return self.open_import_overlay(terminal, tab);
+        }
+
+        if !self.ensure_acp_profile_ready(terminal, &profile)? {
+            return Ok(());
+        }
+
+        if let Some(sid) = resume_id {
+            return self.open_acp_resumed_session(terminal, &profile, &sid, None);
+        }
+
+        self.meta.acp_profile = Some(profile.clone());
+        self.meta.acp_session_id = None;
+        self.meta.provider = Some(format!("acp:{profile}"));
+        self.meta.model = None;
+        self.meta.reasoning_effort = None;
+        self.acp_available_models.clear();
+        self.acp_thought_config_id = None;
+        self.acp_thought_levels.clear();
+        self.acp_replay_pending = false;
+        self.draft_provider = format!("acp:{profile}");
+        self.draft_model = profile.clone();
+        self.persist_meta_if_materialized();
+        self.spawn_main_worker(terminal)?;
+        self.push_notice(
+            terminal,
+            Color::Cyan,
+            format!("◈ switched backend -> ACP `{profile}` (via anix-acp bridge)"),
+        )
+    }
+
+    /// Create a persisted `anix-tui` session backed by `anix-acp bridge --resume-session <sid>`
+    /// so the target ACP server natively loads & replays the existing conversation (`session/load`).
+    pub(super) fn open_acp_resumed_session(
+        &mut self,
+        terminal: &mut UiTerminal,
+        profile: &str,
+        session_id: &str,
+        title_hint: Option<&str>,
+    ) -> io::Result<()> {
+        if !self.ensure_acp_profile_ready(terminal, profile)? {
+            return Ok(());
+        }
+        let (new_dir, mut new_meta) = self.store.create_session(
+            self.meta.agent_path.clone(),
+            None,
+            Some(format!("acp:{profile}")),
+            self.policy,
+        )?;
+        let display_title = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(session_id);
+        new_meta.acp_profile = Some(profile.to_owned());
+        new_meta.acp_session_id = Some(session_id.to_owned());
+        new_meta.provider = Some(format!("acp:{profile}"));
+        new_meta.model = None;
+        new_meta.title = format!("[acp:{profile}] {display_title}");
+        new_meta.updated_at = now_rfc3339();
+        save_session_meta(&new_dir, &new_meta)?;
+
+        self.push_notice(
+            terminal,
+            Color::Cyan,
+            format!("◈ loading native ACP `{profile}` session `{session_id}` via session/load…"),
+        )?;
+        self.switch_session(terminal, new_dir, new_meta)
+    }
+
+    pub(super) fn load_external_via_acp(
+        &mut self,
+        terminal: &mut UiTerminal,
+        summary: &ExternalSessionSummary,
+    ) -> io::Result<()> {
+        let profile = summary.source.acp_profile();
+        self.open_acp_resumed_session(terminal, profile, &summary.id, Some(&summary.title))
     }
 
     pub(super) fn cmd_import_session(
@@ -2106,6 +2378,22 @@ impl Workbench {
     }
 
     pub(super) fn print_context_grid(&self, terminal: &mut UiTerminal) -> io::Result<()> {
+        if let Some(ref acp_prof) = self.meta.acp_profile {
+            let model = self.focused_canonical_model();
+            let st = self.workers.get(&self.focused_worker);
+            let ctx = st.and_then(|w| w.handle.context);
+            let session_usage = st.map(|w| w.handle.session_usage);
+            let width = self.term_width(terminal);
+            let out = build_acp_context_map(
+                acp_prof,
+                &model,
+                self.meta.acp_session_id.as_deref(),
+                ctx,
+                session_usage.as_ref(),
+                width,
+            );
+            return self.push_lines(terminal, out);
+        }
         let (wal_path, leaf) = self.focused_wal_and_leaf();
         let model = self.focused_canonical_model();
         let prov = self.focused_provider();
@@ -2165,6 +2453,139 @@ impl Workbench {
         );
         self.push_lines(terminal, out)
     }
+}
+
+fn build_acp_context_map(
+    profile: &str,
+    model: &str,
+    acp_session_id: Option<&str>,
+    ctx: Option<anix_proto::trace::ContextWatermark>,
+    session_usage: Option<&anix_proto::provider::TokenUsage>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let bar_w = width.saturating_sub(30).clamp(24, 48);
+    let compact_col = ((bar_w * 4) / 5).min(bar_w.saturating_sub(1));
+
+    let (used, max_tokens, has_live) = match ctx {
+        Some(c) if c.max_tokens > 0 => (c.tokens, u64::from(c.max_tokens), true),
+        _ => (0, 0, false),
+    };
+    let pct_total = if has_live {
+        ((used as f64 / max_tokens as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let pct_color = if pct_total >= 85.0 {
+        Color::Red
+    } else if pct_total >= 70.0 {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    out.push(Line::from(vec![
+        Span::styled(
+            "◈ ACP Context Memory Map  ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(model.to_owned(), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("  (profile: {profile})"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    if has_live {
+        let filled = if used > 0 {
+            (((used as f64 / max_tokens as f64) * bar_w as f64).round() as usize).clamp(1, bar_w)
+        } else {
+            0
+        };
+        let mut bar_spans = vec![Span::styled("  [", Style::default().fg(Color::DarkGray))];
+        for i in 0..bar_w {
+            if i < filled {
+                bar_spans.push(Span::styled("█", Style::default().fg(pct_color)));
+            } else if i == compact_col {
+                bar_spans.push(Span::styled(
+                    "│",
+                    Style::default().fg(if pct_total >= 80.0 {
+                        Color::Red
+                    } else {
+                        Color::Yellow
+                    }),
+                ));
+            } else {
+                bar_spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+            }
+        }
+        bar_spans.push(Span::styled("]  ", Style::default().fg(Color::DarkGray)));
+        bar_spans.push(Span::styled(
+            format!("{pct_total:.1}%"),
+            Style::default().fg(pct_color).add_modifier(Modifier::BOLD),
+        ));
+        bar_spans.push(Span::styled(
+            format!("  ({} / {})", fmt_k(used), fmt_k(max_tokens)),
+            Style::default().fg(Color::Gray),
+        ));
+        out.push(Line::from(bar_spans));
+
+        let free = max_tokens.saturating_sub(used);
+        out.push(Line::from(vec![
+            Span::styled("  free headroom: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(fmt_k(free), Style::default().fg(Color::Gray)),
+            Span::styled(
+                "  · context managed externally by ACP server (use /compact to summarize)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    } else {
+        out.push(Line::from(Span::styled(
+            "  waiting for first turn `usage_update` from ACP server...",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    if let Some(sid) = acp_session_id {
+        out.push(Line::from(vec![
+            Span::styled("  acp session:   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(sid.to_owned(), Style::default().fg(Color::Gray)),
+        ]));
+    }
+
+    if let Some(u) = session_usage
+        && (u.input_tokens > 0 || u.output_tokens > 0)
+    {
+        let cache_raw = u.cached();
+        let cache_part = if u.input_tokens > 0 && cache_raw > 0 {
+            let pct = ((cache_raw * 100) / u.input_tokens).min(100);
+            format!(" (cache {pct}%)")
+        } else {
+            String::new()
+        };
+        let reason_part = u
+            .reasoning_tokens
+            .filter(|&r| r > 0)
+            .map(|r| format!(" · thought {}", fmt_k(r)))
+            .unwrap_or_default();
+        out.push(Line::from(vec![
+            Span::styled("  telemetry:     ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(
+                    "in {}{} · out {}{}",
+                    fmt_k(u.input_tokens),
+                    cache_part,
+                    fmt_k(u.output_tokens),
+                    reason_part
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -336,6 +336,10 @@ for line in sys.stdin:
             notify_dir: None,
             idle_timeout_secs: 0,
             self_exe: Some(anix_tui_bin()),
+            acp_profile: None,
+            acp_bin: None,
+            acp_resume_session: None,
+            acp_log_path: None,
         },
         ev_tx.clone(),
     )
@@ -491,6 +495,10 @@ for line in sys.stdin:
             notify_dir: Some(main_inbox.clone()),
             idle_timeout_secs: 1,
             self_exe: Some(anix_tui_bin()),
+            acp_profile: None,
+            acp_bin: None,
+            acp_resume_session: None,
+            acp_log_path: None,
         },
         ev_tx.clone(),
     )

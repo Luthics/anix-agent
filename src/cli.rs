@@ -85,6 +85,14 @@ pub struct Cli {
     #[arg(long = "anix-bin", value_name = "PATH")]
     pub anix_bin: Option<PathBuf>,
 
+    /// Drive an ACP coding agent via `anix-acp bridge` (e.g. `agy`, `claude`, `codex`, `gemini`, or `.toml` path).
+    #[arg(long = "acp", value_name = "PROFILE")]
+    pub acp: Option<String>,
+
+    /// Explicit path to the Layer 4 `anix-acp` executable (defaults to `$ANIX_ACP_BIN` / `$PATH` / `~/.local/bin/anix-acp`).
+    #[arg(long = "acp-bin", value_name = "PATH")]
+    pub acp_bin: Option<PathBuf>,
+
     /// Initial prompt to send automatically once the session boots.
     #[arg(short = 'p', long = "prompt")]
     pub prompt: Option<String>,

@@ -63,6 +63,11 @@ impl ImportSource {
         }
     }
 
+    /// Matching `anix-acp` profile name for native `session/load` continuation.
+    pub const fn acp_profile(self) -> &'static str {
+        self.badge()
+    }
+
     pub fn parse_filter(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "cc" => Some(Self::Claude),

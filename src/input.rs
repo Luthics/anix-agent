@@ -14,6 +14,7 @@ pub const COMPLETION_VISIBLE_ROWS: usize = 5;
 /// completion, `/help`, and `handle_slash_command` dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinSlashCommand {
+    Acp,
     Agent,
     Compact,
     Config,
@@ -51,6 +52,13 @@ pub struct SlashCommandSpec {
 
 /// All built-in slash commands and aliases offered by live completion, `/help`, and command dispatch.
 pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        command: BuiltinSlashCommand::Acp,
+        name: "/acp",
+        args_hint: "[agy|claude|codex|gemini|off]",
+        description: "Switch session backend to an ACP agent (via anix-acp) or back to native anix",
+        execute_on_enter: false,
+    },
     SlashCommandSpec {
         command: BuiltinSlashCommand::Agent,
         name: "/agent",
@@ -1478,6 +1486,23 @@ fn compute_completion(
                 "dsh2",
                 "Two-line DSH Desktop dock + stats bar (TTFT, TPS, cpu/mem, time)",
             ),
+        ]
+        .into_iter()
+        .filter(|(v, _)| v.starts_with(&q))
+        .map(|(v, desc)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: true,
+            append_space: false,
+        })
+        .collect(),
+        ("/acp", 0, _) => [
+            ("agy", "Google Antigravity CLI native ACP server"),
+            ("claude", "Claude Code via claude-agent-acp"),
+            ("codex", "OpenAI Codex via codex-acp"),
+            ("gemini", "Gemini CLI ACP mode"),
+            ("off", "Return to native Layer 1 anix kernel"),
         ]
         .into_iter()
         .filter(|(v, _)| v.starts_with(&q))
