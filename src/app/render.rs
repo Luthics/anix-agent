@@ -2576,6 +2576,7 @@ impl Workbench {
                         .spec
                         .model
                         .as_deref()
+                        .or(w.handle.spec.acp_profile.as_deref())
                         .unwrap_or("default")
                         .to_owned()
                 } else {
@@ -2681,6 +2682,12 @@ impl Workbench {
                 "compact"
             } else if !w.active_tools.is_empty() {
                 "tool"
+            } else if w.handle.current_model.is_empty() && w.handle.spec.acp_profile.is_some() {
+                if self.acp_replay_pending {
+                    "loading"
+                } else {
+                    "booting"
+                }
             } else if !w.streaming_reasoning.trim().is_empty()
                 && (w.receiving_reasoning || !w.text_streamer.has_visible_content())
             {

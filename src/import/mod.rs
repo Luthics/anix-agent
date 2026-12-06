@@ -721,4 +721,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn antigravity_discover_preserves_full_uuid_for_acp_session_load() {
+        let tmp =
+            std::env::temp_dir().join(format!("anix-agy-discover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let full_uuid = "ab74856c-1ce4-4746-9725-48a9262b850c";
+        let logs_dir = tmp
+            .join(".gemini/antigravity-cli/brain")
+            .join(full_uuid)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+        let content = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-06T01:00:00Z","content":"<USER_REQUEST>\nHello ACP\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-06T01:00:02Z","content":"Hi there!"}"#,
+        ]
+        .join("\n");
+        fs::write(&transcript, content).unwrap();
+
+        let discovered = discover_all_sessions(&tmp, &tmp, Some(ImportSource::Antigravity));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, full_uuid);
+        assert_eq!(discovered[0].title, "Hello ACP");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

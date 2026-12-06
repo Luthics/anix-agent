@@ -277,15 +277,15 @@ fn scan_agy_summary(
         None => (mtime_epoch, mtime_rfc),
     };
     let short_id = if conv_id.len() > 12 {
-        conv_id[..12].to_owned()
+        &conv_id[..12]
     } else {
-        conv_id.to_owned()
+        conv_id
     };
-    let title = normalize_title(first_prompt.as_deref().unwrap_or(&short_id), &short_id);
+    let title = normalize_title(first_prompt.as_deref().unwrap_or(short_id), short_id);
     let matches = cwd_matches(cwd.as_deref(), current_cwd);
     Some(ExternalSessionSummary {
         source: ImportSource::Antigravity,
-        id: short_id,
+        id: conv_id.to_owned(),
         title,
         cwd,
         updated_at,

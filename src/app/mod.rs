@@ -433,6 +433,10 @@ impl WorkerUiState {
                 max_tokens: handle.spec.max_tokens.unwrap_or(256_000),
             });
         }
+        let is_acp_boot = handle.spec.acp_profile.is_some();
+        if is_acp_boot {
+            handle.busy = true;
+        }
         Self {
             handle,
             streaming_reasoning: String::new(),
@@ -446,7 +450,7 @@ impl WorkerUiState {
             plan_steps: Vec::new(),
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
-            busy_since: None,
+            busy_since: is_acp_boot.then(Instant::now),
             tps: TurnTpsTracker::default(),
             total_turns: 0,
             cycle_turns_seen: 0,
@@ -2197,6 +2201,9 @@ impl Workbench {
                 }
             }
             WorkerEvent::Idle { worker_id, .. } => {
+                if worker_id == "main" {
+                    self.acp_replay_pending = false;
+                }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
                     st.busy_since = None;
@@ -2248,19 +2255,24 @@ impl Workbench {
                 if worker_id == "main" && self.acp_replay_pending {
                     self.acp_replay_pending = false;
                     let keep = self.agent_config.replay_turns.saturating_mul(2).max(2);
+                    let total_user_turns = messages.iter().filter(|(r, _)| r == "user").count();
                     let slice = if messages.len() > keep {
                         &messages[messages.len() - keep..]
                     } else {
                         &messages[..]
                     };
                     let user_turns = slice.iter().filter(|(r, _)| r == "user").count();
-                    let count_label = if user_turns > 0 {
-                        format!("{user_turns} turn(s)")
+                    let header = if slice.len() < messages.len() && total_user_turns > user_turns {
+                        format!(
+                            "─── resumed ACP session (last {user_turns} of {total_user_turns} turns · /config replay_turns) ───"
+                        )
+                    } else if user_turns > 0 {
+                        format!("─── resumed ACP session ({user_turns} turn(s)) ───")
                     } else {
-                        format!("{} msg(s)", slice.len())
+                        format!("─── resumed ACP session ({} msg(s)) ───", slice.len())
                     };
                     let mut lines = vec![Line::from(Span::styled(
-                        format!("─── resumed ACP session ({count_label}) ───"),
+                        header,
                         Style::default().fg(Color::DarkGray),
                     ))];
                     for (role, text) in slice {
@@ -2294,6 +2306,9 @@ impl Workbench {
                 worker_id,
                 exit_code,
             } => {
+                if worker_id == "main" {
+                    self.acp_replay_pending = false;
+                }
                 let mut iso = WorkerIsolation::Shared;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.alive = false;

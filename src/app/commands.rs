@@ -2044,18 +2044,43 @@ impl Workbench {
         if !self.ensure_acp_profile_ready(terminal, profile)? {
             return Ok(());
         }
+        let mut resolved_sid = session_id.trim().to_owned();
+        let mut resolved_title = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        // Allow typing a unique session-ID prefix (e.g. `/acp load agy ab74856c`) and resolve
+        // it to the full native UUID discovered on disk.
+        if let Some(src) = ImportSource::parse_filter(profile) {
+            let discovered =
+                discover_all_sessions(&self.store.home_dir, &self.store.cwd, Some(src));
+            if let Some(exact) = discovered.iter().find(|s| s.id == resolved_sid) {
+                if resolved_title.is_none() {
+                    resolved_title = Some(exact.title.clone());
+                }
+            } else {
+                let q = resolved_sid.to_ascii_lowercase();
+                let matches: Vec<&ExternalSessionSummary> = discovered
+                    .iter()
+                    .filter(|s| s.id.to_ascii_lowercase().starts_with(&q))
+                    .collect();
+                if matches.len() == 1 {
+                    resolved_sid = matches[0].id.clone();
+                    if resolved_title.is_none() {
+                        resolved_title = Some(matches[0].title.clone());
+                    }
+                }
+            }
+        }
         let (new_dir, mut new_meta) = self.store.create_session(
             self.meta.agent_path.clone(),
             None,
             Some(format!("acp:{profile}")),
             self.policy,
         )?;
-        let display_title = title_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session_id);
+        let display_title = resolved_title.as_deref().unwrap_or(&resolved_sid);
         new_meta.acp_profile = Some(profile.to_owned());
-        new_meta.acp_session_id = Some(session_id.to_owned());
+        new_meta.acp_session_id = Some(resolved_sid.clone());
         new_meta.provider = Some(format!("acp:{profile}"));
         new_meta.model = None;
         new_meta.title = format!("[acp:{profile}] {display_title}");
@@ -2065,7 +2090,7 @@ impl Workbench {
         self.push_notice(
             terminal,
             Color::Cyan,
-            format!("◈ loading native ACP `{profile}` session `{session_id}` via session/load…"),
+            format!("◈ loading native ACP `{profile}` session `{resolved_sid}` via session/load…"),
         )?;
         self.switch_session(terminal, new_dir, new_meta)
     }

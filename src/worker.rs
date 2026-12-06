@@ -1106,4 +1106,25 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+
+    #[test]
+    fn parses_acp_session_replay_trace_event() {
+        let raw = r#"{"v":1,"ts":"2026-12-06T02:41:10Z","pid":57952,"ppid":57951,"agent":"acp:agy","type":"session_replay","messages":[{"role":"user","text":"hello"},{"role":"assistant","text":"world"}]}"#;
+        match parse_trace_line("main", raw).expect("parse session_replay") {
+            WorkerEvent::SessionReplay {
+                worker_id,
+                messages,
+            } => {
+                assert_eq!(worker_id, "main");
+                assert_eq!(
+                    messages,
+                    vec![
+                        ("user".to_owned(), "hello".to_owned()),
+                        ("assistant".to_owned(), "world".to_owned()),
+                    ]
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }
