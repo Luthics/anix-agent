@@ -755,6 +755,15 @@ impl Workbench {
                         width,
                     ));
                 }
+                ReplayEntry::Compact { summary } => {
+                    lines.extend(wrap_prefixed_lines(
+                        &format!("🗜 {summary}"),
+                        "",
+                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
+                        width,
+                    ));
+                }
             }
         }
         if !lines.last().is_some_and(|l| l.spans.is_empty()) {

@@ -1842,6 +1842,22 @@ button.dsh-stat-pill[aria-expanded='true'] {
   color: var(--dsw-alias-label-secondary);
 }
 
+.dsh-stat-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.dsh-stat-dialog-rule {
+  height: 0.5px;
+  background: var(--dsw-alias-border-l2);
+  margin: 8px 0;
+}
+
 .dsh-ctx-bar {
   display: flex;
   gap: 1px;

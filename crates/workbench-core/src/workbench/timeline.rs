@@ -164,6 +164,18 @@ impl TimelineProjection {
                         },
                     );
                 }
+                ReplayEntry::Compact { summary } => {
+                    let id = self.next_id("compact");
+                    self.append_item(
+                        id,
+                        TimelineItemKind::Compact {
+                            worker_id: worker_id.to_owned(),
+                            reason: summary.clone(),
+                            checkpoint_turn: 0,
+                            ctx_pct: None,
+                        },
+                    );
+                }
             }
         }
         let seq = self.bump_seq();

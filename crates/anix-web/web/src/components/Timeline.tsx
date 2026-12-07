@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Layers,
   Lightbulb,
   Loader2,
   Terminal,
@@ -16,6 +17,7 @@ import type { SessionSnapshot, TimelineItem } from '../types';
 
 interface TimelineProps {
   snapshot: SessionSnapshot;
+  onInspectCompaction?: () => void;
 }
 
 function CopyIconButton({ text, title = 'Copy' }: { text: string; title?: string }) {
@@ -207,9 +209,11 @@ const ToolCallRow = memo(function ToolCallRow({
 const TimelineRow = memo(function TimelineRow({
   item,
   isLast,
+  onInspectCompaction,
 }: {
   item: TimelineItem;
   isLast: boolean;
+  onInspectCompaction?: () => void;
 }) {
   switch (item.kind) {
     case 'user_message':
@@ -243,13 +247,36 @@ const TimelineRow = memo(function TimelineRow({
               : '';
       return <div className={`dsh-notice-row${cls}`}>{item.text}</div>;
     }
-    case 'compact':
+    case 'compact': {
+      const details: string[] = [];
+      if (item.checkpoint_turn > 0) details.push(`turn #${item.checkpoint_turn}`);
+      if (item.ctx_pct != null) details.push(`${item.ctx_pct}% context`);
+      const summary = details.length > 0 ? details.join(' · ') : 'Prior messages summarized';
       return (
-        <div className="dsh-inherited-divider">
-          Compacted · {item.reason} (turn #{item.checkpoint_turn}
-          {item.ctx_pct != null ? ` · ${item.ctx_pct}%` : ''})
+        <div className="dsh-disclosure-root">
+          <button
+            type="button"
+            className={`dsh-disclosure-row${onInspectCompaction ? ' expandable' : ''}`}
+            onClick={onInspectCompaction}
+            title="Inspect compaction in Tree"
+          >
+            <span className="dsh-disclosure-leading">
+              <span className="dsh-disclosure-icon-idle">
+                <Layers size={14} />
+              </span>
+              {onInspectCompaction && (
+                <span className="dsh-disclosure-chevron">
+                  <ChevronRight size={14} />
+                </span>
+              )}
+            </span>
+            <span className="dsh-disclosure-title">Context compacted</span>
+            <span className="dsh-disclosure-dot" />
+            <span className="dsh-disclosure-summary">{summary}</span>
+          </button>
         </div>
       );
+    }
     case 'fold':
       return (
         <div className="dsh-inherited-divider">
@@ -259,7 +286,7 @@ const TimelineRow = memo(function TimelineRow({
   }
 });
 
-export function Timeline({ snapshot }: TimelineProps) {
+export function Timeline({ snapshot, onInspectCompaction }: TimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -376,7 +403,10 @@ export function Timeline({ snapshot }: TimelineProps) {
             {virtualizer.getVirtualItems().map((vRow) => {
               const item = items[vRow.index];
               const isProcess =
-                item.kind === 'tool_call' || item.kind === 'reasoning' || item.kind === 'notice';
+                item.kind === 'tool_call' ||
+                item.kind === 'reasoning' ||
+                item.kind === 'notice' ||
+                item.kind === 'compact';
               return (
                 <div
                   key={vRow.key}
@@ -391,7 +421,13 @@ export function Timeline({ snapshot }: TimelineProps) {
                     transform: `translateY(${vRow.start}px)`,
                   }}
                 >
-                  <TimelineRow item={item} isLast={vRow.index === items.length - 1} />
+                  <TimelineRow
+                    item={item}
+                    isLast={vRow.index === items.length - 1}
+                    onInspectCompaction={
+                      snapshot.capabilities.supports_wal_tree ? onInspectCompaction : undefined
+                    }
+                  />
                 </div>
               );
             })}

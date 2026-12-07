@@ -516,7 +516,10 @@ export function App() {
           </div>
         ) : (
           <>
-            <Timeline snapshot={snapshot} />
+            <Timeline
+              snapshot={snapshot}
+              onInspectCompaction={() => setInspectorTab('tree')}
+            />
             <ApprovalBanner
               approvals={snapshot.pending_approvals}
               onResolve={(approval_id, decision) =>

@@ -61,6 +61,9 @@ pub enum ReplayEntry {
         to_turn: u64,
         summary: String,
     },
+    Compact {
+        summary: String,
+    },
 }
 
 /// Conversation rewind checkpoint corresponding to a user prompt along the active WAL lineage.
@@ -891,6 +894,9 @@ impl WalGraph {
                     .is_some_and(|p| !matches!(p.kind.as_str(), "init" | "checkpoint"))
             });
             let clean_prompt = unwrap_maildir_input(&row.full_text);
+            if is_internal_checkpoint_text(&clean_prompt) {
+                continue;
+            }
             let preview = truncate_one_line(&clean_prompt, 72);
             points.push(RewindPoint {
                 user_node_id: row.id,
@@ -943,7 +949,13 @@ pub fn load_recent_replay(
                     let clean = unwrap_maildir_input(text.as_deref().unwrap_or(""));
                     let t = clean.trim();
                     if !t.is_empty() {
-                        entries.push(ReplayEntry::User { text: t.to_owned() });
+                        if is_internal_checkpoint_text(t) {
+                            entries.push(ReplayEntry::Compact {
+                                summary: "Context compacted".into(),
+                            });
+                        } else {
+                            entries.push(ReplayEntry::User { text: t.to_owned() });
+                        }
                     }
                 }
                 WalRole::Assistant => {
@@ -1028,6 +1040,16 @@ pub fn load_recent_replay(
     }
 
     entries
+}
+
+/// Detect internal `anix` compaction checkpoint payloads persisted as synthetic `role: user`
+/// messages (`<checkpoint>...</checkpoint>`) so UIs render a quiet compaction marker instead of a
+/// raw user bubble.
+fn is_internal_checkpoint_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<checkpoint>")
+        || trimmed.starts_with("<checkpoint ")
+        || trimmed.starts_with("CHECKPOINT —")
 }
 
 /// Strip `anix-core`'s `[t<turn_id>] exit=<code>\n` prefix from persisted WAL tool outputs so

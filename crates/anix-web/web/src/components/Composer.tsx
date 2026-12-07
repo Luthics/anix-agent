@@ -1,19 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUp,
   Check,
   ChevronDown,
+  Database,
   FileText,
+  Gauge,
   Loader2,
-  Minimize2,
   Plus,
   Shield,
-  Square,
   Terminal,
   X,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
-import { fmtCost, fmtTokens, shortModelLabel } from '../lib/format';
+import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import {
   computeSlashCandidates,
   detectAtMention,
@@ -102,7 +101,9 @@ export function Composer({
   const [cursor, setCursor] = useState(0);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [openMenu, setOpenMenu] = useState<'model' | 'effort' | 'policy' | 'context' | null>(null);
+  const [openMenu, setOpenMenu] = useState<
+    'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | null
+  >(null);
   const [modelSearch, setModelSearch] = useState('');
   const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
 
@@ -116,6 +117,33 @@ export function Composer({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const paletteListRef = useRef<HTMLDivElement | null>(null);
 
+  const focusedWorker = useMemo(() => {
+    if (!snapshot) return null;
+    return (
+      snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker) ??
+      snapshot.workers[0] ??
+      null
+    );
+  }, [snapshot]);
+
+  const sessionId = snapshot?.session_id;
+  const isBusy = Boolean(focusedWorker?.busy);
+  const timelineLen = snapshot?.timeline.items.length ?? 0;
+
+  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & turn completion
+  useEffect(() => {
+    if (!sessionId || variant !== 'docked') return;
+    let cancelled = false;
+    fetchContext(sessionId)
+      .then((res) => {
+        if (!cancelled) setCtxBreakdown(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, variant, isBusy, timelineLen]);
+
   useEffect(() => {
     if (!openMenu) return;
     const onDocClick = (e: MouseEvent) => {
@@ -128,11 +156,12 @@ export function Composer({
   }, [openMenu]);
 
   useEffect(() => {
-    if (openMenu !== 'context' || !snapshot) return;
-    fetchContext(snapshot.session_id)
-      .then((res) => setCtxBreakdown(res))
-      .catch(() => {});
-  }, [openMenu, snapshot]);
+    if ((openMenu === 'context' || openMenu === 'usage') && sessionId) {
+      fetchContext(sessionId)
+        .then((res) => setCtxBreakdown(res))
+        .catch(() => {});
+    }
+  }, [openMenu, sessionId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -142,19 +171,9 @@ export function Composer({
     el.style.height = `${Math.min(280, Math.max(floor, el.scrollHeight))}px`;
   }, [text, variant]);
 
-  const focusedWorker = useMemo(() => {
-    if (!snapshot) return null;
-    return (
-      snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker) ??
-      snapshot.workers[0] ??
-      null
-    );
-  }, [snapshot]);
-
   const isAcp = snapshot?.capabilities.kind.type === 'acp';
   const acpProfile =
     snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
-  const isBusy = Boolean(focusedWorker?.busy);
   const isBootingAcp =
     Boolean(isAcp) &&
     isBusy &&
@@ -184,14 +203,11 @@ export function Composer({
   const effortOptions = effortSpec?.available ?? [];
   const currentEffort = effortSpec?.current || 'default';
 
-  // Detect active `@mention` at cursor (takes priority when cursor is inside `@...`)
   const activeMention: MentionSpan | null = useMemo(
     () => (paletteDismissed ? null : detectAtMention(text, cursor)),
     [text, cursor, paletteDismissed],
   );
 
-  // Fetch matching workspace files when `@` mention is active
-  const sessionId = snapshot?.session_id;
   const mentionQuery = activeMention?.query;
   useEffect(() => {
     if (mentionQuery === undefined) {
@@ -214,7 +230,6 @@ export function Composer({
     };
   }, [sessionId, mentionQuery]);
 
-  // Compute unified palette candidates (`@file` or `/slash` + sub-arguments)
   const { paletteMode, paletteCandidates } = useMemo<{
     paletteMode: 'file' | 'slash' | null;
     paletteCandidates: PaletteCandidate[];
@@ -260,12 +275,10 @@ export function Composer({
     host?.custom_commands,
   ]);
 
-  // Clamp selection index whenever candidates list updates
   useEffect(() => {
     setPaletteIndex(0);
   }, [paletteMode, text]);
 
-  // Keep selected palette item scrolled into view
   useEffect(() => {
     const list = paletteListRef.current;
     if (!list) return;
@@ -291,7 +304,6 @@ export function Composer({
       return;
     }
 
-    // Slash command or sub-argument
     if (triggeredByEnter && cand.executeOnEnter) {
       const handled = onSlashCommand(cand.insertValue.trim());
       setText('');
@@ -337,7 +349,6 @@ export function Composer({
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
 
-    // Intercept built-in workbench slash commands just like `anix-tui`
     if (trimmed.startsWith('/') && attachments.length === 0) {
       const handled = onSlashCommand(trimmed);
       if (handled) {
@@ -360,15 +371,27 @@ export function Composer({
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
 
-  const ctx = focusedWorker?.context;
+  // Unified DSH bottom dock readings (prefers live worker stats, falls back to persisted WAL context)
+  const ctxTokens = focusedWorker?.context?.tokens ?? ctxBreakdown?.active_tokens ?? 0;
+  const ctxMax = focusedWorker?.context?.max_tokens ?? ctxBreakdown?.max_tokens ?? 0;
   const ctxPct =
-    ctx && ctx.max_tokens > 0
-      ? Math.min(100, Math.round((ctx.tokens / ctx.max_tokens) * 100))
-      : null;
-  const tps = focusedWorker?.live_tps;
-  const costStr = fmtCost(focusedWorker?.session_cost_usd);
-  const canSend = Boolean(snapshot && (text.trim().length > 0 || attachments.length > 0));
+    ctxMax > 0 && ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens / ctxMax) * 100)) : null;
 
+  const inputTok = focusedWorker?.session_usage.input_tokens || ctxBreakdown?.input_tokens || 0;
+  const outputTok = focusedWorker?.session_usage.output_tokens || ctxBreakdown?.output_tokens || 0;
+  const cacheReadTok =
+    focusedWorker?.session_usage.cached_tokens || ctxBreakdown?.cache_read_tokens || 0;
+  const totalTok = inputTok + outputTok;
+  const cacheHitPct =
+    inputTok > 0 && cacheReadTok > 0 ? Math.min(100, Math.round((cacheReadTok / inputTok) * 100)) : null;
+
+  const totalTurns = focusedWorker?.total_turns || ctxBreakdown?.turns || 0;
+  const totalTools = focusedWorker?.total_tools || 0;
+  const tps = focusedWorker?.live_tps;
+  const ttftMs = focusedWorker?.last_ttft_ms;
+  const costDisplay = ctxBreakdown?.cost_display || fmtCost(focusedWorker?.session_cost_usd);
+
+  const canSend = Boolean(snapshot && (text.trim().length > 0 || attachments.length > 0));
   const planSteps = focusedWorker?.plan_steps ?? [];
   const activeStep = planSteps.find((s) => s.status === 'in_progress');
   const doneSteps = planSteps.filter((s) => s.status === 'done').length;
@@ -396,7 +419,6 @@ export function Composer({
           }
         }}
       >
-        {/* DSH-style floating `/` Slash Command & `@` File Mention Palette */}
         {paletteMode && paletteCandidates.length > 0 && (
           <div className="dsh-trigger-menu" role="listbox" aria-label="Command palette">
             <div className="dsh-trigger-header">
@@ -545,6 +567,7 @@ export function Composer({
           }}
         />
 
+        {/* DSH InputBar toolbar: left (+ attach + Permission policy), right (Effort + Model + Send/Stop) */}
         <div className="dsh-composer-toolbar">
           <div className="dsh-toolbar-left">
             <input
@@ -586,7 +609,7 @@ export function Composer({
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'policy' && (
-                  <div className="dsh-menu-surface align-left" style={{ minWidth: 170 }}>
+                  <div className="dsh-menu-surface align-left" style={{ minWidth: 180 }}>
                     <div className="dsh-menu-list">
                       {POLICIES.map((p) => (
                         <button
@@ -612,19 +635,6 @@ export function Composer({
                   </div>
                 )}
               </div>
-            )}
-
-            {snapshot?.capabilities.supports_compact && variant === 'docked' && (
-              <button
-                type="button"
-                className="dsh-ghost-trigger"
-                disabled={isBusy}
-                onClick={onCompact}
-                title="Compact conversation context (/compact)"
-              >
-                <Minimize2 size={13} />
-                <span>Compact</span>
-              </button>
             )}
           </div>
 
@@ -747,7 +757,9 @@ export function Composer({
                 onClick={onInterrupt}
                 title="Stop generation (SIGINT)"
               >
-                <Square size={11} fill="currentColor" />
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <rect x="3" y="3" width="10" height="10" rx="2.5" fill="currentColor" />
+                </svg>
               </button>
             )}
 
@@ -758,14 +770,129 @@ export function Composer({
               onClick={handleSend}
               title={isBusy ? 'Queue / Steer prompt' : 'Send message (Enter)'}
             >
-              <ArrowUp size={17} strokeWidth={2.3} />
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path
+                  d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
+                  fill="currentColor"
+                />
+              </svg>
             </button>
           </div>
         </div>
       </div>
 
+      {/* Exact DSH Bottom Dock: ActivityPill · UsagePill · ContextMeter */}
       {variant === 'docked' && (
         <div className="dsh-composer-dock">
+          {/* 1. ActivityPill (Gauge + turns / tok/s) */}
+          {(totalTurns > 0 || (tps != null && tps > 0)) && (
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-stat-pill"
+                aria-expanded={openMenu === 'activity'}
+                onClick={() => setOpenMenu((v) => (v === 'activity' ? null : 'activity'))}
+                title="Session activity & speed"
+              >
+                <Gauge size={13} />
+                <span>
+                  {totalTurns > 0 ? `${totalTurns} turn${totalTurns === 1 ? '' : 's'}` : ''}
+                  {totalTurns > 0 && tps != null && tps > 0 ? ' · ' : ''}
+                  {tps != null && tps > 0 ? `${tps.toFixed(0)} tok/s` : ''}
+                </span>
+              </button>
+              {openMenu === 'activity' && (
+                <div className="dsh-menu-surface center dsh-ctx-panel">
+                  <div className="dsh-stat-dialog-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Gauge size={13} />
+                      Activity
+                    </span>
+                    <span>
+                      {totalTurns} turn{totalTurns === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="dsh-stat-dialog-rule" />
+                  <div className="dsh-ctx-row">
+                    <span>Tool calls</span>
+                    <span>{totalTools}</span>
+                  </div>
+                  {ttftMs != null && (
+                    <div className="dsh-ctx-row">
+                      <span>TTFT</span>
+                      <span>{fmtDuration(ttftMs)}</span>
+                    </div>
+                  )}
+                  {tps != null && tps > 0 && (
+                    <div className="dsh-ctx-row">
+                      <span>Decode speed</span>
+                      <span>{tps.toFixed(1)} tok/s</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 2. UsagePill (Database + total tokens · cache hit %) */}
+          {totalTok > 0 && (
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-stat-pill"
+                aria-expanded={openMenu === 'usage'}
+                onClick={() => setOpenMenu((v) => (v === 'usage' ? null : 'usage'))}
+                title="Token usage & cache hit"
+              >
+                <Database size={13} />
+                <span>
+                  {fmtTokens(totalTok)} tokens
+                  {cacheHitPct !== null ? ` · ${cacheHitPct}% cache` : ''}
+                  {costDisplay ? ` · ${costDisplay}` : ''}
+                </span>
+              </button>
+              {openMenu === 'usage' && (
+                <div className="dsh-menu-surface center dsh-ctx-panel">
+                  <div className="dsh-stat-dialog-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Database size={13} />
+                      Token Usage
+                    </span>
+                    <span>{totalTok.toLocaleString()}</span>
+                  </div>
+                  <div className="dsh-stat-dialog-rule" />
+                  {cacheHitPct !== null && (
+                    <div className="dsh-ctx-row">
+                      <span>Cache hit</span>
+                      <span>{cacheHitPct}%</span>
+                    </div>
+                  )}
+                  <div className="dsh-ctx-row">
+                    <span>Input</span>
+                    <span>{inputTok.toLocaleString()}</span>
+                  </div>
+                  {cacheReadTok > 0 && (
+                    <div className="dsh-ctx-row">
+                      <span>Cached reads</span>
+                      <span>{cacheReadTok.toLocaleString()}</span>
+                    </div>
+                  )}
+                  <div className="dsh-ctx-row">
+                    <span>Output</span>
+                    <span>{outputTok.toLocaleString()}</span>
+                  </div>
+                  {costDisplay && (
+                    <div className="dsh-ctx-row">
+                      <span>Cost</span>
+                      <span>{costDisplay}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 3. ContextMeter (SVG Ring + %) */}
           {ctxPct !== null && (
             <div className="dsh-popover-anchor">
               <button
@@ -781,24 +908,10 @@ export function Composer({
 
               {openMenu === 'context' && (
                 <div className="dsh-menu-surface center dsh-ctx-panel">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span
-                      style={{
-                        fontWeight: 500,
-                        color: 'var(--dsw-alias-label-primary)',
-                      }}
-                    >
-                      Context Window
-                    </span>
-                    <span
-                      style={{
-                        marginLeft: 'auto',
-                        fontWeight: 500,
-                        color: 'var(--dsw-alias-label-primary)',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      {fmtTokens(ctx?.tokens)} / {fmtTokens(ctx?.max_tokens)}
+                  <div className="dsh-stat-dialog-head">
+                    <span>Context Window</span>
+                    <span>
+                      {fmtTokens(ctxTokens)} / {fmtTokens(ctxMax)}
                     </span>
                   </div>
 
@@ -816,7 +929,10 @@ export function Composer({
                             ctxBreakdown.tool_call_tokens + ctxBreakdown.tool_output_tokens,
                           ],
                         ].map(([color, val], i) => {
-                          const w = Math.min(100, ((val as number) / ctxBreakdown.max_tokens) * 100);
+                          const w = Math.min(
+                            100,
+                            ((val as number) / ctxBreakdown.max_tokens) * 100,
+                          );
                           if (w <= 0) return null;
                           return (
                             <div
@@ -862,25 +978,32 @@ export function Composer({
                           )}
                         </span>
                       </div>
-                      {ctxBreakdown.cache_read_tokens > 0 && (
-                        <div className="dsh-ctx-row">
-                          <span>Cached reads</span>
-                          <span>{fmtTokens(ctxBreakdown.cache_read_tokens)}</span>
-                        </div>
-                      )}
+                    </>
+                  )}
+
+                  {snapshot?.capabilities.supports_compact && (
+                    <>
+                      <div className="dsh-stat-dialog-rule" />
+                      <button
+                        type="button"
+                        className="dsh-menu-item"
+                        style={{ padding: '4px 6px', fontSize: 12 }}
+                        disabled={isBusy}
+                        onClick={() => {
+                          onCompact();
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span>Compact context</span>
+                        <span style={{ color: 'var(--dsw-alias-label-caption)', fontSize: 11 }}>
+                          /compact
+                        </span>
+                      </button>
                     </>
                   )}
                 </div>
               )}
             </div>
-          )}
-
-          {tps != null && tps > 0 && <span className="dsh-stat-pill">{tps.toFixed(0)} tok/s</span>}
-          {costStr && <span className="dsh-stat-pill">{costStr}</span>}
-          {focusedWorker && focusedWorker.total_turns > 0 && (
-            <span className="dsh-stat-pill">
-              {focusedWorker.total_turns} turn{focusedWorker.total_turns === 1 ? '' : 's'}
-            </span>
           )}
         </div>
       )}

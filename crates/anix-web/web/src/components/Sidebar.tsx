@@ -2,7 +2,6 @@ import { useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Folder,
-  GitBranch,
   Monitor,
   Moon,
   PanelLeft,
@@ -13,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ThemePref } from '../hooks/useTheme';
-import { fmtRelativeTime, shortPath } from '../lib/format';
+import { fmtRelativeTime } from '../lib/format';
 import type { HostInfo, SessionListItem } from '../types';
 
 interface SidebarProps {
@@ -313,56 +312,6 @@ export function Sidebar({
       </div>
 
       <div className="dsh-sidebar-footer">
-        {host && (
-          <div className="dsh-sidebar-git">
-            {host.git_branch ? (
-              <span
-                title={`${host.cwd} (${host.git_branch})`}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontFamily: 'var(--ds-font-family-code)',
-                  fontSize: 11,
-                }}
-              >
-                <GitBranch size={11} style={{ flexShrink: 0 }} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {host.git_branch}
-                  {host.git_dirty ? '*' : ''}
-                </span>
-              </span>
-            ) : (
-              <span
-                title={host.cwd}
-                style={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontFamily: 'var(--ds-font-family-code)',
-                  fontSize: 11,
-                }}
-              >
-                {shortPath(host.cwd)}
-              </span>
-            )}
-            <span
-              style={{
-                flexShrink: 0,
-                fontFamily: 'var(--ds-font-family-code)',
-                fontSize: 10.5,
-                color: 'var(--dsw-alias-label-caption)',
-              }}
-            >
-              {folderBaseName(host.cwd)}
-            </span>
-          </div>
-        )}
-
         <div className="dsh-segmented" role="radiogroup" aria-label="Appearance">
           {(
             [
