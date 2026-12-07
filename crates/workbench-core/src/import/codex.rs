@@ -164,6 +164,7 @@ impl ImportAdapter for CodexAdapter {
                                 ts: ts.clone(),
                                 text: trimmed.to_owned(),
                                 reasoning: None,
+                                usage: None,
                             });
                         }
                         "assistant" => {
@@ -172,6 +173,7 @@ impl ImportAdapter for CodexAdapter {
                                 ts: ts.clone(),
                                 text: trimmed.to_owned(),
                                 reasoning: None,
+                                usage: None,
                             });
                         }
                         _ => {}
@@ -185,6 +187,7 @@ impl ImportAdapter for CodexAdapter {
                             ts: ts.clone(),
                             text: String::new(),
                             reasoning: Some(summary),
+                            usage: None,
                         });
                     }
                 }
@@ -209,6 +212,7 @@ impl ImportAdapter for CodexAdapter {
                         ts: ts.clone(),
                         text: format_imported_tool(name, &args_preview, out, false),
                         reasoning: None,
+                        usage: None,
                     });
                 }
                 _ => {}
@@ -259,6 +263,7 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
     let mut cwd: Option<String> = None;
     let mut first_prompt: Option<String> = None;
     let mut last_ts: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut turns = 0usize;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -297,6 +302,11 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
                     && !c.is_empty()
                 {
                     cwd = Some(c.to_owned());
+                }
+                if let Some(m) = pl.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    model = Some(m.trim().to_owned());
                 }
             }
             Some("response_item") if pl.get("type").and_then(Value::as_str) == Some("message") => {
@@ -345,6 +355,7 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
         cwd,
         updated_at,
         updated_epoch,
+        model,
         turn_count: turns,
         path: path.to_path_buf(),
         matches_cwd: matches,

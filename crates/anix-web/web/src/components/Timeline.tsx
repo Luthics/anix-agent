@@ -11,7 +11,7 @@ import {
   Loader2,
   Terminal,
 } from 'lucide-react';
-import { fmtDuration } from '../lib/format';
+import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import type { SessionSnapshot, TimelineItem } from '../types';
 
@@ -103,12 +103,22 @@ const AssistantRow = memo(function AssistantRow({
   text,
   streaming,
   isLast,
+  model,
+  provider,
+  inputTokens,
+  outputTokens,
 }: {
   text: string;
   streaming: boolean;
   isLast: boolean;
+  model?: string | null;
+  provider?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
 }) {
   const html = useMemo(() => renderMarkdownHtml(text, streaming), [text, streaming]);
+  const modelLabel = model ? shortModelLabel(provider || '', model) : '';
+  const hasUsage = (inputTokens ?? 0) > 0 || (outputTokens ?? 0) > 0;
   return (
     <div>
       <div className="dsh-assistant-body" dangerouslySetInnerHTML={{ __html: html }} />
@@ -118,6 +128,15 @@ const AssistantRow = memo(function AssistantRow({
           style={{ marginTop: 8, marginLeft: -5 }}
         >
           <CopyIconButton text={text} title="Copy response" />
+          {(modelLabel || hasUsage) && (
+            <span className="dsh-turn-meta" title={model || undefined}>
+              {modelLabel}
+              {modelLabel && hasUsage ? ' · ' : ''}
+              {hasUsage
+                ? `${inputTokens ? `${fmtTokens(inputTokens)}→` : ''}${outputTokens ? fmtTokens(outputTokens) : ''}`
+                : ''}
+            </span>
+          )}
         </div>
       )}
     </div>
@@ -232,7 +251,15 @@ const TimelineRow = memo(function TimelineRow({
       return <ReasoningRow text={item.text} streaming={Boolean(item.streaming)} />;
     case 'assistant_message':
       return (
-        <AssistantRow text={item.text} streaming={Boolean(item.streaming)} isLast={isLast} />
+        <AssistantRow
+          text={item.text}
+          streaming={Boolean(item.streaming)}
+          isLast={isLast}
+          model={item.model}
+          provider={item.provider}
+          inputTokens={item.input_tokens}
+          outputTokens={item.output_tokens}
+        />
       );
     case 'tool_call':
       return <ToolCallRow item={item} />;

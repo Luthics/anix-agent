@@ -48,6 +48,15 @@ pub struct SessionMeta {
     pub acp_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// External import origin (`"agy"` / `"claude"` / `"codex"`) for static `/import` WAL copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
+    /// Last authoritative active-context token count observed for this session (especially ACP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_context_tokens: Option<u64>,
+    /// Last authoritative context window capacity observed for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_context_max_tokens: Option<u32>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -386,6 +395,9 @@ impl SessionStore {
             reasoning_effort: None,
             acp_profile: None,
             acp_session_id: None,
+            import_source: None,
+            last_context_tokens: None,
+            last_context_max_tokens: None,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -778,13 +790,28 @@ fn read_sessions_in_dir(project_dir: &Path, is_current_project: bool) -> Vec<Ses
         let Ok(raw) = fs::read_to_string(&meta_path) else {
             continue;
         };
-        let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) else {
+        let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) else {
             continue;
         };
-        let wal_bytes = fs::metadata(&meta.active_wal).map(|m| m.len()).unwrap_or(0);
-        let turn_count = count_wal_steps(&meta.active_wal);
         if is_session_empty(&dir, &meta) {
             continue;
+        }
+        let wal_bytes = fs::metadata(&meta.active_wal).map(|m| m.len()).unwrap_or(0);
+        let mut turn_count = count_wal_steps(&meta.active_wal);
+        if meta.acp_profile.is_some() {
+            let bridge = inspect_acp_bridge_log(&dir.join("acp-bridge.jsonl"));
+            if turn_count == 0 && bridge.turn_count > 0 {
+                turn_count = bridge.turn_count;
+            }
+            if meta.model.is_none() {
+                meta.model = bridge.model;
+            }
+            if meta.last_context_tokens.is_none()
+                && let Some(ctx) = bridge.context
+            {
+                meta.last_context_tokens = Some(ctx.tokens);
+                meta.last_context_max_tokens = Some(ctx.max_tokens);
+            }
         }
         let project_label = meta
             .cwd
@@ -804,9 +831,23 @@ fn read_sessions_in_dir(project_dir: &Path, is_current_project: bool) -> Vec<Ses
     list
 }
 
-/// Returns `true` when a session directory has no user/assistant/tool messages yet and no forked
-/// branch WALs (e.g. a freshly opened workbench where the user immediately ran `/resume` or quit).
+/// Returns `true` when a session directory has no user/assistant/tool messages yet, no forked
+/// branch WALs, and no active ACP session state (e.g. a freshly opened workbench where the user
+/// immediately ran `/resume` or quit).
 pub fn is_session_empty(session_dir: &Path, meta: &SessionMeta) -> bool {
+    if meta.acp_profile.is_some() {
+        if meta
+            .acp_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
+        let bridge_log = session_dir.join("acp-bridge.jsonl");
+        if fs::metadata(&bridge_log).is_ok_and(|m| m.len() > 0) {
+            return false;
+        }
+    }
     if count_wal_steps(&meta.active_wal) > 0 {
         return false;
     }
@@ -827,6 +868,273 @@ pub fn is_session_empty(session_dir: &Path, meta: &SessionMeta) -> bool {
         return false;
     }
     true
+}
+
+/// Infer external import origin (`"agy"` / `"claude"` / `"codex"`) for static `/import` WAL
+/// snapshots, including legacy sessions written before `meta.import_source` existed.
+pub fn effective_import_source(meta: &SessionMeta) -> Option<String> {
+    if let Some(ref src) = meta.import_source
+        && !src.trim().is_empty()
+    {
+        return Some(src.clone());
+    }
+    if meta.acp_profile.is_some() {
+        return None;
+    }
+    for prefix in ["[agy] ", "[claude] ", "[codex] "] {
+        if meta.title.starts_with(prefix) {
+            return Some(prefix.trim_matches(|c| c == '[' || c == ']' || c == ' ').to_owned());
+        }
+    }
+    None
+}
+
+/// Per-assistant-turn provenance recovered from an external ACP transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpTurnMeta {
+    pub model: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Aggregated historical telemetry for an ACP session recovered from `acp-bridge.jsonl` and
+/// (when available, e.g. Antigravity) the peer's local on-disk transcript.
+#[derive(Debug, Clone, Default)]
+pub struct AcpSessionTelemetry {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context: Option<anix_proto::trace::ContextWatermark>,
+    pub usage: Option<anix_proto::provider::TokenUsage>,
+    pub turn_count: usize,
+    pub per_turn_models: Vec<AcpTurnMeta>,
+}
+
+#[derive(Debug, Default)]
+struct BridgeLogSummary {
+    model: Option<String>,
+    context: Option<anix_proto::trace::ContextWatermark>,
+    context_ts: Option<String>,
+    turn_count: usize,
+}
+
+fn inspect_acp_bridge_log(path: &Path) -> BridgeLogSummary {
+    let mut out = BridgeLogSummary::default();
+    let Ok(file) = fs::File::open(path) else {
+        return out;
+    };
+    let reader = io::BufReader::new(file);
+    for line in io::BufRead::lines(reader).map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match v.get("event").and_then(serde_json::Value::as_str) {
+            Some("bridge_started") => {
+                if let Some(m) = v.get("model").and_then(serde_json::Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    out.model = Some(m.trim().to_owned());
+                }
+            }
+            Some("usage_update") => {
+                let used = v.get("used").and_then(serde_json::Value::as_u64);
+                let size = v.get("size").and_then(serde_json::Value::as_u64);
+                if let (Some(u), Some(s)) = (used, size)
+                    && s > 0
+                {
+                    out.context = Some(anix_proto::trace::ContextWatermark {
+                        tokens: u,
+                        max_tokens: s.min(u32::MAX as u64) as u32,
+                    });
+                    out.context_ts = v
+                        .get("ts")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+            }
+            Some("prompt_start" | "prompt_done" | "turn_end") => {
+                out.turn_count = out.turn_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Split an Antigravity transcript model identifier such as `"gemini-4-neon-high"` into its base
+/// ACP model ID (`"gemini-4-neon"`) and reasoning effort tier (`Some("high")`).
+pub fn split_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    const EFFORT_SUFFIXES: [&str; 7] = [
+        "-minimal", "-low", "-medium", "-high", "-max", "-xhigh", "-off",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    for suf in EFFORT_SUFFIXES {
+        if lower.ends_with(suf) && trimmed.len() > suf.len() {
+            let base = &trimmed[..trimmed.len() - suf.len()];
+            let effort = &suf[1..];
+            return (base.to_owned(), Some(effort.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
+/// Best-known authoritative context window capacity for external ACP models when no live
+/// `usage_update.size` has been observed yet. Returns `None` rather than guessing an arbitrary
+/// `256_000` fallback.
+pub fn infer_acp_context_window(acp_profile: &str, model: Option<&str>) -> Option<u32> {
+    let m = model.unwrap_or("").trim().to_ascii_lowercase();
+    if m.starts_with("gemini-") || m.contains("/gemini-") {
+        return Some(1_048_576);
+    }
+    if m.starts_with("claude-") || m.contains("/claude-") {
+        if m.contains("1m") {
+            return Some(1_000_000);
+        }
+        return Some(200_000);
+    }
+    if acp_profile.eq_ignore_ascii_case("agy") && m.is_empty() {
+        return None;
+    }
+    None
+}
+
+/// Inspect historical ACP telemetry from `acp-bridge.jsonl` and (for `agy`) Antigravity's local
+/// `transcript.jsonl`, enabling accurate initial model restoration, context occupancy, token
+/// usage, and per-turn model provenance before the first live `usage_update` arrives.
+pub fn inspect_acp_session_telemetry(
+    home_dir: &Path,
+    session_dir: Option<&Path>,
+    acp_profile: &str,
+    acp_session_id: Option<&str>,
+) -> AcpSessionTelemetry {
+    let mut out = AcpSessionTelemetry::default();
+    let bridge = session_dir
+        .map(|d| inspect_acp_bridge_log(&d.join("acp-bridge.jsonl")))
+        .unwrap_or_default();
+
+    out.model = bridge.model.clone();
+    out.context = bridge.context;
+    out.turn_count = bridge.turn_count;
+
+    if acp_profile.eq_ignore_ascii_case("agy")
+        && let Some(conv_id) = acp_session_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let transcript = home_dir
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        if let Ok(file) = fs::File::open(&transcript) {
+            let reader = io::BufReader::new(file);
+            let mut last_model: Option<String> = None;
+            let mut last_effort: Option<String> = None;
+            let mut last_ctx_tokens: Option<u64> = None;
+            let mut last_ts: Option<String> = None;
+            let mut total_in = 0u64;
+            let mut total_cache = 0u64;
+            let mut total_out = 0u64;
+            let mut turns = 0usize;
+            let mut per_turn = Vec::new();
+
+            for line in io::BufRead::lines(reader).map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.contains("\"PLANNER_RESPONSE\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if v.get("type").and_then(serde_json::Value::as_str) != Some("PLANNER_RESPONSE") {
+                    continue;
+                }
+                turns = turns.saturating_add(1);
+                let mut turn_base_model = None;
+                if let Some(raw_m) = v.get("model").and_then(serde_json::Value::as_str)
+                    && !raw_m.trim().is_empty()
+                {
+                    let (base, eff) = split_agy_model_and_effort(raw_m);
+                    turn_base_model = Some(base.clone());
+                    last_model = Some(base);
+                    last_effort = eff;
+                }
+                let in_tok = v.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let cache_tok = v
+                    .get("cache_read_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let out_tok = v.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                total_in = total_in.saturating_add(in_tok);
+                total_cache = total_cache.saturating_add(cache_tok);
+                total_out = total_out.saturating_add(out_tok);
+                let step_ctx = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+                if step_ctx > 0 {
+                    last_ctx_tokens = Some(step_ctx);
+                }
+                if let Some(ts) = v.get("created_at").and_then(serde_json::Value::as_str) {
+                    last_ts = Some(ts.to_owned());
+                }
+                let has_visible_text = v
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|c| !c.trim().is_empty());
+                if has_visible_text {
+                    per_turn.push(AcpTurnMeta {
+                        model: turn_base_model,
+                        input_tokens: (in_tok + cache_tok > 0).then_some(in_tok + cache_tok),
+                        output_tokens: (out_tok > 0).then_some(out_tok),
+                    });
+                }
+            }
+
+            if last_model.is_some() {
+                out.model = last_model;
+            }
+            if last_effort.is_some() {
+                out.effort = last_effort;
+            }
+            if turns > out.turn_count {
+                out.turn_count = turns;
+            }
+            if total_in > 0 || total_cache > 0 || total_out > 0 {
+                out.usage = Some(anix_proto::provider::TokenUsage {
+                    input_tokens: total_in.saturating_add(total_cache),
+                    output_tokens: total_out,
+                    cached_tokens: (total_cache > 0).then_some(total_cache),
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    cost: None,
+                });
+            }
+            out.per_turn_models = per_turn;
+
+            // Prefer whichever context watermark is fresher (bridge `usage_update` vs transcript).
+            let bridge_is_fresher = match (bridge.context_ts.as_deref(), last_ts.as_deref()) {
+                (Some(bts), Some(tts)) => bts >= tts,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !bridge_is_fresher
+                && let Some(ctx_toks) = last_ctx_tokens
+            {
+                let max_toks = bridge
+                    .context
+                    .map(|c| c.max_tokens)
+                    .or_else(|| infer_acp_context_window(acp_profile, out.model.as_deref()))
+                    .unwrap_or(0);
+                if max_toks > 0 {
+                    out.context = Some(anix_proto::trace::ContextWatermark {
+                        tokens: ctx_toks,
+                        max_tokens: max_toks,
+                    });
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn count_wal_steps(wal_path: &Path) -> usize {
@@ -1034,5 +1342,78 @@ mod tests {
             format_provider_model(Some("ds"), "ds/deepseek-v4.1"),
             "ds/deepseek-v4.1"
         );
+    }
+
+    #[test]
+    fn acp_session_visibility_and_antigravity_telemetry_recovery() {
+        let tmp = std::env::temp_dir().join(format!("anix-acp-tel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sess_dir = tmp.join("s-acp-1");
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        let mut meta = SessionMeta {
+            id: "s-acp-1".into(),
+            title: "[acp:agy] Demo".into(),
+            cwd: tmp.clone(),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:00:00Z".into(),
+            agent_path: tmp.join("default.agent"),
+            model: None,
+            provider: Some("acp:agy".into()),
+            reasoning_effort: None,
+            acp_profile: Some("agy".into()),
+            acp_session_id: Some("conv-uuid-123".into()),
+            import_source: None,
+            last_context_tokens: None,
+            last_context_max_tokens: None,
+            active_wal: sess_dir.join("main.wal.jsonl"),
+            active_leaf: None,
+            approval_policy: ApprovalPolicy::Ask,
+        };
+        // Real ACP sessions have no WAL file yet must NOT be considered empty.
+        assert!(!is_session_empty(&sess_dir, &meta));
+        assert_eq!(effective_import_source(&meta), None);
+
+        // Legacy imported sessions without `acp_profile` infer `import_source` from title prefix.
+        meta.acp_profile = None;
+        meta.acp_session_id = None;
+        meta.title = "[agy] Old Import".into();
+        assert_eq!(effective_import_source(&meta).as_deref(), Some("agy"));
+
+        assert_eq!(
+            split_agy_model_and_effort("gemini-4-neon-high"),
+            ("gemini-4-neon".into(), Some("high".into()))
+        );
+        assert_eq!(
+            split_agy_model_and_effort("claude-opus-4-6-thinking"),
+            ("claude-opus-4-6-thinking".into(), None)
+        );
+
+        // Write mock Antigravity transcript.jsonl & acp-bridge.jsonl.
+        let transcript_dir = tmp
+            .join(".gemini/antigravity-cli/brain/conv-uuid-123/.system_generated/logs");
+        fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-07T03:07:50Z","content":"<USER_REQUEST>\nping\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-07T03:07:55Z","model":"gemini-4-neon-high","input_tokens":7490,"cache_read_tokens":109738,"output_tokens":583,"content":"PONG"}"#,
+        ]
+        .join("\n");
+        fs::write(transcript_dir.join("transcript.jsonl"), transcript).unwrap();
+
+        let tel = inspect_acp_session_telemetry(&tmp, Some(&sess_dir), "agy", Some("conv-uuid-123"));
+        assert_eq!(tel.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(tel.effort.as_deref(), Some("high"));
+        assert_eq!(tel.turn_count, 1);
+        let ctx = tel.context.expect("recovered context watermark");
+        assert_eq!(ctx.tokens, 117_811);
+        assert_eq!(ctx.max_tokens, 1_048_576);
+        let usage = tel.usage.expect("recovered token usage");
+        assert_eq!(usage.input_tokens, 117_228);
+        assert_eq!(usage.cached_tokens, Some(109_738));
+        assert_eq!(usage.output_tokens, 583);
+        assert_eq!(tel.per_turn_models.len(), 1);
+        assert_eq!(tel.per_turn_models[0].model.as_deref(), Some("gemini-4-neon"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

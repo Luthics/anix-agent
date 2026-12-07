@@ -73,6 +73,23 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         }
         break;
       }
+      case 'update_assistant_meta': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'assistant_message') {
+            next[idx] = {
+              ...item,
+              seq: p.seq,
+              model: p.model ?? item.model,
+              provider: p.provider ?? item.provider,
+              input_tokens: p.input_tokens ?? item.input_tokens,
+              output_tokens: p.output_tokens ?? item.output_tokens,
+            };
+          }
+        }
+        break;
+      }
       case 'update_tool_output': {
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
@@ -134,8 +151,9 @@ export function useWorkbench() {
 
   const refreshSessions = useCallback(async () => {
     try {
-      const list = await fetchSessions();
+      const [list, info] = await Promise.all([fetchSessions(), fetchHost()]);
       setSessions(list);
+      setHost(info);
     } catch {
       // Ignore transient refresh errors during reconnect
     }

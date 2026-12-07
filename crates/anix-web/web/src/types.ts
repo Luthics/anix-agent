@@ -116,6 +116,10 @@ export type TimelineItem =
       worker_id: string;
       text: string;
       streaming?: boolean;
+      model?: string | null;
+      provider?: string | null;
+      input_tokens?: number | null;
+      output_tokens?: number | null;
     })
   | (TimelineItemBase & {
       kind: 'tool_call';
@@ -154,6 +158,15 @@ export type TimelinePatch =
   | { op: 'append'; item: TimelineItem }
   | { op: 'append_delta'; seq: number; id: string; field: DeltaField; delta: string }
   | { op: 'finalize'; seq: number; id: string }
+  | {
+      op: 'update_assistant_meta';
+      seq: number;
+      id: string;
+      model?: string | null;
+      provider?: string | null;
+      input_tokens?: number | null;
+      output_tokens?: number | null;
+    }
   | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
   | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }
   | { op: 'reset'; seq: number; items: TimelineItem[] };
@@ -172,6 +185,10 @@ export interface SessionSnapshot {
   policy: ApprovalPolicy;
   capabilities: BackendCapabilities;
   acp_replay_pending: boolean;
+  draft_model?: string;
+  draft_provider?: string;
+  draft_effort?: string | null;
+  import_source?: string | null;
   workers: WorkerSnapshot[];
   pending_approvals: ApprovalSummary[];
   timeline: TimelineSnapshot;
@@ -187,6 +204,7 @@ export interface SessionListItem {
   provider?: string | null;
   acp_profile?: string | null;
   acp_session_id?: string | null;
+  import_source?: string | null;
   turn_count: number;
   is_open: boolean;
   is_busy: boolean;
@@ -209,6 +227,8 @@ export interface HostInfo {
   open_sessions: string[];
   active_session_id: string;
   known_models: string[];
+  recent_models?: string[];
+  model_efforts?: Record<string, string>;
   configured_providers: string[];
   custom_commands?: CustomSlashCommandDto[];
 }
@@ -230,6 +250,7 @@ export interface ExternalSessionDto {
   title: string;
   cwd?: string | null;
   updated_at?: string | null;
+  model?: string | null;
   message_count: number;
 }
 
@@ -259,6 +280,8 @@ export interface WalTreeResponse {
 
 export interface ContextBreakdownDto {
   supported: boolean;
+  context_known?: boolean;
+  is_estimated?: boolean;
   active_tokens: number;
   max_tokens: number;
   system_tokens: number;

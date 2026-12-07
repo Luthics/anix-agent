@@ -18,6 +18,7 @@ use anix_proto::IR_VERSION;
 use anix_proto::ir::{
     HeaderTag, IrHeader, IrMessage, IrMeta, IrStream, OutputMode, StderrMode, ToolDef,
 };
+use anix_proto::provider::TokenUsage;
 use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 
 use crate::session::now_rfc3339;
@@ -87,6 +88,7 @@ pub struct ExternalSessionSummary {
     pub cwd: Option<String>,
     pub updated_at: String,
     pub updated_epoch: i64,
+    pub model: Option<String>,
     pub turn_count: usize,
     pub path: PathBuf,
     pub matches_cwd: bool,
@@ -98,12 +100,13 @@ pub enum ImportedRole {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImportedTurn {
     pub role: ImportedRole,
     pub ts: String,
     pub text: String,
     pub reasoning: Option<String>,
+    pub usage: Option<TokenUsage>,
 }
 
 /// Normalized, provider-agnostic conversation produced by any [`ImportAdapter`].
@@ -262,7 +265,7 @@ pub fn write_imported_wal(
             is_error: false,
             media: Vec::new(),
             provider_opaque: None,
-            usage: None,
+            usage: turn.usage,
             message_ids: Vec::new(),
         });
         parent_id = node_id;
@@ -529,6 +532,21 @@ pub(crate) fn coalesce_turns(raw: Vec<ImportedTurn>) -> Vec<ImportedTurn> {
             }
             if !turn.ts.is_empty() {
                 last.ts = turn.ts;
+            }
+            if let Some(u) = turn.usage {
+                match last.usage {
+                    Some(ref mut prev) => {
+                        prev.input_tokens = prev.input_tokens.saturating_add(u.input_tokens);
+                        prev.output_tokens = prev.output_tokens.saturating_add(u.output_tokens);
+                        prev.cached_tokens = match (prev.cached_tokens, u.cached_tokens) {
+                            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                    }
+                    None => last.usage = Some(u),
+                }
             }
         } else {
             out.push(turn);

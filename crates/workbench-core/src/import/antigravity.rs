@@ -7,7 +7,10 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use anix_proto::provider::TokenUsage;
 use serde_json::Value;
+
+use crate::session::split_agy_model_and_effort;
 
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
@@ -128,16 +131,52 @@ impl ImportAdapter for AntigravityAdapter {
                         ts,
                         text: clean,
                         reasoning: None,
+                        usage: None,
                     });
+                }
+                Some("CHECKPOINT") => {
+                    flush_unmatched_tools(&mut pending_tools, &mut raw_turns);
+                    let summary = v
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !summary.is_empty() {
+                        // Antigravity checkpoints supersede all prior uncompacted turns.
+                        raw_turns.clear();
+                        raw_turns.push(ImportedTurn {
+                            role: ImportedRole::User,
+                            ts,
+                            text: format!("<checkpoint>\n{summary}\n</checkpoint>"),
+                            reasoning: None,
+                            usage: None,
+                        });
+                    }
                 }
                 Some("PLANNER_RESPONSE") => {
                     flush_unmatched_tools(&mut pending_tools, &mut raw_turns);
-                    if model.is_none()
-                        && let Some(m) = v.get("model").and_then(Value::as_str)
-                        && !m.is_empty()
+                    if let Some(m) = v.get("model").and_then(Value::as_str)
+                        && !m.trim().is_empty()
                     {
-                        model = Some(m.to_owned());
+                        let (base, _) = split_agy_model_and_effort(m);
+                        model = Some(base);
                     }
+                    let in_tok = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_tok = v
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let out_tok = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let turn_usage = (in_tok > 0 || cache_tok > 0 || out_tok > 0).then_some(
+                        TokenUsage {
+                            input_tokens: in_tok.saturating_add(cache_tok),
+                            output_tokens: out_tok,
+                            cached_tokens: (cache_tok > 0).then_some(cache_tok),
+                            cache_write_tokens: None,
+                            reasoning_tokens: None,
+                            cost: None,
+                        },
+                    );
                     let text = v
                         .get("content")
                         .and_then(Value::as_str)
@@ -157,6 +196,7 @@ impl ImportAdapter for AntigravityAdapter {
                             ts: ts.clone(),
                             text,
                             reasoning,
+                            usage: turn_usage,
                         });
                     }
                     if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
@@ -180,6 +220,7 @@ impl ImportAdapter for AntigravityAdapter {
                             ts: if ts.is_empty() { call_ts } else { ts },
                             text: format_imported_tool(&name, &args, Some(out_raw), is_err),
                             reasoning: None,
+                            usage: None,
                         });
                     }
                 }
@@ -222,6 +263,7 @@ fn flush_unmatched_tools(
             ts,
             text: format_imported_tool(&name, &args, None, false),
             reasoning: None,
+            usage: None,
         });
     }
 }
@@ -457,6 +499,7 @@ fn scan_agy_summary(
     let mut first_prompt: Option<String> = None;
     let mut last_ts: Option<String> = None;
     let mut cwd: Option<String> = cwd_override.map(ToOwned::to_owned);
+    let mut model: Option<String> = None;
     let mut turns = 0usize;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -483,12 +526,19 @@ fn scan_agy_summary(
                     }
                 }
             }
-            Some("PLANNER_RESPONSE")
+            Some("PLANNER_RESPONSE") => {
+                if let Some(m) = v.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    let (base, _) = split_agy_model_and_effort(m);
+                    model = Some(base);
+                }
                 if v.get("content")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty()) =>
-            {
-                turns += 1;
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    turns += 1;
+                }
             }
             _ => {}
         }
@@ -525,6 +575,7 @@ fn scan_agy_summary(
         cwd,
         updated_at,
         updated_epoch,
+        model,
         turn_count: turns,
         path: path.to_path_buf(),
         matches_cwd: matches,

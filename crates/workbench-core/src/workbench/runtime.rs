@@ -12,7 +12,9 @@ use anix_proto::trace::ContextWatermark;
 
 use crate::models::{TurnUsageRecord, now_unix_secs, parse_rfc3339_unix};
 use crate::platform::pid_is_alive;
-use crate::session::{SessionMeta, format_provider_model, now_rfc3339, save_session_meta};
+use crate::session::{
+    SessionMeta, effective_import_source, format_provider_model, now_rfc3339, save_session_meta,
+};
 use crate::wal_view::{
     DetailEntry, load_wal_reported_cost, load_wal_turn_usages, load_wal_usage_summary,
     resolve_resumable_leaf,
@@ -696,6 +698,10 @@ impl SessionRuntime {
             policy: self.approvals.policy,
             capabilities: self.capabilities.clone(),
             acp_replay_pending: self.acp_replay_pending,
+            draft_model: self.draft_model.clone(),
+            draft_provider: self.draft_provider.clone(),
+            draft_effort: self.meta.reasoning_effort.clone(),
+            import_source: effective_import_source(&self.meta),
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
             timeline: self.timeline.snapshot(),
@@ -731,24 +737,59 @@ impl SessionRuntime {
                 acp_meta,
                 ..
             } => {
-                if worker_id == "main"
-                    && let Some(meta) = acp_meta
-                {
-                    self.capabilities.apply_acp_run_start(&meta);
-                    if let Some(ref sid) = meta.session_id {
-                        self.meta.acp_session_id = Some(sid.clone());
+                let mut meta_dirty = false;
+                if worker_id == "main" {
+                    if let Some(meta) = acp_meta {
+                        self.capabilities.apply_acp_run_start(&meta);
+                        if let Some(ref sid) = meta.session_id
+                            && self.meta.acp_session_id.as_deref() != Some(sid.as_str())
+                        {
+                            self.meta.acp_session_id = Some(sid.clone());
+                            meta_dirty = true;
+                        }
+                        if let Some(ref lvl) = meta.thought_level {
+                            if let Some(st) = self.workers.get_mut(&worker_id) {
+                                st.handle.spec.reasoning_effort = Some(lvl.clone());
+                            }
+                            if self.meta.reasoning_effort.as_deref() != Some(lvl.as_str()) {
+                                self.meta.reasoning_effort = Some(lvl.clone());
+                                meta_dirty = true;
+                            }
+                        }
+                    }
+                    let is_real_model = !model.trim().is_empty()
+                        && model.trim() != "default"
+                        && self.meta.acp_profile.as_deref() != Some(model.trim());
+                    if is_real_model && self.meta.model.as_deref() != Some(model.trim()) {
+                        self.meta.model = Some(model.trim().to_owned());
+                        self.draft_model = model.trim().to_owned();
+                        meta_dirty = true;
+                    }
+                    if !provider.trim().is_empty()
+                        && provider.trim() != "-"
+                        && self.meta.provider.as_deref() != Some(provider.trim())
+                    {
+                        self.meta.provider = Some(provider.trim().to_owned());
+                        self.draft_provider = provider.trim().to_owned();
+                        meta_dirty = true;
+                    }
+                    if let Some(c) = context
+                        && c.max_tokens > 0
+                        && (self.meta.last_context_tokens != Some(c.tokens)
+                            || self.meta.last_context_max_tokens != Some(c.max_tokens))
+                    {
+                        self.meta.last_context_tokens = Some(c.tokens);
+                        self.meta.last_context_max_tokens = Some(c.max_tokens);
+                        meta_dirty = true;
+                    }
+                    if meta_dirty {
                         out.effects.push(RuntimeEffect::PersistMeta);
                     }
-                    if let Some(ref lvl) = meta.thought_level {
-                        if let Some(st) = self.workers.get_mut(&worker_id) {
-                            st.handle.spec.reasoning_effort = Some(lvl.clone());
-                        }
-                        if self.meta.reasoning_effort.is_none() {
-                            self.meta.reasoning_effort = Some(lvl.clone());
-                        }
-                    }
                 }
-                if !provider.starts_with("acp:") {
+                let is_recordable_model = !model.trim().is_empty()
+                    && model.trim() != "default"
+                    && self.meta.acp_profile.as_deref() != Some(model.trim());
+                if is_recordable_model {
                     let canonical = format_provider_model(Some(&provider), &model);
                     out.effects
                         .push(RuntimeEffect::RecordRecentModel { canonical });
@@ -895,13 +936,24 @@ impl SessionRuntime {
                         } else {
                             st.handle.spec.model.clone().unwrap_or_default()
                         };
+                        let in_tok = (u.input_tokens > 0).then_some(u.input_tokens);
+                        let out_tok = (u.output_tokens > 0).then_some(u.output_tokens);
                         st.turn_usage_log.push(TurnUsageRecord {
                             ts_unix,
-                            provider: prov,
-                            model,
+                            provider: prov.clone(),
+                            model: model.clone(),
                             usage: u,
                             is_aggregate_baseline: false,
                         });
+                        if let Some(patch) = self.timeline.annotate_last_assistant_meta(
+                            &worker_id,
+                            Some(&model),
+                            prov.as_deref(),
+                            in_tok,
+                            out_tok,
+                        ) {
+                            out.patches.push(patch);
+                        }
                     }
                 }
             }
@@ -915,13 +967,25 @@ impl SessionRuntime {
                     .push(self.timeline.push_reasoning_delta(&worker_id, &text));
             }
             WorkerEvent::TextDelta { worker_id, text } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
+                let (cur_model, cur_prov) = if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_stream_delta(text.chars().count(), now);
                     st.receiving_reasoning = false;
                     st.turn_reply_buf.push_str(&text);
-                }
-                out.patches
-                    .extend(self.timeline.push_text_delta(&worker_id, &text));
+                    (
+                        (!st.handle.current_model.is_empty())
+                            .then(|| st.handle.current_model.clone()),
+                        (!st.handle.current_provider.is_empty())
+                            .then(|| st.handle.current_provider.clone()),
+                    )
+                } else {
+                    (None, None)
+                };
+                out.patches.extend(self.timeline.push_text_delta_with_meta(
+                    &worker_id,
+                    &text,
+                    cur_model.as_deref(),
+                    cur_prov.as_deref(),
+                ));
                 out.effects
                     .push(RuntimeEffect::TextDelta { worker_id, text });
             }
@@ -1300,6 +1364,15 @@ impl SessionRuntime {
                     if has_leaf_update {
                         self.meta.active_leaf = resolved_leaf;
                     }
+                    if let Some(c) = self
+                        .workers
+                        .get("main")
+                        .and_then(|st| st.handle.context)
+                        .filter(|c| c.max_tokens > 0)
+                    {
+                        self.meta.last_context_tokens = Some(c.tokens);
+                        self.meta.last_context_max_tokens = Some(c.max_tokens);
+                    }
                     self.meta.updated_at = now_rfc3339();
                     let _ = save_session_meta(&self.session_dir, &self.meta);
                 }
@@ -1387,6 +1460,15 @@ impl SessionRuntime {
             WorkerEvent::ContextUpdate { worker_id, context } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.context = Some(context);
+                }
+                if worker_id == "main"
+                    && context.max_tokens > 0
+                    && (self.meta.last_context_tokens != Some(context.tokens)
+                        || self.meta.last_context_max_tokens != Some(context.max_tokens))
+                {
+                    self.meta.last_context_tokens = Some(context.tokens);
+                    self.meta.last_context_max_tokens = Some(context.max_tokens);
+                    out.effects.push(RuntimeEffect::PersistMeta);
                 }
             }
             WorkerEvent::SessionReplay {

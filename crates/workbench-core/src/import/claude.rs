@@ -194,6 +194,7 @@ impl ImportAdapter for ClaudeCodeAdapter {
                     ts,
                     text: cleaned.to_owned(),
                     reasoning: None,
+                    usage: None,
                 });
             } else if rec_type == "assistant" {
                 let mut text_parts: Vec<String> = Vec::new();
@@ -249,6 +250,7 @@ impl ImportAdapter for ClaudeCodeAdapter {
                         } else {
                             Some(reasoning_parts.join("\n\n"))
                         },
+                        usage: None,
                     });
                 }
             }
@@ -334,6 +336,7 @@ fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessio
     let mut first_prompt: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut last_ts: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut turns = 0usize;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -382,6 +385,14 @@ fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessio
                 }
             }
             Some("assistant") if v.get("isSidechain").and_then(Value::as_bool) != Some(true) => {
+                if let Some(m) = v
+                    .get("message")
+                    .and_then(|msg| msg.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    model = Some(m.trim().to_owned());
+                }
                 turns += 1;
             }
             _ => {}
@@ -412,6 +423,7 @@ fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessio
         cwd,
         updated_at,
         updated_epoch,
+        model,
         turn_count: turns,
         path: path.to_path_buf(),
         matches_cwd: matches,

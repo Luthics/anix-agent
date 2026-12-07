@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anix_proto::trace::ContextWatermark;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use workbench_core::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval};
@@ -18,8 +19,9 @@ use workbench_core::models::{
     resolve_context_window,
 };
 use workbench_core::session::{
-    CustomSlashKind, SessionStore, format_provider_model, now_rfc3339, parse_provider_model_spec,
-    resolve_anix_acp_bin, resolve_anix_bin, save_session_meta,
+    CustomSlashKind, SessionStore, effective_import_source, format_provider_model,
+    inspect_acp_session_telemetry, now_rfc3339, parse_provider_model_spec, resolve_anix_acp_bin,
+    resolve_anix_bin, save_session_meta,
 };
 use workbench_core::wal_view::{
     WalGraph, analyze_wal_context, load_recent_replay, resolve_resumable_leaf,
@@ -314,6 +316,7 @@ impl WorkbenchEngine {
                             let _ = guard.host.agent_state.update_and_save(&path, |st| {
                                 st.record_recent_model(&canonical);
                             });
+                            sessions_changed = true;
                         }
                     }
                     RuntimeEffect::PersistMeta => {
@@ -326,8 +329,35 @@ impl WorkbenchEngine {
                         let _ = finalize_isolation(&isolation);
                         sessions_changed = true;
                     }
-                    RuntimeEffect::NotifyCycleDone { .. }
-                    | RuntimeEffect::AcpSessionReplayed { .. } => {
+                    RuntimeEffect::NotifyCycleDone { .. } => {
+                        sessions_changed = true;
+                    }
+                    RuntimeEffect::AcpSessionReplayed { .. } => {
+                        let home_dir = guard.host.store.home_dir.clone();
+                        if let Some(sess) = guard.host.session_mut(session_id)
+                            && let Some(prof) = sess.meta.acp_profile.clone()
+                        {
+                            let tel = inspect_acp_session_telemetry(
+                                &home_dir,
+                                Some(&sess.session_dir),
+                                &prof,
+                                sess.meta.acp_session_id.as_deref(),
+                            );
+                            if !tel.per_turn_models.is_empty() {
+                                let prov_label = format!("acp:{prof}");
+                                let meta_patches = sess.timeline.annotate_replayed_assistant_turns(
+                                    "main",
+                                    &tel.per_turn_models,
+                                    Some(&prov_label),
+                                );
+                                if !meta_patches.is_empty() {
+                                    to_emit.push(ServerEvent::TimelinePatches {
+                                        session_id: session_id.to_owned(),
+                                        patches: meta_patches,
+                                    });
+                                }
+                            }
+                        }
                         sessions_changed = true;
                     }
                     _ => {}
@@ -484,6 +514,8 @@ impl WorkbenchEngine {
             store,
             cwd,
             known_models,
+            recent_models,
+            model_efforts,
             configured_providers,
             acp_available,
             open_sessions,
@@ -494,6 +526,8 @@ impl WorkbenchEngine {
                 guard.host.store.clone(),
                 guard.host.store.cwd.clone(),
                 collect_known_models(&guard.host),
+                guard.host.agent_state.recent_models.clone(),
+                guard.host.agent_state.model_efforts.clone(),
                 guard
                     .host
                     .configured_providers
@@ -530,6 +564,8 @@ impl WorkbenchEngine {
             open_sessions,
             active_session_id,
             known_models,
+            recent_models,
+            model_efforts,
             configured_providers,
             custom_commands,
         }
@@ -597,6 +633,7 @@ impl WorkbenchEngine {
                                 .or_else(|| Some(sess.draft_provider.clone())),
                             acp_profile: sess.meta.acp_profile.clone(),
                             acp_session_id: sess.meta.acp_session_id.clone(),
+                            import_source: effective_import_source(&sess.meta),
                             turn_count: 0,
                             is_open: true,
                             is_busy,
@@ -615,6 +652,7 @@ impl WorkbenchEngine {
                 continue;
             }
             let open = open_meta.get(&item.meta.id);
+            let import_source = effective_import_source(&item.meta);
             out.push(SessionListItem {
                 id: item.meta.id,
                 title: open
@@ -629,6 +667,7 @@ impl WorkbenchEngine {
                 provider: item.meta.provider,
                 acp_profile: item.meta.acp_profile,
                 acp_session_id: item.meta.acp_session_id,
+                import_source,
                 turn_count: item.turn_count,
                 is_open: open.is_some(),
                 is_busy: open.is_some_and(|(_, _, b, _)| *b),
@@ -656,6 +695,7 @@ impl WorkbenchEngine {
                 title: s.title,
                 cwd: s.cwd,
                 updated_at: (!s.updated_at.is_empty()).then_some(s.updated_at),
+                model: s.model,
                 message_count: s.turn_count,
             })
             .collect()
@@ -696,32 +736,79 @@ impl WorkbenchEngine {
         let policy = meta.approval_policy;
         let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
         let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
+        let home_dir = guard.host.store.home_dir.clone();
+        let acp_telemetry = meta.acp_profile.as_deref().map(|prof| {
+            inspect_acp_session_telemetry(
+                &home_dir,
+                Some(&dir),
+                prof,
+                meta.acp_session_id.as_deref(),
+            )
+        });
+        if let Some(ref tel) = acp_telemetry {
+            let mut dirty = false;
+            if meta.model.is_none()
+                && let Some(ref m) = tel.model
+            {
+                meta.model = Some(m.clone());
+                dirty = true;
+            }
+            if meta.reasoning_effort.is_none()
+                && let Some(ref eff) = tel.effort
+            {
+                meta.reasoning_effort = Some(eff.clone());
+                dirty = true;
+            }
+            if meta.last_context_tokens.is_none()
+                && let Some(c) = tel.context
+            {
+                meta.last_context_tokens = Some(c.tokens);
+                meta.last_context_max_tokens = Some(c.max_tokens);
+                dirty = true;
+            }
+            if dirty {
+                let _ = save_session_meta(&dir, &meta);
+            }
+        }
 
-        let (cfg_model, cfg_provider, mut draft_max_tokens) =
-            guard.host.store.preview_agent_defaults(
+        let (draft_model, draft_provider, draft_max_tokens) = if let Some(ref prof) =
+            meta.acp_profile
+        {
+            let m = meta.model.clone().unwrap_or_else(|| prof.clone());
+            let p = format!("acp:{prof}");
+            let max_t = acp_telemetry
+                .as_ref()
+                .and_then(|t| t.context.map(|c| c.max_tokens))
+                .or(meta.last_context_max_tokens)
+                .unwrap_or(0);
+            (m, p, max_t)
+        } else {
+            let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
                 &meta.agent_path,
                 guard.host.kernel_default_provider.as_deref(),
                 guard.host.kernel_default_model.as_deref(),
                 &guard.host.configured_providers,
             );
-        let draft_model = meta
-            .model
-            .clone()
-            .or(cfg_model)
-            .unwrap_or_else(|| "default".into());
-        let draft_provider = meta
-            .provider
-            .clone()
-            .or(cfg_provider)
-            .unwrap_or_else(|| "-".into());
-        if let Some(win) = resolve_context_window(
-            &guard.host.models_file,
-            &guard.host.models_cache,
-            Some(&draft_provider),
-            &draft_model,
-        ) {
-            draft_max_tokens = win.tokens;
-        }
+            let m = meta
+                .model
+                .clone()
+                .or(cfg_model)
+                .unwrap_or_else(|| "default".into());
+            let p = meta
+                .provider
+                .clone()
+                .or(cfg_provider)
+                .unwrap_or_else(|| "-".into());
+            if let Some(win) = resolve_context_window(
+                &guard.host.models_file,
+                &guard.host.models_cache,
+                Some(&p),
+                &m,
+            ) {
+                max_t = win.tokens;
+            }
+            (m, p, max_t)
+        };
 
         let mut sess = SessionRuntime::new(
             dir,
@@ -746,15 +833,45 @@ impl WorkbenchEngine {
             .host
             .session(&id)
             .is_some_and(|s| s.meta.acp_profile.is_some())
-            && let Err(err) = spawn_main_worker_locked(&mut guard, &id)
         {
-            let s = guard.host.session_mut(&id).unwrap();
-            s.acp_replay_pending = false;
-            s.timeline.push_notice(
-                NoticeSeverity::Error,
-                Some("main"),
-                format!("failed to start ACP worker: {err}"),
-            );
+            match spawn_main_worker_locked(&mut guard, &id) {
+                Ok(()) => {
+                    if let Some(s) = guard.host.session_mut(&id)
+                        && let Some(w) = s.workers.get_mut("main")
+                    {
+                        let fallback_ctx = s
+                            .meta
+                            .last_context_tokens
+                            .zip(s.meta.last_context_max_tokens)
+                            .filter(|(_, max)| *max > 0)
+                            .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens });
+                        if let Some(ctx) = acp_telemetry
+                            .as_ref()
+                            .and_then(|t| t.context)
+                            .or(fallback_ctx)
+                        {
+                            w.handle.context = Some(ctx);
+                        }
+                        if let Some(usage) = acp_telemetry.as_ref().and_then(|t| t.usage) {
+                            w.handle.session_usage = usage;
+                        }
+                        if let Some(turns) = acp_telemetry.as_ref().map(|t| t.turn_count)
+                            && turns > 0
+                        {
+                            w.total_turns = turns as u64;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let s = guard.host.session_mut(&id).unwrap();
+                    s.acp_replay_pending = false;
+                    s.timeline.push_notice(
+                        NoticeSeverity::Error,
+                        Some("main"),
+                        format!("failed to start ACP worker: {err}"),
+                    );
+                }
+            }
         }
         let snap = guard.host.session(&id).unwrap().snapshot(now);
         drop(guard);
@@ -812,6 +929,8 @@ impl WorkbenchEngine {
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             meta.title = t;
         }
+        let home_dir = guard.host.store.home_dir.clone();
+        let mut acp_telemetry = None;
         if let Some(ref prof) = req.acp_profile {
             meta.acp_profile = Some(prof.clone());
             meta.acp_session_id = req
@@ -820,6 +939,24 @@ impl WorkbenchEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if let Some(ref resume_id) = meta.acp_session_id {
+                let tel = inspect_acp_session_telemetry(&home_dir, None, prof, Some(resume_id));
+                if meta.model.is_none()
+                    && let Some(ref m) = tel.model
+                {
+                    meta.model = Some(m.clone());
+                }
+                if meta.reasoning_effort.is_none()
+                    && let Some(ref eff) = tel.effort
+                {
+                    meta.reasoning_effort = Some(eff.clone());
+                }
+                if let Some(c) = tel.context {
+                    meta.last_context_tokens = Some(c.tokens);
+                    meta.last_context_max_tokens = Some(c.max_tokens);
+                }
+                acp_telemetry = Some(tel);
+            }
             if meta.title == "New session" {
                 meta.title = format!("[acp:{prof}] New session");
             }
@@ -827,13 +964,14 @@ impl WorkbenchEngine {
         }
 
         let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
+        let init_max = meta.last_context_max_tokens.unwrap_or(if is_acp { 0 } else { 256_000 });
         let sess = SessionRuntime::new(
             dir,
             meta,
             persisted,
             "default".into(),
             "-".into(),
-            256_000,
+            init_max,
             policy,
             always_allowed,
             acp_replay_pending,
@@ -843,11 +981,28 @@ impl WorkbenchEngine {
         if let Some(ref prof) = req.acp_profile {
             let s = guard.host.session_mut(&id).unwrap();
             s.draft_provider = format!("acp:{prof}");
-            if s.draft_model == "default" {
+            if let Some(ref m) = s.meta.model {
+                s.draft_model = m.clone();
+            } else if s.draft_model == "default" {
                 s.draft_model = prof.clone();
             }
+            s.draft_max_tokens = s.meta.last_context_max_tokens.unwrap_or(0);
             if let Err(err) = spawn_main_worker_locked(&mut guard, &id) {
                 return Err(format!("failed to start ACP `{prof}` worker: {err}"));
+            }
+            if let Some(ref tel) = acp_telemetry
+                && let Some(s) = guard.host.session_mut(&id)
+                && let Some(w) = s.workers.get_mut("main")
+            {
+                if let Some(ctx) = tel.context {
+                    w.handle.context = Some(ctx);
+                }
+                if let Some(usage) = tel.usage {
+                    w.handle.session_usage = usage;
+                }
+                if tel.turn_count > 0 {
+                    w.total_turns = tel.turn_count as u64;
+                }
             }
         }
         let snap = guard.host.session(&id).unwrap().snapshot(Instant::now());
@@ -1032,10 +1187,25 @@ impl WorkbenchEngine {
         });
 
         if !sess.capabilities.supports_wal_tree {
+            let live_or_saved = st
+                .and_then(|w| w.handle.context.filter(|c| c.max_tokens > 0))
+                .or_else(|| {
+                    sess.meta
+                        .last_context_tokens
+                        .zip(sess.meta.last_context_max_tokens)
+                        .filter(|(_, m)| *m > 0)
+                        .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens })
+                });
+            let (context_known, active_tokens, eff_max) = match live_or_saved {
+                Some(c) => (true, c.tokens, u64::from(c.max_tokens)),
+                None => (false, 0, 0),
+            };
             return Ok(ContextBreakdownDto {
                 supported: false,
-                active_tokens: reported_tokens.unwrap_or(0),
-                max_tokens,
+                context_known,
+                is_estimated: false,
+                active_tokens,
+                max_tokens: eff_max,
                 system_tokens: 0,
                 user_tokens: 0,
                 assistant_tokens: 0,
@@ -1056,6 +1226,8 @@ impl WorkbenchEngine {
         let bd = analyze_wal_context(&wal_path, leaf, max_tokens, reported_tokens);
         Ok(ContextBreakdownDto {
             supported: true,
+            context_known: true,
+            is_estimated: reported_tokens.is_none(),
             active_tokens: bd.total_tokens,
             max_tokens: bd.max_tokens,
             system_tokens: bd.system_tokens,
@@ -1530,6 +1702,27 @@ impl WorkbenchEngine {
                         .unwrap()
                         .workers
                         .contains_key(&wid);
+                    let canonical_for_history =
+                        format_provider_model(target_prov.as_deref(), &target_model);
+                    if !target_model.trim().is_empty()
+                        && target_model.trim() != "default"
+                        && acp_profile.as_deref() != Some(target_model.trim())
+                    {
+                        let state_path = guard.host.agent_state_path.clone();
+                        let eff_for_state = effort.clone();
+                        let _ = guard.host.agent_state.update_and_save(&state_path, |st| {
+                            st.record_recent_model(&canonical_for_history);
+                            if let Some(ref e) = eff_for_state {
+                                let clean = e.trim();
+                                if clean.is_empty() || clean.eq_ignore_ascii_case("default") {
+                                    st.model_efforts.remove(&canonical_for_history);
+                                } else {
+                                    st.model_efforts
+                                        .insert(canonical_for_history.clone(), clean.to_owned());
+                                }
+                            }
+                        });
+                    }
                     if has_worker {
                         respawn_worker_locked(
                             &mut guard,
@@ -2065,6 +2258,18 @@ fn respawn_worker_locked(
     } else {
         Vec::new()
     };
+    let prev_context = if keep_plan { old.handle.context } else { None };
+    let prev_usage = if keep_plan {
+        Some(old.handle.session_usage)
+    } else {
+        None
+    };
+    let prev_cost_usd = if keep_plan {
+        old.handle.session_cost_usd
+    } else {
+        None
+    };
+    let prev_turns = if keep_plan { old.total_turns } else { 0 };
     old.handle
         .stop(workbench_core::platform::StopSignal::Terminate);
 
@@ -2139,6 +2344,18 @@ fn respawn_worker_locked(
     runtime.plan_steps = prev_plan;
     if !prev_turn_log.is_empty() {
         runtime.turn_usage_log = prev_turn_log;
+    }
+    if let Some(ctx) = prev_context {
+        runtime.handle.context = Some(ctx);
+    }
+    if let Some(u) = prev_usage {
+        runtime.handle.session_usage = u;
+    }
+    if prev_cost_usd.is_some() {
+        runtime.handle.session_cost_usd = prev_cost_usd;
+    }
+    if prev_turns > 0 {
+        runtime.total_turns = prev_turns;
     }
     guard
         .host

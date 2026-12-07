@@ -129,8 +129,10 @@ export function Composer({
   const sessionId = snapshot?.session_id;
   const isBusy = Boolean(focusedWorker?.busy);
   const timelineLen = snapshot?.timeline.items.length ?? 0;
+  const workerCtxTokens = focusedWorker?.context?.tokens ?? null;
+  const workerModel = focusedWorker?.model ?? '';
 
-  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & turn completion
+  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & telemetry updates
   useEffect(() => {
     if (!sessionId || variant !== 'docked') return;
     let cancelled = false;
@@ -142,7 +144,7 @@ export function Composer({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, variant, isBusy, timelineLen]);
+  }, [sessionId, variant, isBusy, timelineLen, workerCtxTokens, workerModel]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -187,21 +189,59 @@ export function Composer({
     return host?.known_models ?? [];
   }, [snapshot, isAcp, host?.known_models]);
 
+  const recentSelectableModels = useMemo(() => {
+    const rawRecent = host?.recent_models ?? [];
+    if (rawRecent.length === 0 || selectableModels.length === 0) return [];
+    const allowedLower = new Map<string, string>();
+    for (const m of selectableModels) {
+      allowedLower.set(m.toLowerCase(), m);
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const acpPrefix = isAcp && acpProfile ? `acp:${acpProfile.toLowerCase()}/` : null;
+    for (const r of rawRecent) {
+      const trimmed = r.trim();
+      const lower = trimmed.toLowerCase();
+      if (acpPrefix) {
+        if (!lower.startsWith(acpPrefix)) continue;
+        const bare = trimmed.slice(acpPrefix.length);
+        const canonical = allowedLower.get(bare.toLowerCase());
+        if (canonical && !seen.has(canonical.toLowerCase())) {
+          seen.add(canonical.toLowerCase());
+          out.push(canonical);
+        }
+      } else {
+        if (lower.startsWith('acp:')) continue;
+        const canonical = allowedLower.get(lower);
+        if (canonical && !seen.has(canonical.toLowerCase())) {
+          seen.add(canonical.toLowerCase());
+          out.push(canonical);
+        }
+      }
+    }
+    return out.slice(0, 6);
+  }, [host?.recent_models, selectableModels, isAcp, acpProfile]);
+
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     if (!q) return selectableModels;
     return selectableModels.filter((m) => m.toLowerCase().includes(q));
   }, [selectableModels, modelSearch]);
 
-  const currentModelRaw = focusedWorker?.model || (!isAcp ? fallbackModel || '' : '');
-  const currentProvider = focusedWorker?.provider || '';
+  const currentModelRaw =
+    focusedWorker?.model ||
+    (snapshot?.draft_model && snapshot.draft_model !== 'default' ? snapshot.draft_model : '') ||
+    (!isAcp ? fallbackModel || '' : '');
+  const currentProvider =
+    focusedWorker?.provider ||
+    (snapshot?.draft_provider && snapshot.draft_provider !== '-' ? snapshot.draft_provider : '');
   const currentModelDisplay = isBootingAcp
     ? `Connecting ${acpProfile}…`
     : shortModelLabel(currentProvider, currentModelRaw);
 
   const effortSpec = snapshot?.capabilities.effort ?? null;
   const effortOptions = effortSpec?.available ?? [];
-  const currentEffort = effortSpec?.current || 'default';
+  const currentEffort = effortSpec?.current || snapshot?.draft_effort || 'default';
 
   const activeMention: MentionSpan | null = useMemo(
     () => (paletteDismissed ? null : detectAtMention(text, cursor)),
@@ -371,11 +411,21 @@ export function Composer({
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
 
-  // Unified DSH bottom dock readings (prefers live worker stats, falls back to persisted WAL context)
-  const ctxTokens = focusedWorker?.context?.tokens ?? ctxBreakdown?.active_tokens ?? 0;
-  const ctxMax = focusedWorker?.context?.max_tokens ?? ctxBreakdown?.max_tokens ?? 0;
+  // Unified DSH bottom dock readings (prefers live worker stats, falls back to persisted/recovered context)
+  const liveCtxMax = focusedWorker?.context?.max_tokens ?? 0;
+  const hasLiveCtx = liveCtxMax > 0;
+  const ctxKnown = hasLiveCtx || (ctxBreakdown?.context_known !== false && (ctxBreakdown?.max_tokens ?? 0) > 0);
+  const ctxTokens = hasLiveCtx
+    ? focusedWorker?.context?.tokens ?? 0
+    : ctxKnown
+      ? ctxBreakdown?.active_tokens ?? 0
+      : 0;
+  const ctxMax = hasLiveCtx ? liveCtxMax : ctxKnown ? ctxBreakdown?.max_tokens ?? 0 : 0;
+  const ctxIsEstimated = !hasLiveCtx && Boolean(ctxBreakdown?.is_estimated);
   const ctxPct =
-    ctxMax > 0 && ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens / ctxMax) * 100)) : null;
+    ctxKnown && ctxMax > 0 && ctxTokens > 0
+      ? Math.min(100, Math.round((ctxTokens / ctxMax) * 100))
+      : null;
 
   const inputTok = focusedWorker?.session_usage.input_tokens || ctxBreakdown?.input_tokens || 0;
   const outputTok = focusedWorker?.session_usage.output_tokens || ctxBreakdown?.output_tokens || 0;
@@ -715,36 +765,104 @@ export function Composer({
                     </div>
                   )}
                   <div className="dsh-menu-list">
-                    {filteredModels.map((m) => {
-                      const active =
-                        m === currentModelRaw ||
-                        m === `${currentProvider}/${currentModelRaw}` ||
-                        shortModelLabel('', m) === currentModelRaw;
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          className={`dsh-menu-item${active ? ' active' : ''}`}
-                          onClick={() => {
-                            onSetModel(m, currentEffort === 'default' ? undefined : currentEffort);
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span
-                            style={{
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              fontFamily: 'var(--ds-font-family-code)',
-                              fontSize: 12,
+                    {!modelSearch.trim() && recentSelectableModels.length > 0 && (
+                      <>
+                        <div className="dsh-menu-section-label">Recent</div>
+                        {recentSelectableModels.map((m) => {
+                          const active =
+                            m === currentModelRaw ||
+                            m === `${currentProvider}/${currentModelRaw}` ||
+                            shortModelLabel('', m) === currentModelRaw;
+                          const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                          const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                          return (
+                            <button
+                              key={`recent:${m}`}
+                              type="button"
+                              className={`dsh-menu-item${active ? ' active' : ''}`}
+                              onClick={() => {
+                                const targetEffort =
+                                  rememberedEffort ||
+                                  (currentEffort === 'default' ? undefined : currentEffort);
+                                onSetModel(m, targetEffort);
+                                setOpenMenu(null);
+                              }}
+                            >
+                              <span
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  fontFamily: 'var(--ds-font-family-code)',
+                                  fontSize: 12,
+                                }}
+                              >
+                                {m}
+                              </span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                {rememberedEffort && (
+                                  <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                    {rememberedEffort}
+                                  </span>
+                                )}
+                                {active && <Check size={14} />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        <div className="dsh-menu-section-label" style={{ marginTop: 4 }}>
+                          All Models
+                        </div>
+                      </>
+                    )}
+                    {filteredModels
+                      .filter(
+                        (m) =>
+                          Boolean(modelSearch.trim()) ||
+                          !recentSelectableModels.includes(m),
+                      )
+                      .map((m) => {
+                        const active =
+                          m === currentModelRaw ||
+                          m === `${currentProvider}/${currentModelRaw}` ||
+                          shortModelLabel('', m) === currentModelRaw;
+                        const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                        const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            className={`dsh-menu-item${active ? ' active' : ''}`}
+                            onClick={() => {
+                              const targetEffort =
+                                rememberedEffort ||
+                                (currentEffort === 'default' ? undefined : currentEffort);
+                              onSetModel(m, targetEffort);
+                              setOpenMenu(null);
                             }}
                           >
-                            {m}
-                          </span>
-                          {active && <Check size={14} style={{ flexShrink: 0 }} />}
-                        </button>
-                      );
-                    })}
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontFamily: 'var(--ds-font-family-code)',
+                                fontSize: 12,
+                              }}
+                            >
+                              {m}
+                            </span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                              {rememberedEffort && (
+                                <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                  {rememberedEffort}
+                                </span>
+                              )}
+                              {active && <Check size={14} />}
+                            </span>
+                          </button>
+                        );
+                      })}
                   </div>
                 </div>
               )}
@@ -909,13 +1027,15 @@ export function Composer({
               {openMenu === 'context' && (
                 <div className="dsh-menu-surface center dsh-ctx-panel">
                   <div className="dsh-stat-dialog-head">
-                    <span>Context Window</span>
+                    <span>
+                      Context Window{ctxIsEstimated ? ' (est.)' : ''}
+                    </span>
                     <span>
                       {fmtTokens(ctxTokens)} / {fmtTokens(ctxMax)}
                     </span>
                   </div>
 
-                  {ctxBreakdown && ctxBreakdown.max_tokens > 0 && (
+                  {ctxBreakdown && ctxBreakdown.supported && ctxBreakdown.max_tokens > 0 ? (
                     <>
                       <div className="dsh-ctx-bar">
                         {[
@@ -929,10 +1049,8 @@ export function Composer({
                             ctxBreakdown.tool_call_tokens + ctxBreakdown.tool_output_tokens,
                           ],
                         ].map(([color, val], i) => {
-                          const w = Math.min(
-                            100,
-                            ((val as number) / ctxBreakdown.max_tokens) * 100,
-                          );
+                          const denom = Math.max(ctxBreakdown.max_tokens, ctxBreakdown.active_tokens, 1);
+                          const w = Math.min(100, ((val as number) / denom) * 100);
                           if (w <= 0) return null;
                           return (
                             <div
@@ -979,7 +1097,20 @@ export function Composer({
                         </span>
                       </div>
                     </>
-                  )}
+                  ) : ctxMax > 0 ? (
+                    <div className="dsh-ctx-bar">
+                      <div
+                        style={{
+                          width: `${Math.min(100, (ctxTokens / ctxMax) * 100)}%`,
+                          background:
+                            ctxPct >= 85
+                              ? 'var(--dsw-alias-state-warn-primary)'
+                              : 'var(--dsw-alias-chart-messages)',
+                          minWidth: ctxTokens > 0 ? 3 : 0,
+                        }}
+                      />
+                    </div>
+                  ) : null}
 
                   {snapshot?.capabilities.supports_compact && (
                     <>

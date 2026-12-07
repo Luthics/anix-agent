@@ -369,6 +369,9 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".into(),
             acp_profile: acp_profile.map(str::to_owned),
             acp_session_id: None,
+            import_source: None,
+            last_context_tokens: None,
+            last_context_max_tokens: None,
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));

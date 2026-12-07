@@ -1,5 +1,6 @@
 //! WebSocket & REST wire protocol types shared between `anix-web`, Tauri Desktop, and attach clients.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anix_proto::provider::TokenUsage;
@@ -62,6 +63,14 @@ pub struct SessionSnapshot {
     pub policy: ApprovalPolicy,
     pub capabilities: BackendCapabilities,
     pub acp_replay_pending: bool,
+    #[serde(default)]
+    pub draft_model: String,
+    #[serde(default)]
+    pub draft_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
     pub workers: Vec<WorkerSnapshot>,
     pub pending_approvals: Vec<ApprovalSummary>,
     pub timeline: TimelineSnapshot,
@@ -79,6 +88,8 @@ pub struct SessionListItem {
     pub provider: Option<String>,
     pub acp_profile: Option<String>,
     pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
     pub turn_count: usize,
     pub is_open: bool,
     pub is_busy: bool,
@@ -105,6 +116,10 @@ pub struct HostInfo {
     pub open_sessions: Vec<String>,
     pub active_session_id: String,
     pub known_models: Vec<String>,
+    #[serde(default)]
+    pub recent_models: Vec<String>,
+    #[serde(default)]
+    pub model_efforts: BTreeMap<String, String>,
     pub configured_providers: Vec<String>,
     #[serde(default)]
     pub custom_commands: Vec<CustomSlashCommandDto>,
@@ -140,6 +155,8 @@ pub struct ExternalSessionDto {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub message_count: usize,
 }
 
@@ -173,10 +190,18 @@ pub struct WalTreeResponse {
     pub nodes: Vec<WalTreeNodeDto>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Context composition breakdown (`GET /api/sessions/:id/context`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextBreakdownDto {
     pub supported: bool,
+    #[serde(default = "default_true")]
+    pub context_known: bool,
+    #[serde(default)]
+    pub is_estimated: bool,
     pub active_tokens: u64,
     pub max_tokens: u64,
     pub system_tokens: u64,

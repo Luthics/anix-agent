@@ -453,6 +453,17 @@ a:hover {
   color: var(--dsw-alias-label-primary-bluish);
 }
 
+.dsh-import-chip {
+  flex: none;
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .dsh-session-time {
   flex: none;
   font-size: 10.5px;
@@ -890,6 +901,24 @@ a:hover {
 .dsh-msg-action-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
+}
+
+.dsh-turn-meta {
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-caption);
+  padding-left: 4px;
+  user-select: text;
+}
+
+.dsh-menu-section-label {
+  padding: 4px 10px 2px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--dsw-alias-label-caption);
+  text-transform: uppercase;
 }
 
 /* Shared 24px Inline DisclosureRow (Thought + Tool Calls) */

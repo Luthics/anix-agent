@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::session::now_rfc3339;
+use crate::session::{AcpTurnMeta, now_rfc3339};
 use crate::wal_view::ReplayEntry;
 pub use workbench_proto::timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
@@ -115,7 +115,11 @@ impl TimelineProjection {
                         },
                     );
                 }
-                ReplayEntry::Assistant { text } => {
+                ReplayEntry::Assistant {
+                    text,
+                    input_tokens,
+                    output_tokens,
+                } => {
                     let id = self.next_id("msg");
                     self.append_item(
                         id,
@@ -123,6 +127,10 @@ impl TimelineProjection {
                             worker_id: worker_id.to_owned(),
                             text: text.clone(),
                             streaming: false,
+                            model: None,
+                            provider: None,
+                            input_tokens: *input_tokens,
+                            output_tokens: *output_tokens,
                         },
                     );
                 }
@@ -208,6 +216,10 @@ impl TimelineProjection {
                     worker_id: worker_id.to_owned(),
                     text: text.clone(),
                     streaming: false,
+                    model: None,
+                    provider: None,
+                    input_tokens: None,
+                    output_tokens: None,
                 }
             };
             self.append_item(id, kind);
@@ -217,6 +229,81 @@ impl TimelineProjection {
             seq,
             items: self.items.clone(),
         }
+    }
+
+    /// Attach per-turn model/token provenance recovered from an external transcript (e.g.
+    /// Antigravity `transcript.jsonl`) onto replayed assistant turns from tail backwards.
+    pub fn annotate_replayed_assistant_turns(
+        &mut self,
+        worker_id: &str,
+        turns: &[AcpTurnMeta],
+        provider: Option<&str>,
+    ) -> Vec<TimelinePatch> {
+        if turns.is_empty() {
+            return Vec::new();
+        }
+        let assistant_indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match &item.kind {
+                TimelineItemKind::AssistantMessage { worker_id: wid, .. } if wid == worker_id => {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        if assistant_indices.is_empty() {
+            return Vec::new();
+        }
+        let pair_count = assistant_indices.len().min(turns.len());
+        let a_start = assistant_indices.len() - pair_count;
+        let t_start = turns.len() - pair_count;
+        let mut patches = Vec::new();
+        for offset in 0..pair_count {
+            let idx = assistant_indices[a_start + offset];
+            let meta = &turns[t_start + offset];
+            if meta.model.is_none() && meta.input_tokens.is_none() && meta.output_tokens.is_none() {
+                continue;
+            }
+            if let Some(item) = self.items.get_mut(idx)
+                && let TimelineItemKind::AssistantMessage {
+                    model,
+                    provider: item_prov,
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } = &mut item.kind
+            {
+                if meta.model.is_some() {
+                    *model = meta.model.clone();
+                }
+                if let Some(p) = provider.filter(|s| !s.is_empty()) {
+                    *item_prov = Some(p.to_owned());
+                }
+                if meta.input_tokens.is_some() {
+                    *input_tokens = meta.input_tokens;
+                }
+                if meta.output_tokens.is_some() {
+                    *output_tokens = meta.output_tokens;
+                }
+                let id = item.id.clone();
+                let m = model.clone();
+                let p = item_prov.clone();
+                let in_t = *input_tokens;
+                let out_t = *output_tokens;
+                let seq = self.bump_seq();
+                patches.push(TimelinePatch::UpdateAssistantMeta {
+                    seq,
+                    id,
+                    model: m,
+                    provider: p,
+                    input_tokens: in_t,
+                    output_tokens: out_t,
+                });
+            }
+        }
+        patches
     }
 
     pub fn push_user_message(
@@ -266,6 +353,16 @@ impl TimelineProjection {
     }
 
     pub fn push_text_delta(&mut self, worker_id: &str, delta: &str) -> Vec<TimelinePatch> {
+        self.push_text_delta_with_meta(worker_id, delta, None, None)
+    }
+
+    pub fn push_text_delta_with_meta(
+        &mut self,
+        worker_id: &str,
+        delta: &str,
+        model: Option<&str>,
+        provider: Option<&str>,
+    ) -> Vec<TimelinePatch> {
         let mut patches = Vec::new();
         // Close any active reasoning block as soon as assistant text starts streaming.
         if let Some(patch) = self.finalize_reasoning(worker_id) {
@@ -293,11 +390,86 @@ impl TimelineProjection {
                 worker_id: worker_id.to_owned(),
                 text: delta.to_owned(),
                 streaming: true,
+                model: model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "default")
+                    .map(ToOwned::to_owned),
+                provider: provider
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "-")
+                    .map(ToOwned::to_owned),
+                input_tokens: None,
+                output_tokens: None,
             },
         );
         self.active_assistant.insert(worker_id.to_owned(), idx);
         patches.push(patch);
         patches
+    }
+
+    /// Attach or update model/provider/usage provenance on the active (or latest) assistant
+    /// message for `worker_id` (typically upon `LlmResponse`).
+    pub fn annotate_last_assistant_meta(
+        &mut self,
+        worker_id: &str,
+        model: Option<&str>,
+        provider: Option<&str>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    ) -> Option<TimelinePatch> {
+        let target_idx = self.active_assistant.get(worker_id).copied().or_else(|| {
+            self.items.iter().rposition(|item| {
+                matches!(
+                    &item.kind,
+                    TimelineItemKind::AssistantMessage { worker_id: wid, .. } if wid == worker_id
+                )
+            })
+        })?;
+        let item = self.items.get_mut(target_idx)?;
+        let TimelineItemKind::AssistantMessage {
+            model: item_model,
+            provider: item_prov,
+            input_tokens: item_in,
+            output_tokens: item_out,
+            ..
+        } = &mut item.kind
+        else {
+            return None;
+        };
+        let clean_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(ToOwned::to_owned);
+        let clean_prov = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+            .map(ToOwned::to_owned);
+        if clean_model.is_some() {
+            *item_model = clean_model;
+        }
+        if clean_prov.is_some() {
+            *item_prov = clean_prov;
+        }
+        if input_tokens.is_some() {
+            *item_in = input_tokens;
+        }
+        if output_tokens.is_some() {
+            *item_out = output_tokens;
+        }
+        let id = item.id.clone();
+        let m = item_model.clone();
+        let p = item_prov.clone();
+        let in_t = *item_in;
+        let out_t = *item_out;
+        let seq = self.bump_seq();
+        Some(TimelinePatch::UpdateAssistantMeta {
+            seq,
+            id,
+            model: m,
+            provider: p,
+            input_tokens: in_t,
+            output_tokens: out_t,
+        })
     }
 
     pub fn finalize_reasoning(&mut self, worker_id: &str) -> Option<TimelinePatch> {
@@ -576,6 +748,8 @@ mod tests {
                 },
                 ReplayEntry::Assistant {
                     text: "done".into(),
+                    input_tokens: None,
+                    output_tokens: None,
                 },
                 ReplayEntry::Fold {
                     from_turn: 1,

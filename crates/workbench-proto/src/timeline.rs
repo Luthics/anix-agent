@@ -43,6 +43,14 @@ pub enum TimelineItemKind {
         text: String,
         #[serde(default)]
         streaming: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
     },
     ToolCall {
         tool_call_id: String,
@@ -107,6 +115,18 @@ pub enum TimelinePatch {
     Finalize {
         seq: u64,
         id: String,
+    },
+    UpdateAssistantMeta {
+        seq: u64,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
     },
     UpdateToolOutput {
         seq: u64,

@@ -738,7 +738,7 @@ impl Workbench {
                         width,
                     ));
                 }
-                ReplayEntry::Assistant { text } => {
+                ReplayEntry::Assistant { text, .. } => {
                     lines.extend(render_markdown(&text, width));
                     lines.push(Line::default());
                 }

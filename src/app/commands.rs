@@ -2285,6 +2285,7 @@ impl Workbench {
         };
 
         new_meta.title = format!("[{}] {}", conv.source.badge(), conv.title);
+        new_meta.import_source = Some(conv.source.badge().to_owned());
         new_meta.active_leaf = Some(leaf_id);
         new_meta.updated_at = now_rfc3339();
         save_session_meta(&new_dir, &new_meta)?;

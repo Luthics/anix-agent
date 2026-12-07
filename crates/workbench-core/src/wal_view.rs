@@ -49,6 +49,8 @@ pub enum ReplayEntry {
     },
     Assistant {
         text: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
     },
     Tool {
         name: String,
@@ -943,6 +945,7 @@ pub fn load_recent_replay(
                 tool_calls,
                 tool_call_id,
                 is_error,
+                usage,
                 ..
             } => match role {
                 WalRole::User => {
@@ -969,6 +972,8 @@ pub fn load_recent_replay(
                     {
                         entries.push(ReplayEntry::Assistant {
                             text: t.trim().to_owned(),
+                            input_tokens: usage.map(|u| u.input_tokens).filter(|&n| n > 0),
+                            output_tokens: usage.map(|u| u.output_tokens).filter(|&n| n > 0),
                         });
                     }
                     for tc in tool_calls {
@@ -1576,7 +1581,9 @@ mod tests {
         assert_eq!(
             replay[1],
             ReplayEntry::Assistant {
-                text: "branch B".into()
+                text: "branch B".into(),
+                input_tokens: Some(12_000),
+                output_tokens: Some(450),
             }
         );
 

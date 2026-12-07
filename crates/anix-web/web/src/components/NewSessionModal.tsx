@@ -360,7 +360,12 @@ export function NewSessionModal({
                         >
                           {ext.title || ext.id}
                         </span>
-                        <span className="dsh-acp-chip">{ext.acp_profile}</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                          {ext.model && (
+                            <span className="dsh-import-chip">{ext.model}</span>
+                          )}
+                          <span className="dsh-acp-chip">{ext.acp_profile}</span>
+                        </span>
                       </div>
                       <div
                         style={{

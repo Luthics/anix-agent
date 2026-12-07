@@ -255,13 +255,21 @@ export function Sidebar({
                 {!isClosed &&
                   grp.items.map((s) => {
                     const isSelected = s.id === activeSessionId || s.id === switchingSessionId;
-                    const cleanTitle = s.title.replace(/^\[acp:[^\]]+\]\s*/, '');
+                    const cleanTitle = s.title
+                      .replace(/^\[acp:[^\]]+\]\s*/, '')
+                      .replace(/^\[(agy|claude|codex)\]\s*/i, '');
+                    const tooltipLines = [
+                      s.title,
+                      s.model ? `Model: ${s.model}` : null,
+                      s.import_source ? `Imported static WAL (${s.import_source})` : null,
+                      s.cwd,
+                    ].filter(Boolean);
                     return (
                       <div
                         key={s.id}
                         className={`dsh-session-row${isSelected ? ' selected' : ''}`}
                         onClick={() => onSelectSession(s.id)}
-                        title={`${s.title}\n${s.cwd}`}
+                        title={tooltipLines.join('\n')}
                       >
                         {(s.has_pending_approval || s.is_busy) && (
                           <span className="dsh-session-slot">
@@ -277,9 +285,18 @@ export function Sidebar({
                           {cleanTitle || 'New session'}
                         </span>
 
-                        {s.acp_profile && (
-                          <span className="dsh-acp-chip">{s.acp_profile}</span>
-                        )}
+                        {s.acp_profile ? (
+                          <span className="dsh-acp-chip" title={`Live ACP (${s.acp_profile})`}>
+                            {s.acp_profile}
+                          </span>
+                        ) : s.import_source ? (
+                          <span
+                            className="dsh-import-chip"
+                            title={`Static WAL snapshot imported from ${s.import_source}`}
+                          >
+                            import
+                          </span>
+                        ) : null}
 
                         <span className="dsh-session-time">
                           {fmtRelativeTime(s.updated_at)}

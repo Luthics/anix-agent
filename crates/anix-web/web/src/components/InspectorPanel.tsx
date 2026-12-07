@@ -494,30 +494,47 @@ export function InspectorPanel({
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 500 }}>
-                        <span>Context & Usage</span>
+                        <span>
+                          Context & Usage{ctxInfo.is_estimated ? ' (est.)' : ''}
+                        </span>
                         <span style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}>
-                          {fmtTokens(ctxInfo.active_tokens)} / {fmtTokens(ctxInfo.max_tokens)}
+                          {ctxInfo.context_known !== false && ctxInfo.max_tokens > 0
+                            ? `${fmtTokens(ctxInfo.active_tokens)} / ${fmtTokens(ctxInfo.max_tokens)}`
+                            : '—'}
                         </span>
                       </div>
 
-                      {ctxInfo.max_tokens > 0 && (
-                        <div className="dsh-ctx-bar">
-                          {[
-                            ['var(--dsw-alias-chart-system)', ctxInfo.system_tokens],
-                            [
-                              'var(--dsw-alias-chart-messages)',
-                              ctxInfo.user_tokens + ctxInfo.assistant_tokens,
-                            ],
-                            [
-                              'var(--dsw-alias-chart-tools)',
-                              ctxInfo.tool_call_tokens + ctxInfo.tool_output_tokens,
-                            ],
-                          ].map(([bg, val], i) => {
-                            const pct = Math.min(100, ((val as number) / ctxInfo.max_tokens) * 100);
-                            if (pct <= 0) return null;
-                            return <div key={i} style={{ width: `${pct}%`, background: bg as string }} />;
-                          })}
-                        </div>
+                      {ctxInfo.context_known !== false && ctxInfo.max_tokens > 0 && (
+                        ctxInfo.supported ? (
+                          <div className="dsh-ctx-bar">
+                            {[
+                              ['var(--dsw-alias-chart-system)', ctxInfo.system_tokens],
+                              [
+                                'var(--dsw-alias-chart-messages)',
+                                ctxInfo.user_tokens + ctxInfo.assistant_tokens,
+                              ],
+                              [
+                                'var(--dsw-alias-chart-tools)',
+                                ctxInfo.tool_call_tokens + ctxInfo.tool_output_tokens,
+                              ],
+                            ].map(([bg, val], i) => {
+                              const denom = Math.max(ctxInfo.max_tokens, ctxInfo.active_tokens, 1);
+                              const pct = Math.min(100, ((val as number) / denom) * 100);
+                              if (pct <= 0) return null;
+                              return <div key={i} style={{ width: `${pct}%`, background: bg as string }} />;
+                            })}
+                          </div>
+                        ) : (
+                          <div className="dsh-ctx-bar">
+                            <div
+                              style={{
+                                width: `${Math.min(100, (ctxInfo.active_tokens / ctxInfo.max_tokens) * 100)}%`,
+                                background: 'var(--dsw-alias-chart-messages)',
+                                minWidth: ctxInfo.active_tokens > 0 ? 3 : 0,
+                              }}
+                            />
+                          </div>
+                        )
                       )}
 
                       <div
