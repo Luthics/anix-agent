@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 use workbench_core::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval};
 use workbench_core::config::{AgentConfig, AgentState};
+use workbench_core::import::discover_all_sessions;
 use workbench_core::models::{
     ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money, query_anix_models,
     resolve_context_window,
@@ -33,8 +34,8 @@ use workbench_core::worker::{
 use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_isolation};
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest, DiffFileDto,
-    DiffResponse, HostInfo, ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto,
-    WalTreeNodeDto, WalTreeResponse,
+    DiffResponse, ExternalSessionDto, HostInfo, ServerEvent, SessionListItem, SessionSnapshot,
+    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
 };
 
 /// Options passed from `anix-web` CLI to initialize [`WorkbenchEngine`].
@@ -167,6 +168,8 @@ impl WorkbenchEngine {
             draft_max_tokens = win.tokens;
         }
 
+        let initial_acp_replay =
+            is_persisted && meta.acp_profile.is_some() && meta.acp_session_id.is_some();
         let mut initial_session = SessionRuntime::new(
             session_dir,
             meta,
@@ -176,7 +179,7 @@ impl WorkbenchEngine {
             draft_max_tokens,
             policy,
             always_allowed,
-            false,
+            initial_acp_replay,
         );
         if is_persisted && initial_session.meta.acp_profile.is_none() {
             let replay = load_recent_replay(
@@ -263,12 +266,23 @@ impl WorkbenchEngine {
     }
 
     fn handle_worker_message(&self, session_id: &str, msg: WorkerMessage) {
+        let is_delta = matches!(
+            msg.event,
+            workbench_core::worker::WorkerEvent::TextDelta { .. }
+                | workbench_core::worker::WorkerEvent::ReasoningDelta { .. }
+        );
+        let wid_for_delta = msg.event.worker_id().to_owned();
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             let now = Instant::now();
+            let prev_receiving_reasoning = guard
+                .host
+                .session(session_id)
+                .and_then(|s| s.workers.get(&wid_for_delta))
+                .is_some_and(|w| w.receiving_reasoning);
             let outcome = {
                 let Some(sess) = guard.host.session_mut(session_id) else {
                     return;
@@ -320,15 +334,20 @@ impl WorkbenchEngine {
                 }
             }
             if let Some(sess) = guard.host.session(session_id) {
-                let snap = sess.snapshot(now);
-                to_emit.push(ServerEvent::WorkersUpdated {
-                    session_id: session_id.to_owned(),
-                    focused_worker: snap.focused_worker,
-                    policy: snap.policy,
-                    capabilities: snap.capabilities,
-                    acp_replay_pending: snap.acp_replay_pending,
-                    workers: snap.workers,
-                });
+                let reasoning_flipped = sess
+                    .workers
+                    .get(&wid_for_delta)
+                    .is_some_and(|w| w.receiving_reasoning != prev_receiving_reasoning);
+                if !is_delta || reasoning_flipped {
+                    to_emit.push(ServerEvent::WorkersUpdated {
+                        session_id: session_id.to_owned(),
+                        focused_worker: sess.focused_worker.clone(),
+                        policy: sess.approvals.policy,
+                        capabilities: sess.capabilities.clone(),
+                        acp_replay_pending: sess.acp_replay_pending,
+                        workers: sess.workers_snapshot(now),
+                    });
+                }
             }
             if sessions_changed {
                 to_emit.push(ServerEvent::SessionsChanged);
@@ -433,14 +452,13 @@ impl WorkbenchEngine {
                                 patches,
                             });
                         }
-                        let snap = sess.snapshot(now);
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id: sid,
-                            focused_worker: snap.focused_worker,
-                            policy: snap.policy,
-                            capabilities: snap.capabilities,
-                            acp_replay_pending: snap.acp_replay_pending,
-                            workers: snap.workers,
+                            focused_worker: sess.focused_worker.clone(),
+                            policy: sess.approvals.policy,
+                            capabilities: sess.capabilities.clone(),
+                            acp_replay_pending: sess.acp_replay_pending,
+                            workers: sess.workers_snapshot(now),
                         });
                         to_emit.push(ServerEvent::SessionsChanged);
                     }
@@ -583,11 +601,50 @@ impl WorkbenchEngine {
         out
     }
 
+    pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {
+        let (home_dir, cwd) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.host.store.home_dir.clone(),
+                guard.host.store.cwd.clone(),
+            )
+        };
+        discover_all_sessions(&home_dir, &cwd, None)
+            .into_iter()
+            .take(80)
+            .map(|s| ExternalSessionDto {
+                source: s.source.label().to_owned(),
+                acp_profile: s.source.acp_profile().to_owned(),
+                id: s.id,
+                title: s.title,
+                cwd: s.cwd,
+                updated_at: (!s.updated_at.is_empty()).then_some(s.updated_at),
+                message_count: s.turn_count,
+            })
+            .collect()
+    }
+
     pub fn open_or_get_session(&self, session_id: &str) -> Result<SessionSnapshot, String> {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
         if guard.host.session(session_id).is_some() {
             guard.host.focus_session(session_id);
+            let needs_acp_spawn = guard.host.active_session().meta.acp_profile.is_some()
+                && guard
+                    .host
+                    .active_session()
+                    .workers
+                    .get("main")
+                    .is_none_or(|w| !w.handle.alive);
+            if needs_acp_spawn && let Err(err) = spawn_main_worker_locked(&mut guard, session_id) {
+                let sess = guard.host.session_mut(session_id).unwrap();
+                sess.acp_replay_pending = false;
+                sess.timeline.push_notice(
+                    NoticeSeverity::Error,
+                    Some("main"),
+                    format!("failed to start ACP worker: {err}"),
+                );
+            }
             return Ok(guard.host.active_session().snapshot(now));
         }
 
@@ -601,7 +658,7 @@ impl WorkbenchEngine {
         }
         let policy = meta.approval_policy;
         let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
-        let acp_replay_pending = meta.acp_profile.is_some();
+        let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
 
         let (cfg_model, cfg_provider, mut draft_max_tokens) =
             guard.host.store.preview_agent_defaults(
@@ -652,8 +709,15 @@ impl WorkbenchEngine {
             .host
             .session(&id)
             .is_some_and(|s| s.meta.acp_profile.is_some())
+            && let Err(err) = spawn_main_worker_locked(&mut guard, &id)
         {
-            let _ = spawn_main_worker_locked(&mut guard, &id);
+            let s = guard.host.session_mut(&id).unwrap();
+            s.acp_replay_pending = false;
+            s.timeline.push_notice(
+                NoticeSeverity::Error,
+                Some("main"),
+                format!("failed to start ACP worker: {err}"),
+            );
         }
         let snap = guard.host.session(&id).unwrap().snapshot(now);
         drop(guard);
@@ -663,6 +727,9 @@ impl WorkbenchEngine {
 
     pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSnapshot, String> {
         let mut guard = self.inner.lock().unwrap();
+        if req.acp_profile.is_some() && guard.host.acp_bin.is_none() {
+            return Err("anix-acp binary not found (install anix-acp to ~/.local/bin/anix-acp or pass --acp-bin)".into());
+        }
         let agent_path = guard
             .host
             .store
@@ -699,19 +766,30 @@ impl WorkbenchEngine {
                 .draft_session(agent_path, model, provider, policy);
             (d, m, false)
         };
+        if let Some(ref cwd_str) = req.cwd {
+            let p = PathBuf::from(cwd_str);
+            if p.is_dir() {
+                meta.cwd = p;
+            }
+        }
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             meta.title = t;
         }
         if let Some(ref prof) = req.acp_profile {
             meta.acp_profile = Some(prof.clone());
-            meta.acp_session_id = req.acp_resume_session.clone();
+            meta.acp_session_id = req
+                .acp_resume_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             if meta.title == "New session" {
                 meta.title = format!("[acp:{prof}] New session");
             }
             let _ = save_session_meta(&dir, &meta);
         }
 
-        let acp_replay_pending = req.acp_profile.is_some() && req.acp_resume_session.is_some();
+        let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
         let sess = SessionRuntime::new(
             dir,
             meta,
@@ -1066,6 +1144,14 @@ impl WorkbenchEngine {
                             sess.meta.updated_at = now_rfc3339();
                             sess.persist_meta_if_materialized();
                             title_updated = true;
+                        } else if let Some(ref prof) = sess.meta.acp_profile
+                            && sess.meta.title == format!("[acp:{prof}] New session")
+                        {
+                            sess.meta.title =
+                                format!("[acp:{prof}] {}", truncate_line(&display, 42));
+                            sess.meta.updated_at = now_rfc3339();
+                            sess.persist_meta_if_materialized();
+                            title_updated = true;
                         }
                     }
 
@@ -1100,14 +1186,13 @@ impl WorkbenchEngine {
                         session_id: session_id.clone(),
                         patches: vec![patch],
                     });
-                    let snap = sess.snapshot(Instant::now());
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id: session_id.clone(),
-                        focused_worker: snap.focused_worker,
-                        policy: snap.policy,
-                        capabilities: snap.capabilities,
-                        acp_replay_pending: snap.acp_replay_pending,
-                        workers: snap.workers,
+                        focused_worker: sess.focused_worker.clone(),
+                        policy: sess.approvals.policy,
+                        capabilities: sess.capabilities.clone(),
+                        acp_replay_pending: sess.acp_replay_pending,
+                        workers: sess.workers_snapshot(Instant::now()),
                     });
                     if title_updated {
                         to_emit.push(ServerEvent::SessionsChanged);
@@ -1258,14 +1343,13 @@ impl WorkbenchEngine {
                     sess.meta.approval_policy = policy;
                     sess.approvals.drain_auto_decidable_front();
                     sess.persist_meta_if_materialized();
-                    let snap = sess.snapshot(Instant::now());
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id,
-                        focused_worker: snap.focused_worker,
-                        policy: snap.policy,
-                        capabilities: snap.capabilities,
-                        acp_replay_pending: snap.acp_replay_pending,
-                        workers: snap.workers,
+                        focused_worker: sess.focused_worker.clone(),
+                        policy: sess.approvals.policy,
+                        capabilities: sess.capabilities.clone(),
+                        acp_replay_pending: sess.acp_replay_pending,
+                        workers: sess.workers_snapshot(Instant::now()),
                     });
                 }
                 for ev in to_emit {
@@ -1285,19 +1369,57 @@ impl WorkbenchEngine {
                         return Err(format!("session `{session_id}` not open"));
                     }
                     guard.host.focus_session(&session_id);
-                    let active_prov = guard.host.session(&session_id).and_then(|s| {
-                        s.focused()
-                            .and_then(|w| {
-                                (!w.handle.current_provider.is_empty())
-                                    .then(|| w.handle.current_provider.clone())
-                            })
-                            .or_else(|| s.meta.provider.clone())
-                    });
-                    let (target_prov, target_model) = parse_provider_model_spec(
-                        &model,
-                        &guard.host.configured_providers,
-                        active_prov.as_deref(),
-                    );
+                    let acp_profile = guard
+                        .host
+                        .session(&session_id)
+                        .and_then(|s| s.meta.acp_profile.clone());
+                    let (target_prov, target_model) = if let Some(ref prof) = acp_profile {
+                        let raw = model.trim();
+                        let bare = raw
+                            .split_once('/')
+                            .filter(|(p, _)| p.starts_with("acp:"))
+                            .map(|(_, m)| m)
+                            .unwrap_or(raw);
+                        let resolved_model = if bare.is_empty() {
+                            guard
+                                .host
+                                .session(&session_id)
+                                .and_then(|s| {
+                                    s.focused()
+                                        .and_then(|w| {
+                                            (!w.handle.current_model.is_empty())
+                                                .then(|| w.handle.current_model.clone())
+                                        })
+                                        .or_else(|| s.meta.model.clone())
+                                })
+                                .unwrap_or_else(|| prof.clone())
+                        } else {
+                            bare.to_owned()
+                        };
+                        (Some(format!("acp:{prof}")), resolved_model)
+                    } else {
+                        let active_prov = guard.host.session(&session_id).and_then(|s| {
+                            s.focused()
+                                .and_then(|w| {
+                                    (!w.handle.current_provider.is_empty())
+                                        .then(|| w.handle.current_provider.clone())
+                                })
+                                .or_else(|| s.meta.provider.clone())
+                        });
+                        parse_provider_model_spec(
+                            &model,
+                            &guard.host.configured_providers,
+                            active_prov.as_deref(),
+                        )
+                    };
+                    if let Some(ref eff) = effort
+                        && let Some(s) = guard.host.session_mut(&session_id)
+                        && let Some(ref mut ec) = s.capabilities.effort
+                    {
+                        ec.current = (!eff.trim().is_empty()
+                            && !eff.eq_ignore_ascii_case("default"))
+                        .then(|| eff.trim().to_owned());
+                    }
                     let wid = guard
                         .host
                         .session(&session_id)
@@ -1360,16 +1482,16 @@ impl WorkbenchEngine {
                     return Err(format!("worker `{worker_id}` not found"));
                 }
                 sess.focused_worker = worker_id;
-                let snap = sess.snapshot(Instant::now());
-                drop(guard);
-                self.emit(ServerEvent::WorkersUpdated {
+                let ev = ServerEvent::WorkersUpdated {
                     session_id,
-                    focused_worker: snap.focused_worker,
-                    policy: snap.policy,
-                    capabilities: snap.capabilities,
-                    acp_replay_pending: snap.acp_replay_pending,
-                    workers: snap.workers,
-                });
+                    focused_worker: sess.focused_worker.clone(),
+                    policy: sess.approvals.policy,
+                    capabilities: sess.capabilities.clone(),
+                    acp_replay_pending: sess.acp_replay_pending,
+                    workers: sess.workers_snapshot(Instant::now()),
+                };
+                drop(guard);
+                self.emit(ev);
                 Ok(None)
             }
             ClientCommand::Compact {
@@ -1891,7 +2013,19 @@ fn respawn_worker_locked(
     }
 
     if worker_id == "main" {
+        let acp_bin = guard.host.acp_bin.clone();
         let sess = guard.host.session_mut(session_id).unwrap();
+        spec.acp_profile = sess.meta.acp_profile.clone();
+        spec.acp_bin = acp_bin;
+        spec.acp_resume_session = sess.meta.acp_session_id.clone();
+        spec.acp_log_path = sess
+            .meta
+            .acp_profile
+            .as_ref()
+            .map(|_| sess.session_dir.join("acp-bridge.jsonl"));
+        if sess.meta.cwd.is_dir() {
+            spec.cwd = sess.meta.cwd.clone();
+        }
         sess.meta.active_wal = spec.wal_path.clone();
         sess.meta.active_leaf = spec.leaf;
         sess.meta.provider = spec.provider.clone();

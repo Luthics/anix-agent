@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Anix Workbench</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2318181b'/><path d='M16 7l8.5 18h-4.2l-1.8-4h-5l-1.8 4H7.5L16 7zm0 7.1L14.2 18h3.6L16 14.1z' fill='%23fafafa'/></svg>" />
+    <script>
+      (function () {
+        var pref = localStorage.getItem('anix.theme') || 'system';
+        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-jm0AOawR.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-Ba-lUvaf.js">
+    <link rel="modulepreload" crossorigin href="/assets/markdown-CsNqt00k.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-D6QidIhR.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

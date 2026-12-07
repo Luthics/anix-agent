@@ -7,21 +7,19 @@ use std::sync::Arc;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use rust_embed::Embed;
 use serde::Deserialize;
 use workbench_proto::{ClientCommand, CreateSessionRequest, ServerEvent};
 
 use crate::engine::WorkbenchEngine;
 
-const EMBED_INDEX_HTML: &str = include_str!("../ui/index.html");
-const EMBED_STYLES_CSS: &str = include_str!("../ui/styles.css");
-const EMBED_APP_JS: &str = include_str!("../ui/app.js");
-const EMBED_MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
-const EMBED_DAG_JS: &str = include_str!("../ui/dag.js");
-const EMBED_DIFF_JS: &str = include_str!("../ui/diff.js");
+#[derive(Embed)]
+#[folder = "web/dist"]
+struct WebAssets;
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -76,8 +74,9 @@ fn check_auth(
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/assets/{file}", get(serve_asset))
+        .route("/assets/{*path}", get(serve_asset))
         .route("/api/host", get(api_host))
+        .route("/api/external-sessions", get(api_external_sessions))
         .route(
             "/api/sessions",
             get(api_list_sessions).post(api_create_session),
@@ -92,33 +91,64 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/media", post(api_upload_media))
         .route("/api/media/{id}", get(api_get_media))
         .route("/ws", get(ws_handler))
+        .fallback(get(serve_spa_fallback))
         .with_state(state)
+}
+
+fn serve_embedded_file(path: &str, immutable: bool) -> Option<Response> {
+    let file = WebAssets::get(path)?;
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    Some(
+        (
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_owned()),
+                (header::CACHE_CONTROL, cache.to_owned()),
+            ],
+            file.data.into_owned(),
+        )
+            .into_response(),
+    )
 }
 
 async fn serve_index(State(state): State<AppState>) -> Response {
     if let Some(ref dir) = state.dev_ui_dir
-        && let Ok(content) = std::fs::read_to_string(dir.join("index.html"))
+        && let Ok(bytes) = std::fs::read(dir.join("index.html"))
     {
-        return Html(content).into_response();
+        return (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            bytes,
+        )
+            .into_response();
     }
-    Html(EMBED_INDEX_HTML).into_response()
+    serve_embedded_file("index.html", false)
+        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "missing web/dist/index.html").into_response())
 }
 
-async fn serve_asset(State(state): State<AppState>, Path(file): Path<String>) -> Response {
-    let (content_type, embedded) = match file.as_str() {
-        "styles.css" => ("text/css; charset=utf-8", EMBED_STYLES_CSS),
-        "app.js" => ("application/javascript; charset=utf-8", EMBED_APP_JS),
-        "markdown.js" => ("application/javascript; charset=utf-8", EMBED_MARKDOWN_JS),
-        "dag.js" => ("application/javascript; charset=utf-8", EMBED_DAG_JS),
-        "diff.js" => ("application/javascript; charset=utf-8", EMBED_DIFF_JS),
-        _ => return (StatusCode::NOT_FOUND, "asset not found").into_response(),
-    };
-    if let Some(ref dir) = state.dev_ui_dir
-        && let Ok(content) = std::fs::read_to_string(dir.join(&file))
-    {
-        return ([(header::CONTENT_TYPE, content_type)], content).into_response();
+async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
-    ([(header::CONTENT_TYPE, content_type)], embedded).into_response()
+    let rel = format!("assets/{path}");
+    if let Some(ref dir) = state.dev_ui_dir
+        && let Ok(bytes) = std::fs::read(dir.join(&rel))
+    {
+        let mime = mime_guess::from_path(&rel).first_or_octet_stream();
+        return ([(header::CONTENT_TYPE, mime.as_ref().to_owned())], bytes).into_response();
+    }
+    serve_embedded_file(&rel, true)
+        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
+}
+
+async fn serve_spa_fallback(State(state): State<AppState>) -> Response {
+    serve_index(State(state)).await
 }
 
 async fn api_host(
@@ -132,6 +162,21 @@ async fn api_host(
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.host_info()).await {
         Ok(info) => Json(info).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_external_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.list_external_sessions()).await {
+        Ok(list) => Json(list).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }

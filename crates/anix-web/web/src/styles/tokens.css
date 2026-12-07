@@ -1,0 +1,129 @@
+/* DeepSeek Harness (dsh) inspired semantic design tokens */
+:root {
+  --dsw-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto,
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --dsw-font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
+
+  --dsw-radius-xs: 5px;
+  --dsw-radius-sm: 8px;
+  --dsw-radius-md: 12px;
+  --dsw-radius-lg: 16px;
+  --dsw-radius-pill: 9999px;
+
+  --dsw-sidebar-width: 264px;
+  --dsw-header-height: 48px;
+  --dsw-content-max: 780px;
+
+  --dsw-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme='dark'] {
+  --dsw-bg-canvas: #131315;
+  --dsw-bg-sidebar: #18181b;
+  --dsw-bg-surface: #1c1c20;
+  --dsw-bg-elevated: #232328;
+  --dsw-bg-hover: rgba(255, 255, 255, 0.055);
+  --dsw-bg-active: rgba(255, 255, 255, 0.085);
+  --dsw-bg-user-bubble: #232329;
+  --dsw-bg-code: #0e0e11;
+  --dsw-bg-code-head: #17171b;
+  --dsw-bg-inline-code: rgba(255, 255, 255, 0.08);
+  --dsw-bg-backdrop: rgba(0, 0, 0, 0.6);
+
+  --dsw-border-subtle: rgba(255, 255, 255, 0.075);
+  --dsw-border-default: rgba(255, 255, 255, 0.12);
+  --dsw-border-strong: rgba(255, 255, 255, 0.2);
+
+  --dsw-text-primary: #ececef;
+  --dsw-text-secondary: #a1a1aa;
+  --dsw-text-muted: #71717a;
+  --dsw-text-inverse: #111113;
+
+  /* Monochrome primary button (DSH signature) */
+  --dsw-btn-primary-bg: #f4f4f5;
+  --dsw-btn-primary-hover: #ffffff;
+  --dsw-btn-primary-text: #111113;
+
+  /* Single restrained accent blue */
+  --dsw-accent: #4d7cfe;
+  --dsw-accent-soft: rgba(77, 124, 254, 0.14);
+  --dsw-accent-border: rgba(77, 124, 254, 0.36);
+
+  --dsw-success: #34d399;
+  --dsw-success-soft: rgba(52, 211, 153, 0.13);
+  --dsw-warning: #fbbf24;
+  --dsw-warning-soft: rgba(251, 191, 36, 0.13);
+  --dsw-danger: #f87171;
+  --dsw-danger-soft: rgba(248, 113, 113, 0.14);
+
+  --dsw-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --dsw-shadow-md: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --dsw-shadow-composer: 0 4px 24px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--dsw-border-default);
+
+  /* Highlight.js calm dark tokens */
+  --hljs-keyword: #c4b5fd;
+  --hljs-string: #86efac;
+  --hljs-number: #fdba74;
+  --hljs-title: #93c5fd;
+  --hljs-comment: #6b7280;
+  --hljs-attr: #67e8f9;
+  --hljs-meta: #f9a8d4;
+  --hljs-add-bg: rgba(52, 211, 153, 0.14);
+  --hljs-del-bg: rgba(248, 113, 113, 0.14);
+}
+
+:root[data-theme='light'] {
+  --dsw-bg-canvas: #ffffff;
+  --dsw-bg-sidebar: #f7f7f8;
+  --dsw-bg-surface: #ffffff;
+  --dsw-bg-elevated: #f3f3f5;
+  --dsw-bg-hover: rgba(0, 0, 0, 0.045);
+  --dsw-bg-active: rgba(0, 0, 0, 0.075);
+  --dsw-bg-user-bubble: #f3f4f6;
+  --dsw-bg-code: #f8f9fb;
+  --dsw-bg-code-head: #eff1f5;
+  --dsw-bg-inline-code: rgba(0, 0, 0, 0.06);
+  --dsw-bg-backdrop: rgba(15, 23, 42, 0.38);
+
+  --dsw-border-subtle: rgba(0, 0, 0, 0.07);
+  --dsw-border-default: rgba(0, 0, 0, 0.11);
+  --dsw-border-strong: rgba(0, 0, 0, 0.19);
+
+  --dsw-text-primary: #18181b;
+  --dsw-text-secondary: #52525b;
+  --dsw-text-muted: #71717a;
+  --dsw-text-inverse: #ffffff;
+
+  /* Monochrome primary button (DSH signature) */
+  --dsw-btn-primary-bg: #18181b;
+  --dsw-btn-primary-hover: #27272a;
+  --dsw-btn-primary-text: #ffffff;
+
+  /* Single restrained accent blue */
+  --dsw-accent: #4176e6;
+  --dsw-accent-soft: rgba(65, 118, 230, 0.1);
+  --dsw-accent-border: rgba(65, 118, 230, 0.34);
+
+  --dsw-success: #059669;
+  --dsw-success-soft: rgba(5, 150, 105, 0.1);
+  --dsw-warning: #d97706;
+  --dsw-warning-soft: rgba(217, 119, 6, 0.11);
+  --dsw-danger: #dc2626;
+  --dsw-danger-soft: rgba(220, 38, 38, 0.1);
+
+  --dsw-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --dsw-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.12);
+  --dsw-shadow-composer: 0 4px 20px rgba(0, 0, 0, 0.06), 0 0 0 1px var(--dsw-border-default);
+
+  /* Highlight.js calm light tokens */
+  --hljs-keyword: #7c3aed;
+  --hljs-string: #047857;
+  --hljs-number: #c2410c;
+  --hljs-title: #1d4ed8;
+  --hljs-comment: #71717a;
+  --hljs-attr: #0e7490;
+  --hljs-meta: #be185d;
+  --hljs-add-bg: rgba(5, 150, 105, 0.11);
+  --hljs-del-bg: rgba(220, 38, 38, 0.11);
+}

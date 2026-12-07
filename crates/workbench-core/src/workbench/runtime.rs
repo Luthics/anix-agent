@@ -678,8 +678,15 @@ impl SessionRuntime {
         }
     }
 
-    pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
+    pub fn workers_snapshot(&self, now: Instant) -> Vec<WorkerSnapshot> {
         let awaiting_approval = !self.approvals.is_empty();
+        self.workers
+            .iter()
+            .map(|(wid, st)| st.snapshot(wid, now, awaiting_approval))
+            .collect()
+    }
+
+    pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
         SessionSnapshot {
             session_id: self.meta.id.clone(),
             title: self.meta.title.clone(),
@@ -689,11 +696,7 @@ impl SessionRuntime {
             policy: self.approvals.policy,
             capabilities: self.capabilities.clone(),
             acp_replay_pending: self.acp_replay_pending,
-            workers: self
-                .workers
-                .iter()
-                .map(|(wid, st)| st.snapshot(wid, now, awaiting_approval))
-                .collect(),
+            workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
             timeline: self.timeline.snapshot(),
         }

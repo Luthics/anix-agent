@@ -291,11 +291,16 @@ impl WorkbenchHost {
                 .resolve_params(reasoning_effort.as_deref()),
         );
         let is_main = id == "main";
+        let worker_cwd = if sess.meta.cwd.is_dir() {
+            sess.meta.cwd.clone()
+        } else {
+            self.store.cwd.clone()
+        };
         WorkerSpec {
             id,
             anix_bin: self.anix_bin.clone(),
             agent_path,
-            cwd: self.store.cwd.clone(),
+            cwd: worker_cwd,
             wal_path,
             inbox_dir,
             leaf,

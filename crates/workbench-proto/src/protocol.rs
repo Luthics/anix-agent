@@ -112,9 +112,25 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub acp_resume_session: Option<String>,
     #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
     pub policy: Option<ApprovalPolicy>,
     #[serde(default)]
     pub title: Option<String>,
+}
+
+/// Discovered external agent session (Antigravity / Claude Code / Codex) for native ACP `session/load`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSessionDto {
+    pub source: String,
+    pub acp_profile: String,
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    pub message_count: usize,
 }
 
 /// One node row in the interactive WAL DAG tree (`GET /api/sessions/:id/tree`).

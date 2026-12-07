@@ -1,0 +1,323 @@
+export type ApprovalPolicy = 'ask' | 'auto' | 'plan';
+
+export type NoticeSeverity = 'info' | 'success' | 'muted' | 'warning' | 'error' | 'accent';
+
+export type DeltaField = 'reasoning' | 'assistant_text';
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cost?: number | null;
+}
+
+export interface ContextWatermark {
+  tokens: number;
+  max_tokens: number;
+}
+
+export type BackendKind =
+  | { type: 'native_anix' }
+  | { type: 'acp'; profile: string };
+
+export interface EffortControlSpec {
+  config_id?: string | null;
+  current?: string | null;
+  available: string[];
+}
+
+export interface BackendCapabilities {
+  kind: BackendKind;
+  supports_wal_tree: boolean;
+  supports_rewind: boolean;
+  supports_fork: boolean;
+  supports_compact: boolean;
+  supports_worktree_isolation: boolean;
+  available_models: string[];
+  effort?: EffortControlSpec | null;
+  external_session_id?: string | null;
+}
+
+export interface PlanStep {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped';
+}
+
+export interface ActiveToolSnapshot {
+  id: string;
+  name: string;
+  cmd: string;
+  elapsed_ms: number;
+}
+
+export interface WorkerSnapshot {
+  worker_id: string;
+  alive: boolean;
+  busy: boolean;
+  compacting: boolean;
+  receiving_reasoning: boolean;
+  provider: string;
+  model: string;
+  current_leaf?: number | null;
+  session_usage: TokenUsage;
+  session_cost_usd?: number | null;
+  context?: ContextWatermark | null;
+  total_turns: number;
+  total_tools: number;
+  last_exit_code?: number | null;
+  live_tps?: number | null;
+  last_ttft_ms?: number | null;
+  active_tools: ActiveToolSnapshot[];
+  plan_steps: PlanStep[];
+  queued_steering_count: number;
+  active_holds_count: number;
+  active_subagents_count: number;
+}
+
+export interface ApprovalSummary {
+  id: string;
+  session_id: string;
+  worker_id: string;
+  cmd: string;
+  cwd: string;
+  always_allow_bin?: string | null;
+}
+
+export type ApprovalDecision =
+  | { action: 'allow_once' }
+  | { action: 'allow_always_session' }
+  | { action: 'allow_always_persistent' }
+  | { action: 'deny'; reason: string }
+  | { action: 'edit'; cmd: string }
+  | { action: 'abort'; reason: string };
+
+export interface TimelineItemBase {
+  seq: number;
+  id: string;
+  ts: string;
+}
+
+export type TimelineItem =
+  | (TimelineItemBase & {
+      kind: 'user_message';
+      worker_id: string;
+      text: string;
+      steering?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'reasoning';
+      worker_id: string;
+      text: string;
+      streaming?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'assistant_message';
+      worker_id: string;
+      text: string;
+      streaming?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'tool_call';
+      tool_call_id: string;
+      worker_id: string;
+      name: string;
+      cmd: string;
+      output?: string | null;
+      exit_code?: number | null;
+      turn_id?: number | null;
+      duration_ms?: number | null;
+      running?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'notice';
+      severity: NoticeSeverity;
+      worker_id?: string | null;
+      text: string;
+    })
+  | (TimelineItemBase & {
+      kind: 'compact';
+      worker_id: string;
+      reason: string;
+      checkpoint_turn: number;
+      ctx_pct?: number | null;
+    })
+  | (TimelineItemBase & {
+      kind: 'fold';
+      worker_id: string;
+      from_turn: number;
+      to_turn: number;
+      summary: string;
+    });
+
+export type TimelinePatch =
+  | { op: 'append'; item: TimelineItem }
+  | { op: 'append_delta'; seq: number; id: string; field: DeltaField; delta: string }
+  | { op: 'finalize'; seq: number; id: string }
+  | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
+  | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }
+  | { op: 'reset'; seq: number; items: TimelineItem[] };
+
+export interface TimelineSnapshot {
+  seq: number;
+  items: TimelineItem[];
+}
+
+export interface SessionSnapshot {
+  session_id: string;
+  title: string;
+  cwd: string;
+  persisted: boolean;
+  focused_worker: string;
+  policy: ApprovalPolicy;
+  capabilities: BackendCapabilities;
+  acp_replay_pending: boolean;
+  workers: WorkerSnapshot[];
+  pending_approvals: ApprovalSummary[];
+  timeline: TimelineSnapshot;
+}
+
+export interface SessionListItem {
+  id: string;
+  title: string;
+  cwd: string;
+  is_current_project: boolean;
+  updated_at: string;
+  model?: string | null;
+  provider?: string | null;
+  acp_profile?: string | null;
+  acp_session_id?: string | null;
+  turn_count: number;
+  is_open: boolean;
+  is_busy: boolean;
+  has_pending_approval: boolean;
+}
+
+export interface HostInfo {
+  version: string;
+  cwd: string;
+  hostname: string;
+  git_branch?: string | null;
+  git_dirty: boolean;
+  acp_available: boolean;
+  open_sessions: string[];
+  active_session_id: string;
+  known_models: string[];
+  configured_providers: string[];
+}
+
+export interface CreateSessionRequest {
+  model?: string;
+  provider?: string;
+  acp_profile?: string;
+  acp_resume_session?: string;
+  cwd?: string;
+  policy?: ApprovalPolicy;
+  title?: string;
+}
+
+export interface ExternalSessionDto {
+  source: string;
+  acp_profile: string;
+  id: string;
+  title: string;
+  cwd?: string | null;
+  updated_at?: string | null;
+  message_count: number;
+}
+
+export interface WalTreeNodeDto {
+  id: number;
+  parent_id?: number | null;
+  kind: string;
+  ts: string;
+  preview: string;
+  full_text: string;
+  depth: number;
+  lane: number;
+  prefix: string;
+  on_active_lineage: boolean;
+  is_head: boolean;
+  is_branch_point: boolean;
+}
+
+export interface WalTreeResponse {
+  session_id: string;
+  supported: boolean;
+  active_leaf?: number | null;
+  total_nodes: number;
+  branch_count: number;
+  nodes: WalTreeNodeDto[];
+}
+
+export interface ContextBreakdownDto {
+  supported: boolean;
+  active_tokens: number;
+  max_tokens: number;
+  system_tokens: number;
+  user_tokens: number;
+  assistant_tokens: number;
+  thinking_tokens: number;
+  tool_call_tokens: number;
+  tool_output_tokens: number;
+  turns: number;
+  cache_read_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_display?: string | null;
+}
+
+export interface DiffFileDto {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface DiffResponse {
+  cwd: string;
+  branch?: string | null;
+  is_git_repo: boolean;
+  files: DiffFileDto[];
+  raw_diff: string;
+}
+
+export interface UploadedMediaDto {
+  id: string;
+  mime: string;
+  filename: string;
+  bytes: number;
+  url: string;
+}
+
+export type ClientCommand =
+  | { type: 'subscribe'; session_id: string }
+  | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
+  | { type: 'interrupt'; session_id: string; worker_id?: string }
+  | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
+  | { type: 'set_policy'; session_id: string; policy: ApprovalPolicy }
+  | { type: 'set_model'; session_id: string; model: string; effort?: string }
+  | { type: 'focus_worker'; session_id: string; worker_id: string }
+  | { type: 'compact'; session_id: string; worker_id?: string }
+  | { type: 'rewind_leaf'; session_id: string; leaf_id: number }
+  | { type: 'fork_leaf'; session_id: string; leaf_id?: number; name?: string }
+  | { type: 'spawn_worker'; session_id: string; prompt?: string; worktree?: boolean; fork?: boolean }
+  | { type: 'rename_session'; session_id: string; title: string };
+
+export type ServerEvent =
+  | { type: 'snapshot'; snapshot: SessionSnapshot }
+  | { type: 'timeline_patches'; session_id: string; patches: TimelinePatch[] }
+  | {
+      type: 'workers_updated';
+      session_id: string;
+      focused_worker: string;
+      policy: ApprovalPolicy;
+      capabilities: BackendCapabilities;
+      acp_replay_pending: boolean;
+      workers: WorkerSnapshot[];
+    }
+  | { type: 'approval_requested'; session_id: string; approval: ApprovalSummary; pending_count: number }
+  | { type: 'approval_resolved'; session_id: string; approval_id: string; remaining_count: number }
+  | { type: 'sessions_changed' }
+  | { type: 'error'; session_id?: string | null; message: string };
