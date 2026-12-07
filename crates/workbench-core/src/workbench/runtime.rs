@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::ContextWatermark;
-use serde::{Deserialize, Serialize};
 
-use crate::cli::ApprovalPolicy;
 use crate::models::{TurnUsageRecord, now_unix_secs, parse_rfc3339_unix};
 use crate::platform::pid_is_alive;
 use crate::session::{SessionMeta, format_provider_model, now_rfc3339, save_session_meta};
@@ -24,10 +22,12 @@ use crate::worker::{
     WorkerMessage,
 };
 use crate::worktree::WorkerIsolation;
+pub use workbench_proto::{
+    ActiveToolSnapshot, ApprovalPolicy, BackendCapabilities, SessionSnapshot, WorkerSnapshot,
+};
 
-use super::approval::{ApprovalQueue, ApprovalSummary};
-use super::capabilities::BackendCapabilities;
-use super::timeline::{NoticeSeverity, TimelinePatch, TimelineProjection, TimelineSnapshot};
+use super::approval::ApprovalQueue;
+use super::timeline::{NoticeSeverity, TimelinePatch, TimelineProjection};
 
 /// Active or recently finished shell/tool invocation tracked by a worker.
 #[derive(Debug, Clone)]
@@ -40,15 +40,6 @@ pub struct ToolRunState {
     pub turn_id: Option<u64>,
     pub started_at: Instant,
     pub duration: Option<Duration>,
-}
-
-/// Serializable snapshot of a running tool call for WebUI / Desktop clients.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveToolSnapshot {
-    pub id: String,
-    pub name: String,
-    pub cmd: String,
-    pub elapsed_ms: u64,
 }
 
 /// Tracks per-turn & per-cycle LLM throughput (TPS), TTFT, and non-overlapping LLM vs. tool
@@ -497,54 +488,6 @@ impl WorkerRuntime {
             active_subagents_count: self.active_subagents.len(),
         }
     }
-}
-
-/// Serializable telemetry & status snapshot for one worker (consumed by WebUI / Desktop).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerSnapshot {
-    pub worker_id: String,
-    pub alive: bool,
-    pub busy: bool,
-    pub compacting: bool,
-    pub receiving_reasoning: bool,
-    pub provider: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_leaf: Option<u64>,
-    pub session_usage: TokenUsage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_cost_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<ContextWatermark>,
-    pub total_turns: u64,
-    pub total_tools: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_tps: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_ttft_ms: Option<u64>,
-    pub active_tools: Vec<ActiveToolSnapshot>,
-    pub plan_steps: Vec<PlanStep>,
-    pub queued_steering_count: usize,
-    pub active_holds_count: usize,
-    pub active_subagents_count: usize,
-}
-
-/// Complete serializable snapshot of one open workbench session (for WebUI / Desktop / attach).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionSnapshot {
-    pub session_id: String,
-    pub title: String,
-    pub cwd: PathBuf,
-    pub persisted: bool,
-    pub focused_worker: String,
-    pub policy: ApprovalPolicy,
-    pub capabilities: BackendCapabilities,
-    pub acp_replay_pending: bool,
-    pub workers: Vec<WorkerSnapshot>,
-    pub pending_approvals: Vec<ApprovalSummary>,
-    pub timeline: TimelineSnapshot,
 }
 
 /// UI-agnostic side effects emitted by [`SessionRuntime::apply_worker_event`].

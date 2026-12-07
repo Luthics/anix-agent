@@ -1,3 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/workbench-proto",
+    "crates/workbench-core",
+    "crates/anix-web",
+]
+default-members = ["."]
+
 [package]
 name = "anix-tui"
 version = "0.0.5"
@@ -25,6 +35,8 @@ time = { version = "0.3", features = ["formatting"] }
 toml = "0.8"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
+workbench-core = { path = "crates/workbench-core" }
+workbench-proto = { path = "crates/workbench-proto", features = ["clap"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

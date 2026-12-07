@@ -6,42 +6,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
-
 use crate::approve::{ApprovalResponseWire, PendingApproval, extract_argv0, try_auto_decide};
-use crate::cli::ApprovalPolicy;
+pub use workbench_proto::{ApprovalDecision, ApprovalPolicy, ApprovalSummary};
 
 static NEXT_APPROVAL_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Serializable summary of a pending approval (safe to broadcast to WebUI / Desktop).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalSummary {
-    pub approval_id: String,
-    pub session_id: String,
-    pub worker_id: String,
-    pub cmd: String,
-    pub cwd: String,
-}
-
-/// Decision submitted by any UI client (TUI key, WebUI button, Desktop notification).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    AllowOnce,
-    AllowAlwaysSession,
-    AllowAlwaysPersistent,
-    Deny {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    Edit {
-        cmd: String,
-    },
-    Abort {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-}
 
 /// Live queued approval holding its one-shot IPC responder.
 #[derive(Debug)]

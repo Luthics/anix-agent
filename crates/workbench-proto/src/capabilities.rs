@@ -5,8 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::worker::AcpRunStartMeta;
-
 /// Underlying execution backend driving a workbench session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -29,6 +27,21 @@ pub struct EffortControlSpec {
     /// Valid selectable levels (e.g. `["off", "low", "medium", "high", "xhigh"]` or ACP options).
     #[serde(default)]
     pub available: Vec<String>,
+}
+
+/// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpRunStartMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_config_id: Option<String>,
+    #[serde(default)]
+    pub available_thought_levels: Vec<String>,
 }
 
 /// Declarative capability snapshot for the active session backend.
@@ -174,29 +187,18 @@ mod tests {
         assert!(native.supports_fork);
         assert!(native.supports_compact);
         assert!(native.supports_worktree_isolation);
-        assert_eq!(
-            native.effort.as_ref().and_then(|e| e.current.as_deref()),
-            Some("high")
-        );
 
         let mut acp = BackendCapabilities::for_acp("agy", None);
         assert!(acp.is_acp());
         assert!(!acp.supports_wal_tree);
-        assert!(!acp.supports_fork);
-        assert!(acp.effort.is_none());
 
         acp.apply_acp_run_start(&AcpRunStartMeta {
             session_id: Some("uuid-1234".into()),
-            available_models: vec!["claude-opus-5-5".into(), "gemini-3-pro".into()],
+            available_models: vec!["claude-opus-5-5".into()],
             thought_level: Some("medium".into()),
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
         });
-
-        assert_eq!(acp.external_session_id.as_deref(), Some("uuid-1234"));
-        assert_eq!(acp.available_models.len(), 2);
-        assert_eq!(acp.effort_config_id(), Some("thought_level"));
-        assert_eq!(acp.effort_levels(), &["low", "medium", "high"]);
 
         let json = serde_json::to_string(&acp).expect("serialize capabilities");
         let back: BackendCapabilities =

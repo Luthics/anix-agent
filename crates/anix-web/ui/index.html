@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>anix workbench</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <!-- Left Sidebar: Sessions & Host -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-glyph">◈</span>
+          <span class="brand-name">anix</span>
+          <span id="host-version" class="badge badge-muted">v0.0.5</span>
+          <span id="ws-dot" class="ws-dot" title="WebSocket status"></span>
+        </div>
+        <button id="btn-new-session" class="btn btn-primary btn-sm" title="Create new session">
+          + New
+        </button>
+      </div>
+
+      <div class="sidebar-controls">
+        <div class="segmented" id="scope-tabs">
+          <button class="seg-btn active" data-scope="project">Project</button>
+          <button class="seg-btn" data-scope="all">All</button>
+        </div>
+        <input
+          id="session-search"
+          type="text"
+          class="input-search"
+          placeholder="Filter sessions..."
+          autocomplete="off"
+        />
+      </div>
+
+      <div id="session-list" class="session-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="host-meta">
+          <span id="host-cwd" class="mono truncate" title=""></span>
+          <span id="host-git" class="badge badge-git hidden"></span>
+        </div>
+        <div class="policy-row">
+          <span class="label-xs">Approval</span>
+          <div class="segmented segmented-sm" id="policy-switcher">
+            <button class="seg-btn" data-policy="ask">Ask</button>
+            <button class="seg-btn" data-policy="auto">Auto</button>
+            <button class="seg-btn" data-policy="plan">Plan</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Pane: Active Session Timeline + Composer -->
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <input
+            id="session-title"
+            class="title-input"
+            type="text"
+            value="New session"
+            title="Click to rename session"
+          />
+          <span id="backend-badge" class="badge badge-accent">anix</span>
+          <div id="worker-pills" class="worker-pills"></div>
+        </div>
+        <div class="topbar-right">
+          <select id="model-select" class="select-compact" title="Active model"></select>
+          <select id="effort-select" class="select-compact hidden" title="Reasoning effort"></select>
+          <button id="btn-toggle-inspector" class="btn btn-ghost btn-sm active" title="Toggle Inspector (WAL Tree / Diff / Telemetry)">
+            Inspector
+          </button>
+        </div>
+      </header>
+
+      <div id="telemetry-strip" class="telemetry-strip">
+        <div class="metric-group">
+          <span class="metric">
+            <span class="metric-label">ctx</span>
+            <span class="ctx-meter"><span id="ctx-bar-fill" class="ctx-meter-fill"></span></span>
+            <span id="metric-ctx" class="mono">0%</span>
+          </span>
+          <span id="metric-cache-wrap" class="metric hidden">
+            <span class="metric-label">cache</span>
+            <span id="metric-cache" class="mono text-emerald">0%</span>
+          </span>
+          <span class="metric">
+            <span class="metric-label">tok</span>
+            <span id="metric-tokens" class="mono">0 / 0</span>
+          </span>
+          <span id="metric-cost-wrap" class="metric hidden">
+            <span class="metric-label">cost</span>
+            <span id="metric-cost" class="mono text-amber"></span>
+          </span>
+          <span id="metric-perf-wrap" class="metric hidden">
+            <span id="metric-perf" class="mono text-cyan"></span>
+          </span>
+        </div>
+        <div class="metric-group">
+          <span id="metric-leaf" class="badge badge-muted mono hidden"></span>
+          <span id="metric-state" class="badge badge-state">idle</span>
+        </div>
+      </div>
+
+      <!-- Interactive Approval Banner -->
+      <section id="approval-banner" class="approval-banner hidden">
+        <div class="approval-head">
+          <span class="approval-title">
+            ⚠ Approve Shell Command
+            <span id="approval-worker" class="badge badge-amber mono"></span>
+            <span id="approval-queued" class="badge badge-muted hidden"></span>
+          </span>
+          <span id="approval-cwd" class="mono text-muted truncate"></span>
+        </div>
+        <pre id="approval-cmd" class="approval-cmd mono"></pre>
+        <div id="approval-input-row" class="approval-input-row hidden">
+          <input id="approval-extra-input" class="input-text mono" type="text" />
+          <button id="btn-approval-confirm-extra" class="btn btn-primary btn-sm">Confirm</button>
+          <button id="btn-approval-cancel-extra" class="btn btn-ghost btn-sm">Cancel</button>
+        </div>
+        <div id="approval-actions" class="approval-actions">
+          <button class="btn btn-success btn-sm" data-approval="allow_once">Allow once</button>
+          <button class="btn btn-cyan btn-sm" data-approval="allow_session">Always (session)</button>
+          <button class="btn btn-ghost btn-sm" data-approval="allow_persist">Always (save)</button>
+          <button class="btn btn-ghost btn-sm" data-approval="edit">Edit cmd</button>
+          <button class="btn btn-danger btn-sm" data-approval="deny">Deny</button>
+        </div>
+      </section>
+
+      <!-- Scrollable Canonical Timeline -->
+      <div id="timeline" class="timeline">
+        <div id="timeline-empty" class="empty-state">
+          <div class="empty-glyph">◈</div>
+          <div class="empty-title">Anix Workbench</div>
+          <div class="empty-sub">
+            Send a prompt below, browse Tree WAL branches on the right, or switch between native
+            <code>anix</code> and ACP agents.
+          </div>
+        </div>
+      </div>
+
+      <!-- Ephemeral Plan Checklist -->
+      <section id="plan-dock" class="plan-dock hidden">
+        <div class="plan-head">
+          <span class="label-xs">Active Plan</span>
+          <span id="plan-count" class="mono text-muted"></span>
+        </div>
+        <ul id="plan-list" class="plan-list"></ul>
+      </section>
+
+      <!-- Composer -->
+      <footer class="composer-wrap">
+        <div id="media-chips" class="media-chips hidden"></div>
+        <div class="composer">
+          <textarea
+            id="prompt-input"
+            class="prompt-input"
+            rows="2"
+            placeholder="Message agent… (Enter to send, Shift+Enter newline, paste images)"
+          ></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <input id="media-file-input" type="file" accept="image/*" multiple class="hidden" />
+              <button id="btn-attach" class="btn btn-ghost btn-xs" title="Attach image (HTTP binary upload)">
+                + Image
+              </button>
+              <button id="btn-compact" class="btn btn-ghost btn-xs" title="Compact context (WAL checkpoint)">
+                Compact
+              </button>
+              <button id="btn-fork" class="btn btn-ghost btn-xs" title="Fork active WAL branch">
+                Fork
+              </button>
+            </div>
+            <div class="composer-right">
+              <button id="btn-interrupt" class="btn btn-danger btn-sm hidden" title="Interrupt worker (SIGINT)">
+                ■ Stop
+              </button>
+              <button id="btn-send" class="btn btn-primary btn-sm">
+                Send ↵
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Inspector Drawer -->
+    <aside id="inspector" class="inspector">
+      <div class="inspector-tabs">
+        <button class="tab-btn active" data-tab="tree">WAL Tree</button>
+        <button class="tab-btn" data-tab="diff">Diff</button>
+        <button class="tab-btn" data-tab="telemetry">Telemetry</button>
+        <button id="btn-refresh-inspector" class="btn btn-ghost btn-xs ml-auto" title="Refresh">↻</button>
+      </div>
+
+      <!-- Tab 1: Interactive SVG WAL DAG -->
+      <div id="panel-tree" class="inspector-panel active">
+        <div id="tree-summary" class="panel-bar mono text-muted"></div>
+        <div id="tree-canvas" class="tree-canvas"></div>
+        <div id="node-detail" class="node-detail hidden">
+          <div class="node-detail-head">
+            <span id="node-detail-title" class="mono"></span>
+            <button id="btn-close-node" class="btn btn-ghost btn-xs">✕</button>
+          </div>
+          <pre id="node-detail-body" class="node-detail-body mono"></pre>
+          <div class="node-detail-actions">
+            <button id="btn-node-rewind" class="btn btn-amber btn-xs">Rewind to leaf</button>
+            <button id="btn-node-fork" class="btn btn-cyan btn-xs">Fork from leaf</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Git Diff -->
+      <div id="panel-diff" class="inspector-panel">
+        <div id="diff-summary" class="panel-bar mono text-muted"></div>
+        <div id="diff-files" class="diff-files"></div>
+        <div id="diff-viewer" class="diff-viewer mono"></div>
+      </div>
+
+      <!-- Tab 3: Telemetry & Workers -->
+      <div id="panel-telemetry" class="inspector-panel">
+        <div class="tele-section">
+          <div class="label-xs">Context Composition</div>
+          <div id="ctx-stacked" class="ctx-stacked"></div>
+          <div id="ctx-legend" class="ctx-legend mono"></div>
+        </div>
+        <div class="tele-section">
+          <div class="label-xs">Usage &amp; Billing</div>
+          <div id="tele-stats" class="tele-grid mono"></div>
+        </div>
+        <div class="tele-section">
+          <div class="label-xs">Workers &amp; Isolation</div>
+          <div id="tele-workers" class="tele-workers"></div>
+          <div id="spawn-worker-box" class="spawn-box">
+            <input
+              id="spawn-prompt"
+              class="input-text"
+              type="text"
+              placeholder="Optional initial task for background worker…"
+            />
+            <div class="spawn-opts">
+              <label class="checkbox-label">
+                <input id="spawn-worktree" type="checkbox" checked />
+                git worktree
+              </label>
+              <label class="checkbox-label">
+                <input id="spawn-fork" type="checkbox" />
+                fork WAL
+              </label>
+              <button id="btn-spawn-worker" class="btn btn-cyan btn-xs ml-auto">+ Spawn</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- New Session Modal -->
+  <div id="modal-new-session" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>New Workbench Session</span>
+        <button id="btn-close-new-modal" class="btn btn-ghost btn-xs">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">Backend</label>
+        <select id="new-backend" class="input-text">
+          <option value="native">Native anix kernel (WAL DAG · Rewind · Fork · Worktrees)</option>
+          <option value="acp:agy">ACP · Antigravity (agy)</option>
+          <option value="acp:claude">ACP · Claude Code (claude)</option>
+          <option value="acp:codex">ACP · Codex CLI (codex)</option>
+          <option value="acp:gemini">ACP · Gemini CLI (gemini)</option>
+        </select>
+
+        <label class="field-label">Title (optional)</label>
+        <input id="new-title" class="input-text" type="text" placeholder="Auto-filled from first prompt" />
+
+        <div id="new-model-wrap">
+          <label class="field-label">Model (optional)</label>
+          <select id="new-model" class="input-text"></select>
+        </div>
+
+        <div id="new-acp-resume-wrap" class="hidden">
+          <label class="field-label">Resume ACP Session ID (optional, uses session/load)</label>
+          <input id="new-acp-resume" class="input-text mono" type="text" placeholder="UUID or empty for fresh session" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-cancel-new-modal" class="btn btn-ghost btn-sm">Cancel</button>
+        <button id="btn-confirm-new-session" class="btn btn-primary btn-sm">Create Session</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-root" class="toast-root"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,352 @@
+//! WebSocket & REST wire protocol types shared between `anix-web`, Tauri Desktop, and attach clients.
+
+use std::path::PathBuf;
+
+use anix_proto::provider::TokenUsage;
+use anix_proto::trace::ContextWatermark;
+use serde::{Deserialize, Serialize};
+
+use crate::capabilities::BackendCapabilities;
+use crate::timeline::{TimelinePatch, TimelineSnapshot};
+use crate::{ApprovalDecision, ApprovalPolicy, ApprovalSummary, PlanStep};
+
+/// Serializable snapshot of a running tool call for WebUI / Desktop clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveToolSnapshot {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    pub elapsed_ms: u64,
+}
+
+/// Serializable telemetry & status snapshot for one supervised worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSnapshot {
+    pub worker_id: String,
+    pub alive: bool,
+    pub busy: bool,
+    pub compacting: bool,
+    pub receiving_reasoning: bool,
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_leaf: Option<u64>,
+    pub session_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextWatermark>,
+    pub total_turns: u64,
+    pub total_tools: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ttft_ms: Option<u64>,
+    pub active_tools: Vec<ActiveToolSnapshot>,
+    pub plan_steps: Vec<PlanStep>,
+    pub queued_steering_count: usize,
+    pub active_holds_count: usize,
+    pub active_subagents_count: usize,
+}
+
+/// Complete serializable snapshot of one open workbench session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub persisted: bool,
+    pub focused_worker: String,
+    pub policy: ApprovalPolicy,
+    pub capabilities: BackendCapabilities,
+    pub acp_replay_pending: bool,
+    pub workers: Vec<WorkerSnapshot>,
+    pub pending_approvals: Vec<ApprovalSummary>,
+    pub timeline: TimelineSnapshot,
+}
+
+/// Summary row in the left-hand Sessions sidebar (`GET /api/sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionListItem {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub is_current_project: bool,
+    pub updated_at: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub acp_profile: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub turn_count: usize,
+    pub is_open: bool,
+    pub is_busy: bool,
+    pub has_pending_approval: bool,
+}
+
+/// Host environment overview (`GET /api/host`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub version: String,
+    pub cwd: String,
+    pub hostname: String,
+    pub git_branch: Option<String>,
+    pub git_dirty: bool,
+    pub acp_available: bool,
+    pub open_sessions: Vec<String>,
+    pub active_session_id: String,
+    pub known_models: Vec<String>,
+    pub configured_providers: Vec<String>,
+}
+
+/// Request payload for `POST /api/sessions` (create a new native or ACP session).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub acp_profile: Option<String>,
+    #[serde(default)]
+    pub acp_resume_session: Option<String>,
+    #[serde(default)]
+    pub policy: Option<ApprovalPolicy>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// One node row in the interactive WAL DAG tree (`GET /api/sessions/:id/tree`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalTreeNodeDto {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<u64>,
+    pub kind: String,
+    pub ts: String,
+    pub preview: String,
+    pub full_text: String,
+    pub depth: usize,
+    pub lane: usize,
+    pub prefix: String,
+    pub on_active_lineage: bool,
+    pub is_head: bool,
+    pub is_branch_point: bool,
+}
+
+/// Response for `GET /api/sessions/:id/tree`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalTreeResponse {
+    pub session_id: String,
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_leaf: Option<u64>,
+    pub total_nodes: usize,
+    pub branch_count: usize,
+    pub nodes: Vec<WalTreeNodeDto>,
+}
+
+/// Context composition breakdown (`GET /api/sessions/:id/context`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBreakdownDto {
+    pub supported: bool,
+    pub active_tokens: u64,
+    pub max_tokens: u64,
+    pub system_tokens: u64,
+    pub user_tokens: u64,
+    pub assistant_tokens: u64,
+    pub thinking_tokens: u64,
+    pub tool_call_tokens: u64,
+    pub tool_output_tokens: u64,
+    pub turns: usize,
+    pub cache_read_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_display: Option<String>,
+}
+
+/// Per-file diff entry (`GET /api/diff`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffFileDto {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub diff: String,
+}
+
+/// Response for `GET /api/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffResponse {
+    pub cwd: String,
+    pub branch: Option<String>,
+    pub is_git_repo: bool,
+    pub files: Vec<DiffFileDto>,
+    pub raw_diff: String,
+}
+
+/// Uploaded media reference returned by `POST /api/media` (passed by ID/path into `SendPrompt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadedMediaDto {
+    pub id: String,
+    pub mime: String,
+    pub filename: String,
+    pub bytes: usize,
+    pub url: String,
+}
+
+/// Typed commands sent by WebUI / Desktop clients over WebSocket (`/ws`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientCommand {
+    /// Subscribe to a session's live events and receive an immediate `SessionSnapshot`.
+    Subscribe { session_id: String },
+    /// Send a user prompt (or steering prompt if busy) to the focused or target worker.
+    SendPrompt {
+        session_id: String,
+        #[serde(default)]
+        worker_id: Option<String>,
+        text: String,
+        #[serde(default)]
+        media_ids: Vec<String>,
+    },
+    /// Interrupt the busy worker (`SIGINT`).
+    Interrupt {
+        session_id: String,
+        #[serde(default)]
+        worker_id: Option<String>,
+    },
+    /// Atomically resolve a pending shell approval across all connected clients.
+    ResolveApproval {
+        session_id: String,
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+    /// Change live approval policy (`ask` | `auto` | `plan`).
+    SetPolicy {
+        session_id: String,
+        policy: ApprovalPolicy,
+    },
+    /// Switch active model / provider / effort on the session.
+    SetModel {
+        session_id: String,
+        model: String,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    /// Focus a different worker (`main`, `w1`, ...) inside the session.
+    FocusWorker {
+        session_id: String,
+        worker_id: String,
+    },
+    /// Send `Anix-Control: compact` to the worker.
+    Compact {
+        session_id: String,
+        #[serde(default)]
+        worker_id: Option<String>,
+    },
+    /// Rewind the session's active WAL leaf to an earlier node (without reverting disk files).
+    RewindLeaf { session_id: String, leaf_id: u64 },
+    /// Fork a new WAL branch from `leaf_id` (or active leaf) and switch the worker onto it.
+    ForkLeaf {
+        session_id: String,
+        #[serde(default)]
+        leaf_id: Option<u64>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Spawn a background worker (optionally with git worktree isolation).
+    SpawnWorker {
+        session_id: String,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        worktree: bool,
+        #[serde(default)]
+        fork: bool,
+    },
+    /// Rename a session.
+    RenameSession { session_id: String, title: String },
+}
+
+/// Typed live events broadcast from `anix-web` to connected WebUI / Desktop clients over `/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    /// Complete session state snapshot (sent on subscribe or major state changes).
+    Snapshot { snapshot: Box<SessionSnapshot> },
+    /// Incremental timeline patch for real-time streaming without resending the full timeline.
+    TimelinePatches {
+        session_id: String,
+        patches: Vec<TimelinePatch>,
+    },
+    /// Live worker telemetry / busy / context / plan update.
+    WorkersUpdated {
+        session_id: String,
+        focused_worker: String,
+        policy: ApprovalPolicy,
+        capabilities: BackendCapabilities,
+        acp_replay_pending: bool,
+        workers: Vec<WorkerSnapshot>,
+    },
+    /// New interactive shell approval waiting for user confirmation.
+    ApprovalRequested {
+        session_id: String,
+        approval: ApprovalSummary,
+        pending_count: usize,
+    },
+    /// An approval was resolved (by this client or another attached client); dismiss modal.
+    ApprovalResolved {
+        session_id: String,
+        approval_id: String,
+        remaining_count: usize,
+    },
+    /// The list of sessions changed (created, renamed, deleted, or busy state flipped).
+    SessionsChanged,
+    /// Non-fatal command or runtime error message for toast display.
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_command_and_server_event_roundtrip_json() {
+        let cmd = ClientCommand::ResolveApproval {
+            session_id: "s-123".into(),
+            approval_id: "apr-1".into(),
+            decision: ApprovalDecision::AllowAlwaysSession,
+        };
+        let raw = serde_json::to_string(&cmd).unwrap();
+        let parsed: ClientCommand = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(
+            parsed,
+            ClientCommand::ResolveApproval {
+                decision: ApprovalDecision::AllowAlwaysSession,
+                ..
+            }
+        ));
+
+        let ev = ServerEvent::ApprovalResolved {
+            session_id: "s-123".into(),
+            approval_id: "apr-1".into(),
+            remaining_count: 0,
+        };
+        let ev_raw = serde_json::to_string(&ev).unwrap();
+        let ev_parsed: ServerEvent = serde_json::from_str(&ev_raw).unwrap();
+        assert!(matches!(
+            ev_parsed,
+            ServerEvent::ApprovalResolved {
+                remaining_count: 0,
+                ..
+            }
+        ));
+    }
+}

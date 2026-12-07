@@ -1,0 +1,32 @@
+[package]
+name = "anix-web"
+version = "0.0.5"
+edition = "2024"
+rust-version = "1.85"
+description = "Single-binary Layer 3 WebUI workbench server for Anix (Axum HTTP/WS + embedded frontend)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "anix-web"
+path = "src/main.rs"
+
+[dependencies]
+anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net"] }
+uuid = { version = "1", features = ["v4"] }
+workbench-core = { path = "../workbench-core" }
+workbench-proto = { path = "../workbench-proto", features = ["clap"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

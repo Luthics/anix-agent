@@ -2,49 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
-
-/// Live approval policy enforced by `anix-tui`'s Layer 3 `approve-wrap` + UDS server.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum ApprovalPolicy {
-    /// Auto-allow safe read-only pipelines & session `always` commands; prompt inline for others.
-    #[default]
-    Ask,
-    /// Automatically approve all shell commands without prompting.
-    Auto,
-    /// Read-only planning mode: auto-allow safe read-only commands, deny mutating commands to model.
-    Plan,
-}
-
-impl ApprovalPolicy {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Auto => "auto",
-            Self::Plan => "plan",
-        }
-    }
-
-    pub const fn cycle_next(self) -> Self {
-        match self {
-            Self::Ask => Self::Auto,
-            Self::Auto => Self::Plan,
-            Self::Plan => Self::Ask,
-        }
-    }
-
-    pub fn parse_str(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ask" => Ok(Self::Ask),
-            "auto" => Ok(Self::Auto),
-            "plan" => Ok(Self::Plan),
-            other => Err(format!("invalid mode `{other}` (expected ask|auto|plan)")),
-        }
-    }
-}
+use clap::{Parser, Subcommand};
+pub use workbench_proto::ApprovalPolicy;
 
 #[derive(Debug, Parser)]
 #[command(

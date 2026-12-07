@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::cli::ApprovalPolicy;
+use workbench_proto::ApprovalPolicy;
 
 const BUILTIN_DEFAULT_AGENT: &str = "\
 #!/usr/bin/env anix

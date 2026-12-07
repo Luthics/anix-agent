@@ -5,7 +5,6 @@
 //! Step 2 so TUI, WebUI, and Tauri Desktop share one runtime engine.
 
 pub mod approval;
-pub mod capabilities;
 pub mod runtime;
 pub mod timeline;
 
@@ -22,7 +21,6 @@ pub use approval::{
     ApprovalDecision, ApprovalQueue, ApprovalSummary, EnqueueApprovalOutcome, QueuedApproval,
     ResolvedApproval,
 };
-pub use capabilities::{BackendCapabilities, BackendKind, EffortControlSpec};
 pub use runtime::{
     ActiveToolSnapshot, RuntimeEffect, SessionRuntime, SessionSnapshot, ToolRunState,
     TurnTpsTracker, WorkerEventOutcome, WorkerRuntime, WorkerSnapshot,
@@ -32,6 +30,7 @@ pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineProjection,
     TimelineSnapshot,
 };
+pub use workbench_proto::capabilities::{BackendCapabilities, BackendKind, EffortControlSpec};
 
 /// Process-wide Layer 3 workbench host owning global configuration, model catalogs, the
 /// `ApprovalServer`, and one or more live [`SessionRuntime`] instances.
@@ -344,8 +343,8 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Instant;
 
-    use crate::cli::ApprovalPolicy;
     use crate::session::SessionMeta;
+    use workbench_proto::ApprovalPolicy;
 
     use super::*;
 

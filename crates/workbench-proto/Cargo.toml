@@ -1,0 +1,17 @@
+[package]
+name = "workbench-proto"
+version = "0.0.5"
+edition = "2024"
+rust-version = "1.85"
+description = "UI-agnostic Layer 3 wire protocol and serializable DTOs for Anix Workbench (TUI, WebUI, Desktop)"
+license = "Apache-2.0"
+
+[features]
+default = []
+clap = ["dep:clap"]
+
+[dependencies]
+anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
+clap = { version = "4", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

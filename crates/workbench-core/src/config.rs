@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::cli::ApprovalPolicy;
 use crate::session::ensure_dir_0700;
-use crate::statusbar::{
+use crate::statusbar_presets::{
     DEFAULT_STATUS_BAR, LEGACY_DEFAULT_STATUS_BAR, LEGACY_PRESET_FULL, PRESET_FULL, PRESET_MINIMAL,
     PREV_DEFAULT_STATUS_BAR, PREV_PRESET_FULL, PREV_PRESET_MINIMAL, resolve_preset,
 };
+use workbench_proto::ApprovalPolicy;
 
 /// Behavior after an inline `! <cmd>` direct shell command completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

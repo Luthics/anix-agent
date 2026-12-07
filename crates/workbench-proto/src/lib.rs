@@ -1,0 +1,108 @@
+//! `workbench-proto` — UI-agnostic Layer 3 wire protocol and serializable DTOs for Anix Workbench.
+//!
+//! Shared by `workbench-core`, `anix-tui`, `anix-web`, and future Tauri Desktop clients.
+
+pub mod capabilities;
+pub mod protocol;
+pub mod timeline;
+
+use serde::{Deserialize, Serialize};
+
+pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
+pub use protocol::{
+    ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest, DiffFileDto,
+    DiffResponse, HostInfo, ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto,
+    WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
+};
+pub use timeline::{
+    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
+};
+
+/// Live approval policy enforced by Layer 3 `approve-wrap` + IPC server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalPolicy {
+    /// Auto-allow safe read-only pipelines & session `always` commands; prompt interactively for others.
+    #[default]
+    Ask,
+    /// Automatically approve all shell commands without prompting.
+    Auto,
+    /// Read-only planning mode: auto-allow safe read-only commands, deny mutating commands to model.
+    Plan,
+}
+
+impl ApprovalPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Ask => Self::Auto,
+            Self::Auto => Self::Plan,
+            Self::Plan => Self::Ask,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            "plan" => Ok(Self::Plan),
+            other => Err(format!("invalid mode `{other}` (expected ask|auto|plan)")),
+        }
+    }
+}
+
+/// Status of an ephemeral live progress checklist step published via `aplan` / `plan_update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// Single checklist item emitted by `anix-core` on `--trace-fd` as a `plan_update` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStepStatus,
+}
+
+/// Serializable summary of a pending approval (safe to broadcast to WebUI / Desktop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalSummary {
+    pub approval_id: String,
+    pub session_id: String,
+    pub worker_id: String,
+    pub cmd: String,
+    pub cwd: String,
+}
+
+/// Decision submitted by any UI client (TUI key, WebUI button, Desktop notification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowAlwaysSession,
+    AllowAlwaysPersistent,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Edit {
+        cmd: String,
+    },
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}

@@ -15,30 +15,12 @@ static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::{ContextWatermark, TraceEnvelope};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
-
-/// Status of an ephemeral live progress checklist step published via `aplan` / `plan_update`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStepStatus {
-    Pending,
-    InProgress,
-    Done,
-    Skipped,
-    Failed,
-}
-
-/// Single checklist item emitted by `anix-core` on `--trace-fd` as a `plan_update` event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanStep {
-    pub title: String,
-    pub status: PlanStepStatus,
-}
+pub use workbench_proto::{AcpRunStartMeta, PlanStep, PlanStepStatus};
 
 /// Configuration used to launch or respawn a single persistent `anix --inbox` worker.
 #[derive(Debug, Clone)]
@@ -80,16 +62,6 @@ pub struct WorkerSpec {
     pub acp_resume_session: Option<String>,
     /// Optional JSONL observation log path for the ACP bridge.
     pub acp_log_path: Option<PathBuf>,
-}
-
-/// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
-#[derive(Debug, Clone)]
-pub struct AcpRunStartMeta {
-    pub session_id: Option<String>,
-    pub available_models: Vec<String>,
-    pub thought_level: Option<String>,
-    pub thought_config_id: Option<String>,
-    pub available_thought_levels: Vec<String>,
 }
 
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.

@@ -1,0 +1,43 @@
+[package]
+name = "workbench-core"
+version = "0.0.5"
+edition = "2024"
+rust-version = "1.85"
+description = "UI-agnostic Layer 3 headless workbench engine for Anix (shared by anix-tui, anix-web, and Desktop)"
+license = "Apache-2.0"
+
+[dependencies]
+anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+workbench-proto = { path = "../workbench-proto" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

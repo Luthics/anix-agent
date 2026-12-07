@@ -15,8 +15,8 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::ApprovalPolicy;
 use crate::platform::{self, LocalIpcServer, LocalIpcStream};
+use workbench_proto::ApprovalPolicy;
 
 const DENY_TO_MODEL_EXIT: u8 = 126;
 const ABORT_TEMPFAIL_EXIT: u8 = 75;
