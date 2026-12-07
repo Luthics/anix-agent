@@ -200,7 +200,10 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     } else {
         resolve_anix_acp_bin(None).ok()
     };
-    let (agent_config_path, agent_config, config_warn) = AgentConfig::load_or_init();
+    let (agent_config_path, mut agent_config, config_warn) = AgentConfig::load_or_init();
+    if let Some(mt) = cli.max_turns {
+        agent_config.max_turns = Some(mt);
+    }
     let (agent_state_path, agent_state) = AgentState::load_default();
     let (models_file_path, models_file, models_warn) = ModelsFile::load_default();
     let models_cache = ModelsCacheFile::load_default();
@@ -244,7 +247,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     });
 
     let (session_dir, mut meta, is_resumed) = if let Some(ref query) = effective_resume {
-        match store.find_session(query) {
+        match store.find_session_for_acp(query, cli.acp.as_deref()) {
             Some((dir, mut m)) => {
                 if let Some(ref a) = cli.agent {
                     m.agent_path = store.resolve_agent_path(Some(a))?;
@@ -261,6 +264,15 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 (dir, m, true)
             }
             None => {
+                if cli.resume.is_some() && query != "latest" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "no session matching `{query}` found (checked session ID, acp_session_id, and external_session_id; run `/resume` to list sessions)"
+                        ),
+                    )
+                    .into());
+                }
                 let agent_path = store.resolve_agent_path(cli.agent.as_deref())?;
                 let (dir, m) = store.draft_session(
                     agent_path,

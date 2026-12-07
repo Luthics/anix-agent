@@ -68,6 +68,12 @@ fn install_signal_handlers() {
         libc::sigemptyset(&mut sa_term.sa_mask);
         sa_term.sa_flags = 0;
         libc::sigaction(libc::SIGTERM, &sa_term, std::ptr::null_mut());
+
+        #[cfg(target_os = "linux")]
+        {
+            // Ensure the kernel delivers SIGTERM immediately if the parent host dies unexpectedly.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        }
     }
 }
 
@@ -156,8 +162,14 @@ impl TraceSink {
         if let Ok(line) = serde_json::to_string(&env)
             && let Ok(mut f) = f_lock.lock()
         {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
+            let write_res = writeln!(f, "{line}").and_then(|()| f.flush());
+            if let Err(err) = write_res
+                && err.kind() == std::io::ErrorKind::BrokenPipe
+            {
+                // Parent host closed trace pipe (e.g. crashed/killed) — exit to prevent orphan bridge.
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -497,10 +509,25 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut cycles_completed = 0usize;
     let mut cycle_id = 0u64;
     let mut session_usage = TokenUsage::default();
+    // Session-scoped tool card tracking prevents duplicate ghost cards across multi-turn
+    // interactive tools (e.g. `ask_question` pausing in `pending` across turns).
+    let mut started_tools: HashSet<String> = HashSet::new();
+    let mut ended_tools: HashSet<String> = HashSet::new();
+    let mut pending_tools: HashSet<String> = HashSet::new();
+    let mut tool_seq = 0u64;
+    let initial_ppid = trace.ppid;
 
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             break;
+        }
+        #[cfg(unix)]
+        if initial_ppid > 1 {
+            // SAFETY: `getppid()` is always safe on Unix; reparenting indicates parent host died.
+            let cur_ppid = unsafe { libc::getppid() as u32 };
+            if cur_ppid != initial_ppid {
+                break;
+            }
         }
         if let Some(limit) = opts.max_cycles
             && cycles_completed >= limit
@@ -636,9 +663,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
         let log_path = opts.log_path.as_deref();
         let peer_name = &opts.name;
-        let mut started_tools: HashSet<String> = HashSet::new();
-        let mut ended_tools: HashSet<String> = HashSet::new();
-        let mut tool_seq = 0u64;
+        let mut turn_started_tools: HashSet<String> = HashSet::new();
 
         let turn_res = proc.run_prompt_cancellable(
             &session.session_id,
@@ -667,6 +692,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw,
                         } => {
                             if started_tools.insert(tool_call_id.clone()) {
+                                turn_started_tools.insert(tool_call_id.clone());
                                 let tool_name = raw
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -695,25 +721,39 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(st) = status.as_deref()
-                                && is_terminal_tool_status(st)
-                                && ended_tools.insert(tool_call_id.clone())
-                            {
-                                tool_seq = tool_seq.saturating_add(1);
-                                let exit_code = if st.eq_ignore_ascii_case("completed") {
-                                    0
+                            if let Some(st) = status.as_deref() {
+                                if is_waiting_tool_status(st) {
+                                    if pending_tools.insert(tool_call_id.clone()) {
+                                        trace.emit(
+                                            "tool_waiting",
+                                            json!({
+                                                "tool_call_id": tool_call_id,
+                                                "status": st,
+                                            }),
+                                        );
+                                    }
+                                } else if is_terminal_tool_status(st) {
+                                    pending_tools.remove(tool_call_id);
+                                    if ended_tools.insert(tool_call_id.clone()) {
+                                        tool_seq = tool_seq.saturating_add(1);
+                                        let exit_code = if st.eq_ignore_ascii_case("completed") {
+                                            0
+                                        } else {
+                                            1
+                                        };
+                                        trace.emit(
+                                            "tool_end",
+                                            json!({
+                                                "tool_call_id": tool_call_id,
+                                                "turn_id": tool_seq,
+                                                "exit_code": exit_code,
+                                                "media_count": 0,
+                                            }),
+                                        );
+                                    }
                                 } else {
-                                    1
-                                };
-                                trace.emit(
-                                    "tool_end",
-                                    json!({
-                                        "tool_call_id": tool_call_id,
-                                        "turn_id": tool_seq,
-                                        "exit_code": exit_code,
-                                        "media_count": 0,
-                                    }),
-                                );
+                                    pending_tools.remove(tool_call_id);
+                                }
                             }
                             append_log(
                                 log_path,
@@ -736,6 +776,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw,
                         } => {
                             if started_tools.insert(tool_call_id.clone()) {
+                                turn_started_tools.insert(tool_call_id.clone());
                                 let tool_name = raw
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -767,25 +808,39 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(st) = status.as_deref()
-                                && is_terminal_tool_status(st)
-                                && ended_tools.insert(tool_call_id.clone())
-                            {
-                                tool_seq = tool_seq.saturating_add(1);
-                                let exit_code = if st.eq_ignore_ascii_case("completed") {
-                                    0
+                            if let Some(st) = status.as_deref() {
+                                if is_waiting_tool_status(st) {
+                                    if pending_tools.insert(tool_call_id.clone()) {
+                                        trace.emit(
+                                            "tool_waiting",
+                                            json!({
+                                                "tool_call_id": tool_call_id,
+                                                "status": st,
+                                            }),
+                                        );
+                                    }
+                                } else if is_terminal_tool_status(st) {
+                                    pending_tools.remove(tool_call_id);
+                                    if ended_tools.insert(tool_call_id.clone()) {
+                                        tool_seq = tool_seq.saturating_add(1);
+                                        let exit_code = if st.eq_ignore_ascii_case("completed") {
+                                            0
+                                        } else {
+                                            1
+                                        };
+                                        trace.emit(
+                                            "tool_end",
+                                            json!({
+                                                "tool_call_id": tool_call_id,
+                                                "turn_id": tool_seq,
+                                                "exit_code": exit_code,
+                                                "media_count": 0,
+                                            }),
+                                        );
+                                    }
                                 } else {
-                                    1
-                                };
-                                trace.emit(
-                                    "tool_end",
-                                    json!({
-                                        "tool_call_id": tool_call_id,
-                                        "turn_id": tool_seq,
-                                        "exit_code": exit_code,
-                                        "media_count": 0,
-                                    }),
-                                );
+                                    pending_tools.remove(tool_call_id);
+                                }
                             }
                         }
                         SessionUpdate::Plan { entries } => {
@@ -844,18 +899,24 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             },
         );
 
-        // Close any tool cards that didn't emit an explicit terminal update.
-        for tc_id in started_tools.difference(&ended_tools) {
-            tool_seq = tool_seq.saturating_add(1);
-            trace.emit(
-                "tool_end",
-                json!({
-                    "tool_call_id": tc_id,
-                    "turn_id": tool_seq,
-                    "exit_code": 0,
-                    "media_count": 0,
-                }),
-            );
+        // Close non-pending tool cards started in this turn that didn't emit an explicit terminal update.
+        // Tools explicitly paused in `pending` / `waiting_input` remain open until the user answers.
+        for tc_id in turn_started_tools.iter() {
+            if !ended_tools.contains(tc_id)
+                && !pending_tools.contains(tc_id)
+                && ended_tools.insert(tc_id.clone())
+            {
+                tool_seq = tool_seq.saturating_add(1);
+                trace.emit(
+                    "tool_end",
+                    json!({
+                        "tool_call_id": tc_id,
+                        "turn_id": tool_seq,
+                        "exit_code": 0,
+                        "media_count": 0,
+                    }),
+                );
+            }
         }
 
         match turn_res {
@@ -1091,6 +1152,13 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
     }
 }
 
+fn is_waiting_tool_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "pending" | "waiting" | "waiting_input" | "awaiting_input"
+    )
+}
+
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
@@ -1101,11 +1169,43 @@ fn is_terminal_tool_status(status: &str) -> bool {
 fn extract_tool_cmd(title: &str, raw_input: Option<&Value>, args: Option<&Value>) -> String {
     for container in [raw_input, args] {
         if let Some(obj) = container.and_then(Value::as_object) {
-            for key in ["CommandLine", "command", "cmd", "Path", "path", "query"] {
+            for key in [
+                "CommandLine",
+                "command",
+                "cmd",
+                "Path",
+                "path",
+                "file_path",
+                "target_file",
+                "query",
+                "pattern",
+                "url",
+                "question",
+                "message",
+                "prompt",
+            ] {
                 if let Some(s) = obj.get(key).and_then(Value::as_str)
                     && !s.trim().is_empty()
                 {
                     return s.trim().to_owned();
+                }
+            }
+            if let Some(questions) = obj.get("questions").and_then(Value::as_array)
+                && !questions.is_empty()
+            {
+                let first_q = questions[0]
+                    .get("question")
+                    .or_else(|| questions[0].get("title"))
+                    .or_else(|| questions[0].get("header"))
+                    .or_else(|| questions[0].get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(q) = first_q {
+                    if questions.len() > 1 {
+                        return format!("{q} (+{} more)", questions.len() - 1);
+                    }
+                    return q.to_owned();
                 }
             }
         }
@@ -1518,5 +1618,22 @@ mod tests {
         let u3 = parse_acp_usage(&openai_incl).expect("inclusive usage parses");
         assert_eq!(u3.input_tokens, 10_000);
         assert_eq!(u3.cached_tokens, Some(8000));
+    }
+
+    #[test]
+    fn extract_tool_cmd_summarizes_ask_question_and_waiting_status() {
+        let input = json!({
+            "questions": [
+                { "question": "Keep --no-host flag?" },
+                { "question": "Merge host.sock?" }
+            ]
+        });
+        assert_eq!(
+            extract_tool_cmd("Run ask_question", Some(&input), None),
+            "Keep --no-host flag? (+1 more)"
+        );
+        assert!(is_waiting_tool_status("pending"));
+        assert!(is_waiting_tool_status("waiting_input"));
+        assert!(!is_waiting_tool_status("completed"));
     }
 }

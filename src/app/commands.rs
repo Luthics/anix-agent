@@ -2284,7 +2284,7 @@ impl Workbench {
                 format!(
                     "backend: {cur}\n\
                      usage: /acp <agy|claude|codex|gemini|path.toml|off> [session_id]\n\
-                     tip:   /acp load [agy|claude|codex] opens the session picker (press Ctrl+L / Alt+Enter to session/load)"
+                     tip:   /acp load [agy|claude|codex] opens the ACP session picker (Enter runs native session/load; Ctrl+I imports statically)"
                 ),
             );
         }
@@ -2292,10 +2292,10 @@ impl Workbench {
         // `/acp load [profile] [session_id]` convenience form.
         let (profile, resume_id, open_picker) = if tokens[0].eq_ignore_ascii_case("load") {
             match tokens.len() {
-                1 => return self.open_import_overlay(terminal, ImportTab::All),
+                1 => return self.open_acp_load_overlay(terminal, ImportTab::All),
                 2 => {
                     if tokens[1].eq_ignore_ascii_case("all") {
-                        return self.open_import_overlay(terminal, ImportTab::All);
+                        return self.open_acp_load_overlay(terminal, ImportTab::All);
                     }
                     if let Some(src) = ImportSource::parse_filter(tokens[1]) {
                         let tab = match src {
@@ -2303,7 +2303,7 @@ impl Workbench {
                             ImportSource::Codex => ImportTab::Codex,
                             ImportSource::Antigravity => ImportTab::Antigravity,
                         };
-                        return self.open_import_overlay(terminal, tab);
+                        return self.open_acp_load_overlay(terminal, tab);
                     }
                     // Treat `/acp load <session_id>` as loading on the active ACP profile (or `agy`).
                     let prof = self.session().meta.acp_profile.as_deref().unwrap_or("agy");
@@ -2348,7 +2348,7 @@ impl Workbench {
                     ImportSource::Antigravity => ImportTab::Antigravity,
                 })
                 .unwrap_or(ImportTab::All);
-            return self.open_import_overlay(terminal, tab);
+            return self.open_acp_load_overlay(terminal, tab);
         }
 
         if !self.ensure_acp_profile_ready(terminal, &profile)? {
@@ -2420,6 +2420,22 @@ impl Workbench {
                 }
             }
         }
+        // Q11 dedup: if an existing ACP session in this project already tracks `(profile, resolved_sid)`,
+        // switch directly to it instead of creating a duplicate session directory.
+        if let Some((existing_dir, existing_meta)) =
+            self.host.store.find_acp_session(profile, &resolved_sid)
+        {
+            self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!(
+                    "◈ resuming existing ACP `{profile}` session `{}` ({})",
+                    existing_meta.id, resolved_sid
+                ),
+            )?;
+            return self.switch_session(terminal, existing_dir, existing_meta);
+        }
+
         let (new_dir, mut new_meta) = self.host.store.create_session(
             self.session().meta.agent_path.clone(),
             None,
@@ -2508,12 +2524,47 @@ impl Workbench {
             }
         };
 
+        // Q11 dedup: if this external session was already statically imported into this project,
+        // switch directly to the existing session instead of creating duplicate copies.
+        if !conv.original_id.trim().is_empty()
+            && let Some((existing_dir, existing_meta)) =
+                self.host.store.find_imported_session(&conv.original_id)
+        {
+            self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!(
+                    "◈ switched to already-imported {} session `{}` ({})",
+                    conv.source.label(),
+                    existing_meta.id,
+                    existing_meta.title
+                ),
+            )?;
+            return self.switch_session(terminal, existing_dir, existing_meta);
+        }
+
+        // Q12 guard: static `/import` creates a native `anix` session, so NEVER inherit ACP-only
+        // `model` / `provider` (e.g. `gemini-4-neon` from `acp:agy`).
         let (agent_path, model, provider, policy) = {
             let sess = self.session();
+            let is_acp_source = sess.meta.acp_profile.is_some()
+                || sess
+                    .meta
+                    .provider
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("acp:"));
             (
                 sess.meta.agent_path.clone(),
-                sess.meta.model.clone(),
-                sess.meta.provider.clone(),
+                if is_acp_source {
+                    None
+                } else {
+                    sess.meta.model.clone()
+                },
+                if is_acp_source {
+                    None
+                } else {
+                    sess.meta.provider.clone()
+                },
                 sess.approvals.policy,
             )
         };
@@ -2546,6 +2597,9 @@ impl Workbench {
 
         new_meta.title = format!("[{}] {}", conv.source.badge(), conv.title);
         new_meta.import_source = Some(conv.source.badge().to_owned());
+        if !conv.original_id.trim().is_empty() {
+            new_meta.external_session_id = Some(conv.original_id.clone());
+        }
         new_meta.active_leaf = Some(leaf_id);
         new_meta.updated_at = now_rfc3339();
         save_session_meta(&new_dir, &new_meta)?;

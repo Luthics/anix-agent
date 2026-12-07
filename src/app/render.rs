@@ -1309,15 +1309,20 @@ impl Workbench {
         while lines.len() + 1 < inner.height as usize {
             lines.push(Line::default());
         }
+        let (enter_label, alt_key, alt_label) = if picker.acp_load_mode {
+            ("Load(ACP)  ", "^I ", "Import(WAL)  ")
+        } else {
+            ("Import(WAL)  ", "^L ", "Load(ACP)  ")
+        };
         lines.push(Line::from(vec![
             Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
             Span::styled("Select  ", Style::default().fg(Color::DarkGray)),
             Span::styled("tab ", Style::default().fg(Color::Cyan)),
             Span::styled("Source  ", Style::default().fg(Color::DarkGray)),
             Span::styled("enter ", Style::default().fg(Color::Cyan)),
-            Span::styled("Import(WAL)  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("^L ", Style::default().fg(Color::Magenta)),
-            Span::styled("Load(ACP)  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(enter_label, Style::default().fg(Color::DarkGray)),
+            Span::styled(alt_key, Style::default().fg(Color::Magenta)),
+            Span::styled(alt_label, Style::default().fg(Color::DarkGray)),
             Span::styled("esc ", Style::default().fg(Color::Cyan)),
             Span::styled("Cancel", Style::default().fg(Color::DarkGray)),
         ]));
@@ -2384,6 +2389,20 @@ impl Workbench {
                 } else if picker.tab == ResumeTab::All && !item.is_current_project {
                     label.push_str(&format!("[{}] ", item.project_label));
                 }
+                // Q11: Always show explicit backend badge + short session ID to distinguish real ACP
+                // sessions (`acp:agy`) from static WAL imports (`import:agy`) and native `anix`.
+                let backend_badge = if let Some(ref prof) = item.meta.acp_profile {
+                    format!("[acp:{prof}] ")
+                } else if let Some(src) =
+                    workbench_core::session::effective_import_source(&item.meta)
+                {
+                    format!("[import:{src}] ")
+                } else {
+                    "[anix] ".to_owned()
+                };
+                label.push_str(&backend_badge);
+                let short_id: String = item.meta.id.chars().take(10).collect();
+                label.push_str(&format!("{short_id} · "));
                 label.push_str(&item.meta.title);
 
                 let left_text = pad_display_width(&label, title_budget);

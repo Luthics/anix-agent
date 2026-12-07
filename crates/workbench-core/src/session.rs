@@ -21,7 +21,6 @@ name: anix-agent
 shell: msh
 output: reply
 stderr: auto
-max_turns: 40
 ---
 You are an expert POSIX systems and software engineering agent running inside the interactive `anix-agent` workbench.
 Be concise, accurate, and pragmatic. Inspect before editing, verify changes with real commands/tests, and summarize results clearly in Markdown.
@@ -51,6 +50,9 @@ pub struct SessionMeta {
     /// External import origin (`"agy"` / `"claude"` / `"codex"`) for static `/import` WAL copies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_source: Option<String>,
+    /// Original external session ID recorded on static `/import` to prevent duplicate imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
     /// Last authoritative active-context token count observed for this session (especially ACP).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_tokens: Option<u64>,
@@ -396,6 +398,7 @@ impl SessionStore {
             acp_profile: None,
             acp_session_id: None,
             import_source: None,
+            external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
             active_wal: session_dir.join("main.wal.jsonl"),
@@ -594,20 +597,79 @@ impl SessionStore {
     }
 
     /// Find a session by `"latest"` or exact/prefix ID match (checks current project first, then all).
+    /// Also matches `acp_session_id` and `external_session_id` when resuming by external UUID.
     pub fn find_session(&self, query: &str) -> Option<(PathBuf, SessionMeta)> {
+        self.find_session_for_acp(query, None)
+    }
+
+    /// Find a session, optionally filtering `"latest"` to a specific ACP profile (`--acp <profile> -r`).
+    pub fn find_session_for_acp(
+        &self,
+        query: &str,
+        acp_profile: Option<&str>,
+    ) -> Option<(PathBuf, SessionMeta)> {
         let sessions = self.list_sessions();
         if query == "latest" {
+            if let Some(prof) = acp_profile.map(str::trim).filter(|s| !s.is_empty()) {
+                return sessions
+                    .into_iter()
+                    .find(|s| {
+                        s.meta
+                            .acp_profile
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(prof))
+                    })
+                    .map(|s| (s.session_dir, s.meta));
+            }
             return sessions.into_iter().next().map(|s| (s.session_dir, s.meta));
         }
-        if let Some(hit) = sessions
-            .into_iter()
-            .find(|s| s.meta.id == query || s.meta.id.starts_with(query))
-        {
+
+        let matches_query = |m: &SessionMeta| {
+            m.id == query
+                || m.id.starts_with(query)
+                || m.acp_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == query || sid.starts_with(query))
+                || m.external_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == query || sid.starts_with(query))
+        };
+
+        if let Some(hit) = sessions.into_iter().find(|s| matches_query(&s.meta)) {
             return Some((hit.session_dir, hit.meta));
         }
         self.list_all_sessions()
             .into_iter()
-            .find(|s| s.meta.id == query || s.meta.id.starts_with(query))
+            .find(|s| matches_query(&s.meta))
+            .map(|s| (s.session_dir, s.meta))
+    }
+
+    /// Find an existing imported static session in this project for `external_id` (deduplication).
+    pub fn find_imported_session(&self, external_id: &str) -> Option<(PathBuf, SessionMeta)> {
+        self.list_sessions()
+            .into_iter()
+            .find(|s| {
+                s.meta.acp_profile.is_none()
+                    && s.meta.external_session_id.as_deref() == Some(external_id)
+            })
+            .map(|s| (s.session_dir, s.meta))
+    }
+
+    /// Find an existing native ACP session in this project matching `(profile, acp_session_id)`.
+    pub fn find_acp_session(
+        &self,
+        profile: &str,
+        acp_session_id: &str,
+    ) -> Option<(PathBuf, SessionMeta)> {
+        self.list_sessions()
+            .into_iter()
+            .find(|s| {
+                s.meta
+                    .acp_profile
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(profile))
+                    && s.meta.acp_session_id.as_deref() == Some(acp_session_id)
+            })
             .map(|s| (s.session_dir, s.meta))
     }
 
@@ -1350,6 +1412,7 @@ mod tests {
             acp_profile: Some("agy".into()),
             acp_session_id: Some("conv-uuid-123".into()),
             import_source: None,
+            external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
             active_wal: sess_dir.join("main.wal.jsonl"),
@@ -1402,6 +1465,75 @@ mod tests {
         assert_eq!(
             tel.per_turn_models[0].model.as_deref(),
             Some("gemini-4-neon")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_default_agent_does_not_hardcode_max_turns_and_resume_matches_acp_profile() {
+        // Q9: BUILTIN_DEFAULT_AGENT must NOT hardcode `max_turns: 40` so config.toml is respected.
+        assert!(!BUILTIN_DEFAULT_AGENT.contains("max_turns:"));
+
+        // Q10 & Q11: Verify find_session_for_acp filters by profile and matches acp_session_id.
+        let tmp = std::env::temp_dir().join(format!("anix-resume-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("proj")).unwrap();
+        fs::create_dir_all(tmp.join("data")).unwrap();
+        let store = SessionStore {
+            home_dir: tmp.clone(),
+            sessions_dir: tmp.join("sessions"),
+            data_dir: tmp.join("data"),
+            runtime_dir: tmp.join("run"),
+            config_agents_dir: tmp.join("agents"),
+            cwd: tmp.join("proj"),
+            project_slug: "proj-test".into(),
+        };
+        let agent = store.ensure_default_agent().unwrap();
+
+        // Older ACP agy session
+        let (d_acp, mut m_acp) = store
+            .create_session(
+                agent.clone(),
+                None,
+                Some("acp:agy".into()),
+                ApprovalPolicy::Ask,
+            )
+            .unwrap();
+        m_acp.acp_profile = Some("agy".into());
+        m_acp.acp_session_id = Some("c6a68503-482d-4c80-8bab-110459d4a846".into());
+        m_acp.updated_at = "2026-12-07T01:00:00Z".into();
+        save_session_meta(&d_acp, &m_acp).unwrap();
+
+        // Newer native anix session
+        let (d_nat, mut m_nat) = store
+            .create_session(agent, None, None, ApprovalPolicy::Ask)
+            .unwrap();
+        m_nat.updated_at = "2026-12-07T02:00:00Z".into();
+        m_nat.external_session_id = Some("ext-orig-999".into());
+        fs::write(&m_nat.active_wal, "{\"type\":\"branch_base\",\"id\":1}\n").unwrap();
+        save_session_meta(&d_nat, &m_nat).unwrap();
+
+        // `--acp agy -r` (`latest`) must find the ACP session, NOT the newer native session!
+        let (_, found_acp) = store.find_session_for_acp("latest", Some("agy")).unwrap();
+        assert_eq!(found_acp.id, m_acp.id);
+
+        // `-r c6a68503` must match `acp_session_id` prefix!
+        let (_, found_by_uuid) = store.find_session("c6a68503").unwrap();
+        assert_eq!(found_by_uuid.id, m_acp.id);
+
+        // Deduplication helpers locate both imported and ACP sessions.
+        assert_eq!(
+            store.find_imported_session("ext-orig-999").unwrap().1.id,
+            m_nat.id
+        );
+        assert_eq!(
+            store
+                .find_acp_session("agy", "c6a68503-482d-4c80-8bab-110459d4a846")
+                .unwrap()
+                .1
+                .id,
+            m_acp.id
         );
 
         let _ = fs::remove_dir_all(&tmp);

@@ -311,6 +311,7 @@ impl WorkbenchHost {
             provider,
             model,
             max_tokens,
+            max_turns: self.agent_config.max_turns,
             reasoning_effort,
             effort_params,
             base_shell: self.base_shell.clone(),
@@ -374,6 +375,7 @@ mod tests {
             acp_profile: acp_profile.map(str::to_owned),
             acp_session_id: None,
             import_source: None,
+            external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
         };

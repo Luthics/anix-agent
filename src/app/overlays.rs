@@ -217,6 +217,8 @@ pub(super) struct ImportPicker {
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) status_msg: Option<String>,
+    /// When opened via `/acp load`, `Enter` defaults to true ACP `session/load` instead of static WAL import.
+    pub(super) acp_load_mode: bool,
 }
 
 impl ImportPicker {
@@ -291,6 +293,23 @@ impl Workbench {
         terminal: &mut UiTerminal,
         initial_tab: ImportTab,
     ) -> io::Result<()> {
+        self.open_import_overlay_with_mode(terminal, initial_tab, false)
+    }
+
+    pub(super) fn open_acp_load_overlay(
+        &mut self,
+        terminal: &mut UiTerminal,
+        initial_tab: ImportTab,
+    ) -> io::Result<()> {
+        self.open_import_overlay_with_mode(terminal, initial_tab, true)
+    }
+
+    fn open_import_overlay_with_mode(
+        &mut self,
+        terminal: &mut UiTerminal,
+        initial_tab: ImportTab,
+        acp_load_mode: bool,
+    ) -> io::Result<()> {
         let items = discover_all_sessions(&self.host.store.home_dir, &self.host.store.cwd, None);
         if items.is_empty() {
             return self.push_notice(
@@ -305,6 +324,7 @@ impl Workbench {
             query: String::new(),
             selected: 0,
             status_msg: None,
+            acp_load_mode,
         };
         picker.clamp_selection();
         self.overlay = Overlay::Import(picker);
@@ -1482,9 +1502,21 @@ type: project
                         picker.clamp_selection();
                         self.overlay = Overlay::Import(picker);
                     }
-                    KeyCode::Enter => {
+                    KeyCode::Char('i') if ctrl => {
                         if let Some(item) = picker.selected_item().cloned() {
                             self.import_from_path(terminal, &item.path, Some(item.source))?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            if picker.acp_load_mode {
+                                self.load_external_via_acp(terminal, &item)?;
+                            } else {
+                                self.import_from_path(terminal, &item.path, Some(item.source))?;
+                            }
                         } else {
                             picker.status_msg = Some("no matching session selected".into());
                             self.overlay = Overlay::Import(picker);

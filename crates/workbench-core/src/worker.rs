@@ -41,6 +41,8 @@ pub struct WorkerSpec {
     pub model: Option<String>,
     /// Optional resolved model context window (`--max-tokens <N>`) from `models.toml` / `/models` cache.
     pub max_tokens: Option<u32>,
+    /// Optional `--max-turns <N>` override forwarded to native `anix` workers.
+    pub max_turns: Option<u32>,
     /// Logical reasoning effort tier shown in UI/status bar (e.g. `"off"`, `"high"`, `"xhigh"`).
     pub reasoning_effort: Option<String>,
     /// Resolved wire `--param KEY=VALUE` pairs for the active reasoning effort mapping.
@@ -531,12 +533,22 @@ impl WorkerHandle {
                 c.args(["--config", &cfg.display().to_string()]);
             }
             if let Some(ref model) = spec.model {
-                let prov = spec.provider.as_deref().filter(|p| !p.starts_with("acp:"));
-                let target = crate::session::format_provider_model(prov, model);
-                c.args(["--model", &target]);
+                // Q12 guard: never leak an ACP-only model (e.g. `gemini-4-neon`) onto a native `anix` gateway.
+                let is_acp_provider = spec
+                    .provider
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("acp:"));
+                if !is_acp_provider && !model.starts_with("acp:") {
+                    let target =
+                        crate::session::format_provider_model(spec.provider.as_deref(), model);
+                    c.args(["--model", &target]);
+                }
             }
             if let Some(max_tok) = spec.max_tokens {
                 c.args(["--max-tokens", &max_tok.to_string()]);
+            }
+            if let Some(mt) = spec.max_turns.filter(|&n| n > 0) {
+                c.args(["--max-turns", &mt.to_string()]);
             }
             match spec.effort_params {
                 Some(ref params) => {
@@ -1329,6 +1341,7 @@ mod tests {
             reasoning_effort: None,
             effort_params: None,
             max_tokens: None,
+            max_turns: None,
             notify_dir: None,
             idle_timeout_secs: 0,
             acp_profile: None,

@@ -85,6 +85,10 @@ pub struct AgentConfig {
     /// Optional FX rate overrides (units of currency per `1.0 USD`, e.g. `{"CNY": 7.25}`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fx_rates: BTreeMap<String, f64>,
+    /// Optional explicit `--max-turns` override forwarded to native `anix` workers
+    /// (`None` defers to `~/.config/anix/config.toml` `defaults.max_turns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
     /// DIY status bar template rendered dynamically with `{var}` placeholders (see `/statusbar vars`).
     pub status_bar: String,
 }
@@ -113,6 +117,7 @@ impl Default for AgentConfig {
             notify_after_secs: 10,
             currency: crate::pricing::DISPLAY_CURRENCY_NATIVE.to_owned(),
             fx_rates: BTreeMap::new(),
+            max_turns: None,
             status_bar: DEFAULT_STATUS_BAR.to_owned(),
         }
     }

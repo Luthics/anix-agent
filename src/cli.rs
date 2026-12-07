@@ -52,6 +52,10 @@ pub struct Cli {
     #[arg(long = "model")]
     pub model: Option<String>,
 
+    /// Optional `--max-turns <N>` override forwarded to native `anix` workers (defaults to `~/.config/anix/config.toml`).
+    #[arg(long = "max-turns", value_name = "N")]
+    pub max_turns: Option<u32>,
+
     /// Underlying shell binary wrapped by `approve-wrap` (default: `msh`; pass `none` for pure-text).
     #[arg(long = "shell")]
     pub shell: Option<String>,

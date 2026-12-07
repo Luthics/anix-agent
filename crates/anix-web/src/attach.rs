@@ -318,6 +318,7 @@ mod tests {
             reasoning_effort: None,
             effort_params: None,
             max_tokens: None,
+            max_turns: None,
             notify_dir: None,
             idle_timeout_secs: 0,
             acp_profile: None,
