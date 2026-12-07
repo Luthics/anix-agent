@@ -1049,3 +1049,294 @@ for raw in sys.stdin:
 
     proc.shutdown();
 }
+
+#[test]
+fn elicitation_end_to_end_same_turn_cancel_and_headless_gating() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use acp_codec::{ClientCapabilities, ContentBlock, ElicitationCapabilities};
+    use anix_acp::client::{AcpProcess, ApprovalBroker, PermissionPolicy};
+    use workbench_core::approve::ApprovalServer;
+    use workbench_proto::ElicitationDecision;
+
+    let tmp = TempDir::new("elicit");
+    let script = tmp.path().join("mock_elicit_acp.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+client_has_elicit = False
+session_id = "elicit-sess-1"
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        caps = params.get("clientCapabilities") or {}
+        client_has_elicit = bool(caps.get("elicitation"))
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False},
+            },
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        prompt_text = ""
+        for blk in params.get("prompt") or []:
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                prompt_text += blk.get("text", "")
+
+        if "CHECK-CAPS" in prompt_text:
+            reply = f"HAS_ELICIT={client_has_elicit}"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+
+        # Standard ACP elicitation/create request inside the SAME session/prompt turn!
+        send({
+            "jsonrpc": "2.0",
+            "id": "elicit-req-1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": session_id,
+                "toolCallId": "ask-1",
+                "mode": "form",
+                "message": "Please clarify:",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "1. Language?",
+                            "oneOf": [
+                                {"const": "1", "title": "Rust"},
+                                {"const": "2", "title": "Go"},
+                            ],
+                        },
+                        "q1_other": {"type": "string", "title": "Other"},
+                        "q2": {
+                            "type": "string",
+                            "title": "2. Format?",
+                            "oneOf": [
+                                {"const": "1", "title": "JSON"},
+                                {"const": "2", "title": "Markdown"},
+                            ],
+                        },
+                    },
+                    "required": ["q1", "q2"],
+                },
+            },
+        })
+        # Wait for the client's elicitation response.
+        elicit_resp = None
+        for sub_raw in sys.stdin:
+            sub_raw = sub_raw.strip()
+            if not sub_raw:
+                continue
+            sub = json.loads(sub_raw)
+            if sub.get("id") == "elicit-req-1":
+                elicit_resp = sub.get("result") or {}
+                break
+        action = elicit_resp.get("action") if elicit_resp else "none"
+        content = elicit_resp.get("content") if elicit_resp else {}
+        if action == "accept":
+            reply = f"ANSWERED:q1={content.get('q1')},q2={content.get('q2')}"
+            stop = "end_turn"
+        else:
+            reply = f"ELICIT_ACTION={action}"
+            stop = "cancelled" if action == "cancel" else "end_turn"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop}})
+"#,
+    )
+    .expect("write elicit mock");
+
+    // 1. Start real UDS broker supporting both approvals and elicitations.
+    let (elc_tx, elc_rx) = mpsc::channel();
+    let broker_server = ApprovalServer::start_with_elicitation(
+        tmp.path(),
+        |apr| apr.deny("unexpected approval"),
+        move |pending| {
+            let _ = elc_tx.send(pending);
+        },
+    )
+    .expect("start UDS broker");
+
+    let mut proc = AcpProcess::spawn(
+        "python3",
+        &["-u".to_owned(), script.display().to_string()],
+        tmp.path(),
+        PermissionPolicy::ReadOnly,
+        false,
+        false,
+        false,
+    )
+    .expect("spawn elicit mock");
+    proc.set_approval_broker(Some(ApprovalBroker {
+        ipc_path: broker_server.socket_path().to_path_buf(),
+        worker_id: "main".into(),
+    }));
+
+    proc.initialize(
+        ClientCapabilities {
+            elicitation: Some(ElicitationCapabilities::form_and_url()),
+            ..ClientCapabilities::default()
+        },
+        Duration::from_secs(5),
+    )
+    .expect("init with elicitation");
+    let sess = proc
+        .new_session(&[], Duration::from_secs(5))
+        .expect("new_session");
+
+    // 1a. Verify server observed `clientCapabilities.elicitation`.
+    let cap_turn = proc
+        .run_prompt(
+            &sess.session_id,
+            &[ContentBlock::Text {
+                text: "CHECK-CAPS".into(),
+            }],
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .expect("cap check");
+    assert_eq!(cap_turn.text, "HAS_ELICIT=True");
+
+    // 1b. Same-turn interactive elicitation roundtrip!
+    let responder = thread::spawn(move || {
+        let pending = elc_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("broker must receive elicitation");
+        assert_eq!(pending.message, "Please clarify:");
+        let mut content = serde_json::Map::new();
+        content.insert("q1".into(), serde_json::json!("1"));
+        content.insert("q2".into(), serde_json::json!("2"));
+        pending.resolve(ElicitationDecision::Accept { content });
+        elc_rx
+    });
+
+    let turn = proc
+        .run_prompt(
+            &sess.session_id,
+            &[ContentBlock::Text {
+                text: "ASK-ME".into(),
+            }],
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .expect("elicit turn");
+    let elc_rx = responder.join().expect("responder join");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.text, "ANSWERED:q1=1,q2=2");
+    assert_eq!(proc.metrics.elicitation_requests, 1);
+
+    // 2. Q7 Cancel wakeup test: flip cancel_flag while broker holds elicitation open -> must NOT deadlock!
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    let _holder = thread::spawn(move || {
+        let _held = elc_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("broker receives second elicitation");
+        thread::sleep(Duration::from_millis(120));
+        cancel_trigger.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(400));
+    });
+
+    let cancelled_turn = proc
+        .run_prompt_cancellable(
+            &sess.session_id,
+            &[ContentBlock::Text {
+                text: "ASK-AND-CANCEL".into(),
+            }],
+            Duration::from_secs(5),
+            Some(&cancel_flag),
+            |_| {},
+        )
+        .expect("cancelled elicitation turn must complete without deadlock");
+    assert_eq!(cancelled_turn.text, "ELICIT_ACTION=cancel");
+    assert_eq!(cancelled_turn.stop_reason, "cancelled");
+    proc.shutdown();
+
+    // 3. Q6 Headless gating test: `anix-agent acp bridge` without `--approve-ipc` / `--trace-fd`
+    // MUST NOT advertise `clientCapabilities.elicitation`.
+    let inbox = tmp.path().join("headless-inbox");
+    let reply_box = tmp.path().join("headless-reply");
+    let bin = env!("CARGO_BIN_EXE_anix-agent");
+    let mut bridge = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "headless-peer",
+            "--inbox",
+            &inbox.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--poll-ms",
+            "30",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn headless bridge");
+
+    deliver_maildir(
+        &inbox,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("h-1".into()),
+                reply_to: Some(reply_box.display().to_string()),
+                ..Default::default()
+            },
+            body: "CHECK-CAPS".into(),
+        },
+    );
+    let reply = wait_for_maildir_envelope(&reply_box, Duration::from_secs(10));
+    assert_eq!(
+        reply.body, "HAS_ELICIT=False",
+        "headless bridge must NOT advertise interactive elicitation"
+    );
+    let st = bridge.wait().expect("headless bridge exit");
+    assert!(st.success());
+}

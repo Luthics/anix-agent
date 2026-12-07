@@ -2,6 +2,7 @@
 //! driving persistent `anix` workers via Maildir, `--trace-fd 9`, and UDS `approve-wrap`.
 
 mod commands;
+mod elicitation;
 mod overlays;
 mod render;
 mod terminal;
@@ -80,6 +81,7 @@ use crate::worktree::{
     IsolationExitStatus, WorkerIsolation, create_cow_copy, create_git_worktree, finalize_isolation,
 };
 
+use elicitation::{ElicitationFormState, ElicitationKeyOutcome};
 use overlays::{
     ConfigPicker, ConfigTab, DiffViewer, HistorySearchPicker, HookState, ImportPicker, ImportTab,
     MemoryEntryKind, MemoryPicker, ModelPicker, Overlay, ResumeMode, ResumePicker, ResumeTab,
@@ -163,6 +165,8 @@ struct Workbench {
     text_streamers: BTreeMap<String, MarkdownStreamer>,
     /// TUI-only input cursor mode for the currently displayed front approval.
     approval_submode: ApprovalSubMode,
+    /// TUI-only interactive form/URL state for the currently displayed front ACP elicitation.
+    elicitation_form: Option<ElicitationFormState>,
 
     worker_event_tx: mpsc::Sender<WorkerMessage>,
     app_tx: mpsc::Sender<AppEvent>,
@@ -516,6 +520,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         host,
         text_streamers: BTreeMap::new(),
         approval_submode: ApprovalSubMode::Choose,
+        elicitation_form: None,
         worker_event_tx: worker_tx,
         app_tx,
         reconnect_client,
@@ -676,6 +681,83 @@ impl Workbench {
         !self.session().approvals.is_empty()
     }
 
+    pub(super) fn has_active_elicitation(&self) -> bool {
+        !self.session().elicitations.is_empty()
+    }
+
+    pub(super) fn sync_elicitation_form(&mut self) {
+        let front = self.session().elicitations.front().map(|e| e.summary());
+        match front {
+            Some(summary) => {
+                if self
+                    .elicitation_form
+                    .as_ref()
+                    .is_none_or(|f| f.elicitation_id != summary.elicitation_id)
+                {
+                    self.elicitation_form = Some(ElicitationFormState::from_summary(&summary));
+                }
+            }
+            None => {
+                self.elicitation_form = None;
+            }
+        }
+    }
+
+    pub(super) fn resolve_front_elicitation(
+        &mut self,
+        terminal: &mut UiTerminal,
+        decision: workbench_proto::ElicitationDecision,
+    ) -> io::Result<()> {
+        let Some(front) = self.session().elicitations.front() else {
+            self.elicitation_form = None;
+            return Ok(());
+        };
+        let elicitation_id = front.elicitation_id.clone();
+        let session_id = self.session().meta.id.clone();
+        let is_remote = front.remote;
+
+        let summary_label = match &decision {
+            workbench_proto::ElicitationDecision::Accept { content } => {
+                if content.is_empty() {
+                    "accepted".to_owned()
+                } else {
+                    let pairs: Vec<String> =
+                        content.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("answered ({})", truncate_single_line(&pairs.join(", "), 64))
+                }
+            }
+            workbench_proto::ElicitationDecision::Decline => "declined".to_owned(),
+            workbench_proto::ElicitationDecision::Cancel => "cancelled".to_owned(),
+        };
+
+        if is_remote {
+            self.session_mut()
+                .elicitations
+                .dismiss_remote(&elicitation_id);
+            if let Err(err) = self.send_host_command(&ClientCommand::ResolveElicitation {
+                session_id,
+                elicitation_id: elicitation_id.clone(),
+                decision,
+            }) {
+                self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed sending elicitation answer to host: {err}"),
+                )?;
+            }
+        } else {
+            self.session_mut()
+                .elicitations
+                .resolve_by_id(&elicitation_id, decision);
+        }
+        self.sync_elicitation_form();
+        self.push_notice(
+            terminal,
+            Color::DarkGray,
+            format!("◈ question {elicitation_id}: {summary_label}"),
+        )
+    }
+
     pub(super) fn live_host_client(&self) -> Option<HostClient> {
         self.reconnect_client.raw_client()
     }
@@ -831,6 +913,8 @@ impl Workbench {
         self.clear_streamers();
         self.local_submitted_prompts.clear();
         self.session_mut().approvals.clear_remote();
+        self.session_mut().elicitations.clear_remote();
+        self.elicitation_form = None;
         if !self.has_active_approval() {
             self.approval_submode = ApprovalSubMode::Choose;
         }
@@ -1042,7 +1126,12 @@ impl Workbench {
                     for apr in snapshot.pending_approvals {
                         sess.approvals.enqueue_remote(apr);
                     }
+                    sess.elicitations.clear_remote();
+                    for elc in snapshot.pending_elicitations {
+                        sess.elicitations.enqueue_remote(elc);
+                    }
                 }
+                self.sync_elicitation_form();
                 // Record snapshot items in `remote_items` and mark historical completed items as
                 // already known so reconnects never re-dump scrollback.
                 self.remote_items.clear();
@@ -1136,8 +1225,44 @@ impl Workbench {
                     )?;
                 }
             }
-            ServerEvent::ElicitationRequested { .. } | ServerEvent::ElicitationResolved { .. } => {
-                // Interactive ACP elicitation cards are wired in Wave 3.
+            ServerEvent::ElicitationRequested {
+                session_id,
+                elicitation,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                let became_front = self
+                    .session_mut()
+                    .elicitations
+                    .enqueue_remote(elicitation.clone());
+                self.sync_elicitation_form();
+                if became_front && self.host.agent_config.notify_after_secs > 0 {
+                    let preview = truncate_single_line(&elicitation.message, 48);
+                    terminal.notify_user(&format!("anix-tui: agent question — {preview}"));
+                }
+            }
+            ServerEvent::ElicitationResolved {
+                session_id,
+                elicitation_id,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                if self
+                    .session_mut()
+                    .elicitations
+                    .dismiss_remote(&elicitation_id)
+                {
+                    self.sync_elicitation_form();
+                    self.push_notice(
+                        terminal,
+                        Color::DarkGray,
+                        format!("◈ question {elicitation_id} resolved by another client"),
+                    )?;
+                }
             }
             ServerEvent::Error {
                 session_id,
@@ -1642,6 +1767,8 @@ impl Workbench {
             || self.session().focused().is_some_and(|w| w.handle.busy);
         let title = if self.has_active_approval() {
             format!("⚠ anix-tui [approve] — {dir}")
+        } else if self.has_active_elicitation() {
+            format!("❓ anix-tui [question] — {dir}")
         } else if is_busy {
             format!("▶ anix-tui — {dir}")
         } else {
@@ -2416,7 +2543,10 @@ impl Workbench {
     /// Incrementally commit completed Markdown lines/blocks from the focused worker straight into
     /// native terminal scrollback during streaming, eliminating 5-line truncation and final jumps.
     fn commit_ready_stream(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if self.has_active_approval() || !matches!(self.overlay, Overlay::None) {
+        if self.has_active_approval()
+            || self.has_active_elicitation()
+            || !matches!(self.overlay, Overlay::None)
+        {
             return Ok(());
         }
         let width = self.term_width(terminal);
@@ -2571,6 +2701,7 @@ impl Workbench {
             && ctrl
             && self.input.is_empty()
             && !self.has_active_approval()
+            && !self.has_active_elicitation()
         {
             self.should_quit = true;
             return Ok(());
@@ -2582,6 +2713,13 @@ impl Workbench {
                     ApprovalDecision::Deny {
                         reason: Some("Cancelled by user (Ctrl+C)".into()),
                     },
+                )?;
+                return Ok(());
+            }
+            if self.has_active_elicitation() {
+                self.resolve_front_elicitation(
+                    terminal,
+                    workbench_proto::ElicitationDecision::Cancel,
                 )?;
                 return Ok(());
             }
@@ -2609,6 +2747,17 @@ impl Workbench {
         // Priority 1: Interactive Approval Card
         if self.has_active_approval() {
             return self.handle_approval_key(terminal, key);
+        }
+
+        // Priority 1b: Interactive ACP Elicitation Card (`elicitation/create`)
+        if self.has_active_elicitation() {
+            self.sync_elicitation_form();
+            if let Some(ref mut form) = self.elicitation_form {
+                if let ElicitationKeyOutcome::Resolve(decision) = form.handle_key(key) {
+                    return self.resolve_front_elicitation(terminal, decision);
+                }
+            }
+            return Ok(());
         }
 
         // Global live toggles

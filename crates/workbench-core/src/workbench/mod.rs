@@ -5,6 +5,7 @@
 //! Step 2 so TUI, WebUI, and Tauri Desktop share one runtime engine.
 
 pub mod approval;
+pub mod elicitation;
 pub mod runtime;
 pub mod timeline;
 
@@ -20,6 +21,9 @@ use crate::worker::WorkerSpec;
 pub use approval::{
     ApprovalDecision, ApprovalQueue, ApprovalSummary, EnqueueApprovalOutcome, QueuedApproval,
     ResolvedApproval,
+};
+pub use elicitation::{
+    ElicitationDecision, ElicitationMode, ElicitationQueue, ElicitationSummary, QueuedElicitation,
 };
 pub use runtime::{
     ActiveToolSnapshot, RuntimeEffect, SessionRuntime, SessionSnapshot, ToolRunState,

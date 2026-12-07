@@ -168,8 +168,27 @@ export type TimelinePatch =
       output_tokens?: number | null;
     }
   | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
+  | { op: 'set_tool_waiting'; seq: number; id: string; waiting: boolean }
   | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }
   | { op: 'reset'; seq: number; items: TimelineItem[] };
+
+export type ElicitationMode = 'form' | 'url';
+
+export interface ElicitationSummary {
+  elicitation_id: string;
+  session_id: string;
+  worker_id: string;
+  tool_call_id?: string | null;
+  mode: ElicitationMode;
+  message: string;
+  url?: string | null;
+  requested_schema?: Record<string, unknown> | null;
+}
+
+export type ElicitationDecision =
+  | { action: 'accept'; content: Record<string, unknown> }
+  | { action: 'decline' }
+  | { action: 'cancel' };
 
 export interface TimelineSnapshot {
   seq: number;
@@ -191,6 +210,7 @@ export interface SessionSnapshot {
   import_source?: string | null;
   workers: WorkerSnapshot[];
   pending_approvals: ApprovalSummary[];
+  pending_elicitations?: ElicitationSummary[];
   timeline: TimelineSnapshot;
 }
 
@@ -326,6 +346,12 @@ export type ClientCommand =
   | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
   | { type: 'interrupt'; session_id: string; worker_id?: string }
   | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
+  | {
+      type: 'resolve_elicitation';
+      session_id: string;
+      elicitation_id: string;
+      decision: ElicitationDecision;
+    }
   | { type: 'set_policy'; session_id: string; policy: ApprovalPolicy }
   | { type: 'set_model'; session_id: string; model: string; effort?: string }
   | { type: 'focus_worker'; session_id: string; worker_id: string }
@@ -349,6 +375,18 @@ export type ServerEvent =
     }
   | { type: 'approval_requested'; session_id: string; approval: ApprovalSummary; pending_count: number }
   | { type: 'approval_resolved'; session_id: string; approval_id: string; remaining_count: number }
+  | {
+      type: 'elicitation_requested';
+      session_id: string;
+      elicitation: ElicitationSummary;
+      pending_count: number;
+    }
+  | {
+      type: 'elicitation_resolved';
+      session_id: string;
+      elicitation_id: string;
+      remaining_count: number;
+    }
   | { type: 'sessions_changed' }
   | { type: 'error'; session_id?: string | null; message: string };
 

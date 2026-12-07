@@ -578,6 +578,7 @@ impl Workbench {
         self.local_submitted_prompts.clear();
         self.remote_items.clear();
         self.printed_items.clear();
+        self.elicitation_form = None;
         let safe_leaf = resolve_resumable_leaf(&new_meta.active_wal, new_meta.active_leaf);
         if safe_leaf != new_meta.active_leaf {
             new_meta.active_leaf = safe_leaf;

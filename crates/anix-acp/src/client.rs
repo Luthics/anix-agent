@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use acp_codec::{
     AcpClient, AcpEvent, ClientCapabilities, ClientInfo, ContentBlock, DEFAULT_PROTOCOL_VERSION,
-    EnvVarSpec, McpServerSpec, PermissionOutcome, PermissionRequest, RpcId, SessionUpdate,
+    ElicitationOutcome, ElicitationRequest, EnvVarSpec, McpServerSpec, PermissionOutcome,
+    PermissionRequest, RpcId, SessionUpdate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,30 +63,9 @@ impl PermissionPolicy {
     }
 
     pub fn decide(&self, req: &PermissionRequest) -> PermissionOutcome {
-        let allow_opt = || {
-            req.options
-                .iter()
-                .find(|o| o.kind == "allow_once")
-                .or_else(|| req.options.iter().find(|o| o.kind.starts_with("allow")))
-                .map(|o| PermissionOutcome::Selected {
-                    option_id: o.option_id.clone(),
-                })
-                .unwrap_or(PermissionOutcome::Cancelled)
-        };
-        let reject_opt = || {
-            req.options
-                .iter()
-                .find(|o| o.kind == "reject_once")
-                .or_else(|| req.options.iter().find(|o| o.kind.starts_with("reject")))
-                .map(|o| PermissionOutcome::Selected {
-                    option_id: o.option_id.clone(),
-                })
-                .unwrap_or(PermissionOutcome::Cancelled)
-        };
-
         match self {
-            Self::AllowAll => allow_opt(),
-            Self::DenyAll => reject_opt(),
+            Self::AllowAll => select_allow(req),
+            Self::DenyAll => select_reject(req),
             Self::ReadOnly => {
                 let kind = req
                     .tool_call
@@ -94,9 +74,9 @@ impl PermissionPolicy {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if matches!(kind.as_str(), "read" | "search" | "think") {
-                    allow_opt()
+                    select_allow(req)
                 } else {
-                    reject_opt()
+                    select_reject(req)
                 }
             }
         }
@@ -111,9 +91,46 @@ pub struct ApprovalBroker {
 }
 
 impl ApprovalBroker {
+    /// Read one NDJSON response line from `stream` while periodically polling `cancel_flag` so
+    /// pressing `Esc` immediately interrupts blocked approval/elicitation waits without deadlocking.
+    #[cfg(unix)]
+    fn read_response_cancellable(
+        stream: std::os::unix::net::UnixStream,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Option<String> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return None;
+            }
+            match reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => return Some(line),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Query the external approval broker for a `session/request_permission` prompt.
     #[cfg(unix)]
-    pub fn decide(&self, req: &PermissionRequest, cwd: &Path) -> PermissionOutcome {
+    pub fn decide(
+        &self,
+        req: &PermissionRequest,
+        cwd: &Path,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> PermissionOutcome {
         use std::os::unix::net::UnixStream;
 
         let cmd_label = format_permission_cmd(req);
@@ -121,6 +138,7 @@ impl ApprovalBroker {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let wire = json!({
+            "kind": "approval",
             "worker_id": self.worker_id,
             "session_id": session_id,
             "cmd": cmd_label,
@@ -139,11 +157,12 @@ impl ApprovalBroker {
         {
             return select_reject(req);
         }
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
+        let Some(line) = Self::read_response_cancellable(stream, cancel_flag) else {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return PermissionOutcome::Cancelled;
+            }
             return select_reject(req);
-        }
+        };
         let Ok(resp) = serde_json::from_str::<Value>(line.trim()) else {
             return select_reject(req);
         };
@@ -155,8 +174,77 @@ impl ApprovalBroker {
     }
 
     #[cfg(not(unix))]
-    pub fn decide(&self, req: &PermissionRequest, _cwd: &Path) -> PermissionOutcome {
+    pub fn decide(
+        &self,
+        req: &PermissionRequest,
+        _cwd: &Path,
+        _cancel_flag: Option<&AtomicBool>,
+    ) -> PermissionOutcome {
         select_reject(req)
+    }
+
+    /// Forward an interactive ACP `elicitation/create` form/URL prompt over the same UDS broker.
+    #[cfg(unix)]
+    pub fn elicit(
+        &self,
+        req: &ElicitationRequest,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ElicitationOutcome {
+        use std::os::unix::net::UnixStream;
+
+        let session_id = std::env::var("ANIX_SESSION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let wire = json!({
+            "kind": "elicitation",
+            "worker_id": self.worker_id,
+            "session_id": session_id,
+            "tool_call_id": req.tool_call_id,
+            "mode": req.mode,
+            "message": req.message,
+            "url": req.url,
+            "requested_schema": req.requested_schema,
+        });
+        let Ok(mut stream) = UnixStream::connect(&self.ipc_path) else {
+            return ElicitationOutcome::Cancel;
+        };
+        let Ok(encoded) = serde_json::to_string(&wire) else {
+            return ElicitationOutcome::Cancel;
+        };
+        if stream
+            .write_all(format!("{encoded}\n").as_bytes())
+            .and_then(|_| stream.flush())
+            .is_err()
+        {
+            return ElicitationOutcome::Cancel;
+        }
+        let Some(line) = Self::read_response_cancellable(stream, cancel_flag) else {
+            return ElicitationOutcome::Cancel;
+        };
+        let Ok(resp) = serde_json::from_str::<Value>(line.trim()) else {
+            return ElicitationOutcome::Cancel;
+        };
+        match resp.get("action").and_then(Value::as_str) {
+            Some("accept") => {
+                let content = resp
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                ElicitationOutcome::Accept { content }
+            }
+            Some("decline") => ElicitationOutcome::Decline,
+            _ => ElicitationOutcome::Cancel,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn elicit(
+        &self,
+        _req: &ElicitationRequest,
+        _cancel_flag: Option<&AtomicBool>,
+    ) -> ElicitationOutcome {
+        ElicitationOutcome::Cancel
     }
 }
 
@@ -165,6 +253,12 @@ fn select_allow(req: &PermissionRequest) -> PermissionOutcome {
         .iter()
         .find(|o| o.kind == "allow_once")
         .or_else(|| req.options.iter().find(|o| o.kind.starts_with("allow")))
+        .or_else(|| {
+            req.options.iter().find(|o| {
+                let low = o.option_id.to_ascii_lowercase();
+                low.contains("allow") || low.contains("approve") || low == "yes"
+            })
+        })
         .map(|o| PermissionOutcome::Selected {
             option_id: o.option_id.clone(),
         })
@@ -176,6 +270,12 @@ fn select_reject(req: &PermissionRequest) -> PermissionOutcome {
         .iter()
         .find(|o| o.kind == "reject_once")
         .or_else(|| req.options.iter().find(|o| o.kind.starts_with("reject")))
+        .or_else(|| {
+            req.options.iter().find(|o| {
+                let low = o.option_id.to_ascii_lowercase();
+                low.contains("reject") || low.contains("deny") || low == "no"
+            })
+        })
         .map(|o| PermissionOutcome::Selected {
             option_id: o.option_id.clone(),
         })
@@ -255,6 +355,8 @@ pub struct MediationMetrics {
     pub tool_calls_seen: usize,
     pub tool_calls_by_kind: BTreeMap<String, usize>,
     pub permission_requests: usize,
+    #[serde(default)]
+    pub elicitation_requests: usize,
     pub fs_read_calls: usize,
     pub fs_write_calls: usize,
     pub terminal_creates: usize,
@@ -951,7 +1053,7 @@ impl AcpProcess {
                     self.record_update_metrics(update);
                 }
                 other if cancel_sent => self.handle_cancelling_side_event(&other)?,
-                other => self.handle_side_event(&other)?,
+                other => self.handle_side_event_cancellable(&other, cancel_flag)?,
             }
             if !timeout.is_zero() {
                 deadline = Some(Instant::now() + timeout);
@@ -1026,6 +1128,14 @@ impl AcpProcess {
                     .map_err(|e| e.to_string())?;
                 self.write_line(&line)?;
             }
+            AcpEvent::ElicitationRequested { id, .. } => {
+                self.metrics.elicitation_requests += 1;
+                let line = self
+                    .codec
+                    .encode_elicitation_response(id, &ElicitationOutcome::Cancel)
+                    .map_err(|e| e.to_string())?;
+                self.write_line(&line)?;
+            }
             AcpEvent::FsReadTextFile { id, .. }
             | AcpEvent::FsWriteTextFile { id, .. }
             | AcpEvent::TerminalCreate { id, .. }
@@ -1064,6 +1174,14 @@ impl AcpProcess {
     }
 
     fn handle_side_event(&mut self, ev: &AcpEvent) -> Result<(), String> {
+        self.handle_side_event_cancellable(ev, None)
+    }
+
+    fn handle_side_event_cancellable(
+        &mut self,
+        ev: &AcpEvent,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(), String> {
         match ev {
             AcpEvent::SessionUpdate { update, .. } => {
                 self.record_update_metrics(update);
@@ -1073,13 +1191,26 @@ impl AcpProcess {
                 let outcome = if is_anix_orchestrator_tool(request) {
                     select_allow(request)
                 } else if let Some(ref broker) = self.approval_broker {
-                    broker.decide(request, &self.cwd)
+                    broker.decide(request, &self.cwd, cancel_flag)
                 } else {
                     self.permission_policy.decide(request)
                 };
                 let line = self
                     .codec
                     .encode_permission_response(id, &outcome)
+                    .map_err(|e| e.to_string())?;
+                self.write_line(&line)?;
+            }
+            AcpEvent::ElicitationRequested { id, request } => {
+                self.metrics.elicitation_requests += 1;
+                let outcome = if let Some(ref broker) = self.approval_broker {
+                    broker.elicit(request, cancel_flag)
+                } else {
+                    ElicitationOutcome::Cancel
+                };
+                let line = self
+                    .codec
+                    .encode_elicitation_response(id, &outcome)
                     .map_err(|e| e.to_string())?;
                 self.write_line(&line)?;
             }

@@ -57,14 +57,36 @@ pub struct FsCapabilities {
     pub write_text_file: bool,
 }
 
+/// Elicitation capabilities advertised by interactive ACP clients during `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<Value>,
+}
+
+impl ElicitationCapabilities {
+    /// Advertise support for both `form` (JSON Schema) and `url` elicitation modes.
+    pub fn form_and_url() -> Self {
+        Self {
+            form: Some(json!({})),
+            url: Some(json!({})),
+        }
+    }
+}
+
 /// Client capabilities advertised to the ACP agent during `initialize`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilities {
     #[serde(default)]
     pub fs: FsCapabilities,
     #[serde(default)]
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationCapabilities>,
 }
 
 /// Optional client metadata sent during `initialize`.
@@ -145,6 +167,42 @@ impl PermissionOutcome {
                     "outcome": "cancelled"
                 }
             }),
+        }
+    }
+}
+
+/// Agent-initiated `elicitation/create` interactive form/URL prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationRequest {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub mode: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
+    pub raw: Value,
+}
+
+/// Response sent back to an ACP agent for `elicitation/create`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationOutcome {
+    Accept { content: Map<String, Value> },
+    Decline,
+    Cancel,
+}
+
+impl ElicitationOutcome {
+    pub fn to_result_value(&self) -> Value {
+        match self {
+            Self::Accept { content } => json!({
+                "action": "accept",
+                "content": Value::Object(content.clone()),
+            }),
+            Self::Decline => json!({ "action": "decline" }),
+            Self::Cancel => json!({ "action": "cancel" }),
         }
     }
 }
@@ -249,6 +307,10 @@ pub enum AcpEvent {
     PermissionRequested {
         id: RpcId,
         request: PermissionRequest,
+    },
+    ElicitationRequested {
+        id: RpcId,
+        request: ElicitationRequest,
     },
     FsReadTextFile {
         id: RpcId,
@@ -563,6 +625,15 @@ impl AcpClient {
         &self,
         id: &RpcId,
         outcome: &PermissionOutcome,
+    ) -> Result<String, CodecError> {
+        self.encode_response_ok(id, outcome.to_result_value())
+    }
+
+    /// Encode an `elicitation/create` response.
+    pub fn encode_elicitation_response(
+        &self,
+        id: &RpcId,
+        outcome: &ElicitationOutcome,
     ) -> Result<String, CodecError> {
         self.encode_response_ok(id, outcome.to_result_value())
     }
@@ -884,6 +955,46 @@ fn dispatch_agent_request(id: RpcId, method: &str, params: Value, out: &mut Vec<
                     session_id,
                     tool_call,
                     options,
+                    raw: params,
+                },
+            });
+        }
+        "elicitation/create" => {
+            let session_id = str_field(&params, "sessionId");
+            let tool_call_id = params
+                .get("toolCallId")
+                .or_else(|| params.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let requested_schema = params
+                .get("requestedSchema")
+                .or_else(|| params.get("requested_schema"))
+                .cloned();
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if url.is_some() && requested_schema.is_none() {
+                        "url".to_owned()
+                    } else {
+                        "form".to_owned()
+                    }
+                });
+            let message = str_field(&params, "message");
+            out.push(AcpEvent::ElicitationRequested {
+                id,
+                request: ElicitationRequest {
+                    session_id,
+                    tool_call_id,
+                    mode,
+                    message,
+                    url,
+                    requested_schema,
                     raw: params,
                 },
             });

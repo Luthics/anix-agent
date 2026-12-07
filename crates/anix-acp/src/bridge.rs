@@ -21,8 +21,8 @@ use std::thread;
 use std::time::Duration;
 
 use acp_codec::{
-    AcpEvent, ClientCapabilities, ContentBlock, EnvVarSpec, FsCapabilities, McpServerSpec,
-    SessionUpdate,
+    AcpEvent, ClientCapabilities, ContentBlock, ElicitationCapabilities, EnvVarSpec,
+    FsCapabilities, McpServerSpec, SessionUpdate,
 };
 use anix_proto::ir::MediaAttachment;
 use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
@@ -302,6 +302,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             write_text_file: opts.advertise_fs && opts.permission == PermissionPolicy::AllowAll,
         },
         terminal: opts.advertise_terminal && opts.permission == PermissionPolicy::AllowAll,
+        // Q6: Only advertise interactive `elicitation/create` when an interactive host UI
+        // broker (`approve_ipc` + attached trace fd) is present; headless Hive/subagent runs
+        // omit this capability so ACP agents never hang waiting for human form input.
+        elicitation: (opts.approve_ipc.is_some() && trace.is_attached())
+            .then(ElicitationCapabilities::form_and_url),
     };
 
     let init = proc.initialize(caps, boot_timeout)?;

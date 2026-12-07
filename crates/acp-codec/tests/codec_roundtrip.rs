@@ -18,6 +18,7 @@ fn round_trips_full_acp_lifecycle_under_tiny_byte_chunks() {
                     write_text_file: true,
                 },
                 terminal: true,
+                elicitation: None,
             },
             Some(ClientInfo {
                 name: "anix-acp".into(),
@@ -208,4 +209,100 @@ fn parses_observed_agy_acp_session_info_and_usage_fields() {
         AcpEvent::PromptDone { id, stop_reason, usage: Some(u), .. }
             if id == &prompt_id && stop_reason == "end_turn" && u["totalTokens"] == 28712
     ));
+}
+
+#[test]
+fn round_trips_standard_acp_elicitation_create_and_capabilities() {
+    use acp_codec::{ElicitationCapabilities, ElicitationOutcome};
+
+    let mut client = AcpClient::new();
+    let (_init_id, init_line) = client
+        .encode_initialize(
+            DEFAULT_PROTOCOL_VERSION,
+            ClientCapabilities {
+                elicitation: Some(ElicitationCapabilities::form_and_url()),
+                ..ClientCapabilities::default()
+            },
+            None,
+        )
+        .expect("encode init with elicitation");
+    let init_json: Value = serde_json::from_str(init_line.trim()).expect("valid init json");
+    assert_eq!(
+        init_json["params"]["clientCapabilities"]["elicitation"],
+        json!({ "form": {}, "url": {} })
+    );
+
+    let elicit_frame = json!({
+        "jsonrpc": "2.0",
+        "id": "elicit-42",
+        "method": "elicitation/create",
+        "params": {
+            "sessionId": "s1",
+            "toolCallId": "tc-9",
+            "mode": "form",
+            "message": "Please answer the clarifying questions:",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "1. Target language?",
+                        "oneOf": [
+                            { "const": "1", "title": "Rust (Recommended)" },
+                            { "const": "2", "title": "Go" }
+                        ]
+                    },
+                    "q1_other": { "type": "string", "title": "Other" }
+                },
+                "required": ["q1"]
+            }
+        }
+    });
+    let mut events = Vec::new();
+    client.feed_bytes(format!("{elicit_frame}\n").as_bytes(), &mut events);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        AcpEvent::ElicitationRequested { id, request } => {
+            assert_eq!(id, &RpcId::Str("elicit-42".into()));
+            assert_eq!(request.session_id, "s1");
+            assert_eq!(request.tool_call_id.as_deref(), Some("tc-9"));
+            assert_eq!(request.mode, "form");
+            assert!(request.requested_schema.is_some());
+        }
+        other => panic!("expected ElicitationRequested, got {other:?}"),
+    }
+
+    let mut content = serde_json::Map::new();
+    content.insert("q1".into(), json!("1"));
+    let resp_line = client
+        .encode_elicitation_response(
+            &RpcId::Str("elicit-42".into()),
+            &ElicitationOutcome::Accept { content },
+        )
+        .expect("encode accept");
+    let resp_json: Value = serde_json::from_str(resp_line.trim()).expect("valid resp json");
+    assert_eq!(
+        resp_json,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "elicit-42",
+            "result": {
+                "action": "accept",
+                "content": { "q1": "1" }
+            }
+        })
+    );
+
+    let cancel_line = client
+        .encode_elicitation_response(&RpcId::Num(7), &ElicitationOutcome::Cancel)
+        .expect("encode cancel");
+    let cancel_json: Value = serde_json::from_str(cancel_line.trim()).expect("valid cancel json");
+    assert_eq!(
+        cancel_json,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": { "action": "cancel" }
+        })
+    );
 }

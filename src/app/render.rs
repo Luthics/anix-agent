@@ -94,6 +94,11 @@ impl Workbench {
         if self.has_active_approval() {
             return 5 + input_h + sb_h;
         }
+        if let Some(ref form) = self.elicitation_form
+            && self.has_active_elicitation()
+        {
+            return form.desired_height() + input_h + sb_h;
+        }
         match &self.overlay {
             Overlay::Sessions(_) => 14 + extra_sb,
             Overlay::Config(_) => 13 + extra_sb,
@@ -260,6 +265,7 @@ impl Workbench {
         // When the live slash / `@path` completion palette is open, dock the sleek prompt
         // directly above the live dropdown.
         if !self.has_active_approval()
+            && !self.has_active_elicitation()
             && matches!(self.overlay, Overlay::None)
             && let Some(menu) = self.input.completion()
         {
@@ -277,8 +283,11 @@ impl Workbench {
             return;
         }
 
-        // Active approval card or `/tree` / `/workers` overlay
-        if self.has_active_approval() || !matches!(self.overlay, Overlay::None) {
+        // Active approval card, ACP elicitation card, or `/tree` / `/workers` overlay
+        if self.has_active_approval()
+            || self.has_active_elicitation()
+            || !matches!(self.overlay, Overlay::None)
+        {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
@@ -289,6 +298,11 @@ impl Workbench {
                 .split(area);
             if let Some(active) = self.active_approval() {
                 self.render_approval_card(f, active, chunks[0]);
+            } else if let Some(ref form) = self.elicitation_form
+                && self.has_active_elicitation()
+            {
+                let behind = self.session().elicitations.len().saturating_sub(1);
+                form.render(f, chunks[0], behind);
             } else {
                 match &self.overlay {
                     Overlay::Tree {
@@ -2747,6 +2761,8 @@ impl Workbench {
             "reconnecting"
         } else if self.has_active_approval() {
             "approve"
+        } else if self.has_active_elicitation() {
+            "question"
         } else if let Some(w) = st
             && w.handle.busy
         {

@@ -1200,6 +1200,7 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
             write_text_file: false,
         },
         terminal: false,
+        elicitation: None,
     };
     let init = proc.initialize(caps, boot_timeout)?;
     let supports_load = init

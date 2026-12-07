@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use anix_proto::trace::ContextWatermark;
 use tokio::sync::broadcast;
 use uuid::Uuid;
-use workbench_core::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval};
+use workbench_core::approve::{
+    ApprovalResponseWire, ApprovalServer, PendingApproval, PendingElicitation,
+};
 use workbench_core::config::{AgentConfig, AgentState};
 use workbench_core::import::discover_all_sessions;
 use workbench_core::models::{
@@ -70,6 +72,7 @@ enum PumpEvent {
         msg: Box<WorkerMessage>,
     },
     Approval(PendingApproval),
+    Elicitation(PendingElicitation),
     Tick,
 }
 
@@ -125,9 +128,16 @@ impl WorkbenchEngine {
 
         let (pump_tx, pump_rx) = mpsc::channel::<PumpEvent>();
         let pump_tx_apr = pump_tx.clone();
-        let approval_server = ApprovalServer::start(&store.runtime_dir, move |pending| {
-            let _ = pump_tx_apr.send(PumpEvent::Approval(pending));
-        })?;
+        let pump_tx_elc = pump_tx.clone();
+        let approval_server = ApprovalServer::start_with_elicitation(
+            &store.runtime_dir,
+            move |pending| {
+                let _ = pump_tx_apr.send(PumpEvent::Approval(pending));
+            },
+            move |pending| {
+                let _ = pump_tx_elc.send(PumpEvent::Elicitation(pending));
+            },
+        )?;
 
         // Periodic 1s tick for polling exited workers / expired hold leases.
         let pump_tx_tick = pump_tx.clone();
@@ -408,6 +418,10 @@ impl WorkbenchEngine {
                     self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
                     self.handle_incoming_approval(pending);
                 }
+                PumpEvent::Elicitation(pending) => {
+                    self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
+                    self.handle_incoming_elicitation(pending);
+                }
                 PumpEvent::Tick => {
                     self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
                     self.handle_tick();
@@ -616,6 +630,40 @@ impl WorkbenchEngine {
                         to_emit.push(ServerEvent::SessionsChanged);
                     }
                 }
+            }
+        }
+        for ev in to_emit {
+            self.emit(ev);
+        }
+    }
+
+    fn handle_incoming_elicitation(&self, pending: PendingElicitation) {
+        let mut to_emit: Vec<ServerEvent> = Vec::new();
+        {
+            let Ok(mut guard) = self.inner.lock() else {
+                pending.cancel();
+                return;
+            };
+            let target_session_id = pending
+                .session_id
+                .as_deref()
+                .filter(|sid| guard.host.session(sid).is_some())
+                .map(str::to_owned)
+                .unwrap_or_else(|| guard.host.active_session_id().to_owned());
+
+            if let Some(sess) = guard.host.session_mut(&target_session_id) {
+                let (summary, _) = sess
+                    .elicitations
+                    .enqueue(target_session_id.clone(), pending);
+                let pending_count = sess.elicitations.len();
+                to_emit.push(ServerEvent::ElicitationRequested {
+                    session_id: target_session_id,
+                    elicitation: summary,
+                    pending_count,
+                });
+                to_emit.push(ServerEvent::SessionsChanged);
+            } else {
+                pending.cancel();
             }
         }
         for ev in to_emit {
@@ -1504,10 +1552,29 @@ impl WorkbenchEngine {
             ClientCommand::ResolveElicitation {
                 session_id,
                 elicitation_id,
-                decision: _,
-            } => Err(format!(
-                "no pending elicitation `{elicitation_id}` in session `{session_id}`"
-            )),
+                decision,
+            } => {
+                let resolved_count = {
+                    let mut guard = self.inner.lock().unwrap();
+                    let Some(sess) = guard.host.session_mut(&session_id) else {
+                        return Err(format!("session `{session_id}` not found"));
+                    };
+                    if sess.elicitations.resolve_by_id(&elicitation_id, decision) {
+                        Some(sess.elicitations.len())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(remaining_count) = resolved_count {
+                    self.emit(ServerEvent::ElicitationResolved {
+                        session_id,
+                        elicitation_id,
+                        remaining_count,
+                    });
+                    self.emit(ServerEvent::SessionsChanged);
+                }
+                Ok(None)
+            }
             ClientCommand::SendPrompt {
                 session_id,
                 worker_id,

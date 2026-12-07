@@ -57,6 +57,7 @@ pub fn run_probe(opts: &ProbeOptions) -> Result<ProbeReport, String> {
             write_text_file: true,
         },
         terminal: true,
+        elicitation: None,
     };
 
     let init = proc.initialize(caps, timeout)?;

@@ -14,9 +14,10 @@ use std::sync::mpsc;
 use std::thread;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::platform::{self, LocalIpcServer, LocalIpcStream};
-use workbench_proto::ApprovalPolicy;
+use workbench_proto::{ApprovalPolicy, ElicitationDecision, ElicitationMode};
 
 const DENY_TO_MODEL_EXIT: u8 = 126;
 const ABORT_TEMPFAIL_EXIT: u8 = 75;
@@ -72,6 +73,91 @@ pub enum ApprovalResponseWire {
     Allow { cmd: String },
     Deny { reason: String },
     Abort { reason: String },
+}
+
+/// Interactive ACP `elicitation/create` request sent over the shared UDS broker socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElicitationRequestWire {
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub mode: ElicitationMode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
+}
+
+/// Live ACP elicitation request delivered from the UDS server thread to the host engine.
+#[derive(Debug)]
+pub struct PendingElicitation {
+    pub worker_id: String,
+    pub session_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub mode: ElicitationMode,
+    pub message: String,
+    pub url: Option<String>,
+    pub requested_schema: Option<Value>,
+    reply_tx: Option<mpsc::SyncSender<ElicitationDecision>>,
+}
+
+impl PendingElicitation {
+    /// Construct a display-only elicitation mirrored from a remote host daemon.
+    pub fn detached(
+        worker_id: impl Into<String>,
+        tool_call_id: Option<String>,
+        mode: ElicitationMode,
+        message: impl Into<String>,
+        url: Option<String>,
+        requested_schema: Option<Value>,
+    ) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            session_id: None,
+            tool_call_id,
+            mode,
+            message: message.into(),
+            url,
+            requested_schema,
+            reply_tx: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(
+        worker_id: impl Into<String>,
+        message: impl Into<String>,
+        requested_schema: Option<Value>,
+    ) -> (Self, mpsc::Receiver<ElicitationDecision>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                worker_id: worker_id.into(),
+                session_id: None,
+                tool_call_id: None,
+                mode: ElicitationMode::Form,
+                message: message.into(),
+                url: None,
+                requested_schema,
+                reply_tx: Some(tx),
+            },
+            rx,
+        )
+    }
+
+    pub fn resolve(mut self, decision: ElicitationDecision) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(decision);
+        }
+    }
+
+    pub fn cancel(self) {
+        self.resolve(ElicitationDecision::Cancel);
+    }
 }
 
 /// Live approval request delivered from the UDS server thread to the `App` event loop.
@@ -154,8 +240,19 @@ impl ApprovalServer {
         runtime_dir: &Path,
         on_request: impl Fn(PendingApproval) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_elicitation(runtime_dir, on_request, |pending| {
+            pending.cancel();
+        })
+    }
+
+    /// Start the UDS broker accepting both legacy shell `ApprovalRequestWire` and tagged
+    /// ACP `ElicitationRequestWire` (`"kind": "elicitation"`) requests on the same `0600` socket.
+    pub fn start_with_elicitation(
+        runtime_dir: &Path,
+        on_approval: impl Fn(PendingApproval) + Send + 'static,
+        on_elicitation: impl Fn(PendingElicitation) + Send + 'static,
+    ) -> io::Result<Self> {
         let ipc = LocalIpcServer::bind(runtime_dir, "ap", move |stream| {
-            let (reply_tx, reply_rx) = mpsc::sync_channel::<ApprovalResponseWire>(1);
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => return,
@@ -164,7 +261,41 @@ impl ApprovalServer {
             if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
                 return;
             }
-            let Ok(req) = serde_json::from_str::<ApprovalRequestWire>(line.trim()) else {
+            let trimmed = line.trim();
+            let Ok(raw_val) = serde_json::from_str::<Value>(trimmed) else {
+                let _ = write_response(
+                    stream,
+                    &ApprovalResponseWire::Abort {
+                        reason: "malformed broker request".into(),
+                    },
+                );
+                return;
+            };
+
+            if raw_val.get("kind").and_then(Value::as_str) == Some("elicitation") {
+                let Ok(req) = serde_json::from_value::<ElicitationRequestWire>(raw_val) else {
+                    let _ = write_json_response(stream, &ElicitationDecision::Cancel);
+                    return;
+                };
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<ElicitationDecision>(1);
+                on_elicitation(PendingElicitation {
+                    worker_id: req.worker_id,
+                    session_id: req.session_id,
+                    tool_call_id: req.tool_call_id,
+                    mode: req.mode,
+                    message: req.message,
+                    url: req.url,
+                    requested_schema: req.requested_schema,
+                    reply_tx: Some(reply_tx),
+                });
+                thread::spawn(move || {
+                    let resp = reply_rx.recv().unwrap_or(ElicitationDecision::Cancel);
+                    let _ = write_json_response(stream, &resp);
+                });
+                return;
+            }
+
+            let Ok(req) = serde_json::from_value::<ApprovalRequestWire>(raw_val) else {
                 let _ = write_response(
                     stream,
                     &ApprovalResponseWire::Abort {
@@ -173,8 +304,8 @@ impl ApprovalServer {
                 );
                 return;
             };
-
-            on_request(PendingApproval {
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<ApprovalResponseWire>(1);
+            on_approval(PendingApproval {
                 worker_id: req.worker_id,
                 session_id: req.session_id,
                 cmd: req.cmd,
@@ -199,7 +330,11 @@ impl ApprovalServer {
     }
 }
 
-fn write_response(mut stream: LocalIpcStream, resp: &ApprovalResponseWire) -> io::Result<()> {
+fn write_response(stream: LocalIpcStream, resp: &ApprovalResponseWire) -> io::Result<()> {
+    write_json_response(stream, resp)
+}
+
+fn write_json_response<T: Serialize>(mut stream: LocalIpcStream, resp: &T) -> io::Result<()> {
     let mut line =
         serde_json::to_string(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     line.push('\n');

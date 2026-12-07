@@ -29,6 +29,7 @@ pub use workbench_proto::{
 };
 
 use super::approval::ApprovalQueue;
+use super::elicitation::ElicitationQueue;
 use super::timeline::{NoticeSeverity, TimelinePatch, TimelineProjection};
 
 /// Active or recently finished shell/tool invocation tracked by a worker.
@@ -574,6 +575,7 @@ pub struct SessionRuntime {
     pub focused_worker: String,
     pub next_worker_seq: u32,
     pub approvals: ApprovalQueue,
+    pub elicitations: ElicitationQueue,
     pub timeline: TimelineProjection,
 }
 
@@ -609,6 +611,7 @@ impl SessionRuntime {
             focused_worker: "main".into(),
             next_worker_seq: 1,
             approvals: ApprovalQueue::new(policy, always_allowed),
+            elicitations: ElicitationQueue::new(),
             timeline: TimelineProjection::new(),
         }
     }
@@ -667,6 +670,7 @@ impl SessionRuntime {
     /// Abort pending approvals and gracefully terminate all supervised workers and subagents.
     pub fn shutdown_all_workers(&mut self) {
         self.approvals.abort_all("workbench shutting down");
+        self.elicitations.cancel_all();
         for (_, mut w) in std::mem::take(&mut self.workers) {
             for sub in &w.active_subagents {
                 if let Some(pid) = sub.pid
@@ -681,10 +685,10 @@ impl SessionRuntime {
     }
 
     pub fn workers_snapshot(&self, now: Instant) -> Vec<WorkerSnapshot> {
-        let awaiting_approval = !self.approvals.is_empty();
+        let awaiting_user = !self.approvals.is_empty() || !self.elicitations.is_empty();
         self.workers
             .iter()
-            .map(|(wid, st)| st.snapshot(wid, now, awaiting_approval))
+            .map(|(wid, st)| st.snapshot(wid, now, awaiting_user))
             .collect()
     }
 
@@ -708,7 +712,7 @@ impl SessionRuntime {
             import_source: effective_import_source(&self.meta),
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
-            pending_elicitations: Vec::new(),
+            pending_elicitations: self.elicitations.summaries(),
             timeline: self.timeline.snapshot_limited(limit_turns),
         }
     }

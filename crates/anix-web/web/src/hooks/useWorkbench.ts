@@ -100,6 +100,16 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         }
         break;
       }
+      case 'set_tool_waiting': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'tool_call') {
+            next[idx] = { ...item, seq: p.seq };
+          }
+        }
+        break;
+      }
       case 'finish_tool': {
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
@@ -351,6 +361,30 @@ export function useWorkbench() {
                 ...prev,
                 pending_approvals: prev.pending_approvals.filter(
                   (a) => a.approval_id !== msg.approval_id,
+                ),
+              };
+            });
+            break;
+          }
+          case 'elicitation_requested': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              const existing = prev.pending_elicitations ?? [];
+              const exists = existing.some(
+                (e) => e.elicitation_id === msg.elicitation.elicitation_id,
+              );
+              const pending_elicitations = exists ? existing : [...existing, msg.elicitation];
+              return { ...prev, pending_elicitations };
+            });
+            break;
+          }
+          case 'elicitation_resolved': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              return {
+                ...prev,
+                pending_elicitations: (prev.pending_elicitations ?? []).filter(
+                  (e) => e.elicitation_id !== msg.elicitation_id,
                 ),
               };
             });

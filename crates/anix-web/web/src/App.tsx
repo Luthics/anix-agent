@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, Folder, Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
+import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
 import { InspectorPanel } from './components/InspectorPanel';
@@ -527,6 +528,17 @@ export function App() {
                   type: 'resolve_approval',
                   session_id: snapshot.session_id,
                   approval_id,
+                  decision,
+                })
+              }
+            />
+            <ElicitationBanner
+              elicitations={snapshot.pending_elicitations ?? []}
+              onResolve={(elicitation_id, decision) =>
+                sendCommand({
+                  type: 'resolve_elicitation',
+                  session_id: snapshot.session_id,
+                  elicitation_id,
                   decision,
                 })
               }
