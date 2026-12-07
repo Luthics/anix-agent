@@ -60,6 +60,8 @@ pub const DEFAULT_SAFE_COMMANDS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequestWire {
     pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub cmd: String,
     pub cwd: String,
 }
@@ -76,12 +78,29 @@ pub enum ApprovalResponseWire {
 #[derive(Debug)]
 pub struct PendingApproval {
     pub worker_id: String,
+    pub session_id: Option<String>,
     pub cmd: String,
     pub cwd: String,
     reply_tx: Option<mpsc::SyncSender<ApprovalResponseWire>>,
 }
 
 impl PendingApproval {
+    /// Construct a display-only approval mirrored from a remote host daemon (resolved over IPC,
+    /// not via a local `approve-wrap` Unix socket).
+    pub fn detached(
+        worker_id: impl Into<String>,
+        cmd: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            session_id: None,
+            cmd: cmd.into(),
+            cwd: cwd.into(),
+            reply_tx: None,
+        }
+    }
+
     #[cfg(test)]
     pub fn new_for_test(
         worker_id: impl Into<String>,
@@ -92,6 +111,7 @@ impl PendingApproval {
         (
             Self {
                 worker_id: worker_id.into(),
+                session_id: None,
                 cmd: cmd.into(),
                 cwd: cwd.into(),
                 reply_tx: Some(tx),
@@ -156,6 +176,7 @@ impl ApprovalServer {
 
             on_request(PendingApproval {
                 worker_id: req.worker_id,
+                session_id: req.session_id,
                 cmd: req.cmd,
                 cwd: req.cwd,
                 reply_tx: Some(reply_tx),
@@ -261,8 +282,12 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         }
     };
 
+    let session_id = env::var("ANIX_SESSION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let req = ApprovalRequestWire {
         worker_id: worker_id.to_owned(),
+        session_id,
         cmd: cmd_str,
         cwd,
     };

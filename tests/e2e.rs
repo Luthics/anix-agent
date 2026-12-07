@@ -340,6 +340,7 @@ for line in sys.stdin:
             acp_bin: None,
             acp_resume_session: None,
             acp_log_path: None,
+            hive_inbox: None,
         },
         ev_tx.clone(),
     )
@@ -499,6 +500,7 @@ for line in sys.stdin:
             acp_bin: None,
             acp_resume_session: None,
             acp_log_path: None,
+            hive_inbox: None,
         },
         ev_tx.clone(),
     )

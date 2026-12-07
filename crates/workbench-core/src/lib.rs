@@ -6,7 +6,10 @@
 
 pub mod approve;
 pub mod config;
+pub mod hostclient;
 pub mod import;
+pub mod lockfile;
+pub mod mirror;
 pub mod models;
 pub mod platform;
 pub mod pricing;

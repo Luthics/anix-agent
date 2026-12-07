@@ -262,6 +262,9 @@ pub enum ClientCommand {
         text: String,
         #[serde(default)]
         media_ids: Vec<String>,
+        /// Optional local `(mime, path)` attachments forwarded by same-machine attached TUIs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_media: Vec<(String, PathBuf)>,
     },
     /// Interrupt the busy worker (`SIGINT`).
     Interrupt {
@@ -318,8 +321,28 @@ pub enum ClientCommand {
         #[serde(default)]
         fork: bool,
     },
+    /// Terminate a non-`main` background worker owned by the host.
+    StopWorker {
+        session_id: String,
+        worker_id: String,
+    },
     /// Rename a session.
     RenameSession { session_id: String, title: String },
+    /// Dynamically register a local Hive peer / channel sidecar (auto-unregistered on disconnect).
+    RegisterPeer {
+        id: String,
+        endpoint: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+        #[serde(default)]
+        taints: Vec<String>,
+        #[serde(default)]
+        cost_tier: Option<u8>,
+    },
+    /// Unregister a dynamically registered Hive peer.
+    UnregisterPeer { id: String },
 }
 
 /// Typed live events broadcast from `anix-web` to connected WebUI / Desktop clients over `/ws`.
@@ -361,6 +384,31 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         message: String,
+    },
+}
+
+/// Frames streamed from the `anix-agent` host daemon to attached frontends over a local socket.
+///
+/// One process owns every worker; TUI / WebUI / mobile clients attach, send
+/// [`ClientCommand`]s, and mirror the exact same live stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostFrame {
+    /// Handshake sent immediately after the socket is accepted.
+    Hello {
+        pid: u32,
+        version: String,
+        socket: String,
+        hostname: String,
+    },
+    /// High-level workbench event (snapshots, timeline patches, approvals, worker telemetry).
+    Event { event: ServerEvent },
+    /// Raw `--trace-fd` JSONL line mirrored from the host-owned worker process.
+    Trace {
+        session_id: String,
+        worker_id: String,
+        instance_id: u64,
+        line: String,
     },
 }
 

@@ -117,8 +117,12 @@ impl ApprovalBroker {
         use std::os::unix::net::UnixStream;
 
         let cmd_label = format_permission_cmd(req);
+        let session_id = std::env::var("ANIX_SESSION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let wire = json!({
             "worker_id": self.worker_id,
+            "session_id": session_id,
             "cmd": cmd_label,
             "cwd": cwd.display().to_string(),
         });

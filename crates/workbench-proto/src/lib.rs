@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
 pub use protocol::{
     ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
-    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
-    SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
-    WorkerSnapshot,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostFrame, HostInfo,
+    ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
+    WalTreeResponse, WorkerSnapshot,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
@@ -86,6 +86,8 @@ pub struct ApprovalSummary {
     pub worker_id: String,
     pub cmd: String,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_allow_bin: Option<String>,
 }
 
 /// Decision submitted by any UI client (TUI key, WebUI button, Desktop notification).

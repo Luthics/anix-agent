@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anix_acp::cli::AcpCommand;
 use anix_hive::cli::HiveCommand;
-use anix_web::WebCliArgs;
+use anix_web::{DaemonCliArgs, WebCliArgs};
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
 
@@ -22,6 +22,23 @@ pub struct Cli {
     /// Resume the most recent session for this working directory (or a specific session ID).
     #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "latest")]
     pub resume: Option<String>,
+
+    /// Attach to a running `anix-agent` host (no `PATH` means `<state dir>/anix-agent/host.sock`).
+    ///
+    /// The host owns every worker; this TUI mirrors the identical live stream, so a WebUI,
+    /// another TUI, or a phone can drive the same session concurrently.
+    #[arg(
+        short = 'a',
+        long = "attach",
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_name = "PATH"
+    )]
+    pub attach: Option<PathBuf>,
+
+    /// Never connect to a host daemon; always spawn local workers (legacy single-frontend mode).
+    #[arg(long = "no-host", conflicts_with = "attach")]
+    pub no_host: bool,
 
     /// Explicit `config.toml` forwarded to `anix --config`.
     #[arg(long = "config", value_name = "FILE")]
@@ -74,6 +91,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum SubCommand {
+    /// Start a headless host daemon: it owns every worker and serves the attach socket (no UI).
+    #[command(name = "daemon")]
+    Daemon(Box<DaemonCliArgs>),
+
     /// Start the unified WebUI workbench server (optionally with `--hive` Mesh on the same port).
     #[command(name = "web")]
     Web(Box<WebCliArgs>),

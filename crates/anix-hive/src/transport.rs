@@ -1,6 +1,7 @@
 //! Pluggable transport dispatcher:
 //! - Built-in `maildir://` (or bare path, including Windows `C:\...`)
-//! - Built-in `hive://host:port` (zero-dependency HTTP/1.1 Mesh gateway link)
+//! - Built-in `anixh://host:port` (or legacy `hive://host:port`) direct HTTP/1.1 P2P Mesh link
+//! - Built-in `relay://<node_id>` outbound WebSocket DERP tunnel
 //! - External executable plugins (`anix-hive-transport-<scheme>[.exe]`) speaking JSON over stdio
 
 use std::io::Write;
@@ -10,6 +11,7 @@ use std::process::{Command, Stdio};
 use hive_router::{Endpoint, MaildirEnvelope};
 use serde::{Deserialize, Serialize};
 
+use crate::relay::RelayClientHandle;
 use crate::{maildir, mesh_http};
 
 /// Outcome of delivering an outbound routed envelope to a next-hop `Endpoint`.
@@ -51,6 +53,7 @@ struct PluginReply {
 pub struct TransportDispatcher {
     plugins_dir: Option<PathBuf>,
     mesh_token: Option<String>,
+    relay: Option<RelayClientHandle>,
 }
 
 impl TransportDispatcher {
@@ -58,11 +61,37 @@ impl TransportDispatcher {
         Self {
             plugins_dir,
             mesh_token,
+            relay: None,
         }
+    }
+
+    pub fn with_relay(mut self, relay: Option<RelayClientHandle>) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    pub fn set_mesh_token(&mut self, token: Option<String>) {
+        self.mesh_token = token;
+    }
+
+    pub fn set_relay(&mut self, relay: Option<RelayClientHandle>) {
+        self.relay = relay;
     }
 
     pub fn deliver(
         &self,
+        endpoint: &Endpoint,
+        envelope: &MaildirEnvelope,
+        timeout_ms: u64,
+    ) -> Result<DeliveryOutcome, String> {
+        self.deliver_to_peer("", endpoint, envelope, timeout_ms)
+    }
+
+    /// Deliver an envelope to `peer_id` at `endpoint`, automatically falling back from direct
+    /// `hive://` P2P HTTP to the Relay/DERP WebSocket tunnel if direct HTTP fails.
+    pub fn deliver_to_peer(
+        &self,
+        peer_id: &str,
         endpoint: &Endpoint,
         envelope: &MaildirEnvelope,
         timeout_ms: u64,
@@ -75,14 +104,40 @@ impl TransportDispatcher {
                 })?;
                 Ok(DeliveryOutcome::AsyncAccepted)
             }
-            Some("hive") => {
-                mesh_http::send_remote_envelope(
+            Some("relay") => {
+                let target_node = if !endpoint.target().is_empty() {
+                    endpoint.target()
+                } else {
+                    peer_id
+                };
+                let Some(ref relay) = self.relay else {
+                    return Err(format!(
+                        "cannot deliver to `relay://{target_node}`: relay client not configured"
+                    ));
+                };
+                relay.deliver(target_node, envelope.clone())?;
+                Ok(DeliveryOutcome::AsyncAccepted)
+            }
+            Some("anixh") | Some("hive") => {
+                match mesh_http::send_remote_envelope(
                     endpoint.as_str(),
                     self.mesh_token.as_deref(),
                     envelope,
                     timeout_ms,
-                )?;
-                Ok(DeliveryOutcome::AsyncAccepted)
+                ) {
+                    Ok(()) => Ok(DeliveryOutcome::AsyncAccepted),
+                    Err(direct_err) => {
+                        // Direct-first + DERP fallback (just like Tailscale!).
+                        if !peer_id.is_empty()
+                            && let Some(ref relay) = self.relay
+                            && relay.is_connected()
+                            && relay.deliver(peer_id, envelope.clone()).is_ok()
+                        {
+                            return Ok(DeliveryOutcome::AsyncAccepted);
+                        }
+                        Err(direct_err)
+                    }
+                }
             }
             Some(scheme) => self.deliver_via_plugin(scheme, endpoint, envelope, timeout_ms),
         }

@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::daemon::{DaemonConfig, HiveGateway};
+use crate::reconciler::DeploymentSpec;
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 
 #[cfg(unix)]
@@ -59,8 +60,8 @@ pub fn install_shutdown_handler() -> Arc<AtomicBool> {
     flag
 }
 
-/// Top-level `hive.toml` configuration for `anix-hive up`.
-#[derive(Debug, Clone, Deserialize)]
+/// Top-level `hive.toml` configuration for `anix-hive up` and `anix-agent daemon`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HiveStackConfig {
     #[serde(default = "default_node_id")]
@@ -83,9 +84,21 @@ pub struct HiveStackConfig {
     pub lan_hint: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<String>,
-    #[serde(default)]
+    /// Public Relay/DERP hub URL (e.g. `https://vps:3777`) for outbound WS directory & NAT traversal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// Whether `advertise` is directly reachable by peers over Tailscale/LAN (defaults to `advertise.is_some()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_reachable: Option<bool>,
+    /// K8s-style node scheduling labels (`os`, `arch` are populated automatically if omitted).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// K8s-style node taints (e.g. `["prod:NoSchedule"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_md: Option<PathBuf>,
     #[serde(default = "default_poll_ms")]
     pub poll_ms: u64,
@@ -99,12 +112,15 @@ pub struct HiveStackConfig {
     pub spawner: SpawnerSection,
     #[serde(default)]
     pub webui: WebUiSection,
-    #[serde(default, rename = "service")]
+    /// Declarative local agent deployments reconciled by `anix-agent daemon` (supports Scale-to-Zero).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "deployment")]
+    pub deployments: Vec<DeploymentSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "service")]
     pub services: Vec<ServiceSection>,
 }
 
 /// Optional in-process Agent Spawner Peer section (`[spawner]`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnerSection {
     #[serde(default)]
@@ -138,7 +154,7 @@ impl Default for SpawnerSection {
 }
 
 /// Optional external `anix-hive-webui` process section (`[webui]`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebUiSection {
     #[serde(default)]
@@ -163,7 +179,7 @@ impl Default for WebUiSection {
 }
 
 /// Optional generic Layer 4 sidecar process (`[[service]]`), e.g. `anix-channel-feishu`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSection {
     pub name: String,
@@ -262,6 +278,10 @@ impl HiveStackConfig {
             lan_hint: self.lan_hint.clone(),
             token: self.token.clone(),
             seeds: self.seeds.clone(),
+            relay_url: self.relay.clone(),
+            direct_reachable: self.direct_reachable.unwrap_or(self.advertise.is_some()),
+            labels: self.labels.clone(),
+            taints: self.taints.clone(),
             join_md_path: self.join_md.as_ref().map(|p| expand_tilde(p)),
             poll_interval_ms: self.poll_ms,
             reload_interval_ms: 2_000,
@@ -331,6 +351,11 @@ impl HiveStackConfig {
 
 /// Locate the default `hive.toml` path (`./hive.toml` if present, else `~/.config/anix-hive/hive.toml`).
 pub fn resolve_default_config_path() -> PathBuf {
+    if let Ok(p) = env::var("ANIX_HIVE_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return expand_tilde(Path::new(p.trim()));
+    }
     let local = PathBuf::from("hive.toml");
     if local.is_file() {
         return local;
@@ -698,6 +723,7 @@ fn normalize_http_entry(raw: &str) -> String {
     let stripped = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("anixh://"))
         .or_else(|| trimmed.strip_prefix("hive://"))
         .unwrap_or(trimmed);
     let host_port = if let Some(port) = stripped.strip_prefix("0.0.0.0:") {

@@ -11,20 +11,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hive_router::{
-    Endpoint, HiveRouter, MaildirEnvelope, MaildirHeaders, ReplyAction, RouteAction, RouterConfig,
+    Endpoint, HiveRouter, KEY_CANCEL_TARGET, KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_TRACE_ID,
+    MaildirEnvelope, MaildirHeaders, MessageKind, ReplyAction, RouteAction, RouterConfig,
 };
 use uuid::Uuid;
 
 use crate::maildir::MultiDirWatcher;
 use crate::mesh_http::{
-    MeshHttpServer, MeshSharedState, PeerAnnouncement, RouteEventRecord, TopologyPeerView,
-    TopologySnapshot, WakeSignal,
+    KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
+    PeerAnnouncement, RouteEventRecord, TopologyPeerView, TopologySnapshot, WakeSignal,
 };
+use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
 use crate::{maildir, mesh_http, registry};
 
 const DEFAULT_REPO_URL: &str = "https://git.i.yii.asia/luthics/anix-hive";
 const MAX_RECENT_EVENTS: usize = 64;
+const MAX_IDEMPOTENCY_ENTRIES: usize = 512;
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
+const MAX_KNOWN_PEER_HINTS: usize = 16;
 
 /// Configuration for running an `anix-hive daemon` gateway instance.
 #[derive(Debug, Clone)]
@@ -44,6 +49,15 @@ pub struct DaemonConfig {
     pub token: Option<String>,
     /// Seed gateway URIs (e.g. `hive://100.64.0.1:19001`) to gossip with periodically.
     pub seeds: Vec<String>,
+    /// Optional public Relay/DERP hub URL (e.g. `https://vps:3777` or `http://vps:3777`) for
+    /// outbound WebSocket directory sync and NAT/firewall traversal.
+    pub relay_url: Option<String>,
+    /// Whether this node's `advertise_addr` can be dialed directly by other nodes (Tailscale/LAN).
+    pub direct_reachable: bool,
+    /// Node scheduling labels advertised across the cluster (e.g. `os=macos`, `gpu=m3`).
+    pub labels: BTreeMap<String, String>,
+    /// Node scheduling taints (e.g. `prod:NoSchedule`).
+    pub taints: Vec<String>,
     /// Optional custom Markdown file served at `GET /join.md`.
     pub join_md_path: Option<PathBuf>,
     pub poll_interval_ms: u64,
@@ -70,6 +84,10 @@ impl Default for DaemonConfig {
             lan_hint: None,
             token: None,
             seeds: Vec::new(),
+            relay_url: None,
+            direct_reachable: false,
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
             join_md_path: None,
             poll_interval_ms: 50,
             reload_interval_ms: 2_000,
@@ -87,21 +105,40 @@ impl Default for DaemonConfig {
 pub struct HiveGateway {
     cfg: DaemonConfig,
     reply_inbox_dir: PathBuf,
+    dlq_dir: PathBuf,
     router: HiveRouter,
     dispatcher: TransportDispatcher,
     mesh_server: Option<MeshHttpServer>,
     mesh_shared: Option<Arc<MeshSharedState>>,
     wakeup: Arc<WakeSignal>,
     gossip_rx: mpsc::Receiver<PeerAnnouncement>,
+    local_peer_rx: mpsc::Receiver<LocalPeerCmd>,
+    relay_dir_tx: mpsc::Sender<Vec<RelayPeerInfo>>,
+    relay_dir_rx: mpsc::Receiver<Vec<RelayPeerInfo>>,
+    relay_client: Option<RelayClientHandle>,
+    last_relay_connected: bool,
     /// Peer IDs learned dynamically via Mesh gossip + last-seen monotonic lease timestamp.
     dynamic_peer_ids: BTreeSet<String>,
     dynamic_peer_last_seen: BTreeMap<String, Instant>,
+    /// Reachable `anixh://` endpoints learned transitively via `PeerAnnouncement.known_peers`.
+    discovered_p2p_peers: BTreeSet<String>,
+    /// Peer IDs learned dynamically from the Relay/DERP directory.
+    relay_peer_ids: BTreeSet<String>,
+    /// Local peers dynamically registered in-memory by plugins/sidecars or `HiveReconciler`.
+    registered_local_peer_ids: BTreeSet<String>,
+    /// Optional TTL lease deadlines for externally registered local peers (auto-evicted on expiry).
+    registered_local_peer_deadlines: BTreeMap<String, Instant>,
+    /// Bounded idempotency dedup cache (`key -> (recorded_at, exit_code, body)`).
+    idempotency_cache: BTreeMap<String, (Instant, i32, String)>,
+    /// Active requests carrying an idempotency key (`orig_msg_id -> idempotency_key`).
+    inflight_idempotency: BTreeMap<String, String>,
     self_revision: u64,
     recent_events: VecDeque<RouteEventRecord>,
     event_seq: u64,
     started_at: Instant,
     last_reload: Instant,
     last_gossip: Option<Instant>,
+    last_gossip_failed: bool,
 }
 
 impl HiveGateway {
@@ -124,6 +161,9 @@ impl HiveGateway {
         let reply_inbox_dir = cfg.inbox_dir.join(".hive-replies");
         maildir::ensure_maildir(&reply_inbox_dir)
             .map_err(|e| format!("failed initializing internal reply inbox: {e}"))?;
+        let dlq_dir = cfg.inbox_dir.join("dead_letter");
+        maildir::ensure_maildir(&dlq_dir)
+            .map_err(|e| format!("failed initializing dead-letter queue: {e}"))?;
 
         let mut router = HiveRouter::new(
             cfg.node_id.clone(),
@@ -139,7 +179,17 @@ impl HiveGateway {
         }
 
         let (gossip_tx, gossip_rx) = mpsc::channel();
+        let (local_peer_tx, local_peer_rx) = mpsc::channel();
+        let (relay_dir_tx, relay_dir_rx) = mpsc::channel();
         let wakeup = Arc::new(WakeSignal::new());
+
+        // Auto-populate standard `os` and `arch` labels if not explicitly set.
+        cfg.labels
+            .entry("os".into())
+            .or_insert_with(|| std::env::consts::OS.to_string());
+        cfg.labels
+            .entry("arch".into())
+            .or_insert_with(|| std::env::consts::ARCH.to_string());
 
         let (mesh_server, mesh_shared) = if let Some(adv) = embedded_advertise {
             let effective_adv = cfg.advertise_addr.clone().unwrap_or(adv);
@@ -163,6 +213,7 @@ impl HiveGateway {
                 reply_inbox_dir.clone(),
                 join_md,
                 gossip_tx,
+                local_peer_tx,
                 Arc::clone(&wakeup),
             );
             (None, Some(shared))
@@ -190,33 +241,85 @@ impl HiveGateway {
                 reply_inbox_dir.clone(),
                 join_md,
                 gossip_tx,
+                local_peer_tx,
                 Arc::clone(&wakeup),
             )?;
             let shared = srv.shared();
             (Some(srv), Some(shared))
         } else {
-            (None, None)
+            // Local-only mode: zero open TCP ports, still expose `MeshSharedState` for local
+            // daemon topology inspection and dynamic plugin registration.
+            let adv = cfg
+                .advertise_addr
+                .clone()
+                .unwrap_or_else(|| format!("local://{}", cfg.node_id));
+            let shared = MeshSharedState::new(
+                cfg.node_id.clone(),
+                adv,
+                cfg.token.clone(),
+                cfg.inbox_dir.clone(),
+                reply_inbox_dir.clone(),
+                String::new(),
+                gossip_tx,
+                local_peer_tx,
+                Arc::clone(&wakeup),
+            );
+            (None, Some(shared))
         };
 
-        let dispatcher = TransportDispatcher::new(cfg.plugins_dir.clone(), cfg.token.clone());
+        let relay_client = cfg.relay_url.clone().map(|url| {
+            let init_self = RelaySelfInfo {
+                node_id: cfg.node_id.clone(),
+                advertise_addr: cfg.advertise_addr.clone(),
+                direct_reachable: cfg.direct_reachable && cfg.advertise_addr.is_some(),
+                capabilities: vec![format!("ping.{}", cfg.node_id.to_ascii_lowercase())],
+                labels: cfg.labels.clone(),
+                taints: cfg.taints.clone(),
+            };
+            start_relay_client(
+                url,
+                cfg.token.clone(),
+                init_self,
+                cfg.inbox_dir.clone(),
+                reply_inbox_dir.clone(),
+                Arc::clone(&wakeup),
+                relay_dir_tx.clone(),
+            )
+        });
+
+        let dispatcher = TransportDispatcher::new(cfg.plugins_dir.clone(), cfg.token.clone())
+            .with_relay(relay_client.clone());
         let now = Instant::now();
         let gw = Self {
             cfg,
             reply_inbox_dir,
+            dlq_dir,
             router,
             dispatcher,
             mesh_server,
             mesh_shared,
             wakeup,
             gossip_rx,
+            local_peer_rx,
+            relay_dir_tx,
+            relay_dir_rx,
+            relay_client,
+            last_relay_connected: false,
             dynamic_peer_ids: BTreeSet::new(),
             dynamic_peer_last_seen: BTreeMap::new(),
+            discovered_p2p_peers: BTreeSet::new(),
+            relay_peer_ids: BTreeSet::new(),
+            registered_local_peer_ids: BTreeSet::new(),
+            registered_local_peer_deadlines: BTreeMap::new(),
+            idempotency_cache: BTreeMap::new(),
+            inflight_idempotency: BTreeMap::new(),
             self_revision: 1,
             recent_events: VecDeque::new(),
             event_seq: 0,
             started_at: now,
             last_reload: now,
             last_gossip: None,
+            last_gossip_failed: false,
         };
         gw.refresh_self_announcement();
         gw.publish_topology();
@@ -246,8 +349,12 @@ impl HiveGateway {
     pub fn mesh_advertise(&self) -> Option<String> {
         self.mesh_shared
             .as_ref()
-            .map(|s| s.advertise.clone())
+            .map(|s| s.advertise())
             .or_else(|| self.cfg.advertise_addr.clone())
+    }
+
+    pub fn dlq_dir(&self) -> &Path {
+        &self.dlq_dir
     }
 
     fn now_ms(&self) -> u64 {
@@ -264,23 +371,111 @@ impl HiveGateway {
         let mut topology_changed = false;
 
         // 0a. Ingest inbound gossip announcements (silent on unchanged keepalives).
+        let mut transitive_discovered = false;
+        let mut inbound_peer_changed = false;
         while let Ok(ann) = self.gossip_rx.try_recv() {
-            if self.upsert_dynamic_peer(ann, "inbound") {
+            let (changed, new_hints) = self.upsert_dynamic_peer(ann, "inbound");
+            if changed {
                 topology_changed = true;
+                inbound_peer_changed = true;
+            }
+            if new_hints {
+                transitive_discovered = true;
+            }
+        }
+        if inbound_peer_changed {
+            self.refresh_self_announcement();
+            transitive_discovered = true;
+        }
+
+        // 0a2. Apply dynamic local peer registrations (with optional TTL leases) & hot-reloads.
+        let mut local_caps_changed = false;
+        while let Ok(cmd) = self.local_peer_rx.try_recv() {
+            match cmd {
+                LocalPeerCmd::Register { card, ttl_secs } => {
+                    let id = card.id.clone();
+                    self.dynamic_peer_ids.remove(&id);
+                    self.relay_peer_ids.remove(&id);
+                    self.registered_local_peer_ids.insert(id.clone());
+                    if let Some(secs) = ttl_secs.filter(|&s| s > 0) {
+                        self.registered_local_peer_deadlines
+                            .insert(id.clone(), Instant::now() + Duration::from_secs(secs));
+                    } else {
+                        self.registered_local_peer_deadlines.remove(&id);
+                    }
+                    let prev = self
+                        .router
+                        .peer_states()
+                        .into_iter()
+                        .find(|st| st.card.id == id)
+                        .map(|st| st.card.clone());
+                    if prev.as_ref() != Some(&card) {
+                        self.router.register_peer(card);
+                        topology_changed = true;
+                        local_caps_changed = true;
+                    }
+                }
+                LocalPeerCmd::Unregister(id) => {
+                    self.registered_local_peer_ids.remove(&id);
+                    self.registered_local_peer_deadlines.remove(&id);
+                    if self.router.remove_peer(&id) {
+                        topology_changed = true;
+                        local_caps_changed = true;
+                    }
+                }
+                LocalPeerCmd::ReloadNetwork(reload) => {
+                    self.apply_network_reload(*reload);
+                    topology_changed = true;
+                    local_caps_changed = true;
+                }
+            }
+        }
+        // Expire any TTL-leased external service registrations whose heartbeat elapsed.
+        if !self.registered_local_peer_deadlines.is_empty() {
+            let now = Instant::now();
+            let expired_local: Vec<String> = self
+                .registered_local_peer_deadlines
+                .iter()
+                .filter(|(_, dl)| now >= **dl)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired_local {
+                self.registered_local_peer_deadlines.remove(&id);
+                self.registered_local_peer_ids.remove(&id);
+                if self.router.remove_peer(&id) {
+                    topology_changed = true;
+                    local_caps_changed = true;
+                }
             }
         }
 
+        // 0a3. Apply live Relay/DERP directory snapshots (instant add/update/disconnect eviction).
+        while let Ok(peers) = self.relay_dir_rx.try_recv() {
+            if self.apply_relay_directory(peers) {
+                topology_changed = true;
+            }
+        }
+        let cur_relay_conn = self
+            .relay_client
+            .as_ref()
+            .is_some_and(RelayClientHandle::is_connected);
+        if cur_relay_conn != self.last_relay_connected {
+            self.last_relay_connected = cur_relay_conn;
+            topology_changed = true;
+        }
+
         // 0b. Periodic local peer file hot-reload; if local peers/caps changed, bump revision
-        //     and immediately push delta to remote seeds (event-driven, zero waiting for keepalive).
-        let mut local_caps_changed = false;
+        //     and immediately push delta to remote seeds & relay.
         if self.last_reload.elapsed() >= Duration::from_millis(self.cfg.reload_interval_ms) {
             if self.reload_peers() {
                 topology_changed = true;
                 local_caps_changed = true;
-                self.self_revision = self.self_revision.saturating_add(1);
-                self.refresh_self_announcement();
             }
             self.last_reload = Instant::now();
+        }
+        if local_caps_changed {
+            self.self_revision = self.self_revision.saturating_add(1);
+            self.refresh_self_announcement();
         }
 
         // 0c. Expire stale dynamic peer leases (e.g. remote host shut down cleanly or crashed).
@@ -288,19 +483,29 @@ impl HiveGateway {
             topology_changed = true;
         }
 
-        // 0d. Event-driven immediate push on local change, OR low-frequency silent keepalive (30s).
-        let gossip_due = local_caps_changed
-            || match self.last_gossip {
-                None => !self.cfg.seeds.is_empty(),
-                Some(t) => {
-                    !self.cfg.seeds.is_empty()
-                        && t.elapsed() >= Duration::from_millis(self.cfg.gossip_interval_ms)
-                }
-            };
-        if gossip_due && !self.cfg.seeds.is_empty() {
-            if self.run_seed_gossip() {
+        // 0d. Event-driven immediate push on local change or transitive peer discovery, fast retry
+        //     (1.5s) while a seed is unreachable during startup/restart, OR silent 30s keepalive.
+        let has_gossip_targets = !self.cfg.seeds.is_empty()
+            || !self.dynamic_peer_ids.is_empty()
+            || !self.discovered_p2p_peers.is_empty();
+        let retry_interval = if self.last_gossip_failed {
+            Duration::from_millis(self.cfg.gossip_interval_ms.min(1_500))
+        } else {
+            Duration::from_millis(self.cfg.gossip_interval_ms)
+        };
+        let gossip_due = has_gossip_targets
+            && (local_caps_changed
+                || transitive_discovered
+                || match self.last_gossip {
+                    None => !self.cfg.seeds.is_empty() || !self.discovered_p2p_peers.is_empty(),
+                    Some(t) => t.elapsed() >= retry_interval,
+                });
+        if gossip_due {
+            let (changed, any_failed) = self.run_seed_gossip();
+            if changed {
                 topology_changed = true;
             }
+            self.last_gossip_failed = any_failed;
             self.last_gossip = Some(Instant::now());
         }
 
@@ -332,18 +537,117 @@ impl HiveGateway {
             self.execute_reply_action(action);
         }
 
-        // 3. Drain new inbound requests from the gateway Maildir.
+        // 3. Drain new inbound requests (and cancel frames) from the gateway Maildir.
         if let Ok(inbound) = maildir::claim_new(&self.cfg.inbox_dir) {
             for claimed in inbound {
                 processed += 1;
+                let mut envelope = claimed.envelope;
+                if MessageKind::from_headers(&envelope.headers) == MessageKind::Cancel {
+                    let target_id = envelope
+                        .headers
+                        .extra
+                        .get(KEY_CANCEL_TARGET)
+                        .cloned()
+                        .or_else(|| envelope.headers.in_reply_to.clone())
+                        .unwrap_or_default();
+                    if !target_id.is_empty()
+                        && let Some(cancel_action) =
+                            self.router.cancel_inflight(&target_id, Self::next_hop_id())
+                    {
+                        self.inflight_idempotency
+                            .remove(&cancel_action.original_message_id);
+                        self.record_event(
+                            "cancel",
+                            target_id.clone(),
+                            Some(cancel_action.peer_id.clone()),
+                            Some(130),
+                            format!("hop={}", cancel_action.hop_message_id),
+                        );
+                        let _ = self.dispatcher.deliver_to_peer(
+                            &cancel_action.peer_id,
+                            &cancel_action.endpoint,
+                            &cancel_action.cancel_envelope,
+                            5_000,
+                        );
+                        if let Some(ref rt) = cancel_action.reply_to {
+                            self.deliver_reply_to(
+                                rt,
+                                &cancel_action.original_message_id,
+                                &self.cfg.node_id,
+                                130,
+                                "[anix-hive] request canceled",
+                                cancel_action.trace_id.as_deref(),
+                                MessageKind::Reply,
+                            );
+                        }
+                    }
+                    maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
+                    continue;
+                }
+
+                // Auto-assign `Anix-X-Trace-Id` on ingress when caller omitted it.
+                let trace_id = envelope
+                    .headers
+                    .extra
+                    .entry(KEY_TRACE_ID.into())
+                    .or_insert_with(|| format!("tr-{}", &Uuid::new_v4().simple().to_string()[..12]))
+                    .clone();
+
+                // Deduplicate non-idempotent requests by `Anix-X-Idempotency-Key`.
+                if let Some(idem_key) = envelope
+                    .headers
+                    .extra
+                    .get(KEY_IDEMPOTENCY_KEY)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    self.prune_idempotency_cache();
+                    if let Some((_, cached_code, cached_body)) =
+                        self.idempotency_cache.get(&idem_key).cloned()
+                    {
+                        let orig_id = envelope.message_id().to_string();
+                        self.record_event(
+                            "idempotent_hit",
+                            envelope
+                                .headers
+                                .extra
+                                .get("to")
+                                .cloned()
+                                .unwrap_or_default(),
+                            Some(self.cfg.node_id.clone()),
+                            Some(cached_code),
+                            format!("key={idem_key} trace={trace_id}"),
+                        );
+                        if let Some(ref rt) = envelope.headers.reply_to {
+                            self.deliver_reply_to(
+                                rt,
+                                &orig_id,
+                                &self.cfg.node_id,
+                                cached_code,
+                                &cached_body,
+                                Some(&trace_id),
+                                MessageKind::Reply,
+                            );
+                        }
+                        maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
+                        continue;
+                    }
+                    self.inflight_idempotency
+                        .insert(envelope.message_id().to_string(), idem_key);
+                }
+
                 let now_ms = self.now_ms();
-                let action = self.router.route_inbound(
-                    claimed.envelope,
-                    Self::next_hop_id(),
-                    &reply_ep,
-                    now_ms,
-                );
-                self.execute_route_action(action);
+                let orig_copy = envelope.clone();
+                let action =
+                    self.router
+                        .route_inbound(envelope, Self::next_hop_id(), &reply_ep, now_ms);
+                if matches!(action, RouteAction::Reject { .. }) {
+                    self.inflight_idempotency.remove(orig_copy.message_id());
+                    if let RouteAction::Reject { ref reason, .. } = action {
+                        self.archive_dead_letter(&orig_copy, reason);
+                    }
+                }
+                self.execute_route_action(action, Some(&trace_id));
                 maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
             }
         }
@@ -378,15 +682,181 @@ impl HiveGateway {
         }
         #[cfg(unix)]
         self.wakeup.set_wake_fd(-1);
+        if let Some(ref relay) = self.relay_client {
+            relay.shutdown();
+        }
+    }
+
+    fn apply_network_reload(&mut self, reload: NetworkReloadConfig) {
+        let listen_changed = self.cfg.listen_addr != reload.listen_addr;
+        let relay_changed =
+            self.cfg.relay_url != reload.relay_url || self.cfg.token != reload.token;
+
+        self.cfg.listen_addr = reload.listen_addr;
+        self.cfg.advertise_addr = reload.advertise_addr;
+        self.cfg.token = reload.token;
+        self.cfg.seeds = reload.seeds;
+        self.cfg.relay_url = reload.relay_url;
+        self.cfg.direct_reachable = reload.direct_reachable;
+        self.cfg.labels = reload.labels;
+        self.cfg
+            .labels
+            .entry("os".into())
+            .or_insert_with(|| std::env::consts::OS.to_string());
+        self.cfg
+            .labels
+            .entry("arch".into())
+            .or_insert_with(|| std::env::consts::ARCH.to_string());
+        self.cfg.taints = reload.taints;
+
+        if let Some(ref shared) = self.mesh_shared {
+            shared.set_token(self.cfg.token.clone());
+            let new_adv = self
+                .cfg
+                .advertise_addr
+                .clone()
+                .or_else(|| self.cfg.listen_addr.clone())
+                .unwrap_or_else(|| format!("local://{}", self.cfg.node_id));
+            shared.set_advertise(new_adv);
+
+            if listen_changed {
+                // Drop old listener first so rebinding the same port succeeds cleanly.
+                self.mesh_server = None;
+                if let Some(ref listen) = self.cfg.listen_addr {
+                    match MeshHttpServer::start_with_shared(listen, Arc::clone(shared)) {
+                        Ok(srv) => {
+                            if self.cfg.advertise_addr.is_none() {
+                                shared.set_advertise(srv.local_addr().to_string());
+                            }
+                            self.mesh_server = Some(srv);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[anix-hive:{}] hot-reload failed binding `{listen}`: {err}",
+                                self.cfg.node_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if relay_changed {
+            if let Some(old_relay) = self.relay_client.take() {
+                old_relay.shutdown();
+            }
+            self.last_relay_connected = false;
+            // Clear stale relay-only peers when switching/removing relay.
+            let old_relay_ids: Vec<String> = self.relay_peer_ids.iter().cloned().collect();
+            for id in old_relay_ids {
+                self.relay_peer_ids.remove(&id);
+                if !self.dynamic_peer_ids.contains(&id) {
+                    self.router.remove_peer(&id);
+                }
+            }
+            if let Some(ref url) = self.cfg.relay_url {
+                let ann = self.current_announcement();
+                let init_self = RelaySelfInfo {
+                    node_id: self.cfg.node_id.clone(),
+                    advertise_addr: self.cfg.advertise_addr.clone(),
+                    direct_reachable: self.cfg.direct_reachable
+                        && self.cfg.advertise_addr.is_some(),
+                    capabilities: ann.capabilities,
+                    labels: ann.labels,
+                    taints: ann.taints,
+                };
+                self.relay_client = Some(start_relay_client(
+                    url.clone(),
+                    self.cfg.token.clone(),
+                    init_self,
+                    self.cfg.inbox_dir.clone(),
+                    self.reply_inbox_dir.clone(),
+                    Arc::clone(&self.wakeup),
+                    self.relay_dir_tx.clone(),
+                ));
+            }
+        }
+
+        self.dispatcher.set_mesh_token(self.cfg.token.clone());
+        self.dispatcher.set_relay(self.relay_client.clone());
+        self.last_gossip = None;
+        self.last_gossip_failed = false;
+        self.self_revision = self.self_revision.saturating_add(1);
+        self.refresh_self_announcement();
+        self.record_event(
+            "reload",
+            "",
+            Some(self.cfg.node_id.clone()),
+            Some(0),
+            format!(
+                "listen={} seeds={} relay={}",
+                self.cfg.listen_addr.as_deref().unwrap_or("none"),
+                self.cfg.seeds.len(),
+                self.cfg.relay_url.as_deref().unwrap_or("none")
+            ),
+        );
+    }
+
+    fn prune_idempotency_cache(&mut self) {
+        self.idempotency_cache
+            .retain(|_, (ts, _, _)| ts.elapsed() < IDEMPOTENCY_TTL);
+        while self.idempotency_cache.len() > MAX_IDEMPOTENCY_ENTRIES {
+            if let Some(oldest_key) = self
+                .idempotency_cache
+                .iter()
+                .min_by_key(|(_, (ts, _, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.idempotency_cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn archive_dead_letter(&self, original: &MaildirEnvelope, reason: &str) {
+        let mut dlq_env = original.clone();
+        dlq_env
+            .headers
+            .extra
+            .insert("dlq-reason".into(), reason.to_owned());
+        let _ = maildir::deliver_maildir(&self.dlq_dir, &dlq_env);
+    }
+
+    fn dlq_count(&self) -> usize {
+        fs::read_dir(self.dlq_dir.join("new"))
+            .ok()
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.path().is_file())
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     fn current_announcement(&self) -> PeerAnnouncement {
         let mut caps: BTreeSet<String> = BTreeSet::new();
         caps.insert(format!("ping.{}", self.cfg.node_id.to_ascii_lowercase()));
+        let mut known_peers: Vec<KnownPeerHint> = Vec::new();
         for st in self.router.peer_states() {
-            if st.card.enabled && !self.dynamic_peer_ids.contains(&st.card.id) {
+            if !st.card.enabled {
+                continue;
+            }
+            if !self.dynamic_peer_ids.contains(&st.card.id)
+                && !self.relay_peer_ids.contains(&st.card.id)
+            {
                 for c in &st.card.capabilities {
                     caps.insert(c.to_ascii_lowercase());
+                }
+            } else if self.dynamic_peer_ids.contains(&st.card.id)
+                && known_peers.len() < MAX_KNOWN_PEER_HINTS
+            {
+                let ep = st.card.endpoint.as_str();
+                if ep.starts_with("anixh://") || ep.starts_with("hive://") {
+                    known_peers.push(KnownPeerHint {
+                        node_id: st.card.id.clone(),
+                        advertise: ep.to_string(),
+                    });
                 }
             }
         }
@@ -397,8 +867,11 @@ impl HiveGateway {
                 .unwrap_or_else(|| self.cfg.node_id.clone()),
             revision: self.self_revision,
             capabilities: caps.into_iter().collect(),
+            labels: self.cfg.labels.clone(),
+            taints: self.cfg.taints.clone(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            known_peers,
         }
     }
 
@@ -440,8 +913,12 @@ impl HiveGateway {
                 endpoint: st.card.endpoint.as_str().to_string(),
                 scheme: st.card.endpoint.scheme().unwrap_or("maildir").to_string(),
                 capabilities: st.card.capabilities.clone(),
+                labels: st.card.labels.clone(),
+                taints: st.card.taints.clone(),
                 is_relay: st.card.is_relay,
-                dynamic: self.dynamic_peer_ids.contains(&st.card.id),
+                dynamic: self.dynamic_peer_ids.contains(&st.card.id)
+                    || self.relay_peer_ids.contains(&st.card.id)
+                    || self.registered_local_peer_ids.contains(&st.card.id),
                 enabled: st.card.enabled,
                 cost_tier: st.card.cost_tier,
                 max_concurrency: st.card.max_concurrency,
@@ -456,37 +933,106 @@ impl HiveGateway {
             ok: true,
             node_id: self.cfg.node_id.clone(),
             advertise: ann.advertise,
+            listen: self
+                .mesh_server
+                .as_ref()
+                .map(|s| s.local_addr().to_string())
+                .or_else(|| self.cfg.listen_addr.clone()),
+            seeds: self.cfg.seeds.clone(),
+            relay_url: self.cfg.relay_url.clone(),
+            relay_connected: self
+                .relay_client
+                .as_ref()
+                .is_some_and(RelayClientHandle::is_connected),
+            dlq_count: self.dlq_count(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             uptime_ms: self.now_ms(),
             inflight: self.router.inflight_count(),
             capabilities: ann.capabilities,
+            labels: self.cfg.labels.clone(),
+            taints: self.cfg.taints.clone(),
             peers,
             recent_events: self.recent_events.iter().cloned().collect(),
         });
     }
 
     fn refresh_self_announcement(&self) {
+        let ann = self.current_announcement();
         if let Some(ref shared) = self.mesh_shared {
-            let ann = self.current_announcement();
-            shared.update_capabilities(ann.revision, ann.capabilities);
+            shared.update_capabilities(
+                ann.revision,
+                ann.advertise.clone(),
+                ann.capabilities.clone(),
+                ann.labels.clone(),
+                ann.taints.clone(),
+                ann.known_peers.clone(),
+            );
             if let Some(ref path) = self.cfg.join_md_path
                 && let Ok(md) = fs::read_to_string(path)
             {
                 shared.update_join_markdown(md);
             }
         }
+        if let Some(ref relay) = self.relay_client {
+            relay.update_self(RelaySelfInfo {
+                node_id: self.cfg.node_id.clone(),
+                advertise_addr: self.cfg.advertise_addr.clone(),
+                direct_reachable: self.cfg.direct_reachable && self.cfg.advertise_addr.is_some(),
+                capabilities: ann.capabilities,
+                labels: ann.labels,
+                taints: ann.taints,
+            });
+        }
     }
 
-    /// Upsert a dynamically discovered remote gateway; returns `true` ONLY when its card changed.
+    fn apply_relay_directory(&mut self, peers: Vec<RelayPeerInfo>) -> bool {
+        let mut changed = false;
+        let mut fresh_ids = BTreeSet::new();
+        for p in peers {
+            if p.node_id == self.cfg.node_id || self.registered_local_peer_ids.contains(&p.node_id)
+            {
+                continue;
+            }
+            fresh_ids.insert(p.node_id.clone());
+            let card = p.to_peer_card();
+            let prev = self
+                .router
+                .peer_states()
+                .into_iter()
+                .find(|st| st.card.id == card.id)
+                .map(|st| st.card.clone());
+            if prev.as_ref() != Some(&card) {
+                self.router.register_peer(card);
+                changed = true;
+            }
+            self.relay_peer_ids.insert(p.node_id);
+        }
+        let departed: Vec<String> = self
+            .relay_peer_ids
+            .iter()
+            .filter(|id| !fresh_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in departed {
+            self.relay_peer_ids.remove(&id);
+            if !self.dynamic_peer_ids.contains(&id) && self.router.remove_peer(&id) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Upsert a dynamically discovered remote gateway; returns `(topology_changed, new_transitive_hints)`.
     /// Unchanged periodic keepalives silently refresh `last_seen` with zero log/SSE noise.
-    fn upsert_dynamic_peer(&mut self, ann: PeerAnnouncement, direction: &str) -> bool {
+    fn upsert_dynamic_peer(&mut self, ann: PeerAnnouncement, direction: &str) -> (bool, bool) {
         if ann.node_id == self.cfg.node_id {
-            return false;
+            return (false, false);
         }
         let node_id = ann.node_id.clone();
         let advertise = ann.advertise.clone();
         let revision = ann.revision;
+        let known_peers = ann.known_peers.clone();
         let new_card = ann.into_peer_card();
         let prev = self
             .router
@@ -510,7 +1056,28 @@ impl HiveGateway {
             }
             self.router.register_peer(new_card);
         }
-        changed
+
+        // 3+ node P2P transitive discovery: learn reachable `anixh://` hints from remote peers.
+        let mut new_hints = false;
+        let my_adv = self.mesh_advertise().unwrap_or_default();
+        for hint in known_peers.into_iter().take(MAX_KNOWN_PEER_HINTS) {
+            if hint.node_id == self.cfg.node_id
+                || self.dynamic_peer_ids.contains(&hint.node_id)
+                || self.registered_local_peer_ids.contains(&hint.node_id)
+            {
+                continue;
+            }
+            if let Ok(hp) = mesh_http::parse_mesh_host_port(&hint.advertise) {
+                let uri = format!("anixh://{hp}");
+                if my_adv.ends_with(&hp) {
+                    continue;
+                }
+                if self.discovered_p2p_peers.insert(uri) {
+                    new_hints = true;
+                }
+            }
+        }
+        (changed, new_hints)
     }
 
     fn expire_dynamic_leases(&mut self) -> bool {
@@ -528,6 +1095,15 @@ impl HiveGateway {
             return false;
         }
         for id in expired {
+            if let Some(ep) = self
+                .router
+                .peer_states()
+                .into_iter()
+                .find(|st| st.card.id == id)
+                .map(|st| st.card.endpoint.as_str().to_string())
+            {
+                self.discovered_p2p_peers.remove(&ep);
+            }
             self.dynamic_peer_last_seen.remove(&id);
             self.dynamic_peer_ids.remove(&id);
             self.router.remove_peer(&id);
@@ -541,28 +1117,63 @@ impl HiveGateway {
         true
     }
 
-    fn run_seed_gossip(&mut self) -> bool {
+    fn run_seed_gossip(&mut self) -> (bool, bool) {
         let mut changed = false;
+        let mut any_failed = false;
         let mine = self.current_announcement();
-        let seeds = self.cfg.seeds.clone();
-        for seed in seeds {
-            match mesh_http::gossip_with_seed(&seed, self.cfg.token.as_deref(), &mine) {
+        let mut targets: BTreeSet<String> = self.cfg.seeds.iter().cloned().collect();
+        for ep in &self.discovered_p2p_peers {
+            targets.insert(ep.clone());
+        }
+        for st in self.router.peer_states() {
+            if self.dynamic_peer_ids.contains(&st.card.id) {
+                let ep = st.card.endpoint.as_str();
+                if ep.starts_with("anixh://") || ep.starts_with("hive://") {
+                    targets.insert(ep.to_string());
+                }
+            }
+        }
+        let mut failed_discovered = Vec::new();
+        let my_adv_hp = self
+            .mesh_advertise()
+            .and_then(|a| mesh_http::parse_mesh_host_port(&a).ok());
+        for target in targets {
+            if let Some(ref self_hp) = my_adv_hp
+                && mesh_http::parse_mesh_host_port(&target).ok().as_deref()
+                    == Some(self_hp.as_str())
+            {
+                continue;
+            }
+            match mesh_http::gossip_with_seed(&target, self.cfg.token.as_deref(), &mine) {
                 Ok(remote) => {
-                    if self.upsert_dynamic_peer(remote, "seed") {
+                    let (peer_changed, _) = self.upsert_dynamic_peer(remote, "seed");
+                    if peer_changed {
                         changed = true;
                     }
                 }
                 Err(err) => {
+                    any_failed = true;
+                    if self.discovered_p2p_peers.contains(&target)
+                        && !self.cfg.seeds.contains(&target)
+                    {
+                        failed_discovered.push(target.clone());
+                    }
                     if self.cfg.verbose {
                         eprintln!(
-                            "[anix-hive:{}] gossip seed `{seed}` unreachable: {err}",
+                            "[anix-hive:{}] gossip peer `{target}` unreachable: {err}",
                             self.cfg.node_id
                         );
                     }
                 }
             }
         }
-        changed
+        for stale in failed_discovered {
+            self.discovered_p2p_peers.remove(&stale);
+        }
+        if changed {
+            self.refresh_self_announcement();
+        }
+        (changed, any_failed)
     }
 
     fn reload_peers(&mut self) -> bool {
@@ -581,7 +1192,11 @@ impl HiveGateway {
             .map(|p| p.card.clone())
             .collect();
         for old in &existing_cards {
-            if !fresh_ids.contains(&old.id) && !self.dynamic_peer_ids.contains(&old.id) {
+            if !fresh_ids.contains(&old.id)
+                && !self.dynamic_peer_ids.contains(&old.id)
+                && !self.relay_peer_ids.contains(&old.id)
+                && !self.registered_local_peer_ids.contains(&old.id)
+            {
                 self.router.remove_peer(&old.id);
                 changed = true;
             }
@@ -598,6 +1213,7 @@ impl HiveGateway {
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver_reply_to(
         &self,
         reply_to: &str,
@@ -605,21 +1221,48 @@ impl HiveGateway {
         from: &str,
         exit_code: i32,
         body: &str,
+        trace_id: Option<&str>,
+        kind: MessageKind,
     ) {
-        if reply_to.starts_with("hive://") || reply_to.starts_with("http://") {
-            let env = MaildirEnvelope {
-                headers: MaildirHeaders {
-                    message_id: Some(format!("reply_{}", Uuid::new_v4().simple())),
-                    reply_to: None,
-                    in_reply_to: Some(in_reply_to.to_owned()),
-                    from: Some(from.to_owned()),
-                    control: None,
-                    exit_code: Some(exit_code),
-                    media: Vec::new(),
-                    extra: Default::default(),
+        let mut extra = BTreeMap::new();
+        if kind != MessageKind::Reply {
+            extra.insert(KEY_MSG_KIND.into(), kind.as_str().into());
+        }
+        if let Some(tid) = trace_id {
+            extra.insert(KEY_TRACE_ID.into(), tid.to_owned());
+        }
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some(format!("reply_{}", Uuid::new_v4().simple())),
+                reply_to: None,
+                in_reply_to: Some(in_reply_to.to_owned()),
+                from: Some(from.to_owned()),
+                control: None,
+                exit_code: if kind == MessageKind::Progress {
+                    None
+                } else {
+                    Some(exit_code)
                 },
-                body: body.to_owned(),
-            };
+                media: Vec::new(),
+                extra,
+            },
+            body: body.to_owned(),
+        };
+
+        if let Some(target_node) = reply_to.strip_prefix("relay-reply://") {
+            if let Some(ref relay) = self.relay_client
+                && let Err(err) = relay.reply(target_node, env)
+                && self.cfg.verbose
+            {
+                eprintln!(
+                    "[anix-hive:{}] failed delivering relay reply to `{target_node}`: {err}",
+                    self.cfg.node_id
+                );
+            }
+        } else if reply_to.starts_with("anixh://")
+            || reply_to.starts_with("hive://")
+            || reply_to.starts_with("http://")
+        {
             if let Err(err) =
                 mesh_http::send_remote_reply(reply_to, self.cfg.token.as_deref(), &env, 10_000)
                 && self.cfg.verbose
@@ -630,11 +1273,14 @@ impl HiveGateway {
                 );
             }
         } else {
-            let _ = maildir::deliver_reply(Path::new(reply_to), in_reply_to, from, exit_code, body);
+            let dir = Path::new(reply_to);
+            if dir.is_dir() {
+                let _ = maildir::deliver_maildir(dir, &env);
+            }
         }
     }
 
-    fn execute_route_action(&mut self, action: RouteAction) {
+    fn execute_route_action(&mut self, action: RouteAction, trace_id: Option<&str>) {
         match action {
             RouteAction::LocalSelf {
                 target,
@@ -647,7 +1293,10 @@ impl HiveGateway {
                     target.to_uri(),
                     Some(self.cfg.node_id.clone()),
                     Some(0),
-                    format!("msg={in_reply_to}"),
+                    format!(
+                        "msg={in_reply_to}{}",
+                        trace_id.map(|t| format!(" trace={t}")).unwrap_or_default()
+                    ),
                 );
                 if self.cfg.verbose {
                     eprintln!(
@@ -663,8 +1312,20 @@ impl HiveGateway {
                     std::env::consts::ARCH,
                     body
                 );
+                if let Some(idem_key) = self.inflight_idempotency.remove(&in_reply_to) {
+                    self.idempotency_cache
+                        .insert(idem_key, (Instant::now(), 0, reply_body.clone()));
+                }
                 if let Some(ref rt) = reply_to {
-                    self.deliver_reply_to(rt, &in_reply_to, &self.cfg.node_id, 0, &reply_body);
+                    self.deliver_reply_to(
+                        rt,
+                        &in_reply_to,
+                        &self.cfg.node_id,
+                        0,
+                        &reply_body,
+                        trace_id,
+                        MessageKind::Reply,
+                    );
                 }
             }
             RouteAction::Forward {
@@ -685,7 +1346,10 @@ impl HiveGateway {
                     target_uri,
                     Some(peer_id.clone()),
                     None,
-                    format!("hop={hop_message_id} -> {endpoint}"),
+                    format!(
+                        "hop={hop_message_id} -> {endpoint}{}",
+                        trace_id.map(|t| format!(" trace={t}")).unwrap_or_default()
+                    ),
                 );
                 if self.cfg.verbose {
                     eprintln!(
@@ -715,6 +1379,8 @@ impl HiveGateway {
                         &self.cfg.node_id,
                         exit_code,
                         &format!("[anix-hive] {reason}"),
+                        trace_id,
+                        MessageKind::Reply,
                     );
                 }
             }
@@ -723,19 +1389,73 @@ impl HiveGateway {
 
     fn execute_reply_action(&mut self, action: ReplyAction) {
         match action {
+            ReplyAction::Progress {
+                peer_id,
+                reply_to,
+                in_reply_to,
+                trace_id,
+                body,
+            } => {
+                self.record_event(
+                    "progress",
+                    "",
+                    Some(peer_id.clone()),
+                    None,
+                    format!(
+                        "msg={in_reply_to}{}",
+                        trace_id
+                            .as_deref()
+                            .map(|t| format!(" trace={t}"))
+                            .unwrap_or_default()
+                    ),
+                );
+                if let Some(ref target) = reply_to {
+                    self.deliver_reply_to(
+                        target,
+                        &in_reply_to,
+                        &peer_id,
+                        0,
+                        &body,
+                        trace_id.as_deref(),
+                        MessageKind::Progress,
+                    );
+                }
+            }
             ReplyAction::Complete {
                 peer_id,
                 reply_to,
                 in_reply_to,
+                trace_id,
                 exit_code,
                 body,
+                failed_envelope,
             } => {
+                if exit_code != 0
+                    && let Some(ref orig_env) = failed_envelope
+                {
+                    self.archive_dead_letter(
+                        orig_env,
+                        &format!("terminal failure via `{peer_id}` (exit={exit_code}): {body}"),
+                    );
+                }
+                if let Some(idem_key) = self.inflight_idempotency.remove(&in_reply_to)
+                    && exit_code == 0
+                {
+                    self.idempotency_cache
+                        .insert(idem_key, (Instant::now(), exit_code, body.clone()));
+                }
                 self.record_event(
                     "complete",
                     "",
                     Some(peer_id.clone()),
                     Some(exit_code),
-                    format!("msg={in_reply_to}"),
+                    format!(
+                        "msg={in_reply_to}{}",
+                        trace_id
+                            .as_deref()
+                            .map(|t| format!(" trace={t}"))
+                            .unwrap_or_default()
+                    ),
                 );
                 if self.cfg.verbose {
                     eprintln!(
@@ -744,7 +1464,15 @@ impl HiveGateway {
                     );
                 }
                 if let Some(ref target) = reply_to {
-                    self.deliver_reply_to(target, &in_reply_to, &peer_id, exit_code, &body);
+                    self.deliver_reply_to(
+                        target,
+                        &in_reply_to,
+                        &peer_id,
+                        exit_code,
+                        &body,
+                        trace_id.as_deref(),
+                        MessageKind::Reply,
+                    );
                 }
             }
             ReplyAction::Reroute {
@@ -794,21 +1522,24 @@ impl HiveGateway {
         mut envelope: MaildirEnvelope,
         timeout_ms: u64,
     ) {
-        // When forwarding over `hive://` to a remote machine, rewrite `Anix-Reply-To` to our
-        // network-reachable `hive://<advertise>` endpoint so the remote gateway can POST the reply back.
-        if endpoint.scheme() == Some("hive")
+        // When forwarding over `anixh://` (or `hive://`) to a remote machine, rewrite `Anix-Reply-To`
+        // to our network-reachable `anixh://<advertise>` endpoint so the remote gateway can POST back.
+        if matches!(endpoint.scheme(), Some("anixh") | Some("hive"))
             && let Some(adv) = self.mesh_advertise()
         {
             let remote_reply_ep = if adv.contains("://") {
                 adv
             } else {
-                format!("hive://{adv}")
+                format!("anixh://{adv}")
             };
             envelope.headers.reply_to = Some(remote_reply_ep);
         }
 
         let reply_ep = self.reply_inbox_dir.display().to_string();
-        match self.dispatcher.deliver(endpoint, &envelope, timeout_ms) {
+        match self
+            .dispatcher
+            .deliver_to_peer(peer_id, endpoint, &envelope, timeout_ms)
+        {
             Ok(DeliveryOutcome::AsyncAccepted) => {}
             Ok(DeliveryOutcome::SyncReply { exit_code, body }) => {
                 let synthetic_reply = MaildirEnvelope {

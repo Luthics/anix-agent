@@ -17,6 +17,8 @@ pub struct QueuedApproval {
     pub approval_id: String,
     pub session_id: String,
     pub pending: PendingApproval,
+    /// `true` when mirrored from a remote `anix-agent` host daemon rather than a local socket.
+    pub remote: bool,
 }
 
 impl QueuedApproval {
@@ -27,6 +29,7 @@ impl QueuedApproval {
             worker_id: self.pending.worker_id.clone(),
             cmd: self.pending.cmd.clone(),
             cwd: self.pending.cwd.clone(),
+            always_allow_bin: extract_argv0(&self.pending.cmd),
         }
     }
 }
@@ -125,6 +128,7 @@ impl ApprovalQueue {
             approval_id,
             session_id: session_id.into(),
             pending,
+            remote: false,
         };
         let summary = entry.summary();
         self.queue.push_back(entry);
@@ -134,17 +138,63 @@ impl ApprovalQueue {
         }
     }
 
+    /// Mirror a host-owned pending approval into the local UI queue without auto-deciding it.
+    ///
+    /// Returns `true` if the entry was newly inserted and became the front item.
+    pub fn enqueue_remote(&mut self, summary: ApprovalSummary) -> bool {
+        if self
+            .queue
+            .iter()
+            .any(|entry| entry.approval_id == summary.approval_id)
+        {
+            return false;
+        }
+        let became_front = self.queue.is_empty();
+        self.queue.push_back(QueuedApproval {
+            approval_id: summary.approval_id,
+            session_id: summary.session_id,
+            pending: PendingApproval::detached(summary.worker_id, summary.cmd, summary.cwd),
+            remote: true,
+        });
+        became_front
+    }
+
+    /// Remove a mirrored remote approval (e.g. after resolution by this or another client).
+    pub fn dismiss_remote(&mut self, approval_id: &str) -> bool {
+        if let Some(idx) = self
+            .queue
+            .iter()
+            .position(|entry| entry.remote && entry.approval_id == approval_id)
+        {
+            self.queue.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop all mirrored remote approvals (e.g. when switching sessions or disconnecting from host).
+    pub fn clear_remote(&mut self) {
+        self.queue.retain(|entry| !entry.remote);
+    }
+
     /// Re-evaluate queued items against the current policy and `always_allowed` set, auto-resolving
     /// any front items that no longer need interactive approval. Returns count auto-resolved.
     pub fn drain_auto_decidable_front(&mut self) -> usize {
-        let mut resolved = 0;
+        self.drain_auto_decidable_front_ids().len()
+    }
+
+    /// Like [`Self::drain_auto_decidable_front`], returning the `approval_id`s that were auto-resolved.
+    pub fn drain_auto_decidable_front_ids(&mut self) -> Vec<String> {
+        let mut resolved = Vec::new();
         while let Some(front) = self.queue.front() {
             if let Some(decision) =
                 try_auto_decide(self.policy, &self.always_allowed, &front.pending.cmd)
             {
                 if let Some(entry) = self.queue.pop_front() {
+                    let id = entry.approval_id;
                     apply_wire_decision(entry.pending, decision);
-                    resolved += 1;
+                    resolved.push(id);
                 }
             } else {
                 break;
@@ -355,5 +405,40 @@ mod tests {
             rx.try_recv().unwrap(),
             ApprovalResponseWire::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn remote_approval_enqueue_dedup_dismiss_and_clear() {
+        let mut q = ApprovalQueue::new(ApprovalPolicy::Ask, HashSet::new());
+        let s1 = ApprovalSummary {
+            approval_id: "apr-100".into(),
+            session_id: "s-remote".into(),
+            worker_id: "main".into(),
+            cmd: "rm -rf /tmp/demo".into(),
+            cwd: "/tmp".into(),
+            always_allow_bin: Some("rm".into()),
+        };
+        let s2 = ApprovalSummary {
+            approval_id: "apr-101".into(),
+            session_id: "s-remote".into(),
+            worker_id: "w1".into(),
+            cmd: "git push".into(),
+            cwd: "/tmp".into(),
+            always_allow_bin: Some("git".into()),
+        };
+
+        assert!(q.enqueue_remote(s1.clone()));
+        assert!(!q.enqueue_remote(s1)); // duplicate ignored
+        assert!(!q.enqueue_remote(s2)); // queued behind front
+        assert_eq!(q.len(), 2);
+        assert!(q.front().unwrap().remote);
+        assert_eq!(q.front().unwrap().approval_id, "apr-100");
+
+        assert!(q.dismiss_remote("apr-100"));
+        assert!(!q.dismiss_remote("apr-100"));
+        assert_eq!(q.front().unwrap().approval_id, "apr-101");
+
+        q.clear_remote();
+        assert!(q.is_empty());
     }
 }

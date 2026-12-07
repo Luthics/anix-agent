@@ -76,7 +76,7 @@ export interface WorkerSnapshot {
 }
 
 export interface ApprovalSummary {
-  id: string;
+  approval_id: string;
   session_id: string;
   worker_id: string;
   cmd: string;

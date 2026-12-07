@@ -334,7 +334,9 @@ export function useWorkbench() {
           case 'approval_requested': {
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
-              const exists = prev.pending_approvals.some((a) => a.id === msg.approval.id);
+              const exists = prev.pending_approvals.some(
+                (a) => a.approval_id === msg.approval.approval_id,
+              );
               const pending_approvals = exists
                 ? prev.pending_approvals
                 : [...prev.pending_approvals, msg.approval];
@@ -347,7 +349,9 @@ export function useWorkbench() {
               if (!prev || prev.session_id !== msg.session_id) return prev;
               return {
                 ...prev,
-                pending_approvals: prev.pending_approvals.filter((a) => a.id !== msg.approval_id),
+                pending_approvals: prev.pending_approvals.filter(
+                  (a) => a.approval_id !== msg.approval_id,
+                ),
               };
             });
             break;

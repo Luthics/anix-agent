@@ -1806,18 +1806,35 @@ type: project
                             let wid = self.session().focused_worker.clone();
                             let (_, cur_leaf) = self.focused_wal_and_leaf();
                             let lid = row.id;
-                            self.respawn_worker(
-                                terminal,
-                                &wid,
-                                None,
-                                Some(Some(lid)),
-                                None,
-                                None,
-                                None,
-                                None,
-                            )?;
-                            if cur_leaf != Some(lid) {
-                                self.record_rewind_notice(cur_leaf, lid, false);
+                            if self.live_host_client().is_some() && self.session().persisted {
+                                let session_id = self.session().meta.id.clone();
+                                if let Err(err) =
+                                    self.send_host_command(&ClientCommand::RewindLeaf {
+                                        session_id,
+                                        leaf_id: lid,
+                                    })
+                                {
+                                    self.push_notice(
+                                        terminal,
+                                        Color::Red,
+                                        format!("failed rewinding leaf on host: {err}"),
+                                    )?;
+                                    return Ok(());
+                                }
+                            } else {
+                                self.respawn_worker(
+                                    terminal,
+                                    &wid,
+                                    None,
+                                    Some(Some(lid)),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )?;
+                                if cur_leaf != Some(lid) {
+                                    self.record_rewind_notice(cur_leaf, lid, false);
+                                }
                             }
                             self.push_notice(
                                 terminal,
@@ -1877,6 +1894,13 @@ type: project
                     KeyCode::Enter => {
                         if let Some(id) = ids.get(selected) {
                             self.session_mut().focused_worker = id.clone();
+                            if self.live_host_client().is_some() && self.session().persisted {
+                                let session_id = self.session().meta.id.clone();
+                                let _ = self.send_host_command(&ClientCommand::FocusWorker {
+                                    session_id,
+                                    worker_id: id.clone(),
+                                });
+                            }
                             self.push_notice(
                                 terminal,
                                 Color::Cyan,
@@ -1884,6 +1908,13 @@ type: project
                             )?;
                         } else if let Some((parent_wid, sub)) = subs.get(selected - ids.len()) {
                             self.session_mut().focused_worker = parent_wid.clone();
+                            if self.live_host_client().is_some() && self.session().persisted {
+                                let session_id = self.session().meta.id.clone();
+                                let _ = self.send_host_command(&ClientCommand::FocusWorker {
+                                    session_id,
+                                    worker_id: parent_wid.clone(),
+                                });
+                            }
                             self.push_notice(
                                 terminal,
                                 Color::Cyan,
@@ -1900,6 +1931,13 @@ type: project
                                 self.hint_line = Some("cannot kill `main` worker".into());
                                 self.overlay = Overlay::Workers { selected };
                             } else {
+                                if self.live_host_client().is_some() && self.session().persisted {
+                                    let session_id = self.session().meta.id.clone();
+                                    let _ = self.send_host_command(&ClientCommand::StopWorker {
+                                        session_id,
+                                        worker_id: id.clone(),
+                                    });
+                                }
                                 let mut iso = WorkerIsolation::Shared;
                                 if let Some(mut w) = self.session_mut().workers.remove(id) {
                                     w.handle.stop(crate::platform::StopSignal::Terminate);
@@ -1967,6 +2005,13 @@ type: project
                                 if save_session_meta(&sel.session_dir, &updated).is_ok() {
                                     if updated.id == self.session().meta.id {
                                         self.session_mut().meta.title = new_title.clone();
+                                    }
+                                    if self.live_host_client().is_some() {
+                                        let _ =
+                                            self.send_host_command(&ClientCommand::RenameSession {
+                                                session_id: updated.id.clone(),
+                                                title: new_title.clone(),
+                                            });
                                     }
                                     picker.all_items = self.host.store.list_all_sessions();
                                     picker.status_msg = Some(format!("renamed -> \"{new_title}\""));
@@ -2264,12 +2309,7 @@ type: project
             });
         if idx == 1 {
             let next_mode = self.host.agent_config.default_mode;
-            {
-                let sess = self.session_mut();
-                sess.approvals.policy = next_mode;
-                sess.meta.approval_policy = next_mode;
-            }
-            self.persist_meta_if_materialized();
+            self.set_session_policy(next_mode);
         } else if idx == 3 {
             self.expand_details = self.host.agent_config.expand_details;
         }
@@ -2320,17 +2360,31 @@ type: project
         match action_idx {
             0 => {
                 // Rewind conversation (Tree WAL only; keep workspace files untouched) & pre-fill prompt.
-                self.respawn_worker(
-                    terminal,
-                    &wid,
-                    None,
-                    Some(Some(target)),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
-                self.record_rewind_notice(cur_leaf, target, false);
+                if self.live_host_client().is_some() && self.session().persisted {
+                    let session_id = self.session().meta.id.clone();
+                    if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
+                        session_id,
+                        leaf_id: target,
+                    }) {
+                        return self.push_notice(
+                            terminal,
+                            Color::Red,
+                            format!("failed rewinding conversation on host: {err}"),
+                        );
+                    }
+                } else {
+                    self.respawn_worker(
+                        terminal,
+                        &wid,
+                        None,
+                        Some(Some(target)),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    self.record_rewind_notice(cur_leaf, target, false);
+                }
                 self.input.set_text(pt.prompt_text.clone());
                 self.push_notice(
                     terminal,

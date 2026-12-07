@@ -7,7 +7,7 @@ mod render;
 mod terminal;
 mod util;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -28,6 +28,7 @@ use crate::cli::{ApprovalPolicy, Cli};
 use crate::config::{
     AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
 };
+use crate::hostclient::HostClient;
 use crate::import::{
     ExternalSessionSummary, ImportSource, discover_all_sessions, load_external_session,
     write_imported_wal,
@@ -44,6 +45,10 @@ use crate::models::{
     CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money,
     now_unix_secs, query_anix_models, resolve_context_window, resolve_model_price_hint,
     resolve_session_cost,
+};
+use crate::proto::{
+    ClientCommand, HostFrame, ServerEvent, TimelineItem, TimelineItemKind, TimelinePatch,
+    WorkerSnapshot,
 };
 use crate::session::{
     ConfiguredProvider, CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore,
@@ -116,6 +121,8 @@ enum AppEvent {
     Approval(PendingApproval),
     BangDone(BangResult),
     ModelsSynced(ModelSyncResult),
+    Host(HostFrame),
+    HostDisconnected,
 }
 
 enum ApprovalSubMode {
@@ -147,6 +154,14 @@ struct Workbench {
 
     worker_event_tx: mpsc::Sender<WorkerMessage>,
     app_tx: mpsc::Sender<AppEvent>,
+
+    /// Live client attached to a running `anix-agent daemon` / `anix-agent web` host socket.
+    host_client: Option<HostClient>,
+    /// `(pid, hostname)` received from the host daemon's `HostFrame::Hello`.
+    host_info: Option<(u32, String)>,
+    /// Prompts submitted by this TUI in attached mode, used to suppress printing our own
+    /// echoed `TimelineItem::UserMessage` while still printing prompts sent from WebUI/other TUIs.
+    local_submitted_prompts: VecDeque<(String, String)>,
 
     /// Last persisted session `(id, title)` cleared via `/clear` or `/new`, shown at the top as `/resume <id>`.
     last_cleared_session: Option<(String, String)>,
@@ -297,6 +312,49 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    // Resolve optional host daemon attachment BEFORE entering raw terminal mode so explicit
+    // `--attach <bad-path>` exits cleanly with a readable error.
+    let initial_host_client: Option<HostClient> = if cli.no_host {
+        None
+    } else if let Some(ref raw_path) = cli.attach {
+        let path = if raw_path.as_os_str().is_empty() {
+            HostClient::default_socket_path()
+        } else {
+            raw_path.clone()
+        };
+        let client = HostClient::connect(&path)
+            .map_err(|err| format!("failed to attach to host socket {}: {err}", path.display()))?;
+        Some(client)
+    } else {
+        let default_sock = HostClient::default_socket_path();
+        match HostClient::try_connect(&default_sock) {
+            Some(client) => Some(client),
+            None => match spawn_detached_host_daemon(&cli, &cwd, &default_sock) {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    startup_warnings.push(format!(
+                        "auto-daemon unavailable ({err}); running in local single-frontend mode"
+                    ));
+                    None
+                }
+            },
+        }
+    };
+    if let Some(ref client) = initial_host_client {
+        let rx = client.subscribe();
+        let tx = app_tx.clone();
+        let _ = thread::Builder::new()
+            .name("anix-agent-host-events".into())
+            .spawn(move || {
+                for frame in rx {
+                    if tx.send(AppEvent::Host(frame)).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(AppEvent::HostDisconnected);
+            });
+    }
+
     // Start session-scoped 0600 UDS approval server.
     let tx_a = app_tx.clone();
     let approval_server = ApprovalServer::start(&store.runtime_dir, move |pending| {
@@ -429,6 +487,9 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         approval_submode: ApprovalSubMode::Choose,
         worker_event_tx: worker_tx,
         app_tx,
+        host_client: initial_host_client,
+        host_info: None,
+        local_submitted_prompts: VecDeque::new(),
         last_cleared_session: None,
         expand_details,
         input,
@@ -508,6 +569,12 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             AppEvent::ModelsSynced(res) => {
                 app.handle_models_synced(res);
             }
+            AppEvent::Host(frame) => {
+                app.handle_host_frame(&mut terminal, frame)?;
+            }
+            AppEvent::HostDisconnected => {
+                app.handle_host_disconnected(&mut terminal)?;
+            }
         }
         // Drain any immediately queued events before redrawing to keep streaming ultra-smooth.
         while !app.should_quit {
@@ -520,6 +587,8 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(AppEvent::Approval(a)) => app.handle_incoming_approval(&mut terminal, a)?,
                 Ok(AppEvent::BangDone(r)) => app.handle_bang_done(&mut terminal, r)?,
                 Ok(AppEvent::ModelsSynced(r)) => app.handle_models_synced(r),
+                Ok(AppEvent::Host(f)) => app.handle_host_frame(&mut terminal, f)?,
+                Ok(AppEvent::HostDisconnected) => app.handle_host_disconnected(&mut terminal)?,
                 Err(_) => break,
             }
         }
@@ -575,6 +644,419 @@ impl Workbench {
 
     pub(super) fn has_active_approval(&self) -> bool {
         !self.session().approvals.is_empty()
+    }
+
+    pub(super) fn live_host_client(&self) -> Option<HostClient> {
+        self.host_client.as_ref().filter(|c| c.is_alive()).cloned()
+    }
+
+    pub(super) fn attach_host_client(&mut self, client: HostClient) {
+        let rx = client.subscribe();
+        let tx = self.app_tx.clone();
+        let _ = thread::Builder::new()
+            .name("anix-agent-host-events".into())
+            .spawn(move || {
+                for frame in rx {
+                    if tx.send(AppEvent::Host(frame)).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(AppEvent::HostDisconnected);
+            });
+        self.host_client = Some(client);
+    }
+
+    pub(super) fn send_host_command(&self, cmd: &ClientCommand) -> io::Result<()> {
+        let Some(client) = self.live_host_client() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "not attached to host daemon",
+            ));
+        };
+        client.send(cmd)
+    }
+
+    pub(super) fn set_session_policy(&mut self, policy: ApprovalPolicy) {
+        {
+            let sess = self.session_mut();
+            sess.approvals.policy = policy;
+            sess.meta.approval_policy = policy;
+        }
+        if let Some(client) = self.live_host_client()
+            && self.session().persisted
+        {
+            let _ = client.send(&ClientCommand::SetPolicy {
+                session_id: self.session().meta.id.clone(),
+                policy,
+            });
+        } else {
+            self.persist_meta_if_materialized();
+        }
+    }
+
+    pub(super) fn spawn_or_attach_worker(&mut self, spec: WorkerSpec) -> io::Result<WorkerHandle> {
+        if let Some(client) = self.live_host_client() {
+            return WorkerHandle::attach(spec, self.worker_event_tx.clone(), client);
+        }
+        match WorkerHandle::spawn(spec.clone(), self.worker_event_tx.clone()) {
+            Ok(handle) => Ok(handle),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                if let Some(client) = HostClient::try_connect(&HostClient::default_socket_path()) {
+                    self.attach_host_client(client.clone());
+                    WorkerHandle::attach(spec, self.worker_event_tx.clone(), client)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn handle_host_disconnected(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        if self.host_client.is_none() {
+            return Ok(());
+        }
+        self.host_client = None;
+        self.host_info = None;
+        self.local_submitted_prompts.clear();
+        self.session_mut().approvals.clear_remote();
+        if !self.has_active_approval() {
+            self.approval_submode = ApprovalSubMode::Choose;
+        }
+        for st in self.session_mut().workers.values_mut() {
+            if st.handle.is_remote() {
+                st.handle.alive = false;
+                st.handle.busy = false;
+                st.busy_since = None;
+            }
+        }
+        self.push_notice(
+            terminal,
+            Color::Yellow,
+            "⚠ disconnected from host daemon (workers detached; send a prompt to continue locally)",
+        )
+    }
+
+    fn sync_remote_workers(
+        &mut self,
+        terminal: &mut UiTerminal,
+        workers: &[WorkerSnapshot],
+    ) -> io::Result<()> {
+        let Some(client) = self.live_host_client() else {
+            return Ok(());
+        };
+        let mut newly_attached: Vec<String> = Vec::new();
+        for ws in workers {
+            if !self.session().workers.contains_key(&ws.worker_id) {
+                let (agent_path, wal_path, inbox_dir, active_leaf, model, provider, effort) = {
+                    let sess = self.session();
+                    let (wal, inbox) = if ws.worker_id == "main" {
+                        (sess.meta.active_wal.clone(), sess.main_inbox_dir())
+                    } else {
+                        let wdir = sess.session_dir.join("workers").join(&ws.worker_id);
+                        (wdir.join("worker.wal.jsonl"), wdir.join("inbox"))
+                    };
+                    (
+                        sess.meta.agent_path.clone(),
+                        wal,
+                        inbox,
+                        ws.current_leaf.or(sess.meta.active_leaf),
+                        (!ws.model.is_empty())
+                            .then(|| ws.model.clone())
+                            .or_else(|| sess.meta.model.clone()),
+                        (!ws.provider.is_empty())
+                            .then(|| ws.provider.clone())
+                            .or_else(|| sess.meta.provider.clone()),
+                        sess.meta.reasoning_effort.clone(),
+                    )
+                };
+                let spec = self.build_worker_spec(
+                    ws.worker_id.clone(),
+                    agent_path,
+                    wal_path,
+                    inbox_dir,
+                    active_leaf,
+                    model,
+                    provider,
+                    effort,
+                    None,
+                    0,
+                );
+                if let Ok(handle) = WorkerHandle::attach_existing(
+                    spec,
+                    self.worker_event_tx.clone(),
+                    client.clone(),
+                ) {
+                    self.session_mut()
+                        .workers
+                        .insert(ws.worker_id.clone(), WorkerRuntime::new(handle));
+                    if ws.worker_id != "main" {
+                        newly_attached.push(ws.worker_id.clone());
+                    }
+                }
+            }
+            if let Some(st) = self.session_mut().workers.get_mut(&ws.worker_id) {
+                st.handle.alive = ws.alive;
+                st.handle.busy = ws.busy;
+                st.compacting = ws.compacting;
+                if !ws.model.is_empty() {
+                    st.handle.current_model = ws.model.clone();
+                }
+                if !ws.provider.is_empty() {
+                    st.handle.current_provider = ws.provider.clone();
+                }
+                if ws.current_leaf.is_some() {
+                    st.handle.current_leaf = ws.current_leaf;
+                }
+                if ws.context.is_some() {
+                    st.handle.context = ws.context;
+                }
+                st.handle.session_usage = ws.session_usage;
+                if ws.session_cost_usd.is_some() {
+                    st.handle.session_cost_usd = ws.session_cost_usd;
+                }
+                st.total_turns = st.total_turns.max(ws.total_turns);
+                st.total_tools = st.total_tools.max(ws.total_tools);
+                st.plan_steps = ws.plan_steps.clone();
+                if ws.busy && st.busy_since.is_none() {
+                    st.busy_since = Some(Instant::now());
+                } else if !ws.busy {
+                    st.busy_since = None;
+                }
+            }
+        }
+        for wid in newly_attached {
+            self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!("⚡ [synced] attached to worker `{wid}`"),
+            )?;
+        }
+        // Remove any non-`main` remote workers that were stopped on the host by another client.
+        if !workers.is_empty() {
+            let live_ids: HashSet<&str> = workers.iter().map(|w| w.worker_id.as_str()).collect();
+            let removed: Vec<String> = self
+                .session()
+                .workers
+                .iter()
+                .filter(|(wid, st)| {
+                    wid.as_str() != "main"
+                        && st.handle.is_remote()
+                        && !live_ids.contains(wid.as_str())
+                })
+                .map(|(wid, _)| wid.clone())
+                .collect();
+            for wid in removed {
+                if let Some(mut old) = self.session_mut().workers.remove(&wid) {
+                    old.handle.stop(crate::platform::StopSignal::Terminate);
+                }
+                self.text_streamers.remove(&wid);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_host_frame(&mut self, terminal: &mut UiTerminal, frame: HostFrame) -> io::Result<()> {
+        match frame {
+            HostFrame::Hello { pid, hostname, .. } => {
+                self.host_info = Some((pid, hostname.clone()));
+                self.push_notice(
+                    terminal,
+                    Color::DarkGray,
+                    format!("◈ attached to host daemon (pid={pid}@{hostname})"),
+                )?;
+            }
+            HostFrame::Trace { .. } => {
+                // Mirrored raw trace lines are consumed directly by `WorkerHandle::attach`.
+            }
+            HostFrame::Event { event } => match event {
+                ServerEvent::Snapshot { snapshot } => {
+                    let active_sid = self.session().meta.id.clone();
+                    if snapshot.session_id != active_sid {
+                        return Ok(());
+                    }
+                    let prev_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                    {
+                        let sess = self.session_mut();
+                        sess.approvals.policy = snapshot.policy;
+                        sess.meta.approval_policy = snapshot.policy;
+                        sess.capabilities = snapshot.capabilities;
+                        sess.acp_replay_pending = snapshot.acp_replay_pending;
+                        if !snapshot.title.is_empty() {
+                            sess.meta.title = snapshot.title;
+                        }
+                        if !snapshot.focused_worker.is_empty() {
+                            sess.focused_worker = snapshot.focused_worker;
+                        }
+                        if !snapshot.draft_model.is_empty() {
+                            sess.draft_model = snapshot.draft_model;
+                        }
+                        if !snapshot.draft_provider.is_empty() {
+                            sess.draft_provider = snapshot.draft_provider;
+                        }
+                        if snapshot.draft_effort.is_some() {
+                            sess.meta.reasoning_effort = snapshot.draft_effort;
+                        }
+                        sess.approvals.clear_remote();
+                        for apr in snapshot.pending_approvals {
+                            sess.approvals.enqueue_remote(apr);
+                        }
+                    }
+                    let new_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                    if new_front_id != prev_front_id {
+                        self.approval_submode = ApprovalSubMode::Choose;
+                    }
+                    self.sync_remote_workers(terminal, &snapshot.workers)?;
+                }
+                ServerEvent::WorkersUpdated {
+                    session_id,
+                    focused_worker,
+                    policy,
+                    capabilities,
+                    acp_replay_pending,
+                    workers,
+                } => {
+                    if session_id != self.session().meta.id {
+                        return Ok(());
+                    }
+                    {
+                        let sess = self.session_mut();
+                        sess.approvals.policy = policy;
+                        sess.meta.approval_policy = policy;
+                        sess.capabilities = capabilities;
+                        sess.acp_replay_pending = acp_replay_pending;
+                        if !focused_worker.is_empty() {
+                            sess.focused_worker = focused_worker;
+                        }
+                    }
+                    self.sync_remote_workers(terminal, &workers)?;
+                }
+                ServerEvent::TimelinePatches {
+                    session_id,
+                    patches,
+                } => {
+                    if session_id != self.session().meta.id {
+                        return Ok(());
+                    }
+                    let width = self.term_width(terminal);
+                    for patch in patches {
+                        if let TimelinePatch::Append {
+                            item:
+                                TimelineItem {
+                                    kind:
+                                        TimelineItemKind::UserMessage {
+                                            worker_id,
+                                            text,
+                                            steering,
+                                        },
+                                    ..
+                                },
+                        } = patch
+                        {
+                            if let Some(pos) = self
+                                .local_submitted_prompts
+                                .iter()
+                                .position(|(w, t)| w == &worker_id && t == &text)
+                            {
+                                self.local_submitted_prompts.remove(pos);
+                                continue;
+                            }
+                            // Prompt came from another client (WebUI / mobile / another TUI).
+                            self.commit_ready_stream(terminal)?;
+                            let prefix = if worker_id == "main" {
+                                "❯ ".to_owned()
+                            } else {
+                                format!("❯ [{worker_id}] ")
+                            };
+                            let mut lines = wrap_prefixed_lines(
+                                &text,
+                                &prefix,
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                                Style::default().fg(Color::White),
+                                width,
+                            );
+                            lines.push(Line::default());
+                            self.push_lines(terminal, lines)?;
+                            {
+                                let sess = self.session_mut();
+                                if let Some(st) = sess.workers.get_mut(&worker_id) {
+                                    st.awaiting_user_cycle = true;
+                                    st.handle.busy = true;
+                                    if st.busy_since.is_none() {
+                                        st.busy_since = Some(Instant::now());
+                                    }
+                                }
+                                sess.timeline.push_user_message(&worker_id, text, steering);
+                            }
+                        }
+                    }
+                }
+                ServerEvent::ApprovalRequested {
+                    session_id,
+                    approval,
+                    ..
+                } => {
+                    if session_id != self.session().meta.id {
+                        return Ok(());
+                    }
+                    let became_front = self
+                        .session_mut()
+                        .approvals
+                        .enqueue_remote(approval.clone());
+                    if became_front {
+                        self.approval_submode = ApprovalSubMode::Choose;
+                        if self.host.agent_config.notify_after_secs > 0 {
+                            let cmd_preview = truncate_single_line(&approval.cmd, 48);
+                            terminal.notify_user(&format!(
+                                "anix-tui: approval required — {cmd_preview}"
+                            ));
+                        }
+                    }
+                }
+                ServerEvent::ApprovalResolved {
+                    session_id,
+                    approval_id,
+                    ..
+                } => {
+                    if session_id != self.session().meta.id {
+                        return Ok(());
+                    }
+                    if self.session_mut().approvals.dismiss_remote(&approval_id) {
+                        self.approval_submode = ApprovalSubMode::Choose;
+                        self.push_notice(
+                            terminal,
+                            Color::DarkGray,
+                            format!("◈ approval {approval_id} resolved by another client"),
+                        )?;
+                    }
+                }
+                ServerEvent::Error {
+                    session_id,
+                    message,
+                } => {
+                    if session_id
+                        .as_deref()
+                        .is_none_or(|sid| sid == self.session().meta.id)
+                    {
+                        self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
+                    }
+                }
+                ServerEvent::SessionsChanged => {
+                    if let Overlay::Sessions(ref mut picker) = self.overlay {
+                        picker.all_items = self.host.store.list_all_sessions();
+                        picker.clamp_selection();
+                    }
+                }
+            },
+        }
+        Ok(())
     }
 
     fn sync_window_title(&self, terminal: &mut UiTerminal) {
@@ -650,6 +1132,11 @@ impl Workbench {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "default.agent".into());
         let tag = if resumed { "resumed" } else { "new" };
+        let attach_badge = if self.host_client.is_some() {
+            " · attached"
+        } else {
+            ""
+        };
         let header = Line::from(vec![
             Span::styled(
                 "◈ anix-tui ",
@@ -662,7 +1149,7 @@ impl Workbench {
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled(
-                format!("({tag} {}) ", sess.meta.id),
+                format!("({tag} {}{attach_badge}) ", sess.meta.id),
                 Style::default().fg(Color::Green),
             ),
             Span::styled(
@@ -841,6 +1328,12 @@ impl Workbench {
     }
 
     fn spawn_main_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        if self.live_host_client().is_some() && !self.session().persisted {
+            let dir = self.session().session_dir.clone();
+            let meta = self.session().meta.clone();
+            self.host.store.materialize_session(&dir, &meta)?;
+            self.session_mut().persisted = true;
+        }
         if let Some(mut old) = self.session_mut().workers.remove("main") {
             old.handle.stop(crate::platform::StopSignal::Terminate);
         }
@@ -888,7 +1381,7 @@ impl Workbench {
             None,
             0,
         );
-        match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
+        match self.spawn_or_attach_worker(spec) {
             Ok(handle) => {
                 self.session_mut()
                     .workers
@@ -1026,7 +1519,7 @@ impl Workbench {
             self.persist_meta_if_materialized();
         }
 
-        match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
+        match self.spawn_or_attach_worker(spec) {
             Ok(handle) => {
                 let mut runtime = WorkerRuntime::new(handle);
                 runtime.plan_steps = prev_plan;
@@ -1513,13 +2006,12 @@ impl Workbench {
         }
         if key.code == KeyCode::Char('c') && ctrl {
             if self.has_active_approval() {
-                let _ = self
-                    .session_mut()
-                    .approvals
-                    .resolve_front(ApprovalDecision::Deny {
+                self.resolve_front_approval(
+                    terminal,
+                    ApprovalDecision::Deny {
                         reason: Some("Cancelled by user (Ctrl+C)".into()),
-                    });
-                self.approval_submode = ApprovalSubMode::Choose;
+                    },
+                )?;
                 return Ok(());
             }
             if !matches!(self.overlay, Overlay::None) {
@@ -1553,12 +2045,7 @@ impl Workbench {
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
             let next_policy = self.session().approvals.policy.cycle_next();
-            {
-                let sess = self.session_mut();
-                sess.approvals.policy = next_policy;
-                sess.meta.approval_policy = next_policy;
-            }
-            self.persist_meta_if_materialized();
+            self.set_session_policy(next_policy);
             self.hint_line = Some(format!(
                 "approval mode switched -> {}",
                 next_policy.as_str()
@@ -1735,16 +2222,29 @@ impl Workbench {
 
     fn interrupt_focused_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<bool> {
         let wid = self.session().focused_worker.clone();
-        let pid = self
+        let target = self
             .session()
             .workers
             .get(&wid)
             .filter(|st| st.handle.busy)
-            .map(|st| st.handle.pid);
-        let Some(pid) = pid else {
+            .map(|st| (st.handle.is_remote(), st.handle.pid));
+        let Some((is_remote, pid)) = target else {
             return Ok(false);
         };
-        if pid > 0 {
+        if is_remote {
+            let session_id = self.session().meta.id.clone();
+            if let Err(err) = self.send_host_command(&ClientCommand::Interrupt {
+                session_id,
+                worker_id: Some(wid.clone()),
+            }) {
+                self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed interrupting remote worker `{wid}`: {err}"),
+                )?;
+                return Ok(true);
+            }
+        } else if pid > 0 {
             crate::platform::signal_pid(pid, crate::platform::StopSignal::Interrupt);
         }
         if let Some(st) = self.session_mut().workers.get_mut(&wid) {
@@ -1905,6 +2405,69 @@ impl Workbench {
         decision: ApprovalDecision,
     ) -> io::Result<()> {
         self.approval_submode = ApprovalSubMode::Choose;
+        if let Some((approval_id, session_id, wid, original_cmd)) = self
+            .session()
+            .approvals
+            .front()
+            .filter(|entry| entry.remote)
+            .map(|entry| {
+                (
+                    entry.approval_id.clone(),
+                    entry.session_id.clone(),
+                    entry.pending.worker_id.clone(),
+                    entry.pending.cmd.clone(),
+                )
+            })
+        {
+            self.session_mut().approvals.dismiss_remote(&approval_id);
+            if let Err(err) = self.send_host_command(&ClientCommand::ResolveApproval {
+                session_id,
+                approval_id,
+                decision: decision.clone(),
+            }) {
+                return self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed sending approval decision to host: {err}"),
+                );
+            }
+            let (color, msg) = match decision {
+                ApprovalDecision::AllowOnce => (
+                    Color::Green,
+                    format!("✓ [{wid}] approved: $ {original_cmd}"),
+                ),
+                ApprovalDecision::AllowAlwaysSession => (
+                    Color::Green,
+                    format!(
+                        "✓ [{wid}] always-allowed `{}` for this session",
+                        extract_argv0(&original_cmd).unwrap_or_else(|| "cmd".into())
+                    ),
+                ),
+                ApprovalDecision::AllowAlwaysPersistent => (
+                    Color::Green,
+                    format!(
+                        "✓ [{wid}] permanently allowed `{}`",
+                        extract_argv0(&original_cmd).unwrap_or_else(|| "cmd".into())
+                    ),
+                ),
+                ApprovalDecision::Deny { ref reason } => (
+                    Color::Yellow,
+                    format!(
+                        "✗ [{wid}] {} ($ {original_cmd})",
+                        reason.as_deref().unwrap_or("Denied by user")
+                    ),
+                ),
+                ApprovalDecision::Edit { ref cmd } => (
+                    Color::Green,
+                    format!("✓ [{wid}] approved edited: $ {}", cmd.trim()),
+                ),
+                ApprovalDecision::Abort { .. } => (
+                    Color::Yellow,
+                    format!("✗ [{wid}] aborted: $ {original_cmd}"),
+                ),
+            };
+            return self.push_notice(terminal, color, msg);
+        }
         let Some(resolved) = self.session_mut().approvals.resolve_front(decision) else {
             return Ok(());
         };
@@ -2053,6 +2616,91 @@ impl Workbench {
         }
         Ok(())
     }
+}
+
+/// Spawn a detached background `anix-agent daemon` owning `sock_path` (tmux-style auto-host)
+/// and wait briefly until it accepts connections.
+fn spawn_detached_host_daemon(
+    cli: &Cli,
+    cwd: &std::path::Path,
+    sock_path: &std::path::Path,
+) -> io::Result<HostClient> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon")
+        .arg("--socket")
+        .arg(sock_path)
+        .arg("--cwd")
+        .arg(cwd);
+    if let Some(ref cfg) = cli.config {
+        cmd.arg("--config").arg(cfg);
+    }
+    if let Some(ref shell) = cli.shell {
+        cmd.arg("--shell").arg(shell);
+    }
+    if let Some(mode) = cli.mode {
+        cmd.arg("--mode").arg(mode.as_str());
+    }
+    if let Some(ref anix_bin) = cli.anix_bin {
+        cmd.arg("--anix-bin").arg(anix_bin);
+    }
+    if let Some(ref acp_bin) = cli.acp_bin {
+        cmd.arg("--acp-bin").arg(acp_bin);
+    }
+    if let Some(ref sandbox) = cli.sandbox {
+        cmd.arg(format!("--sandbox={sandbox}"));
+    }
+
+    let stderr_io = sock_path
+        .parent()
+        .and_then(|dir| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("daemon.log"))
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_io);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session
+        // so terminal close / `SIGHUP` / `Ctrl+C` in the TUI never kills background workers.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let _child = cmd.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Some(client) = HostClient::try_connect(sock_path) {
+            return Ok(client);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting for auto-started daemon at {}",
+            sock_path.display()
+        ),
+    ))
 }
 
 fn format_rewind_notice(from_leaf: Option<u64>, to_leaf: u64, forked: bool) -> String {

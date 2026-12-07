@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -11,10 +13,12 @@ use uuid::Uuid;
 use crate::maildir::MultiDirWatcher;
 use crate::{
     AgentSpawner, DaemonConfig, HiveGateway, HiveRouter, HiveStackConfig, LogicalTarget,
-    MaildirEnvelope, MaildirHeaders, RouterConfig, RoutingMeta, SpawnerConfig,
-    install_shutdown_handler, maildir, registry, resolve_default_config_path, run_stack,
-    starter_config_toml, user_config_path,
+    MaildirEnvelope, MaildirHeaders, RouterConfig, RoutingMeta, SpawnerConfig, TopologySnapshot,
+    compute_deployment_plan, install_shutdown_handler, maildir, mesh_http, net, registry,
+    resolve_default_config_path, run_relay_server, run_stack, starter_config_toml,
+    user_config_path,
 };
+use hive_router::{KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind};
 
 #[derive(Debug, Subcommand)]
 pub enum HiveCommand {
@@ -125,12 +129,12 @@ pub enum HiveCommand {
     },
     /// Send a logically addressed message through a Hive gateway Maildir (`Anix-X-To`).
     Send {
-        /// Gateway Maildir path (defaults to `$ANIX_HIVE`).
+        /// Gateway Maildir path (defaults to `$ANIX_HIVE` or auto-detected from running daemon).
         #[arg(long, env = "ANIX_HIVE")]
-        gateway: PathBuf,
+        gateway: Option<PathBuf>,
         /// Logical target URI (`peer://...`, `cap://...`, or `swarm://...`).
         target: String,
-        /// Wait synchronously for the routed reply and print it to stdout.
+        /// Wait synchronously for the routed reply (streams progress to stderr, cancels on timeout/Ctrl-C).
         #[arg(long)]
         wait: bool,
         /// Max seconds to wait when `--wait` is enabled (exit 124 on timeout).
@@ -148,6 +152,12 @@ pub enum HiveCommand {
         /// Optional comma-separated peer IDs to exclude (`Anix-X-Exclude`).
         #[arg(long)]
         exclude: Option<String>,
+        /// Optional idempotency key (`Anix-X-Idempotency-Key`) preventing duplicate execution on retry.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Optional explicit distributed trace ID (`Anix-X-Trace-Id`).
+        #[arg(long)]
+        trace_id: Option<String>,
         /// Message body (reads stdin if omitted).
         message: Vec<String>,
     },
@@ -177,6 +187,172 @@ pub enum HiveCommand {
         #[arg(long)]
         peers_dir: Option<PathBuf>,
     },
+    /// Run a lightweight public Hive Relay / DERP hub (directory + outbound WebSocket forwarding).
+    Relay {
+        /// TCP listen address (e.g. `0.0.0.0:3777`).
+        #[arg(long, default_value = "0.0.0.0:3777")]
+        bind: SocketAddr,
+        /// Public base URL advertised in `/join.md` (e.g. `https://hive.example.com`).
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Optional shared Mesh token (`ANIX_HIVE_TOKEN`).
+        #[arg(long, env = "ANIX_HIVE_TOKEN")]
+        token: Option<String>,
+    },
+    /// Print ready-to-paste `anix-agent hive join anixh://...` commands for every local IP (Tailscale, LAN, Public, Relay).
+    Invite {
+        /// Mesh listen port (defaults to configured port or `19001`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit cluster token override (auto-generates `anix_<hex>` if not yet configured).
+        #[arg(long, env = "ANIX_HIVE_TOKEN")]
+        token: Option<String>,
+        /// Rotate to a fresh random cluster token.
+        #[arg(long)]
+        rotate_token: bool,
+        /// Print only raw `anix-agent hive join ...` commands (one per line, no headers or comments).
+        #[arg(long)]
+        plain: bool,
+        /// Print invite commands without modifying `hive.toml` or hot-reloading the daemon.
+        #[arg(long)]
+        no_save: bool,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Join this machine to a Hive cluster via direct P2P (`anixh://host:port`) or Relay/DERP (`https://vps:3777`).
+    Join {
+        /// Peer (`anixh://host:port`) or Relay hub (`https://vps:3777`). Omit with `--advertise` on the first P2P node.
+        target: Option<String>,
+        /// Shared cluster token (`ANIX_HIVE_TOKEN`).
+        #[arg(long, env = "ANIX_HIVE_TOKEN")]
+        token: Option<String>,
+        /// Logical node ID for this machine (defaults to hostname).
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Local TCP bind address for inbound P2P connections (auto-derived as `0.0.0.0:<port>` when `--advertise` or `anixh://` is set).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Reachable `host:port` (Tailscale/LAN IP:port) that other machines use to dial this node directly (auto-detected via kernel route when omitted on `anixh://`).
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Disable opening a local TCP listener (outbound-only mode).
+        #[arg(long)]
+        no_listen: bool,
+        /// Node scheduling label (`key=value`, repeatable).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Node scheduling taint (e.g. `prod:NoSchedule`, repeatable).
+        #[arg(long = "taint")]
+        taints: Vec<String>,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Show live Hive cluster topology from the running `anix-agent daemon`.
+    Status {
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Ping a Hive peer to verify live reachability, active path (Direct vs Relay), and RTT latency.
+    Ping {
+        /// Target peer node ID (e.g. `win-pc` or `peer://win-pc`).
+        target: String,
+        /// Number of pings to send.
+        #[arg(short = 'c', long, default_value_t = 3)]
+        count: u32,
+        /// Per-ping timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Run a comprehensive local & cluster connectivity health check.
+    Doctor {
+        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Inspect, replay, or purge failed envelopes archived in the Dead-Letter Queue (DLQ).
+    Dlq {
+        #[command(subcommand)]
+        action: DlqAction,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Dynamically register an external service/script into the local Hive daemon with TTL lease & auto-unregister on exit.
+    Register {
+        /// Unique peer/service ID (e.g. `alpha-backtest`).
+        #[arg(long)]
+        id: String,
+        /// Routable endpoint (`maildir:///path/to/inbox`, `anixh://host:port`, or plugin URI).
+        #[arg(long)]
+        endpoint: String,
+        /// Advertised capability (repeatable, e.g. `--cap alpha.backtest`).
+        #[arg(long = "cap", required = true)]
+        capabilities: Vec<String>,
+        /// Scheduling label (`key=value`, repeatable).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Scheduling taint (`key:Effect`, repeatable).
+        #[arg(long = "taint")]
+        taints: Vec<String>,
+        /// Lease TTL in seconds (default 30s; renewed automatically while running, or expires if crashed).
+        #[arg(long, default_value_t = 30)]
+        ttl: u64,
+        /// Register once and exit immediately instead of staying alive to renew heartbeats.
+        #[arg(long)]
+        once: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Terraform-style dry-run diff comparing `hive.toml` `[[deployment]]` specs against live peers.
+    Plan {
+        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Apply `hive.toml` immediately to the running `anix-agent daemon` (reconciles deployments).
+    Apply {
+        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DlqAction {
+    /// List failed envelopes currently stored in the Dead-Letter Queue.
+    List,
+    /// Re-inject failed envelopes from the DLQ back into the gateway inbox for retry.
+    Replay {
+        /// Specific message ID to replay (omit with `--all` to replay everything).
+        message_id: Option<String>,
+        /// Replay every message currently in the DLQ.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Permanently delete all messages from the Dead-Letter Queue.
+    Purge,
 }
 
 pub fn run(command: HiveCommand) -> ExitCode {
@@ -276,10 +452,14 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 peers_dir,
                 plugins_dir,
                 listen_addr: listen,
-                advertise_addr: advertise,
+                advertise_addr: advertise.clone(),
                 lan_hint,
                 token,
                 seeds,
+                relay_url: None,
+                direct_reachable: advertise.is_some(),
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
                 join_md_path: join_md,
                 poll_interval_ms: poll_ms,
                 reload_interval_ms: 2_000,
@@ -363,9 +543,21 @@ pub fn run(command: HiveCommand) -> ExitCode {
             budget,
             from,
             exclude,
+            idempotency_key,
+            trace_id,
             message,
         } => run_send(
-            gateway, target, wait, timeout, hop_limit, budget, from, exclude, message,
+            gateway,
+            target,
+            wait,
+            timeout,
+            hop_limit,
+            budget,
+            from,
+            exclude,
+            idempotency_key,
+            trace_id,
+            message,
         ),
         HiveCommand::Resolve {
             peers,
@@ -375,12 +567,76 @@ pub fn run(command: HiveCommand) -> ExitCode {
             target,
         } => run_resolve(peers, peers_dir, node_id, exclude, target),
         HiveCommand::Peers { peers, peers_dir } => run_peers(peers, peers_dir),
+        HiveCommand::Relay {
+            bind,
+            advertise,
+            token,
+        } => match run_relay_server(bind, advertise, token) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("anix-agent hive relay: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        HiveCommand::Invite {
+            port,
+            token,
+            rotate_token,
+            plain,
+            no_save,
+            config,
+            socket,
+        } => run_invite(port, token, rotate_token, plain, no_save, config, socket),
+        HiveCommand::Join {
+            target,
+            token,
+            node_id,
+            listen,
+            advertise,
+            no_listen,
+            labels,
+            taints,
+            config,
+            socket,
+        } => run_join(
+            target, token, node_id, listen, advertise, no_listen, labels, taints, config, socket,
+        ),
+        HiveCommand::Status { socket } => run_status(socket),
+        HiveCommand::Ping {
+            target,
+            count,
+            timeout,
+            socket,
+        } => run_ping(target, count, timeout, socket),
+        HiveCommand::Doctor { config, socket } => run_doctor(config, socket),
+        HiveCommand::Dlq { action, socket } => run_dlq(action, socket),
+        HiveCommand::Register {
+            id,
+            endpoint,
+            capabilities,
+            labels,
+            taints,
+            ttl,
+            once,
+            socket,
+        } => run_register(
+            id,
+            endpoint,
+            capabilities,
+            labels,
+            taints,
+            ttl,
+            once,
+            socket,
+        ),
+        HiveCommand::Plan { config, socket } => run_plan(config, socket),
+        HiveCommand::Apply { config, socket } => run_apply(config, socket),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_send(
-    gateway: PathBuf,
+    gateway: Option<PathBuf>,
     target: String,
     wait: bool,
     timeout: Option<u64>,
@@ -388,8 +644,20 @@ fn run_send(
     budget: Option<u64>,
     from: Option<String>,
     exclude: Option<String>,
+    idempotency_key: Option<String>,
+    trace_id: Option<String>,
     message: Vec<String>,
 ) -> ExitCode {
+    let gateway = match gateway {
+        Some(g) => g,
+        None => match fetch_live_daemon_info(None) {
+            Ok(info) => info.gateway_inbox,
+            Err(err) => {
+                eprintln!("anix-hive send: --gateway omitted and daemon unreachable: {err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
     let parsed_target = match LogicalTarget::parse(&target) {
         Ok(t) => t,
         Err(err) => {
@@ -421,8 +689,9 @@ fn run_send(
         None
     };
 
+    let msg_id = format!("hive_{}", Uuid::new_v4().simple());
     let mut headers = MaildirHeaders {
-        message_id: Some(format!("hive_{}", Uuid::new_v4().simple())),
+        message_id: Some(msg_id.clone()),
         reply_to: reply_dir.as_ref().map(|d| d.display().to_string()),
         from,
         ..Default::default()
@@ -432,7 +701,7 @@ fn run_send(
         hop_limit,
         route_path: Vec::new(),
         budget,
-        trace_id: Some(format!("tr_{}", Uuid::new_v4().simple())),
+        trace_id: trace_id.or_else(|| Some(format!("tr_{}", Uuid::new_v4().simple()))),
         attempt: 0,
         exclude: exclude
             .map(|s| {
@@ -443,6 +712,7 @@ fn run_send(
                     .collect()
             })
             .unwrap_or_default(),
+        idempotency_key,
     };
     meta.write_to_headers(&mut headers);
 
@@ -462,23 +732,44 @@ fn run_send(
         return ExitCode::SUCCESS;
     };
 
+    let shutdown = install_shutdown_handler();
     let reply_new = rdir.join("new");
     let watcher = MultiDirWatcher::watch(&[&reply_new]).ok();
-    let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     let exit_code = loop {
-        if let Ok(mut msgs) = maildir::claim_new(rdir)
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            send_cancel_envelope(&gateway, &msg_id);
+            eprintln!("anix-hive send: canceled (sent cancel to gateway)");
+            break ExitCode::from(130);
+        }
+        if let Ok(msgs) = maildir::claim_new(rdir)
             && !msgs.is_empty()
         {
-            let reply = msgs.remove(0).envelope;
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(reply.body.as_bytes());
-            let _ = stdout.flush();
-            let code = reply.headers.exit_code.unwrap_or(0);
-            break ExitCode::from(code.clamp(0, 255) as u8);
+            let mut finished: Option<ExitCode> = None;
+            for claimed in msgs {
+                let reply = claimed.envelope;
+                if MessageKind::from_headers(&reply.headers) == MessageKind::Progress {
+                    eprintln!("[progress] {}", reply.body.trim_end());
+                    if let Some(secs) = timeout {
+                        deadline = Some(Instant::now() + Duration::from_secs(secs));
+                    }
+                    continue;
+                }
+                let mut stdout = io::stdout().lock();
+                let _ = stdout.write_all(reply.body.as_bytes());
+                let _ = stdout.flush();
+                let code = reply.headers.exit_code.unwrap_or(0);
+                finished = Some(ExitCode::from(code.clamp(0, 255) as u8));
+                break;
+            }
+            if let Some(code) = finished {
+                break code;
+            }
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
+            send_cancel_envelope(&gateway, &msg_id);
             eprintln!("anix-hive send: timed out waiting for reply");
             break ExitCode::from(124);
         }
@@ -497,6 +788,26 @@ fn run_send(
 
     let _ = fs::remove_dir_all(rdir);
     exit_code
+}
+
+fn send_cancel_envelope(gateway: &Path, target_msg_id: &str) {
+    let mut headers = MaildirHeaders {
+        message_id: Some(format!("cancel_{}", Uuid::new_v4().simple())),
+        in_reply_to: Some(target_msg_id.to_owned()),
+        control: Some("cancel".into()),
+        ..Default::default()
+    };
+    headers
+        .extra
+        .insert(KEY_MSG_KIND.into(), MessageKind::Cancel.as_str().into());
+    headers
+        .extra
+        .insert(KEY_CANCEL_TARGET.into(), target_msg_id.to_owned());
+    let env = MaildirEnvelope {
+        headers,
+        body: "canceled by caller".into(),
+    };
+    let _ = maildir::deliver_maildir(gateway, &env);
 }
 
 /// Reusable in-process synchronous Hive send + optional wait (used by TUI `/hive send` and WebUI).
@@ -537,6 +848,7 @@ pub fn send_via_gateway(
         trace_id: Some(format!("tr_{}", Uuid::new_v4().simple())),
         attempt: 0,
         exclude: Vec::new(),
+        idempotency_key: None,
     };
     meta.write_to_headers(&mut headers);
     let env = MaildirEnvelope {
@@ -559,14 +871,25 @@ pub fn send_via_gateway(
 
     let reply_new = rdir.join("new");
     let watcher = MultiDirWatcher::watch(&[&reply_new]).ok();
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let res = loop {
-        if let Ok(mut msgs) = maildir::claim_new(rdir)
+        if let Ok(msgs) = maildir::claim_new(rdir)
             && !msgs.is_empty()
         {
-            let reply = msgs.remove(0).envelope;
-            let code = reply.headers.exit_code.unwrap_or(0);
-            break Ok((code, reply.body));
+            let mut finished = None;
+            for claimed in msgs {
+                let reply = claimed.envelope;
+                if MessageKind::from_headers(&reply.headers) == MessageKind::Progress {
+                    deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+                    continue;
+                }
+                let code = reply.headers.exit_code.unwrap_or(0);
+                finished = Some(Ok((code, reply.body)));
+                break;
+            }
+            if let Some(done) = finished {
+                break done;
+            }
         }
         if Instant::now() >= deadline {
             break Err(format!("timed out after {timeout_sec}s waiting for reply"));
@@ -625,6 +948,7 @@ fn run_resolve(
                     .collect()
             })
             .unwrap_or_default(),
+        idempotency_key: None,
     };
     let ranked = router.rank_candidates(&parsed_target, &meta, &[]);
     match serde_json::to_string_pretty(&ranked) {
@@ -656,4 +980,1210 @@ fn run_peers(peers: Option<PathBuf>, peers_dir: Option<PathBuf>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn default_host_socket(socket_override: Option<PathBuf>) -> PathBuf {
+    socket_override.unwrap_or_else(|| {
+        if let Ok(p) = std::env::var("ANIX_AGENT_SOCKET")
+            && !p.is_empty()
+        {
+            return PathBuf::from(p);
+        }
+        let state_base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        state_base.join("anix-agent").join("host.sock")
+    })
+}
+
+fn default_host_web_socket(socket_override: Option<PathBuf>) -> PathBuf {
+    let host_sock = default_host_socket(socket_override);
+    if host_sock.extension().and_then(|s| s.to_str()) == Some("sock") {
+        host_sock.with_extension("web.sock")
+    } else {
+        let mut s = host_sock.as_os_str().to_os_string();
+        s.push(".web.sock");
+        PathBuf::from(s)
+    }
+}
+
+#[cfg(unix)]
+fn uds_http_json(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(web_sock).map_err(|e| {
+        format!(
+            "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
+            web_sock.display()
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed writing UDS request: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed reading UDS response: {e}"))?;
+    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+        return Err("malformed HTTP response from daemon".into());
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    Ok((status, resp_body.to_owned()))
+}
+
+#[cfg(not(unix))]
+fn uds_http_json(
+    _web_sock: &Path,
+    _method: &str,
+    _path: &str,
+    _body: Option<&str>,
+) -> Result<(u16, String), String> {
+    Err("local daemon UDS control requires Unix".into())
+}
+
+struct LiveDaemonInfo {
+    gateway_inbox: PathBuf,
+    dlq_dir: PathBuf,
+    topology: TopologySnapshot,
+}
+
+fn fetch_live_daemon_info(socket_override: Option<PathBuf>) -> Result<LiveDaemonInfo, String> {
+    let wsock = default_host_web_socket(socket_override);
+    let (status, body) = uds_http_json(&wsock, "GET", "/api/hive/status", None)?;
+    if status != 200 {
+        return Err(format!("daemon returned HTTP {status}: {body}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("bad JSON from daemon: {e}"))?;
+    if !v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return Err("embedded Hive is not enabled on the running daemon".into());
+    }
+    let gateway_inbox = v
+        .get("gateway_inbox")
+        .and_then(|s| s.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing `gateway_inbox` field in /api/hive/status".to_owned())?;
+    let dlq_dir = v
+        .get("dlq_dir")
+        .and_then(|s| s.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| gateway_inbox.join("dead_letter"));
+    let topo = v
+        .get("topology")
+        .ok_or_else(|| "missing `topology` field in /api/hive/status".to_owned())?;
+    let topology: TopologySnapshot =
+        serde_json::from_value(topo.clone()).map_err(|e| format!("invalid topology JSON: {e}"))?;
+    Ok(LiveDaemonInfo {
+        gateway_inbox,
+        dlq_dir,
+        topology,
+    })
+}
+
+fn fetch_live_topology(socket_override: Option<PathBuf>) -> Result<TopologySnapshot, String> {
+    fetch_live_daemon_info(socket_override).map(|info| info.topology)
+}
+
+fn detect_default_node_id() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        })
+        .map(|s| {
+            s.split('.')
+                .next()
+                .unwrap_or(&s)
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        })
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| "local-hive".to_owned())
+}
+
+enum DaemonSyncOutcome {
+    HotReloaded,
+    AutoStarted,
+    OutdatedDaemon(u16),
+    StartFailed(String),
+}
+
+fn auto_start_daemon_via_cli(socket_override: Option<&PathBuf>) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let host_sock = default_host_socket(socket_override.cloned());
+    let out = std::process::Command::new(exe)
+        .args(["daemon", "start", "--socket"])
+        .arg(&host_sock)
+        .output()
+        .map_err(|e| format!("failed spawning `anix-agent daemon start`: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Err(if !stderr.is_empty() { stderr } else { stdout })
+    }
+}
+
+fn sync_or_start_daemon(cfg_path: &Path, socket_override: Option<PathBuf>) -> DaemonSyncOutcome {
+    let wsock = default_host_web_socket(socket_override.clone());
+    let body = serde_json::json!({ "config_path": cfg_path }).to_string();
+    match uds_http_json(&wsock, "POST", "/api/hive/reload", Some(&body)) {
+        Ok((200, _)) => DaemonSyncOutcome::HotReloaded,
+        Ok((code, _)) => DaemonSyncOutcome::OutdatedDaemon(code),
+        Err(_) => {
+            // If `host.sock` itself is live (e.g. an older daemon without `host.web.sock`), report outdated.
+            #[cfg(unix)]
+            {
+                let hsock = default_host_socket(socket_override.clone());
+                if std::os::unix::net::UnixStream::connect(&hsock).is_ok() {
+                    return DaemonSyncOutcome::OutdatedDaemon(404);
+                }
+            }
+            match auto_start_daemon_via_cli(socket_override.as_ref()) {
+                Ok(()) => DaemonSyncOutcome::AutoStarted,
+                Err(err) => DaemonSyncOutcome::StartFailed(err),
+            }
+        }
+    }
+}
+
+fn extract_port_from_addr(addr: &str) -> Option<u16> {
+    let stripped = addr
+        .trim()
+        .strip_prefix("anixh://")
+        .or_else(|| addr.trim().strip_prefix("hive://"))
+        .or_else(|| addr.trim().strip_prefix("http://"))
+        .unwrap_or(addr.trim());
+    let host_port = stripped.split('/').next().unwrap_or("");
+    host_port
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+fn run_invite(
+    port_override: Option<u16>,
+    token_override: Option<String>,
+    rotate_token: bool,
+    plain: bool,
+    no_save: bool,
+    config: Option<PathBuf>,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let cfg_existed = cfg_path.is_file();
+    let mut cfg = if cfg_existed {
+        match HiveStackConfig::load(&cfg_path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!(
+                    "anix-agent hive invite: failed loading `{}`: {err}",
+                    cfg_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let default_id = detect_default_node_id();
+        toml::from_str(&starter_config_toml(&default_id)).expect("starter config must parse")
+    };
+
+    let mut dirty = !cfg_existed;
+    if cfg.node_id == "local-hive" {
+        cfg.node_id = detect_default_node_id();
+        dirty = true;
+    }
+
+    let port = port_override
+        .or_else(|| cfg.listen.as_deref().and_then(extract_port_from_addr))
+        .or_else(|| cfg.advertise.as_deref().and_then(extract_port_from_addr))
+        .unwrap_or(19001);
+
+    let desired_listen = format!("0.0.0.0:{port}");
+    if (port_override.is_some() || cfg.listen.is_none())
+        && cfg.listen.as_deref() != Some(&desired_listen)
+    {
+        cfg.listen = Some(desired_listen.clone());
+        dirty = true;
+    }
+
+    if let Some(tok) = token_override {
+        if cfg.token.as_deref() != Some(tok.as_str()) {
+            cfg.token = Some(tok);
+            dirty = true;
+        }
+    } else if rotate_token || cfg.token.is_none() {
+        cfg.token = Some(net::generate_invite_token());
+        dirty = true;
+    }
+
+    let ifaces = net::enumerate_local_ipv4();
+    if cfg.advertise.is_none()
+        && let Some(best) = ifaces.first()
+    {
+        cfg.advertise = Some(format!("{}:{port}", best.ip));
+        cfg.direct_reachable = Some(true);
+        dirty = true;
+    } else if let Some(ref existing_adv) = cfg.advertise
+        && port_override.is_some()
+        && let Some((host, _)) = existing_adv.rsplit_once(':')
+    {
+        let updated = format!("{host}:{port}");
+        if cfg.advertise.as_deref() != Some(updated.as_str()) {
+            cfg.advertise = Some(updated);
+            dirty = true;
+        }
+    }
+
+    let mut sync_outcome: Option<DaemonSyncOutcome> = None;
+    if !no_save {
+        if dirty {
+            if let Some(parent) = cfg_path.parent()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                eprintln!(
+                    "anix-agent hive invite: failed creating `{}`: {err}",
+                    parent.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            match toml::to_string_pretty(&cfg) {
+                Ok(rendered) => {
+                    if let Err(err) = fs::write(&cfg_path, rendered) {
+                        eprintln!(
+                            "anix-agent hive invite: failed writing `{}`: {err}",
+                            cfg_path.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("anix-agent hive invite: failed serializing config: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        sync_outcome = Some(sync_or_start_daemon(&cfg_path, socket));
+    }
+
+    let token_flag = match cfg.token.as_deref() {
+        Some(t) => format!(" --token {t}"),
+        None => String::new(),
+    };
+
+    if !plain {
+        let listen_disp = cfg.listen.as_deref().unwrap_or(&desired_listen);
+        println!(
+            "◈ anix-agent hive invite  (node: {} · listen: {listen_disp})",
+            cfg.node_id
+        );
+        if let Some(outcome) = sync_outcome {
+            match outcome {
+                DaemonSyncOutcome::HotReloaded => {
+                    println!(
+                        "  live:   hot-reloaded running daemon (zero downtime · {})",
+                        cfg_path.display()
+                    );
+                }
+                DaemonSyncOutcome::AutoStarted => {
+                    println!(
+                        "  live:   auto-started background `anix-agent daemon` (listener active now!)"
+                    );
+                    println!(
+                        "  tip:    run `anix-agent daemon install` to enable OS login autostart"
+                    );
+                }
+                DaemonSyncOutcome::OutdatedDaemon(code) => {
+                    println!(
+                        "  saved:  {} (running daemon returned HTTP {code} — older version without live Hive reload)",
+                        cfg_path.display()
+                    );
+                    println!(
+                        "  next:   run `anix-agent daemon restart` once to upgrade the background daemon"
+                    );
+                }
+                DaemonSyncOutcome::StartFailed(err) => {
+                    println!("  saved:  {}", cfg_path.display());
+                    println!("  warn:   auto-start failed ({err}); run `anix-agent daemon start`");
+                }
+            }
+        }
+        println!();
+    }
+
+    if ifaces.is_empty() {
+        if !plain {
+            println!("  # [local · no non-loopback IPv4 detected]");
+        }
+        let cmd = format!("anix-agent hive join anixh://127.0.0.1:{port}{token_flag}");
+        if plain {
+            println!("{cmd}");
+        } else {
+            println!("  {cmd}");
+        }
+    } else {
+        for iface in &ifaces {
+            let cmd = format!(
+                "anix-agent hive join anixh://{}:{port}{token_flag}",
+                iface.ip
+            );
+            if plain {
+                println!("{cmd}");
+            } else {
+                println!("  # [{} · {}]", iface.kind.label(), iface.name);
+                println!("  {cmd}");
+                println!();
+            }
+        }
+    }
+
+    if let Some(ref relay) = cfg.relay {
+        let cmd = format!("anix-agent hive join {relay}{token_flag}");
+        if plain {
+            println!("{cmd}");
+        } else {
+            println!("  # [relay · NAT/公网通用]");
+            println!("  {cmd}");
+            println!();
+        }
+    }
+
+    if !plain {
+        println!(
+            "  tip: paste ANY line above directly on another Mac/Windows/Linux host — its outbound IP is auto-detected."
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_join(
+    target: Option<String>,
+    token: Option<String>,
+    node_id: Option<String>,
+    listen: Option<String>,
+    advertise: Option<String>,
+    no_listen: bool,
+    labels: Vec<String>,
+    taints: Vec<String>,
+    config: Option<PathBuf>,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    if target.is_none() && advertise.is_none() && listen.is_none() {
+        eprintln!(
+            "anix-agent hive join: provide a peer (`anixh://host:port`), a relay (`https://vps:3777`), or `--advertise <my-ip:port>` (or run `anix-agent hive invite` on the host machine)"
+        );
+        return ExitCode::from(2);
+    }
+
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let cfg_existed = cfg_path.is_file();
+    let mut cfg = if cfg_existed {
+        match HiveStackConfig::load(&cfg_path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!(
+                    "anix-agent hive join: failed loading `{}`: {err}",
+                    cfg_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let default_id = node_id.clone().unwrap_or_else(detect_default_node_id);
+        toml::from_str(&starter_config_toml(&default_id)).expect("starter config must parse")
+    };
+
+    if let Some(id) = node_id {
+        cfg.node_id = id;
+    } else if cfg.node_id == "local-hive" {
+        cfg.node_id = detect_default_node_id();
+    }
+
+    let mut joined_mode = "p2p-seed";
+    let mut p2p_target_hp: Option<String> = None;
+    if let Some(raw_target) = target {
+        let trimmed = raw_target.trim();
+        if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
+            joined_mode = "p2p";
+            let canonical = if let Some(rest) = trimmed.strip_prefix("hive://") {
+                format!("anixh://{rest}")
+            } else {
+                trimmed.to_owned()
+            };
+            if let Ok(hp) = mesh_http::parse_mesh_host_port(&canonical) {
+                // Guard against accidentally pasting your own `hive invite` line on the same host
+                // (while still allowing multi-daemon loopback tests on distinct ports).
+                if let Some((target_host, target_port)) = hp
+                    .rsplit_once(':')
+                    .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+                {
+                    let local_port = listen
+                        .as_deref()
+                        .and_then(extract_port_from_addr)
+                        .or_else(|| advertise.as_deref().and_then(extract_port_from_addr))
+                        .or_else(|| cfg.listen.as_deref().and_then(extract_port_from_addr))
+                        .or_else(|| cfg.advertise.as_deref().and_then(extract_port_from_addr));
+                    let is_local_host = target_host == "127.0.0.1"
+                        || target_host.eq_ignore_ascii_case("localhost")
+                        || cfg
+                            .advertise
+                            .as_deref()
+                            .and_then(|a| a.rsplit_once(':'))
+                            .is_some_and(|(h, _)| h == target_host)
+                        || net::enumerate_local_ipv4()
+                            .iter()
+                            .any(|i| i.ip.to_string() == target_host);
+                    if is_local_host && local_port == Some(target_port) {
+                        eprintln!(
+                            "anix-agent hive join: refusing to join self (`{canonical}` belongs to this machine's own listener on port {target_port})"
+                        );
+                        eprintln!(
+                            "  tip: run that command on another Mac/Windows/Linux host (or pass `--listen 0.0.0.0:<OTHER_PORT>` for local multi-daemon testing)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                p2p_target_hp = Some(hp);
+            }
+            if !cfg.seeds.iter().any(|s| s == &canonical) {
+                cfg.seeds.push(canonical);
+            }
+        } else {
+            joined_mode = "relay";
+            cfg.relay = Some(trimmed.to_owned());
+        }
+    }
+
+    if let Some(tok) = token {
+        cfg.token = Some(tok);
+    }
+
+    let mut auto_detected_adv = false;
+    if no_listen {
+        cfg.listen = None;
+        cfg.advertise = None;
+        cfg.direct_reachable = Some(false);
+    } else if let Some(adv) = advertise {
+        let bare_adv = adv
+            .trim()
+            .strip_prefix("anixh://")
+            .or_else(|| adv.trim().strip_prefix("hive://"))
+            .unwrap_or(adv.trim())
+            .to_owned();
+        if listen.is_none()
+            && let Some(port) = extract_port_from_addr(&bare_adv)
+        {
+            cfg.listen = Some(format!("0.0.0.0:{port}"));
+        }
+        cfg.advertise = Some(bare_adv);
+        cfg.direct_reachable = Some(true);
+    } else if joined_mode == "p2p"
+        && let Some(ref target_hp) = p2p_target_hp
+        && cfg.advertise.is_none()
+        && let Some(local_ip) = net::detect_outbound_ipv4_for(target_hp)
+    {
+        // Zero-config P2P: auto-select matching outbound local IP via kernel routing table!
+        let port = listen
+            .as_deref()
+            .and_then(extract_port_from_addr)
+            .or_else(|| cfg.listen.as_deref().and_then(extract_port_from_addr))
+            .or_else(|| extract_port_from_addr(target_hp))
+            .unwrap_or(19001);
+        cfg.advertise = Some(format!("{local_ip}:{port}"));
+        if listen.is_none() {
+            cfg.listen = Some(format!("0.0.0.0:{port}"));
+        }
+        cfg.direct_reachable = Some(true);
+        auto_detected_adv = true;
+    }
+
+    if !no_listen {
+        if let Some(l) = listen {
+            cfg.listen = Some(l);
+        } else if !cfg_existed && joined_mode == "relay" && cfg.advertise.is_none() {
+            cfg.listen = None;
+        }
+    }
+
+    for raw in labels {
+        if let Some((k, v)) = raw.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                cfg.labels.insert(k.to_ascii_lowercase(), v.to_owned());
+            }
+        }
+    }
+    for t in taints {
+        let t = t.trim();
+        if !t.is_empty() && !cfg.taints.iter().any(|x| x == t) {
+            cfg.taints.push(t.to_owned());
+        }
+    }
+
+    if let Some(parent) = cfg_path.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "anix-agent hive join: failed creating `{}`: {err}",
+            parent.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let rendered = match toml::to_string_pretty(&cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("anix-agent hive join: failed serializing config: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = fs::write(&cfg_path, rendered) {
+        eprintln!(
+            "anix-agent hive join: failed writing `{}`: {err}",
+            cfg_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let sync_outcome = sync_or_start_daemon(&cfg_path, socket);
+
+    println!(
+        "◈ updated Hive config -> {} ({joined_mode})",
+        cfg_path.display()
+    );
+    println!("  node_id: {}", cfg.node_id);
+    if let Some(ref relay) = cfg.relay {
+        println!("  relay:   {relay}");
+    }
+    if !cfg.seeds.is_empty() {
+        println!("  peers:   {}", cfg.seeds.join(", "));
+    }
+    if let Some(ref adv) = cfg.advertise {
+        let auto_note = if auto_detected_adv {
+            " · auto-detected via route"
+        } else {
+            ""
+        };
+        println!(
+            "  direct:  anixh://{adv} (listen={}{auto_note})",
+            cfg.listen.as_deref().unwrap_or("none")
+        );
+    } else if cfg.relay.is_some() {
+        println!("  direct:  disabled (outbound Relay/DERP WebSocket only)");
+    }
+    match sync_outcome {
+        DaemonSyncOutcome::HotReloaded => {
+            println!(
+                "  live:    hot-reloaded running daemon immediately (zero downtime — no restart needed)"
+            );
+        }
+        DaemonSyncOutcome::AutoStarted => {
+            println!(
+                "  live:    auto-started background `anix-agent daemon` (connected immediately!)"
+            );
+            println!("  tip:     run `anix-agent daemon install` for OS login autostart");
+        }
+        DaemonSyncOutcome::OutdatedDaemon(code) => {
+            println!(
+                "  warn:    running daemon returned HTTP {code} (older version without live Hive reload)"
+            );
+            println!(
+                "  next:    run `anix-agent daemon restart` once to upgrade the background daemon"
+            );
+        }
+        DaemonSyncOutcome::StartFailed(err) => {
+            println!("  warn:    auto-start failed ({err})");
+            println!("  next:    run `anix-agent daemon start` to connect immediately");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_status(socket: Option<PathBuf>) -> ExitCode {
+    match fetch_live_topology(socket) {
+        Ok(topo) => {
+            println!("◈ anix-agent hive status");
+            println!("  node:    {} ({}/{})", topo.node_id, topo.os, topo.arch);
+            if let Some(ref listen) = topo.listen {
+                let adv = if topo.advertise.starts_with("local://") {
+                    listen.clone()
+                } else {
+                    topo.advertise.clone()
+                };
+                println!("  direct:  anixh://{adv} (listen={listen})");
+            } else {
+                println!("  direct:  none (zero inbound ports)");
+            }
+            if !topo.seeds.is_empty() {
+                println!("  seeds:   {}", topo.seeds.join(", "));
+            }
+            if let Some(ref relay) = topo.relay_url {
+                println!(
+                    "  relay:   {relay} ({})",
+                    if topo.relay_connected {
+                        "connected"
+                    } else {
+                        "reconnecting"
+                    }
+                );
+            } else if topo.listen.is_none() && topo.peers.is_empty() {
+                println!(
+                    "  relay:   local-only (run `anix-agent hive invite` or `anix-agent hive join <url>`)"
+                );
+            } else {
+                println!("  relay:   none (P2P mode)");
+            }
+            if !topo.labels.is_empty() {
+                let lbls: Vec<String> = topo
+                    .labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!("  labels:  {}", lbls.join(", "));
+            }
+            if !topo.taints.is_empty() {
+                println!("  taints:  {}", topo.taints.join(", "));
+            }
+            println!("  caps:    {}", topo.capabilities.join(", "));
+            if topo.dlq_count > 0 {
+                println!(
+                    "  dlq:     {} failed message(s) (run `anix-agent hive dlq list`)",
+                    topo.dlq_count
+                );
+            }
+            println!("  peers:   {}", topo.peers.len());
+            for p in &topo.peers {
+                let tag = if p.dynamic { "dynamic" } else { "static" };
+                let lat = if p.successes > 0 {
+                    format!(" · {:.0}ms", p.ewma_latency_ms)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "    - {} [{} · {}{lat}] caps=[{}]",
+                    p.id,
+                    p.endpoint,
+                    tag,
+                    p.capabilities.join(", ")
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("anix-agent hive status: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ping(target: String, count: u32, timeout: u64, socket: Option<PathBuf>) -> ExitCode {
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("anix-agent hive ping: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let peer_id = target
+        .trim()
+        .strip_prefix("peer://")
+        .unwrap_or(target.trim())
+        .to_string();
+    let uri = format!("peer://{peer_id}");
+    let path_desc = if peer_id == info.topology.node_id {
+        "local-self".to_string()
+    } else if let Some(p) = info.topology.peers.iter().find(|p| p.id == peer_id) {
+        let mode = if p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://") {
+            "direct"
+        } else if p.endpoint.starts_with("relay://") {
+            "relay/DERP"
+        } else {
+            p.scheme.as_str()
+        };
+        format!("{mode} · {}", p.endpoint)
+    } else {
+        "unknown (attempting route)".to_string()
+    };
+
+    println!("◈ anix-agent hive ping {peer_id} (path: {path_desc})");
+    let total = count.max(1);
+    let mut rtts: Vec<f64> = Vec::new();
+    for seq in 1..=total {
+        let started = Instant::now();
+        let payload = format!("ping-{seq}");
+        match send_via_gateway(
+            &info.gateway_inbox,
+            &uri,
+            &payload,
+            true,
+            timeout.max(1),
+            Some(&info.topology.node_id),
+        ) {
+            Ok((0, reply)) => {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                rtts.push(ms);
+                println!("  seq={seq} rtt={ms:.1}ms  {}", reply.trim());
+            }
+            Ok((code, reply)) => {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "  seq={seq} FAILED (exit={code}, {ms:.1}ms): {}",
+                    reply.trim()
+                );
+            }
+            Err(err) => {
+                println!("  seq={seq} ERROR: {err}");
+            }
+        }
+    }
+
+    if rtts.is_empty() {
+        println!("  summary: 0/{total} ok");
+        return ExitCode::FAILURE;
+    }
+    let min = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = rtts.iter().copied().fold(0.0_f64, f64::max);
+    let avg = rtts.iter().sum::<f64>() / (rtts.len() as f64);
+    println!(
+        "  summary: {}/{total} ok · min={min:.1}ms avg={avg:.1}ms max={max:.1}ms",
+        rtts.len()
+    );
+    if rtts.len() == total as usize {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
+    println!("◈ anix-agent hive doctor");
+    let mut warnings = 0usize;
+
+    // 1. Config check
+    let cfg_path = config.unwrap_or_else(resolve_default_config_path);
+    if cfg_path.is_file() {
+        match HiveStackConfig::load(&cfg_path) {
+            Ok(cfg) => {
+                println!(
+                    "  [ok]   config: {} (node={}, token={})",
+                    cfg_path.display(),
+                    cfg.node_id,
+                    if cfg.token.is_some() { "set" } else { "none" }
+                );
+                if cfg.listen.is_some() && cfg.token.is_none() {
+                    warnings += 1;
+                    println!(
+                        "  [warn] security: TCP listener `{}` has no token set (run `anix-agent hive invite` to generate one)",
+                        cfg.listen.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            Err(err) => {
+                warnings += 1;
+                println!(
+                    "  [warn] config: failed parsing `{}`: {err}",
+                    cfg_path.display()
+                );
+            }
+        }
+    } else {
+        println!(
+            "  [info] config: {} not yet created (local-only mode; run `anix-agent hive invite` or `hive join`)",
+            cfg_path.display()
+        );
+    }
+
+    // 2. Local interfaces
+    let ifaces = net::enumerate_local_ipv4();
+    if ifaces.is_empty() {
+        warnings += 1;
+        println!("  [warn] network: no non-loopback IPv4 interfaces detected");
+    } else {
+        let summary: Vec<String> = ifaces
+            .iter()
+            .map(|i| format!("{}:{}({})", i.kind.label(), i.ip, i.name))
+            .collect();
+        println!("  [ok]   network: {}", summary.join(", "));
+    }
+
+    // 3. Running daemon & live topology
+    match fetch_live_daemon_info(socket) {
+        Ok(info) => {
+            let t = &info.topology;
+            println!(
+                "  [ok]   daemon: running (node={}, uptime={}s, inbox={})",
+                t.node_id,
+                t.uptime_ms / 1000,
+                info.gateway_inbox.display()
+            );
+            if let Some(ref listen) = t.listen {
+                println!(
+                    "  [ok]   p2p: listening on {listen} (advertise={})",
+                    t.advertise
+                );
+            } else {
+                println!("  [info] p2p: listener disabled (zero open inbound ports)");
+            }
+            if let Some(ref relay) = t.relay_url {
+                if t.relay_connected {
+                    println!("  [ok]   relay: connected to {relay}");
+                } else {
+                    warnings += 1;
+                    println!("  [warn] relay: NOT connected to {relay} (reconnecting)");
+                }
+            }
+            let direct_n = t
+                .peers
+                .iter()
+                .filter(|p| p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://"))
+                .count();
+            let relay_n = t
+                .peers
+                .iter()
+                .filter(|p| p.endpoint.starts_with("relay://"))
+                .count();
+            let local_n = t.peers.len().saturating_sub(direct_n + relay_n);
+            println!(
+                "  [ok]   peers: {} total ({direct_n} direct P2P, {relay_n} relay, {local_n} local)",
+                t.peers.len()
+            );
+            for p in &t.peers {
+                if p.failures > 0 {
+                    warnings += 1;
+                    println!(
+                        "  [warn] peer `{}`: {} failure(s), {} success(es), ewma={:.0}ms",
+                        p.id, p.failures, p.successes, p.ewma_latency_ms
+                    );
+                }
+            }
+            if t.dlq_count > 0 {
+                warnings += 1;
+                println!(
+                    "  [warn] dlq: {} failed message(s) in `{}` (run `anix-agent hive dlq list`)",
+                    t.dlq_count,
+                    info.dlq_dir.display()
+                );
+            } else {
+                println!("  [ok]   dlq: empty (0 dead letters)");
+            }
+        }
+        Err(err) => {
+            warnings += 1;
+            println!("  [warn] daemon: {err}");
+        }
+    }
+
+    if warnings == 0 {
+        println!("  result: healthy");
+        ExitCode::SUCCESS
+    } else {
+        println!("  result: {warnings} warning(s)");
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_dlq(action: DlqAction, socket: Option<PathBuf>) -> ExitCode {
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("anix-agent hive dlq: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let dlq_new = info.dlq_dir.join("new");
+    let mut entries: Vec<(String, PathBuf, MaildirEnvelope)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dlq_new) {
+        let mut names: Vec<String> = rd
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in names {
+            let p = dlq_new.join(&name);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                let env = MaildirEnvelope::parse(&raw, &name);
+                entries.push((name, p, env));
+            }
+        }
+    }
+
+    match action {
+        DlqAction::List => {
+            if entries.is_empty() {
+                println!("◈ hive dlq: empty ({})", info.dlq_dir.display());
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "◈ hive dlq: {} failed message(s) ({})",
+                entries.len(),
+                info.dlq_dir.display()
+            );
+            for (name, _, env) in &entries {
+                let id = env.message_id();
+                let target = env
+                    .headers
+                    .extra
+                    .get("to")
+                    .map(String::as_str)
+                    .unwrap_or("?");
+                let trace = env
+                    .headers
+                    .extra
+                    .get("trace-id")
+                    .map(String::as_str)
+                    .unwrap_or("-");
+                let reason = env
+                    .headers
+                    .extra
+                    .get("dlq-reason")
+                    .map(String::as_str)
+                    .unwrap_or("unknown");
+                println!("  - {id}  file={name}  to={target}  trace={trace}");
+                println!("    reason: {reason}");
+            }
+            ExitCode::SUCCESS
+        }
+        DlqAction::Replay { message_id, all } => {
+            if !all && message_id.is_none() {
+                eprintln!("anix-agent hive dlq replay: pass a <message_id> or `--all`");
+                return ExitCode::from(2);
+            }
+            let mut replayed = 0usize;
+            for (name, path, mut env) in entries {
+                if !all
+                    && message_id.as_deref() != Some(env.message_id())
+                    && message_id.as_deref() != Some(name.as_str())
+                {
+                    continue;
+                }
+                env.headers.extra.remove("dlq-reason");
+                if let Err(err) = maildir::deliver_maildir(&info.gateway_inbox, &env) {
+                    eprintln!("  failed replaying `{}`: {err}", env.message_id());
+                    continue;
+                }
+                let _ = fs::remove_file(&path);
+                replayed += 1;
+            }
+            println!("◈ hive dlq replay: re-queued {replayed} message(s)");
+            ExitCode::SUCCESS
+        }
+        DlqAction::Purge => {
+            let mut removed = 0usize;
+            for (_, path, _) in entries {
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            println!("◈ hive dlq purge: removed {removed} message(s)");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_plan(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(resolve_default_config_path);
+    let cfg = match HiveStackConfig::load(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent hive plan: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let live_peers = match fetch_live_topology(socket) {
+        Ok(topo) => topo.peers,
+        Err(err) => {
+            eprintln!("  note: daemon offline ({err}); planning against empty live state");
+            Vec::new()
+        }
+    };
+    let actions = compute_deployment_plan(&cfg.deployments, &live_peers);
+    if actions.is_empty() {
+        println!(
+            "◈ hive plan ({}): no `[[deployment]]` entries declared",
+            cfg_path.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!("◈ hive plan ({})", cfg_path.display());
+    for act in &actions {
+        println!("  {} {:<20} {}", act.kind.symbol(), act.name, act.detail);
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_apply(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(resolve_default_config_path);
+    if let Err(err) = HiveStackConfig::load(&cfg_path) {
+        eprintln!("anix-agent hive apply: {err}");
+        return ExitCode::FAILURE;
+    }
+    let wsock = default_host_web_socket(socket);
+    let body = serde_json::json!({ "config_path": cfg_path }).to_string();
+    match uds_http_json(&wsock, "POST", "/api/hive/reconcile", Some(&body)) {
+        Ok((200, resp)) => {
+            println!(
+                "◈ hive apply succeeded ({}): {}",
+                cfg_path.display(),
+                resp.trim()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok((code, resp)) => {
+            eprintln!("anix-agent hive apply: daemon returned HTTP {code}: {resp}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent hive apply: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_register(
+    id: String,
+    endpoint: String,
+    capabilities: Vec<String>,
+    labels: Vec<String>,
+    taints: Vec<String>,
+    ttl: u64,
+    once: bool,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    let mut parsed_labels = BTreeMap::new();
+    for raw in labels {
+        if let Some((k, v)) = raw.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                parsed_labels.insert(k.to_ascii_lowercase(), v.to_owned());
+            }
+        }
+    }
+    let caps: Vec<String> = capabilities
+        .into_iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if caps.is_empty() {
+        eprintln!("anix-agent hive register: at least one non-empty `--cap` is required");
+        return ExitCode::from(2);
+    }
+
+    let card = hive_router::PeerCard {
+        id: id.clone(),
+        endpoint: hive_router::Endpoint::from(endpoint.clone()),
+        capabilities: caps.clone(),
+        labels: parsed_labels,
+        taints,
+        is_relay: false,
+        cost_tier: 1,
+        max_concurrency: 8,
+        timeout_ms: 60_000,
+        enabled: true,
+    };
+    let payload = crate::RegisterPeerPayload {
+        card,
+        ttl_secs: (ttl > 0).then_some(ttl),
+    };
+    let body = match serde_json::to_string(&payload) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("anix-agent hive register: failed serializing payload: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let wsock = default_host_web_socket(socket.clone());
+    // Ensure daemon is live before registering.
+    let first_attempt = uds_http_json(&wsock, "POST", "/api/hive/register", Some(&body));
+    let reg_res = match first_attempt {
+        Ok((200, resp)) => Ok(resp),
+        Ok((code, resp)) => Err(format!("daemon returned HTTP {code}: {resp}")),
+        Err(_) => match auto_start_daemon_via_cli(socket.as_ref()) {
+            Ok(()) => match uds_http_json(&wsock, "POST", "/api/hive/register", Some(&body)) {
+                Ok((200, resp)) => Ok(resp),
+                Ok((code, resp)) => Err(format!("daemon returned HTTP {code}: {resp}")),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(format!("daemon offline and auto-start failed: {err}")),
+        },
+    };
+    if let Err(err) = reg_res {
+        eprintln!("anix-agent hive register: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if once {
+        println!(
+            "◈ registered `{id}` ({endpoint}) caps=[{}]{}",
+            caps.join(", "),
+            if ttl > 0 {
+                format!(" ttl={ttl}s")
+            } else {
+                String::new()
+            }
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let renew_secs = if ttl > 0 { (ttl / 3).clamp(2, 30) } else { 15 };
+    println!(
+        "◈ registered `{id}` ({endpoint}) caps=[{}] (ttl={}s · heartbeat every {renew_secs}s · Ctrl-C to unregister)",
+        caps.join(", "),
+        ttl
+    );
+    let shutdown = install_shutdown_handler();
+    let mut last_renew = Instant::now();
+    while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        if last_renew.elapsed() >= Duration::from_secs(renew_secs) {
+            let _ = uds_http_json(&wsock, "POST", "/api/hive/register", Some(&body));
+            last_renew = Instant::now();
+        }
+    }
+    let del_path = format!("/api/hive/register/{id}");
+    let _ = uds_http_json(&wsock, "DELETE", &del_path, None);
+    println!("\n◈ unregistered `{id}`");
+    ExitCode::SUCCESS
 }

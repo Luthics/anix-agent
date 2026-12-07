@@ -7,6 +7,7 @@ use anix_agent::cli::{Cli, SubCommand};
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(SubCommand::Daemon(args)) => return anix_web::run_daemon(*args),
         Some(SubCommand::Web(args)) => return anix_web::run(*args),
         Some(SubCommand::Hive { command }) => return anix_hive::cli::run(command),
         Some(SubCommand::Acp { command }) => return anix_acp::cli::run(command),

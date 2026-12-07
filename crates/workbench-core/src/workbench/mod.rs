@@ -59,6 +59,8 @@ pub struct WorkbenchHost {
     pub kernel_default_provider: Option<String>,
     pub kernel_default_model: Option<String>,
     pub models_refreshing: bool,
+    /// Optional embedded Hive gateway Maildir injected as `ANIX_HIVE` into every worker.
+    pub hive_inbox: Option<PathBuf>,
 
     sessions: BTreeMap<String, SessionRuntime>,
     active_session_id: String,
@@ -108,6 +110,7 @@ impl WorkbenchHost {
             kernel_default_provider,
             kernel_default_model,
             models_refreshing: false,
+            hive_inbox: None,
             sessions,
             active_session_id,
         }
@@ -332,6 +335,7 @@ impl WorkbenchHost {
             } else {
                 None
             },
+            hive_inbox: self.hive_inbox.clone(),
         }
     }
 

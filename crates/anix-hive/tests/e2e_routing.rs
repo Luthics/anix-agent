@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anix_hive::{
     AgentSpawner, DaemonConfig, Endpoint, HiveGateway, MaildirEnvelope, MaildirHeaders, PeerCard,
@@ -80,6 +80,8 @@ fn e2e_maildir_failover_and_pheromone_learning() {
         id: "peer-a".into(),
         endpoint: Endpoint::from(format!("maildir://{}", peer_a_inbox.display())),
         capabilities: vec!["rust.audit".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
         is_relay: false,
         cost_tier: 1,
         max_concurrency: 4,
@@ -90,6 +92,8 @@ fn e2e_maildir_failover_and_pheromone_learning() {
         id: "peer-b".into(),
         endpoint: Endpoint::from(format!("maildir://{}", peer_b_inbox.display())),
         capabilities: vec!["rust.audit".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
         is_relay: false,
         cost_tier: 2,
         max_concurrency: 4,
@@ -184,6 +188,8 @@ fn e2e_two_hop_mesh_relay() {
         id: "gw-b".into(),
         endpoint: Endpoint::from(format!("maildir://{}", gw_b_inbox.display())),
         capabilities: vec![],
+        labels: Default::default(),
+        taints: Vec::new(),
         is_relay: true,
         cost_tier: 1,
         max_concurrency: 8,
@@ -201,6 +207,8 @@ fn e2e_two_hop_mesh_relay() {
         id: "worker-gpu".into(),
         endpoint: Endpoint::from(format!("maildir://{}", worker_inbox.display())),
         capabilities: vec!["gpu.infer".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
         is_relay: false,
         cost_tier: 1,
         max_concurrency: 2,
@@ -423,6 +431,8 @@ fn e2e_external_transport_plugin() {
         id: "remote-http-node".into(),
         endpoint: Endpoint::from("mock://100.64.0.1:18923/messages"),
         capabilities: vec!["anix.core".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
         is_relay: false,
         cost_tier: 1,
         max_concurrency: 2,
@@ -539,5 +549,360 @@ fn e2e_spawner_create_route_and_stop() {
     assert!(!peers_dir.join("demo-echo.toml").exists());
 
     drop(spawner);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_relay_derp_cross_nat_routing_and_reply() {
+    let root = temp_workspace("relay-derp");
+    let gw_a_inbox = root.join("gw-a");
+    let gw_b_inbox = root.join("gw-b");
+    let worker_b_inbox = root.join("worker-b");
+    let caller_reply = root.join("caller-reply");
+    maildir::ensure_maildir(&worker_b_inbox).unwrap();
+    maildir::ensure_maildir(&caller_reply).unwrap();
+
+    // 1. Start a real Axum Relay / DERP Hub on an ephemeral loopback port.
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _ = addr_tx.send(addr);
+            let hub =
+                anix_hive::RelayHub::new(Some("relay-secret".into()), format!("http://{addr}"));
+            let app = anix_hive::build_relay_router(hub);
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let relay_addr = addr_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let relay_url = format!("http://{relay_addr}");
+
+    // 2. Start TWO one-way NAT HiveGateways (listen_addr: None, direct_reachable: false).
+    //    Neither opens a TCP port; both connect outbound WS to the Relay hub.
+    let mut gw_a = HiveGateway::open(DaemonConfig {
+        node_id: "mac-nat".into(),
+        inbox_dir: gw_a_inbox.clone(),
+        token: Some("relay-secret".into()),
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut gw_b = HiveGateway::open(DaemonConfig {
+        node_id: "linux-nat".into(),
+        inbox_dir: gw_b_inbox.clone(),
+        token: Some("relay-secret".into()),
+        relay_url: Some(relay_url),
+        direct_reachable: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 3. Dynamically register a local capability on Node B (NO config file touched!).
+    let mut b_labels = std::collections::BTreeMap::new();
+    b_labels.insert("os".into(), "linux".into());
+    gw_b.mesh_shared().unwrap().register_local_peer(PeerCard {
+        id: "worker-b".into(),
+        endpoint: Endpoint::from(format!("maildir://{}", worker_b_inbox.display())),
+        capabilities: vec!["nat.echo".into()],
+        labels: b_labels,
+        taints: Vec::new(),
+        is_relay: false,
+        cost_tier: 0,
+        max_concurrency: 4,
+        timeout_ms: 10_000,
+        enabled: true,
+    });
+
+    // Wait for Relay Directory to advertise `linux-nat` (with `nat.echo`) to Node A.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut discovered = false;
+    while Instant::now() < deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        if gw_a.router().peer_states().iter().any(|p| {
+            p.card.id == "linux-nat"
+                && p.card.endpoint.as_str() == "relay://linux-nat"
+                && p.card.capabilities.iter().any(|c| c == "nat.echo")
+        }) {
+            discovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        discovered,
+        "Node A did not discover one-way NAT Node B via Relay Directory"
+    );
+
+    // 4. Node A routes `cap://nat.echo` -> Relay WS -> Node B -> worker-b -> reply back through Relay WS!
+    send_routed(
+        &gw_a_inbox,
+        &caller_reply,
+        "req-nat-1",
+        "cap://nat.echo",
+        "4",
+        "hello across NAT via DERP",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_reply = None;
+    while Instant::now() < deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        if let Ok(msgs) = maildir::claim_new(&worker_b_inbox) {
+            for m in msgs {
+                let rt = m.envelope.headers.reply_to.clone().unwrap();
+                maildir::deliver_reply(
+                    Path::new(&rt),
+                    m.envelope.message_id(),
+                    "worker-b",
+                    0,
+                    &format!("derp-ok: {}", m.envelope.body),
+                )
+                .unwrap();
+                maildir::archive_done(&worker_b_inbox, &m.filename);
+            }
+        }
+        if let Ok(replies) = maildir::claim_new(&caller_reply)
+            && !replies.is_empty()
+        {
+            got_reply = Some(replies[0].envelope.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let reply = got_reply.expect("caller on Node A did not receive reply tunneled back via Relay");
+    assert_eq!(reply.headers.exit_code, Some(0));
+    assert_eq!(reply.body, "derp-ok: hello across NAT via DERP");
+
+    let _ = stop_tx.send(());
+    let _ = relay_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_three_node_p2p_transitive_gossip_forms_full_mesh() {
+    let root = temp_workspace("p2p-transitive-3node");
+    let mut gw_b = HiveGateway::open(DaemonConfig {
+        node_id: "node-b".into(),
+        inbox_dir: root.join("gw-b"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        token: Some("mesh-tok".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let b_addr = gw_b.mesh_local_addr().unwrap();
+    let b_seed = format!("anixh://{b_addr}");
+
+    // Node A only knows Node B.
+    let mut gw_a = HiveGateway::open(DaemonConfig {
+        node_id: "node-a".into(),
+        inbox_dir: root.join("gw-a"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        token: Some("mesh-tok".into()),
+        seeds: vec![b_seed.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Node C also only knows Node B (never told about Node A!).
+    let mut gw_c = HiveGateway::open(DaemonConfig {
+        node_id: "node-c".into(),
+        inbox_dir: root.join("gw-c"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        token: Some("mesh-tok".into()),
+        seeds: vec![b_seed],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut full_mesh = false;
+    while Instant::now() < deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        gw_c.step_once();
+
+        let a_has_c = gw_a
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "node-c");
+        let c_has_a = gw_c
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "node-a");
+        if a_has_c && c_has_a {
+            full_mesh = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        full_mesh,
+        "A and C should discover each other transitively via B's known_peers (zero VPS)"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_idempotency_progress_cancel_and_dlq() {
+    let root = temp_workspace("idem-prog-dlq");
+    let gw_inbox = root.join("gw");
+    let worker_inbox = root.join("worker");
+    let caller_reply = root.join("caller-reply");
+    maildir::ensure_maildir(&worker_inbox).unwrap();
+    maildir::ensure_maildir(&caller_reply).unwrap();
+
+    let mut gw = HiveGateway::open(DaemonConfig {
+        node_id: "gw-test".into(),
+        inbox_dir: gw_inbox.clone(),
+        default_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    gw.mesh_shared().unwrap().register_local_peer(PeerCard {
+        id: "worker-1".into(),
+        endpoint: Endpoint::from(format!("maildir://{}", worker_inbox.display())),
+        capabilities: vec!["task.run".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
+        is_relay: false,
+        cost_tier: 1,
+        max_concurrency: 4,
+        timeout_ms: 5_000,
+        enabled: true,
+    });
+    gw.step_once();
+
+    // 1. Send request with idempotency key; worker emits a progress frame then final reply.
+    let mut hdrs = MaildirHeaders {
+        message_id: Some("req-idem-1".into()),
+        reply_to: Some(caller_reply.display().to_string()),
+        from: Some("tester".into()),
+        ..Default::default()
+    };
+    hdrs.extra.insert("to".into(), "cap://task.run".into());
+    hdrs.extra.insert("hop-limit".into(), "4".into());
+    hdrs.extra
+        .insert("idempotency-key".into(), "order-42".into());
+    maildir::deliver_maildir(
+        &gw_inbox,
+        &MaildirEnvelope {
+            headers: hdrs,
+            body: "run once".into(),
+        },
+    )
+    .unwrap();
+    gw.step_once();
+
+    let w_msgs = maildir::claim_new(&worker_inbox).unwrap();
+    assert_eq!(w_msgs.len(), 1);
+    let hop_id = w_msgs[0].envelope.message_id().to_string();
+    let hop_rt = w_msgs[0].envelope.headers.reply_to.clone().unwrap();
+
+    // Emit progress update first.
+    let mut prog_hdrs = MaildirHeaders {
+        message_id: Some("prog-1".into()),
+        in_reply_to: Some(hop_id.clone()),
+        from: Some("worker-1".into()),
+        ..Default::default()
+    };
+    prog_hdrs.extra.insert("msg-kind".into(), "progress".into());
+    maildir::deliver_maildir(
+        Path::new(&hop_rt),
+        &MaildirEnvelope {
+            headers: prog_hdrs,
+            body: "50% complete".into(),
+        },
+    )
+    .unwrap();
+    gw.step_once();
+
+    let caller_prog = maildir::claim_new(&caller_reply).unwrap();
+    assert_eq!(caller_prog.len(), 1);
+    assert_eq!(
+        caller_prog[0]
+            .envelope
+            .headers
+            .extra
+            .get("msg-kind")
+            .map(String::as_str),
+        Some("progress")
+    );
+    assert_eq!(caller_prog[0].envelope.body, "50% complete");
+
+    // Emit final reply.
+    maildir::deliver_reply(Path::new(&hop_rt), &hop_id, "worker-1", 0, "done-once").unwrap();
+    gw.step_once();
+    let caller_done = maildir::claim_new(&caller_reply).unwrap();
+    assert_eq!(caller_done.len(), 1);
+    assert_eq!(caller_done[0].envelope.body, "done-once");
+
+    // 2. Duplicate request with SAME idempotency key returns cached result WITHOUT hitting worker!
+    let mut dup_hdrs = MaildirHeaders {
+        message_id: Some("req-idem-2".into()),
+        reply_to: Some(caller_reply.display().to_string()),
+        from: Some("tester".into()),
+        ..Default::default()
+    };
+    dup_hdrs.extra.insert("to".into(), "cap://task.run".into());
+    dup_hdrs.extra.insert("hop-limit".into(), "4".into());
+    dup_hdrs
+        .extra
+        .insert("idempotency-key".into(), "order-42".into());
+    maildir::deliver_maildir(
+        &gw_inbox,
+        &MaildirEnvelope {
+            headers: dup_hdrs,
+            body: "run once".into(),
+        },
+    )
+    .unwrap();
+    gw.step_once();
+
+    assert!(
+        maildir::claim_new(&worker_inbox).unwrap().is_empty(),
+        "duplicate idempotency key must not re-dispatch to worker"
+    );
+    let cached = maildir::claim_new(&caller_reply).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].envelope.body, "done-once");
+
+    // 3. Unroutable request is archived into Dead-Letter Queue (DLQ).
+    send_routed(
+        &gw_inbox,
+        &caller_reply,
+        "req-bad",
+        "cap://does.not.exist",
+        "4",
+        "should dlq",
+    );
+    gw.step_once();
+    let dlq_msgs = maildir::claim_new(gw.dlq_dir()).unwrap();
+    assert_eq!(dlq_msgs.len(), 1);
+    assert!(
+        dlq_msgs[0]
+            .envelope
+            .headers
+            .extra
+            .contains_key("dlq-reason")
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

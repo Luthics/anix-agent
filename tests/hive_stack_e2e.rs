@@ -55,6 +55,10 @@ fn stack_up_runs_daemon_spawner_and_sidecar_and_shuts_down_cleanly() {
         lan_hint: None,
         token: Some("test-tok".into()),
         seeds: Vec::new(),
+        relay: None,
+        direct_reachable: None,
+        labels: Default::default(),
+        taints: Vec::new(),
         join_md: None,
         poll_ms: 20,
         max_attempts: 2,
@@ -66,6 +70,7 @@ fn stack_up_runs_daemon_spawner_and_sidecar_and_shuts_down_cleanly() {
             ..Default::default()
         },
         webui: Default::default(),
+        deployments: Vec::new(),
         services,
     };
 

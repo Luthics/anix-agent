@@ -17,12 +17,14 @@ pub use envelope::{
     MaildirHeaders, MediaAttachment, format_x_header_name, normalize_x_header_key,
 };
 pub use headers::{
-    DEFAULT_HOP_LIMIT, KEY_ATTEMPT, KEY_BUDGET, KEY_EXCLUDE, KEY_HOP_LIMIT, KEY_ROUTE_PATH, KEY_TO,
-    KEY_TRACE_ID, LogicalTarget, MAX_HOP_LIMIT, RoutingMeta, TargetError,
+    DEFAULT_HOP_LIMIT, KEY_ATTEMPT, KEY_BUDGET, KEY_CANCEL_TARGET, KEY_EXCLUDE, KEY_HOP_LIMIT,
+    KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_ROUTE_PATH, KEY_TO, KEY_TRACE_ID, LogicalTarget,
+    MAX_HOP_LIMIT, MessageKind, RoutingMeta, TargetError,
 };
 pub use peer::{MatchKind, PeerCard};
 pub use router::{
-    HiveRouter, PeerRuntimeState, RankedCandidate, ReplyAction, RouteAction, RouterConfig,
+    CancelAction, HiveRouter, PeerRuntimeState, RankedCandidate, ReplyAction, RouteAction,
+    RouterConfig,
 };
 
 #[cfg(test)]
@@ -41,6 +43,8 @@ mod tests {
             id: id.into(),
             endpoint: Endpoint::from(alloc::format!("maildir:///tmp/{id}")),
             capabilities: caps.iter().map(|s| (*s).into()).collect(),
+            labels: alloc::collections::BTreeMap::new(),
+            taints: alloc::vec::Vec::new(),
             is_relay: false,
             cost_tier: cost,
             max_concurrency: 4,
@@ -147,8 +151,10 @@ mod tests {
                 peer_id: "wild-good".into(),
                 reply_to: Some("/tmp/caller-reply".into()),
                 in_reply_to: "m1".into(),
+                trace_id: None,
                 exit_code: 0,
                 body: "all clear".into(),
+                failed_envelope: None,
             }
         );
         assert!(
@@ -208,5 +214,118 @@ mod tests {
                 ..
             } if failed_peer_id == "p1" && next_peer_id == "p2"
         ));
+    }
+
+    #[test]
+    fn label_selectors_and_taint_tolerations_govern_scheduling() {
+        let mut router = HiveRouter::new("gw-sched", RouterConfig::default());
+
+        let mut mac = mk_peer("mac-node", &["rust.build"], 1);
+        mac.labels.insert("os".into(), "macos".into());
+        mac.labels.insert("gpu".into(), "m3".into());
+
+        let mut linux_prod = mk_peer("linux-prod", &["rust.build"], 0);
+        linux_prod.labels.insert("os".into(), "linux".into());
+        linux_prod.taints.push("prod:NoSchedule".into());
+
+        router.register_peer(mac);
+        router.register_peer(linux_prod);
+
+        // Without toleration, tainted `linux-prod` is skipped even though cost_tier=0.
+        let req1 = mk_req("m1", "cap://rust.build", 4, None);
+        let RouteAction::Forward { peer_id, .. } =
+            router.route_inbound(req1, "h1".into(), "/tmp/r", 10)
+        else {
+            panic!("expected forward to mac-node");
+        };
+        assert_eq!(peer_id, "mac-node");
+
+        // Label selector `os=linux` without toleration finds no candidate.
+        let req2 = mk_req("m2", "cap://rust.build?os=linux", 4, None);
+        assert!(matches!(
+            router.route_inbound(req2, "h2".into(), "/tmp/r", 20),
+            RouteAction::Reject { .. }
+        ));
+
+        // Explicit toleration lands on `linux-prod`.
+        let req3 = mk_req(
+            "m3",
+            "cap://rust.build?os=linux&tolerate=prod:NoSchedule",
+            4,
+            None,
+        );
+        let RouteAction::Forward { peer_id, .. } =
+            router.route_inbound(req3, "h3".into(), "/tmp/r", 30)
+        else {
+            panic!("expected forward to linux-prod");
+        };
+        assert_eq!(peer_id, "linux-prod");
+    }
+
+    #[test]
+    fn progress_extends_lease_and_cancel_clears_inflight() {
+        let mut r = HiveRouter::new("gw", RouterConfig::default());
+        r.register_peer(mk_peer("worker-a", &["work.long"], 1));
+
+        let mut req = mk_req("orig-1", "cap://work.long", 4, None);
+        req.headers
+            .extra
+            .insert(KEY_TRACE_ID.into(), "tr-123".into());
+        req.headers
+            .extra
+            .insert(KEY_IDEMPOTENCY_KEY.into(), "idem-abc".into());
+
+        let RouteAction::Forward { hop_message_id, .. } =
+            r.route_inbound(req, "hop-1".into(), "/tmp/rep", 1_000)
+        else {
+            panic!("expected forward");
+        };
+        assert_eq!(r.inflight_count(), 1);
+
+        // Progress at t=4500 extends deadline from 6000 -> 9500 (timeout_ms=5000).
+        let mut prog_hdrs = MaildirHeaders {
+            in_reply_to: Some(hop_message_id.clone()),
+            ..Default::default()
+        };
+        prog_hdrs
+            .extra
+            .insert(KEY_MSG_KIND.into(), MessageKind::Progress.as_str().into());
+        let prog = MaildirEnvelope {
+            headers: prog_hdrs,
+            body: "step 1/3 done".into(),
+        };
+        match r.handle_reply(prog, "unused".into(), "/tmp/rep", 4_500) {
+            ReplyAction::Progress {
+                peer_id,
+                in_reply_to,
+                trace_id,
+                body,
+                ..
+            } => {
+                assert_eq!(peer_id, "worker-a");
+                assert_eq!(in_reply_to, "orig-1");
+                assert_eq!(trace_id.as_deref(), Some("tr-123"));
+                assert_eq!(body, "step 1/3 done");
+            }
+            other => panic!("expected progress, got {other:?}"),
+        }
+        assert_eq!(r.inflight_count(), 1);
+        // At t=7000 (past original 6000 deadline), hop is STILL alive thanks to progress renewal!
+        assert!(
+            r.expire_timeouts(7_000, || "h-exp".into(), "/tmp/rep")
+                .is_empty()
+        );
+
+        // Upstream cancel clears inflight and emits a Cancel control envelope.
+        let cancel = r
+            .cancel_inflight("orig-1", "cancel-1".into())
+            .expect("expected cancel action");
+        assert_eq!(cancel.peer_id, "worker-a");
+        assert_eq!(cancel.hop_message_id, hop_message_id);
+        assert_eq!(
+            MessageKind::from_headers(&cancel.cancel_envelope.headers),
+            MessageKind::Cancel
+        );
+        assert_eq!(r.inflight_count(), 0);
     }
 }

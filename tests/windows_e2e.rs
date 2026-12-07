@@ -231,6 +231,11 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
         leaf: None,
         notify_dir: None,
         idle_timeout_secs: 30,
+        acp_profile: None,
+        acp_bin: None,
+        acp_resume_session: None,
+        acp_log_path: None,
+        hive_inbox: None,
     };
 
     let mut handle = WorkerHandle::spawn(spec, tx).expect("spawn anix worker");

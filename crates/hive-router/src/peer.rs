@@ -1,6 +1,6 @@
 //! Peer capability cards and matching semantics.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use crate::endpoint::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,12 @@ pub struct PeerCard {
     /// Advertised capability patterns (exact e.g. `rust.audit` or wildcard e.g. `rust.*`, `*`).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Key-value node/agent labels for K8s-style scheduling (e.g. `os=macos`, `gpu=m3`, `env=dev`).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Scheduling taints (e.g. `prod:NoSchedule`) that callers must explicitly tolerate.
+    #[serde(default)]
+    pub taints: Vec<String>,
     /// Whether this peer acts as a transit gateway capable of forwarding unknown targets.
     #[serde(default)]
     pub is_relay: bool,
@@ -70,6 +76,37 @@ impl MatchKind {
 }
 
 impl PeerCard {
+    /// Check whether this peer satisfies label selectors and taint tolerations.
+    ///
+    /// Every `(k, v)` in `selectors` must match `self.labels`. Every taint in `self.taints` must
+    /// appear in `tolerations` (or `tolerations` contains `"*"`).
+    pub fn matches_scheduling(
+        &self,
+        selectors: &BTreeMap<String, String>,
+        tolerations: &[String],
+    ) -> bool {
+        for (k, v) in selectors {
+            if self
+                .labels
+                .get(k)
+                .is_none_or(|actual| !actual.eq_ignore_ascii_case(v))
+            {
+                return false;
+            }
+        }
+        if !self.taints.is_empty() {
+            let allow_all = tolerations.iter().any(|t| t == "*");
+            if !allow_all {
+                for taint in &self.taints {
+                    if !tolerations.iter().any(|t| t.eq_ignore_ascii_case(taint)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Check how well this peer satisfies a requested capability tag (e.g. `rust.audit`).
     pub fn match_capability(&self, wanted: &str) -> MatchKind {
         let wanted = wanted.to_ascii_lowercase();

@@ -10,7 +10,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::Embed;
@@ -29,6 +29,8 @@ struct WebAssets;
 pub struct HiveWebState {
     pub mesh_shared: Arc<MeshSharedState>,
     pub gateway_inbox: PathBuf,
+    /// Optional channel to trigger immediate `anix-agent hive apply` reconciliation on the daemon.
+    pub reconcile_tx: Option<std::sync::mpsc::Sender<Option<PathBuf>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +104,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/host", get(api_host))
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/send", post(api_hive_send))
+        .route("/api/hive/reconcile", post(api_hive_reconcile))
+        .route("/api/hive/reload", post(api_hive_reconcile))
+        .route("/api/hive/register", post(api_hive_register))
+        .route("/api/hive/register/{id}", delete(api_hive_unregister))
         .route("/api/external-sessions", get(api_external_sessions))
         .route(
             "/api/sessions",
@@ -211,7 +217,7 @@ async fn api_host(
 }
 
 #[derive(Debug, Deserialize)]
-struct HiveSendRequest {
+pub(crate) struct HiveSendRequest {
     target: String,
     message: String,
     #[serde(default = "default_true")]
@@ -228,15 +234,8 @@ const fn default_hive_timeout() -> u64 {
     15
 }
 
-async fn api_hive_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let Some(ref hive) = state.hive else {
+pub(crate) fn hive_status_response(hive: Option<&HiveWebState>) -> Response {
+    let Some(hive) = hive else {
         return Json(serde_json::json!({
             "enabled": false,
             "hint": "Start with `anix-agent web --hive` to enable embedded Hive Mesh routing."
@@ -247,23 +246,19 @@ async fn api_hive_status(
     Json(serde_json::json!({
         "enabled": true,
         "node_id": hive.mesh_shared.node_id,
-        "advertise": hive.mesh_shared.advertise,
+        "advertise": hive.mesh_shared.advertise(),
         "gateway_inbox": hive.gateway_inbox.display().to_string(),
+        "dlq_dir": hive.gateway_inbox.join("dead_letter").display().to_string(),
         "topology": topology,
     }))
     .into_response()
 }
 
-async fn api_hive_send(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<HiveSendRequest>,
+pub(crate) async fn hive_send_response(
+    hive: Option<&HiveWebState>,
+    req: HiveSendRequest,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let Some(ref hive) = state.hive else {
+    let Some(hive) = hive else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -307,6 +302,152 @@ async fn api_hive_send(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HiveReconcileRequest {
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+}
+
+async fn api_hive_reconcile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "embedded Hive is not active on this server"
+            })),
+        )
+            .into_response();
+    };
+    let req: HiveReconcileRequest = if body.is_empty() {
+        HiveReconcileRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let cfg_path = req
+        .config_path
+        .unwrap_or_else(anix_hive::resolve_default_config_path);
+    let cfg = match anix_hive::HiveStackConfig::load(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let live_topo = hive.mesh_shared.topology_snapshot();
+    let plan = anix_hive::compute_deployment_plan(&cfg.deployments, &live_topo.peers);
+    if let Some(ref tx) = hive.reconcile_tx {
+        let _ = tx.send(Some(cfg_path.clone()));
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "config": cfg_path.display().to_string(),
+        "deployments": cfg.deployments.len(),
+        "plan": plan,
+    }))
+    .into_response()
+}
+
+async fn api_hive_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "embedded Hive is not active on this server"
+            })),
+        )
+            .into_response();
+    };
+    match serde_json::from_slice::<anix_hive::RegisterPeerPayload>(&body) {
+        Ok(payload) => {
+            let id = payload.card.id.clone();
+            let ttl_secs = payload.ttl_secs.filter(|&s| s > 0);
+            hive.mesh_shared
+                .register_local_peer_with_ttl(payload.card, ttl_secs);
+            Json(serde_json::json!({
+                "ok": true,
+                "id": id,
+                "ttl_secs": ttl_secs,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("invalid registration payload: {err}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_hive_unregister(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "embedded Hive is not active on this server"
+            })),
+        )
+            .into_response();
+    };
+    hive.mesh_shared.unregister_local_peer(id.clone());
+    Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+}
+
+async fn api_hive_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    hive_status_response(state.hive.as_ref())
+}
+
+async fn api_hive_send(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveSendRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    hive_send_response(state.hive.as_ref(), req).await
 }
 
 async fn api_external_sessions(

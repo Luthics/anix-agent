@@ -18,9 +18,13 @@ use anix_proto::trace::{ContextWatermark, TraceEnvelope};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::hostclient::HostClient;
+use crate::lockfile::SessionLock;
+use crate::mirror::{self, MirrorFrame};
 use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
 pub use workbench_proto::{AcpRunStartMeta, PlanStep, PlanStepStatus};
+use workbench_proto::{ClientCommand, HostFrame};
 
 /// Configuration used to launch or respawn a single persistent `anix --inbox` worker.
 #[derive(Debug, Clone)]
@@ -62,6 +66,8 @@ pub struct WorkerSpec {
     pub acp_resume_session: Option<String>,
     /// Optional JSONL observation log path for the ACP bridge.
     pub acp_log_path: Option<PathBuf>,
+    /// Optional local Hive gateway inbox injected as `ANIX_HIVE` into every spawned worker.
+    pub hive_inbox: Option<PathBuf>,
 }
 
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.
@@ -273,12 +279,21 @@ pub struct TrackedSubagent {
     pub started_at: Instant,
 }
 
-/// Running `anix --inbox` process handle owned by `anix-tui`.
+/// Worker whose child process lives in a remote `anix-agent host` daemon instead of this process.
+#[derive(Debug, Clone)]
+pub struct RemoteWorker {
+    pub client: HostClient,
+    pub session_id: String,
+}
+
+/// Running `anix --inbox` process handle owned by `anix-tui` (local) or by a host daemon (remote).
 #[derive(Debug)]
 pub struct WorkerHandle {
     pub instance_id: u64,
     pub spec: WorkerSpec,
     child: Option<Child>,
+    remote: Option<RemoteWorker>,
+    _owner: Option<Arc<SessionLock>>,
     silenced: Arc<AtomicBool>,
     pub pid: u32,
     pub alive: bool,
@@ -292,10 +307,142 @@ pub struct WorkerHandle {
     pub holds: Vec<TrackedHold>,
 }
 
+/// Session root directory (the one holding `main.wal.jsonl` and `inbox/`).
+fn session_root_of(spec: &WorkerSpec) -> PathBuf {
+    let base = spec
+        .wal_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| spec.inbox_dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| spec.inbox_dir.clone());
+    // Background workers live under `<session_root>/workers/<worker_id>/`.
+    if let Some(parent) = base.parent()
+        && parent.file_name().and_then(|s| s.to_str()) == Some("workers")
+        && let Some(session_root) = parent.parent()
+    {
+        return session_root.to_path_buf();
+    }
+    base
+}
+
+/// Session ID (`s-xxxxxxxx`) as recorded in the session directory name.
+fn session_id_of(spec: &WorkerSpec) -> String {
+    session_root_of(spec)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 impl WorkerHandle {
+    /// Attach to a worker owned by a remote `anix-agent host` daemon instead of spawning a child.
+    ///
+    /// The returned handle mirrors the host's raw `--trace-fd` stream into the same
+    /// [`WorkerMessage`] channel a local worker would use, so upper layers are unchanged.
+    pub fn attach(
+        spec: WorkerSpec,
+        tx: mpsc::Sender<WorkerMessage>,
+        client: HostClient,
+    ) -> io::Result<Self> {
+        Self::attach_inner(spec, tx, client, true)
+    }
+
+    /// Attach to a worker in a session that this client has already subscribed to (avoids
+    /// re-sending `ClientCommand::Subscribe` and triggering a redundant `Snapshot`).
+    pub fn attach_existing(
+        spec: WorkerSpec,
+        tx: mpsc::Sender<WorkerMessage>,
+        client: HostClient,
+    ) -> io::Result<Self> {
+        Self::attach_inner(spec, tx, client, false)
+    }
+
+    fn attach_inner(
+        spec: WorkerSpec,
+        tx: mpsc::Sender<WorkerMessage>,
+        client: HostClient,
+        send_subscribe: bool,
+    ) -> io::Result<Self> {
+        let session_id = session_id_of(&spec);
+        let worker_id = spec.id.clone();
+        let instance_id = NEXT_WORKER_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let silenced = Arc::new(AtomicBool::new(false));
+        let silenced_reader = Arc::clone(&silenced);
+        let frames = client.subscribe();
+        if send_subscribe {
+            let _ = client.send(&ClientCommand::Subscribe {
+                session_id: session_id.clone(),
+            });
+        }
+        let filter_session = session_id.clone();
+
+        thread::Builder::new()
+            .name(format!("anix-agent-attach-{worker_id}"))
+            .spawn(move || {
+                for frame in frames {
+                    if silenced_reader.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let HostFrame::Trace {
+                        session_id: sid,
+                        worker_id: wid,
+                        instance_id: _,
+                        line,
+                    } = frame
+                    else {
+                        continue;
+                    };
+                    if sid != filter_session || wid != worker_id {
+                        continue;
+                    }
+                    if let Some(event) = parse_trace_line(&worker_id, line.trim())
+                        && tx.send(WorkerMessage { instance_id, event }).is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            instance_id,
+            spec,
+            child: None,
+            remote: Some(RemoteWorker { client, session_id }),
+            _owner: None,
+            silenced,
+            pid: 0,
+            alive: true,
+            busy: false,
+            current_model: String::new(),
+            current_provider: String::new(),
+            current_leaf: None,
+            context: None,
+            session_usage: TokenUsage::default(),
+            session_cost_usd: None,
+            holds: Vec::new(),
+        })
+    }
+
+    /// `true` when the underlying worker runs inside a host daemon rather than this process.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// Spawn a persistent `anix --inbox` (or `anix-acp bridge`) child attached to a private OS trace channel.
     pub fn spawn(spec: WorkerSpec, tx: mpsc::Sender<WorkerMessage>) -> io::Result<Self> {
         ensure_maildir(&spec.inbox_dir)?;
+        // Exactly one process may own a session's workers; extra frontends must attach instead.
+        let owner = match SessionLock::acquire(&session_root_of(&spec), "host") {
+            Ok(lock) => Some(lock),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    err.to_string(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut cmd = if let Some(ref acp_profile) = spec.acp_profile {
             let acp_bin = spec
@@ -438,6 +585,14 @@ impl WorkerHandle {
             c
         };
 
+        let mirror_session = session_id_of(&spec);
+        if !mirror_session.is_empty() {
+            cmd.env("ANIX_SESSION_ID", &mirror_session);
+        }
+        if let Some(ref hive_inbox) = spec.hive_inbox {
+            cmd.env("ANIX_HIVE", hive_inbox);
+        }
+
         let mut prepared_trace = PreparedTrace::prepare(&mut cmd)?;
         let spawn_res = cmd.spawn();
         prepared_trace.after_spawn_close_child_end();
@@ -450,10 +605,19 @@ impl WorkerHandle {
         // Spawn trace JSONL reader thread.
         let worker_id_trace = spec.id.clone();
         let tx_trace = tx.clone();
+        let mirror_worker = spec.id.clone();
         prepared_trace.start_reader(Arc::clone(&silenced), move |line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 return;
+            }
+            if mirror::global().subscriber_count() > 0 {
+                mirror::global().publish(MirrorFrame {
+                    session_id: mirror_session.clone(),
+                    worker_id: mirror_worker.clone(),
+                    instance_id,
+                    line: trimmed.to_owned(),
+                });
             }
             if let Some(event) = parse_trace_line(&worker_id_trace, trimmed) {
                 let _ = tx_trace.send(WorkerMessage { instance_id, event });
@@ -499,6 +663,8 @@ impl WorkerHandle {
             current_leaf: spec.leaf,
             spec,
             child: Some(child),
+            remote: None,
+            _owner: owner,
             silenced,
             pid,
             alive: true,
@@ -512,6 +678,15 @@ impl WorkerHandle {
 
     /// Non-blocking check whether the child process has exited unexpectedly.
     pub fn poll_exit(&mut self) -> Option<i32> {
+        if let Some(remote) = &self.remote {
+            if !remote.client.is_alive() {
+                let was_alive = self.alive;
+                self.alive = false;
+                self.busy = false;
+                return was_alive.then_some(0);
+            }
+            return None;
+        }
         let child = self.child.as_mut()?;
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -563,6 +738,20 @@ impl WorkerHandle {
         media: &[(String, PathBuf)],
     ) -> io::Result<String> {
         let msg_id = format!("ui_{}", Uuid::new_v4().simple());
+        if let Some(remote) = &self.remote {
+            remote
+                .client
+                .send(&ClientCommand::SendPrompt {
+                    session_id: remote.session_id.clone(),
+                    worker_id: Some(self.spec.id.clone()),
+                    text: text.to_owned(),
+                    media_ids: Vec::new(),
+                    local_media: media.to_vec(),
+                })
+                .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
+            self.busy = true;
+            return Ok(msg_id);
+        }
         let env = MaildirEnvelope {
             headers: MaildirHeaders {
                 message_id: Some(msg_id.clone()),
@@ -597,6 +786,17 @@ impl WorkerHandle {
 
     /// Trigger online context compaction via Maildir control header (`Anix-Control: compact`).
     pub fn send_compact(&mut self) -> io::Result<()> {
+        if let Some(remote) = &self.remote {
+            remote
+                .client
+                .send(&ClientCommand::Compact {
+                    session_id: remote.session_id.clone(),
+                    worker_id: Some(self.spec.id.clone()),
+                })
+                .map_err(|e| io::Error::other(format!("host daemon compact failed: {e}")))?;
+            self.busy = true;
+            return Ok(());
+        }
         let env = MaildirEnvelope {
             headers: MaildirHeaders {
                 message_id: Some(format!("ctl_{}", Uuid::new_v4().simple())),
@@ -616,6 +816,12 @@ impl WorkerHandle {
         // Silence trace/stderr forwarding BEFORE signaling so intentional restarts never leak a
         // trailing `run_end` (`exit=143`) into the UI or corrupt a newly spawned replacement.
         self.silenced.store(true, Ordering::SeqCst);
+        if self.remote.is_some() {
+            // Host-owned worker: detach locally without disturbing the running turn.
+            self.alive = false;
+            self.busy = false;
+            return;
+        }
         let Some(mut child) = self.child.take() else {
             self.alive = false;
             self.busy = false;
@@ -1101,5 +1307,48 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_root_resolves_for_main_and_background_workers() {
+        let base_spec = |id: &str, wal: &str, inbox: &str| WorkerSpec {
+            id: id.into(),
+            anix_bin: PathBuf::from("/bin/true"),
+            agent_path: PathBuf::from("/tmp/default.agent"),
+            wal_path: PathBuf::from(wal),
+            inbox_dir: PathBuf::from(inbox),
+            cwd: PathBuf::from("/tmp"),
+            approve_sock: PathBuf::from("/tmp/ap.sock"),
+            self_exe: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            leaf: None,
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            effort_params: None,
+            max_tokens: None,
+            notify_dir: None,
+            idle_timeout_secs: 0,
+            acp_profile: None,
+            acp_bin: None,
+            acp_resume_session: None,
+            acp_log_path: None,
+            hive_inbox: None,
+        };
+        let main_spec = base_spec(
+            "main",
+            "/tmp/sessions/s-deadbeef/main.wal.jsonl",
+            "/tmp/sessions/s-deadbeef/inbox",
+        );
+        assert_eq!(session_id_of(&main_spec), "s-deadbeef");
+
+        let w1_spec = base_spec(
+            "w1",
+            "/tmp/sessions/s-deadbeef/workers/w1/worker.wal.jsonl",
+            "/tmp/sessions/s-deadbeef/workers/w1/inbox",
+        );
+        assert_eq!(session_id_of(&w1_spec), "s-deadbeef");
     }
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Endpoint;
 use crate::envelope::{MaildirEnvelope, MaildirHeaders};
-use crate::headers::{LogicalTarget, RoutingMeta};
+use crate::headers::{KEY_CANCEL_TARGET, KEY_MSG_KIND, LogicalTarget, MessageKind, RoutingMeta};
 use crate::peer::{MatchKind, PeerCard};
 
 const INITIAL_PHEROMONE: f64 = 0.50;
@@ -94,13 +94,24 @@ pub enum RouteAction {
 /// Side-effect returned when a downstream reply arrives or an in-flight hop times out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyAction {
+    /// Non-terminal streaming progress update from a running downstream worker (extends timeout lease).
+    Progress {
+        peer_id: String,
+        reply_to: Option<String>,
+        in_reply_to: String,
+        trace_id: Option<String>,
+        body: String,
+    },
     /// Final result ready to deliver back to the original caller (if `reply_to` is present).
     Complete {
         peer_id: String,
         reply_to: Option<String>,
         in_reply_to: String,
+        trace_id: Option<String>,
         exit_code: i32,
         body: String,
+        /// Present when `exit_code != 0` so the gateway can archive to Dead-Letter Queue (DLQ).
+        failed_envelope: Option<Box<MaildirEnvelope>>,
     },
     /// Previous candidate failed/timed out; automatically reroute to the next best candidate.
     Reroute {
@@ -114,6 +125,18 @@ pub enum ReplyAction {
     },
     /// Reply did not match any known in-flight request (late/duplicate reply).
     Ignored { in_reply_to: String },
+}
+
+/// Side-effect returned when an in-flight request is canceled by upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelAction {
+    pub peer_id: String,
+    pub endpoint: Endpoint,
+    pub hop_message_id: String,
+    pub original_message_id: String,
+    pub reply_to: Option<String>,
+    pub trace_id: Option<String>,
+    pub cancel_envelope: Box<MaildirEnvelope>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +245,7 @@ impl HiveRouter {
         }
 
         let ph_key = target.pheromone_key();
+        let (base_cap, selectors, tolerations) = target.parse_selectors();
         let mut ranked = Vec::new();
 
         for (id, st) in &self.peers {
@@ -238,8 +262,19 @@ impl HiveRouter {
                         MatchKind::None
                     }
                 }
-                LogicalTarget::Capability(cap) | LogicalTarget::Swarm(cap) => {
-                    st.card.match_capability(cap)
+                LogicalTarget::Capability(_) | LogicalTarget::Swarm(_) => {
+                    let kind = st.card.match_capability(base_cap);
+                    if kind == MatchKind::None {
+                        MatchKind::None
+                    } else if kind == MatchKind::Relay
+                        || st.card.matches_scheduling(&selectors, &tolerations)
+                    {
+                        kind
+                    } else if st.card.is_relay {
+                        MatchKind::Relay
+                    } else {
+                        MatchKind::None
+                    }
                 }
             };
             if match_kind == MatchKind::None {
@@ -394,6 +429,36 @@ impl HiveRouter {
                 in_reply_to: String::new(),
             };
         };
+
+        // Non-terminal progress update: extend deadline lease and forward upstream without closing hop.
+        if MessageKind::from_headers(&reply.headers) == MessageKind::Progress {
+            let Some((peer_id, reply_to, in_reply_to, trace_id)) =
+                self.inflight.get(&corr_id).map(|r| {
+                    (
+                        r.current_peer_id.clone(),
+                        r.original_reply_to.clone(),
+                        r.original_message_id.clone(),
+                        r.meta.trace_id.clone(),
+                    )
+                })
+            else {
+                return ReplyAction::Ignored {
+                    in_reply_to: corr_id,
+                };
+            };
+            let lease_ms = self.peer_timeout_ms(&peer_id);
+            if let Some(route) = self.inflight.get_mut(&corr_id) {
+                route.deadline_ms = now_ms.saturating_add(lease_ms);
+            }
+            return ReplyAction::Progress {
+                peer_id,
+                reply_to,
+                in_reply_to,
+                trace_id,
+                body: reply.body,
+            };
+        }
+
         let Some(route) = self.inflight.remove(&corr_id) else {
             return ReplyAction::Ignored {
                 in_reply_to: corr_id,
@@ -412,8 +477,10 @@ impl HiveRouter {
                 peer_id,
                 reply_to: route.original_reply_to,
                 in_reply_to: route.original_message_id,
+                trace_id: route.meta.trace_id,
                 exit_code: 0,
                 body: reply.body,
+                failed_envelope: None,
             };
         }
 
@@ -469,6 +536,62 @@ impl HiveRouter {
             ));
         }
         actions
+    }
+
+    /// Cancel an active in-flight route matching `target_message_id` (original or hop message ID)
+    /// and emit a downstream `Anix-X-Msg-Kind: cancel` control envelope.
+    pub fn cancel_inflight(
+        &mut self,
+        target_message_id: &str,
+        cancel_msg_id: String,
+    ) -> Option<CancelAction> {
+        let hop_key = if self.inflight.contains_key(target_message_id) {
+            target_message_id.to_string()
+        } else {
+            self.inflight
+                .iter()
+                .find(|(_, r)| r.original_message_id == target_message_id)
+                .map(|(k, _)| k.clone())?
+        };
+        let route = self.inflight.remove(&hop_key)?;
+        let peer_id = route.current_peer_id.clone();
+        self.dec_inflight(&peer_id);
+        let endpoint = self
+            .peers
+            .get(&peer_id)
+            .map(|st| st.card.endpoint.clone())
+            .unwrap_or_else(|| Endpoint::from(format!("peer://{peer_id}")));
+
+        let mut headers = MaildirHeaders {
+            message_id: Some(cancel_msg_id),
+            from: Some(self.node_id.clone()),
+            in_reply_to: Some(hop_key.clone()),
+            control: Some("cancel".into()),
+            ..Default::default()
+        };
+        headers
+            .extra
+            .insert(KEY_MSG_KIND.into(), MessageKind::Cancel.as_str().into());
+        headers
+            .extra
+            .insert(KEY_CANCEL_TARGET.into(), hop_key.clone());
+        if let Some(ref tid) = route.meta.trace_id {
+            headers
+                .extra
+                .insert(crate::headers::KEY_TRACE_ID.into(), tid.clone());
+        }
+        Some(CancelAction {
+            peer_id,
+            endpoint,
+            hop_message_id: hop_key,
+            original_message_id: route.original_message_id,
+            reply_to: route.original_reply_to,
+            trace_id: route.meta.trace_id,
+            cancel_envelope: Box::new(MaildirEnvelope {
+                headers,
+                body: "canceled by upstream".into(),
+            }),
+        })
     }
 
     /// Record an immediate transport-layer delivery error for an in-flight hop and trigger failover.
@@ -564,8 +687,10 @@ impl HiveRouter {
             peer_id: failed_peer_id,
             reply_to: route.original_reply_to,
             in_reply_to: route.original_message_id,
+            trace_id: route.meta.trace_id,
             exit_code: last_exit_code,
             body: last_body,
+            failed_envelope: Some(Box::new(route.original_envelope)),
         }
     }
 

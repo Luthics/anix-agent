@@ -74,6 +74,7 @@ struct EngineInner {
     media_dir: PathBuf,
     media_store: HashMap<String, StoredMedia>,
     pump_tx: mpsc::Sender<PumpEvent>,
+    hive_mesh: Option<Arc<anix_hive::MeshSharedState>>,
 }
 
 /// Thread-safe multi-session workbench engine powering `anix-web`.
@@ -81,6 +82,8 @@ struct EngineInner {
 pub struct WorkbenchEngine {
     inner: Arc<Mutex<EngineInner>>,
     events_tx: broadcast::Sender<ServerEvent>,
+    /// Blocking (std) fan-out used by attached local frontends over the host socket.
+    std_subs: Arc<Mutex<Vec<mpsc::Sender<ServerEvent>>>>,
 }
 
 impl WorkbenchEngine {
@@ -226,9 +229,14 @@ impl WorkbenchEngine {
             media_dir,
             media_store: HashMap::new(),
             pump_tx,
+            hive_mesh: None,
         }));
 
-        let engine = Self { inner, events_tx };
+        let engine = Self {
+            inner,
+            events_tx,
+            std_subs: Arc::new(Mutex::new(Vec::new())),
+        };
         let pump_engine = engine.clone();
         thread::Builder::new()
             .name("anix-web-pump".into())
@@ -241,6 +249,36 @@ impl WorkbenchEngine {
         self.events_tx.subscribe()
     }
 
+    /// Attach an embedded local Hive router so all spawned workers receive `ANIX_HIVE` and
+    /// plugins connected to `host.sock` can dynamically register/unregister peers in memory.
+    pub fn attach_hive(
+        &self,
+        mesh_shared: Arc<anix_hive::MeshSharedState>,
+        gateway_inbox: PathBuf,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.host.hive_inbox = Some(gateway_inbox);
+            guard.hive_mesh = Some(mesh_shared);
+        }
+    }
+
+    /// Resolved `anix` binary path configured on this engine.
+    pub fn anix_bin(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.host.anix_bin.clone())
+            .unwrap_or_else(|_| PathBuf::from("anix"))
+    }
+
+    /// Subscribe using a plain `std` channel (used by the host socket accept loop).
+    pub fn subscribe_events_std(&self) -> mpsc::Receiver<ServerEvent> {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut subs) = self.std_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.host.shutdown_all_sessions();
@@ -248,7 +286,10 @@ impl WorkbenchEngine {
     }
 
     fn emit(&self, ev: ServerEvent) {
-        let _ = self.events_tx.send(ev);
+        let _ = self.events_tx.send(ev.clone());
+        if let Ok(mut subs) = self.std_subs.lock() {
+            subs.retain(|tx| tx.send(ev.clone()).is_ok());
+        }
     }
 
     fn run_pump_loop(&self, pump_rx: mpsc::Receiver<PumpEvent>) {
@@ -394,19 +435,26 @@ impl WorkbenchEngine {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            // Route approval to the open session with a busy worker matching `worker_id` (falling
-            // back to the active session).
-            let target_session_id = guard
-                .host
-                .open_session_ids()
-                .into_iter()
+            // Route approval directly via explicit `ANIX_SESSION_ID` when present (exact even
+            // under concurrent multi-session execution), falling back to busy-worker scan.
+            let target_session_id = pending
+                .session_id
+                .as_deref()
+                .filter(|sid| guard.host.session(sid).is_some())
                 .map(str::to_owned)
-                .find(|sid| {
-                    guard.host.session(sid).is_some_and(|s| {
-                        s.workers
-                            .get(&pending.worker_id)
-                            .is_some_and(|w| w.handle.busy)
-                    })
+                .or_else(|| {
+                    guard
+                        .host
+                        .open_session_ids()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .find(|sid| {
+                            guard.host.session(sid).is_some_and(|s| {
+                                s.workers
+                                    .get(&pending.worker_id)
+                                    .is_some_and(|w| w.handle.busy)
+                            })
+                        })
                 })
                 .unwrap_or_else(|| guard.host.active_session_id().to_owned());
 
@@ -1309,6 +1357,7 @@ impl WorkbenchEngine {
                 worker_id,
                 text,
                 media_ids,
+                local_media,
             } => {
                 let mut to_emit = Vec::new();
                 {
@@ -1324,6 +1373,11 @@ impl WorkbenchEngine {
                     for mid in &media_ids {
                         if let Some(m) = guard.media_store.get(mid) {
                             media.push((m.mime.clone(), m.path.clone()));
+                        }
+                    }
+                    for (mime, path) in local_media {
+                        if path.is_file() {
+                            media.push((mime, path));
                         }
                     }
 
@@ -1612,8 +1666,16 @@ impl WorkbenchEngine {
                     };
                     sess.approvals.policy = policy;
                     sess.meta.approval_policy = policy;
-                    sess.approvals.drain_auto_decidable_front();
+                    let drained = sess.approvals.drain_auto_decidable_front_ids();
+                    let remaining = sess.approvals.len();
                     sess.persist_meta_if_materialized();
+                    for approval_id in drained {
+                        to_emit.push(ServerEvent::ApprovalResolved {
+                            session_id: session_id.clone(),
+                            approval_id,
+                            remaining_count: remaining,
+                        });
+                    }
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id,
                         focused_worker: sess.focused_worker.clone(),
@@ -2059,6 +2121,53 @@ impl WorkbenchEngine {
                 });
                 Ok(None)
             }
+            ClientCommand::StopWorker {
+                session_id,
+                worker_id,
+            } => {
+                if worker_id == "main" {
+                    return Err("cannot stop `main` worker".into());
+                }
+                let mut to_emit = Vec::new();
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    let Some(sess) = guard.host.session_mut(&session_id) else {
+                        return Err(format!("session `{session_id}` not open"));
+                    };
+                    let Some(mut w) = sess.workers.remove(&worker_id) else {
+                        return Err(format!("worker `{worker_id}` not found"));
+                    };
+                    w.handle
+                        .stop(workbench_core::platform::StopSignal::Terminate);
+                    let iso = std::mem::take(&mut w.isolation);
+                    let _ = finalize_isolation(&iso);
+                    if sess.focused_worker == worker_id {
+                        sess.focused_worker = "main".into();
+                    }
+                    let patch = sess.timeline.push_notice(
+                        NoticeSeverity::Warning,
+                        Some(&worker_id),
+                        format!("■ stopped worker `{worker_id}`"),
+                    );
+                    to_emit.push(ServerEvent::TimelinePatches {
+                        session_id: session_id.clone(),
+                        patches: vec![patch],
+                    });
+                    to_emit.push(ServerEvent::WorkersUpdated {
+                        session_id,
+                        focused_worker: sess.focused_worker.clone(),
+                        policy: sess.approvals.policy,
+                        capabilities: sess.capabilities.clone(),
+                        acp_replay_pending: sess.acp_replay_pending,
+                        workers: sess.workers_snapshot(Instant::now()),
+                    });
+                    to_emit.push(ServerEvent::SessionsChanged);
+                }
+                for ev in to_emit {
+                    self.emit(ev);
+                }
+                Ok(None)
+            }
             ClientCommand::RenameSession { session_id, title } => {
                 let trimmed = title.trim().to_owned();
                 if trimmed.is_empty() {
@@ -2086,6 +2195,42 @@ impl WorkbenchEngine {
                     return Ok(None);
                 }
                 Err(format!("session `{session_id}` not found"))
+            }
+            ClientCommand::RegisterPeer {
+                id,
+                endpoint,
+                capabilities,
+                labels,
+                taints,
+                cost_tier,
+            } => {
+                let mesh = self.inner.lock().ok().and_then(|g| g.hive_mesh.clone());
+                let Some(mesh) = mesh else {
+                    return Err("embedded Hive router is not enabled on this host".into());
+                };
+                if id.trim().is_empty() {
+                    return Err("peer `id` cannot be empty".into());
+                }
+                mesh.register_local_peer(anix_hive::PeerCard {
+                    id,
+                    endpoint: anix_hive::Endpoint::from(endpoint),
+                    capabilities,
+                    labels,
+                    taints,
+                    is_relay: false,
+                    cost_tier: cost_tier.unwrap_or(0),
+                    max_concurrency: 4,
+                    timeout_ms: 60_000,
+                    enabled: true,
+                });
+                Ok(None)
+            }
+            ClientCommand::UnregisterPeer { id } => {
+                let mesh = self.inner.lock().ok().and_then(|g| g.hive_mesh.clone());
+                if let Some(mesh) = mesh {
+                    mesh.unregister_local_peer(id);
+                }
+                Ok(None)
             }
         }
     }

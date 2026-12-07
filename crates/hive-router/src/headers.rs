@@ -1,6 +1,7 @@
 //! Parsing and encoding of `Anix-X-*` routing headers inside `MaildirHeaders.extra`.
 
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -22,6 +23,45 @@ pub const KEY_BUDGET: &str = "budget";
 pub const KEY_TRACE_ID: &str = "trace-id";
 pub const KEY_ATTEMPT: &str = "attempt";
 pub const KEY_EXCLUDE: &str = "exclude";
+pub const KEY_MSG_KIND: &str = "msg-kind";
+pub const KEY_IDEMPOTENCY_KEY: &str = "idempotency-key";
+pub const KEY_CANCEL_TARGET: &str = "cancel-target";
+
+/// Envelope semantics carried in `Anix-X-Msg-Kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    #[default]
+    Request,
+    Reply,
+    Progress,
+    Cancel,
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Reply => "reply",
+            Self::Progress => "progress",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    pub fn from_headers(headers: &MaildirHeaders) -> Self {
+        match headers
+            .extra
+            .get(KEY_MSG_KIND)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("reply") => Self::Reply,
+            Some("progress") => Self::Progress,
+            Some("cancel") => Self::Cancel,
+            _ => Self::Request,
+        }
+    }
+}
 
 /// Logical mesh address parsed from `Anix-X-To`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,9 +113,47 @@ impl LogicalTarget {
     pub fn pheromone_key(&self) -> &str {
         match self {
             Self::Peer(id) => id.as_str(),
-            Self::Capability(cap) => cap.as_str(),
-            Self::Swarm(topic) => topic.as_str(),
+            Self::Capability(cap) => cap.split_once('?').map(|(base, _)| base).unwrap_or(cap),
+            Self::Swarm(topic) => topic.split_once('?').map(|(base, _)| base).unwrap_or(topic),
         }
+    }
+
+    /// Split a capability/swarm target such as `rust.build?os=linux&tolerate=prod:NoSchedule`
+    /// into `(base_capability, label_selectors, tolerations)`.
+    pub fn parse_selectors(&self) -> (&str, BTreeMap<String, String>, Vec<String>) {
+        let raw = match self {
+            Self::Peer(id) => return (id.as_str(), BTreeMap::new(), Vec::new()),
+            Self::Capability(s) | Self::Swarm(s) => s.as_str(),
+        };
+        let Some((base, query)) = raw.split_once('?') else {
+            return (raw, BTreeMap::new(), Vec::new());
+        };
+        let mut selectors = BTreeMap::new();
+        let mut tolerations = Vec::new();
+        for pair in query.split('&') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                if k.is_empty() || v.is_empty() {
+                    continue;
+                }
+                if k == "tolerate" || k == "toleration" {
+                    for t in v.split(',') {
+                        let t = t.trim();
+                        if !t.is_empty() {
+                            tolerations.push(t.to_string());
+                        }
+                    }
+                } else {
+                    selectors.insert(k, v.to_string());
+                }
+            }
+        }
+        (base, selectors, tolerations)
     }
 }
 
@@ -89,6 +167,7 @@ pub struct RoutingMeta {
     pub trace_id: Option<String>,
     pub attempt: u8,
     pub exclude: Vec<String>,
+    pub idempotency_key: Option<String>,
 }
 
 impl RoutingMeta {
@@ -135,6 +214,12 @@ impl RoutingMeta {
             .map(|v| parse_csv(v))
             .unwrap_or_default();
 
+        let idempotency_key = headers
+            .extra
+            .get(KEY_IDEMPOTENCY_KEY)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             target,
             hop_limit,
@@ -143,6 +228,7 @@ impl RoutingMeta {
             trace_id,
             attempt,
             exclude,
+            idempotency_key,
         })
     }
 
@@ -173,6 +259,11 @@ impl RoutingMeta {
                 .insert(KEY_EXCLUDE.into(), self.exclude.join(","));
         } else {
             headers.extra.remove(KEY_EXCLUDE);
+        }
+        if let Some(ref key) = self.idempotency_key {
+            headers
+                .extra
+                .insert(KEY_IDEMPOTENCY_KEY.into(), key.clone());
         }
     }
 }

@@ -517,16 +517,39 @@ impl Workbench {
             });
 
         let wid = self.session().focused_worker.clone();
-        self.respawn_worker(
-            terminal,
-            &wid,
-            None,
-            None,
-            Some(target_prov.clone()),
-            Some(Some(target_model.clone())),
-            None,
-            Some(final_effort.clone()),
-        )?;
+        if self.live_host_client().is_some() && self.session().persisted {
+            let session_id = self.session().meta.id.clone();
+            if let Err(err) = self.send_host_command(&ClientCommand::SetModel {
+                session_id,
+                model: canonical.clone(),
+                effort: final_effort.clone(),
+            }) {
+                return self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed switching model on host: {err}"),
+                );
+            }
+            {
+                let sess = self.session_mut();
+                sess.meta.provider = target_prov.clone();
+                sess.meta.model = Some(target_model.clone());
+                sess.meta.reasoning_effort = final_effort.clone();
+                sess.meta.updated_at = now_rfc3339();
+            }
+            self.refresh_draft_defaults();
+        } else {
+            self.respawn_worker(
+                terminal,
+                &wid,
+                None,
+                None,
+                Some(target_prov.clone()),
+                Some(Some(target_model.clone())),
+                None,
+                Some(final_effort.clone()),
+            )?;
+        }
         let profile = self.resolve_effort_profile_for_spec(&canonical);
         let wire = profile.wire_preview(final_effort.as_deref());
         let msg = if same_target {
@@ -552,6 +575,7 @@ impl Workbench {
     ) -> io::Result<()> {
         let always_allowed = self.session().approvals.always_allowed.clone();
         self.shutdown_all_workers();
+        self.local_submitted_prompts.clear();
         let safe_leaf = resolve_resumable_leaf(&new_meta.active_wal, new_meta.active_leaf);
         if safe_leaf != new_meta.active_leaf {
             new_meta.active_leaf = safe_leaf;
@@ -653,6 +677,18 @@ impl Workbench {
         if wid == "main" {
             self.ensure_main_worker_ready(terminal)?;
         }
+        let is_remote = self
+            .session()
+            .workers
+            .get(&wid)
+            .is_some_and(|st| st.handle.is_remote());
+        if is_remote {
+            self.local_submitted_prompts
+                .push_back((wid.clone(), payload.clone()));
+            while self.local_submitted_prompts.len() > 32 {
+                self.local_submitted_prompts.pop_front();
+            }
+        }
         if let Some(st) = self.session_mut().workers.get_mut(&wid) {
             let was_busy = st.handle.busy;
             st.awaiting_user_cycle = true;
@@ -660,6 +696,9 @@ impl Workbench {
                 st.busy_since = Some(Instant::now());
             }
             if let Err(err) = st.handle.send_prompt_with_media(&payload, "user", &media) {
+                if is_remote {
+                    self.local_submitted_prompts.pop_back();
+                }
                 self.push_notice(
                     terminal,
                     Color::Red,
@@ -1209,12 +1248,7 @@ impl Workbench {
                         self.expand_details = self.host.agent_config.expand_details;
                         if key == "default_mode" {
                             let mode = self.host.agent_config.default_mode;
-                            {
-                                let sess = self.session_mut();
-                                sess.approvals.policy = mode;
-                                sess.meta.approval_policy = mode;
-                            }
-                            self.persist_meta_if_materialized();
+                            self.set_session_policy(mode);
                         }
                         if let Err(err) = save_res {
                             self.push_notice(
@@ -1553,12 +1587,7 @@ impl Workbench {
                 }
                 match ApprovalPolicy::parse_str(rest) {
                     Ok(p) => {
-                        {
-                            let sess = self.session_mut();
-                            sess.approvals.policy = p;
-                            sess.meta.approval_policy = p;
-                        }
-                        self.persist_meta_if_materialized();
+                        self.set_session_policy(p);
                         self.push_notice(
                             terminal,
                             Color::Cyan,
@@ -1600,6 +1629,7 @@ impl Workbench {
                     )
                 };
                 self.shutdown_all_workers();
+                self.local_submitted_prompts.clear();
                 let (dir, mut meta) =
                     self.host
                         .store
@@ -1673,6 +1703,25 @@ impl Workbench {
         name: Option<&str>,
         leaf: Option<u64>,
     ) -> io::Result<()> {
+        if self.live_host_client().is_some() && self.session().persisted {
+            let session_id = self.session().meta.id.clone();
+            return match self.send_host_command(&ClientCommand::ForkLeaf {
+                session_id,
+                leaf_id: leaf,
+                name: name.map(ToOwned::to_owned),
+            }) {
+                Ok(()) => self.push_notice(
+                    terminal,
+                    Color::Green,
+                    "⎇ requested host to fork conversation branch",
+                ),
+                Err(err) => self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed requesting host fork: {err}"),
+                ),
+            };
+        }
         let (src_wal, cur_leaf) = self.focused_wal_and_leaf();
         if !src_wal.is_file() {
             return self.push_notice(
@@ -1791,6 +1840,27 @@ impl Workbench {
 
         self.ensure_main_worker_ready(terminal)?;
 
+        if self.live_host_client().is_some() {
+            let session_id = self.session().meta.id.clone();
+            return match self.send_host_command(&ClientCommand::SpawnWorker {
+                session_id,
+                prompt,
+                worktree: want_worktree,
+                fork: do_fork,
+            }) {
+                Ok(()) => self.push_notice(
+                    terminal,
+                    Color::Cyan,
+                    "⚡ requested host daemon to spawn worker",
+                ),
+                Err(err) => self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed requesting host to spawn worker: {err}"),
+                ),
+            };
+        }
+
         let worker_id = {
             let sess = self.session_mut();
             let id = format!("w{}", sess.next_worker_seq);
@@ -1877,7 +1947,7 @@ impl Workbench {
         );
         spec.cwd = isolation.worker_cwd(&self.host.store.cwd).to_path_buf();
 
-        match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
+        match self.spawn_or_attach_worker(spec) {
             Ok(mut handle) => {
                 if let Some(ref p) = prompt {
                     let _ = handle.send_prompt(p, "main");
@@ -2115,6 +2185,7 @@ impl Workbench {
                     trace_id: None,
                     attempt: 0,
                     exclude: Vec::new(),
+                    idempotency_key: None,
                 };
                 let ranked = router.rank_candidates(&target, &meta, &[]);
                 if ranked.is_empty() {

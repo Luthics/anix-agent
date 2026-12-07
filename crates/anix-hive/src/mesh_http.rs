@@ -22,11 +22,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_util::stream;
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,49 @@ impl WakeSignal {
     }
 }
 
+/// Dynamic hot-reload network configuration sent to a running `HiveGateway` so
+/// `hive join`, `hive invite`, and `hive apply` take effect without restarting `anix-agent daemon`.
+#[derive(Debug, Clone)]
+pub struct NetworkReloadConfig {
+    pub listen_addr: Option<String>,
+    pub advertise_addr: Option<String>,
+    pub token: Option<String>,
+    pub seeds: Vec<String>,
+    pub relay_url: Option<String>,
+    pub direct_reachable: bool,
+    pub labels: BTreeMap<String, String>,
+    pub taints: Vec<String>,
+}
+
+/// Dynamic local peer registration & live network hot-reload command (used by plugins, sidecars,
+/// `HiveReconciler`, `POST /api/hive/register`, and `POST /api/hive/reload`).
+#[derive(Debug, Clone)]
+pub enum LocalPeerCmd {
+    Register {
+        card: PeerCard,
+        ttl_secs: Option<u64>,
+    },
+    Unregister(String),
+    ReloadNetwork(Box<NetworkReloadConfig>),
+}
+
+/// JSON payload accepted by `POST /v1/register` and `POST /api/hive/register`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterPeerPayload {
+    #[serde(flatten)]
+    pub card: PeerCard,
+    /// Optional lease TTL in seconds; if omitted or 0, stays registered until explicitly unregistered.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Lightweight peer hint carried in gossip announcements for 3+ node P2P transitive mesh discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownPeerHint {
+    pub node_id: String,
+    pub advertise: String,
+}
+
 /// Bidirectional gossip payload advertised by a Hive gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerAnnouncement {
@@ -115,9 +158,15 @@ pub struct PeerAnnouncement {
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
+    #[serde(default)]
     pub os: String,
     #[serde(default)]
     pub arch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_peers: Vec<KnownPeerHint>,
 }
 
 impl PeerAnnouncement {
@@ -126,17 +175,28 @@ impl PeerAnnouncement {
         let ep = if self.advertise.contains("://") {
             self.advertise
         } else {
-            format!("hive://{}", self.advertise)
+            format!("anixh://{}", self.advertise)
         };
         let mut caps = self.capabilities;
         let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
         if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
             caps.push(ping_cap);
         }
+        let mut labels = self.labels;
+        if !self.os.is_empty() {
+            labels.entry("os".into()).or_insert_with(|| self.os.clone());
+        }
+        if !self.arch.is_empty() {
+            labels
+                .entry("arch".into())
+                .or_insert_with(|| self.arch.clone());
+        }
         PeerCard {
             id: self.node_id,
             endpoint: Endpoint::from(ep),
             capabilities: caps,
+            labels,
+            taints: self.taints,
             is_relay: true,
             cost_tier: 1,
             max_concurrency: 16,
@@ -153,6 +213,10 @@ pub struct TopologyPeerView {
     pub endpoint: String,
     pub scheme: String,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
     pub is_relay: bool,
     pub dynamic: bool,
     pub enabled: bool,
@@ -184,11 +248,25 @@ pub struct TopologySnapshot {
     pub ok: bool,
     pub node_id: String,
     pub advertise: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub relay_connected: bool,
+    #[serde(default)]
+    pub dlq_count: usize,
     pub os: String,
     pub arch: String,
     pub uptime_ms: u64,
     pub inflight: usize,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
     pub peers: Vec<TopologyPeerView>,
     pub recent_events: Vec<RouteEventRecord>,
 }
@@ -197,8 +275,8 @@ pub struct TopologySnapshot {
 #[derive(Debug)]
 pub struct MeshSharedState {
     pub node_id: String,
-    pub advertise: String,
-    pub token: Option<String>,
+    advertise: RwLock<String>,
+    token: RwLock<Option<String>>,
     pub inbox_dir: PathBuf,
     pub reply_inbox_dir: PathBuf,
     pub self_announcement: RwLock<PeerAnnouncement>,
@@ -206,6 +284,7 @@ pub struct MeshSharedState {
     pub sse_tx: broadcast::Sender<String>,
     pub join_markdown: RwLock<String>,
     pub gossip_tx: mpsc::Sender<PeerAnnouncement>,
+    pub local_peer_tx: mpsc::Sender<LocalPeerCmd>,
     pub wakeup: Arc<WakeSignal>,
 }
 
@@ -219,6 +298,7 @@ impl MeshSharedState {
         reply_inbox_dir: PathBuf,
         join_markdown: String,
         gossip_tx: mpsc::Sender<PeerAnnouncement>,
+        local_peer_tx: mpsc::Sender<LocalPeerCmd>,
         wakeup: Arc<WakeSignal>,
     ) -> Arc<Self> {
         let initial_ann = PeerAnnouncement {
@@ -226,19 +306,29 @@ impl MeshSharedState {
             advertise: advertise.clone(),
             revision: 1,
             capabilities: vec![format!("ping.{}", node_id.to_ascii_lowercase())],
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            known_peers: Vec::new(),
         };
 
         let initial_topology = TopologySnapshot {
             ok: true,
             node_id: node_id.clone(),
             advertise: advertise.clone(),
+            listen: None,
+            seeds: Vec::new(),
+            relay_url: None,
+            relay_connected: false,
+            dlq_count: 0,
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             uptime_ms: 0,
             inflight: 0,
             capabilities: initial_ann.capabilities.clone(),
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
             peers: Vec::new(),
             recent_events: Vec::new(),
         };
@@ -246,8 +336,8 @@ impl MeshSharedState {
         let (sse_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             node_id,
-            advertise,
-            token,
+            advertise: RwLock::new(advertise),
+            token: RwLock::new(token),
             inbox_dir,
             reply_inbox_dir,
             self_announcement: RwLock::new(initial_ann),
@@ -255,14 +345,85 @@ impl MeshSharedState {
             sse_tx,
             join_markdown: RwLock::new(join_markdown),
             gossip_tx,
+            local_peer_tx,
             wakeup,
         })
     }
 
-    pub fn update_capabilities(&self, revision: u64, capabilities: Vec<String>) {
+    pub fn advertise(&self) -> String {
+        self.advertise
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| format!("local://{}", self.node_id))
+    }
+
+    pub fn set_advertise(&self, adv: String) {
+        if let Ok(mut g) = self.advertise.write() {
+            *g = adv.clone();
+        }
+        if let Ok(mut ann) = self.self_announcement.write() {
+            ann.advertise = adv;
+        }
+    }
+
+    pub fn token(&self) -> Option<String> {
+        self.token.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_token(&self, token: Option<String>) {
+        if let Ok(mut g) = self.token.write() {
+            *g = token;
+        }
+    }
+
+    /// Hot-reload network settings (`listen`, `advertise`, `token`, `seeds`, `relay`, `labels`, `taints`)
+    /// inside a running `HiveGateway` without restarting `anix-agent daemon`.
+    pub fn reload_network(&self, cfg: NetworkReloadConfig) {
+        let _ = self
+            .local_peer_tx
+            .send(LocalPeerCmd::ReloadNetwork(Box::new(cfg)));
+        self.wakeup.notify();
+    }
+
+    /// Dynamically register (or update) a local peer / plugin in memory without touching config files.
+    pub fn register_local_peer(&self, card: PeerCard) {
+        self.register_local_peer_with_ttl(card, None);
+    }
+
+    /// Dynamically register (or renew) a local peer with an optional TTL lease (in seconds).
+    pub fn register_local_peer_with_ttl(&self, card: PeerCard, ttl_secs: Option<u64>) {
+        let ttl = ttl_secs.filter(|&s| s > 0);
+        let _ = self.local_peer_tx.send(LocalPeerCmd::Register {
+            card,
+            ttl_secs: ttl,
+        });
+        self.wakeup.notify();
+    }
+
+    /// Dynamically unregister a local peer / plugin (e.g. when its socket closes or deployment stops).
+    pub fn unregister_local_peer(&self, peer_id: impl Into<String>) {
+        let _ = self
+            .local_peer_tx
+            .send(LocalPeerCmd::Unregister(peer_id.into()));
+        self.wakeup.notify();
+    }
+
+    pub fn update_capabilities(
+        &self,
+        revision: u64,
+        advertise: String,
+        capabilities: Vec<String>,
+        labels: BTreeMap<String, String>,
+        taints: Vec<String>,
+        known_peers: Vec<KnownPeerHint>,
+    ) {
         if let Ok(mut ann) = self.self_announcement.write() {
             ann.revision = revision;
+            ann.advertise = advertise;
             ann.capabilities = capabilities;
+            ann.labels = labels;
+            ann.taints = taints;
+            ann.known_peers = known_peers;
         }
     }
 
@@ -289,12 +450,19 @@ impl MeshSharedState {
             .unwrap_or_else(|_| TopologySnapshot {
                 ok: true,
                 node_id: self.node_id.clone(),
-                advertise: self.advertise.clone(),
+                advertise: self.advertise(),
+                listen: None,
+                seeds: Vec::new(),
+                relay_url: None,
+                relay_connected: false,
+                dlq_count: 0,
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
                 uptime_ms: 0,
                 inflight: 0,
                 capabilities: Vec::new(),
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
                 peers: Vec::new(),
                 recent_events: Vec::new(),
             })
@@ -312,6 +480,8 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .route("/v1/topology", get(handle_topology))
         .route("/v1/peers", get(handle_peers))
         .route("/v1/gossip", post(handle_gossip))
+        .route("/v1/register", post(handle_register_peer))
+        .route("/v1/register/{id}", delete(handle_unregister_peer))
         .route("/v1/envelope", post(handle_envelope))
         .route("/v1/reply", post(handle_reply))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -319,7 +489,7 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
 }
 
 fn check_mesh_auth(headers: &HeaderMap, state: &MeshSharedState) -> Result<(), Response> {
-    let Some(ref expected) = state.token else {
+    let Some(expected) = state.token() else {
         return Ok(());
     };
     let supplied = headers
@@ -369,7 +539,7 @@ async fn handle_health(State(state): State<Arc<MeshSharedState>>) -> Response {
     let payload = serde_json::json!({
         "ok": true,
         "node_id": state.node_id,
-        "advertise": state.advertise,
+        "advertise": state.advertise(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "capabilities": caps,
@@ -487,6 +657,58 @@ async fn handle_gossip(
     }
 }
 
+async fn handle_register_peer(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    match serde_json::from_slice::<RegisterPeerPayload>(&body) {
+        Ok(payload) => {
+            let id = payload.card.id.clone();
+            let ttl_secs = payload.ttl_secs.filter(|&s| s > 0);
+            state.register_local_peer_with_ttl(payload.card, ttl_secs);
+            let resp = serde_json::json!({"ok": true, "id": id, "ttl_secs": ttl_secs});
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&resp).unwrap_or_default(),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let resp =
+                serde_json::json!({"ok": false, "error": format!("bad PeerCard JSON: {err}")});
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&resp).unwrap_or_default(),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_unregister_peer(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    state.unregister_local_peer(id.clone());
+    let resp = serde_json::json!({"ok": true, "id": id});
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&resp).unwrap_or_default(),
+    )
+        .into_response()
+}
+
 async fn handle_envelope(
     State(state): State<Arc<MeshSharedState>>,
     headers: HeaderMap,
@@ -602,6 +824,7 @@ impl MeshHttpServer {
         reply_inbox_dir: PathBuf,
         join_markdown: String,
         gossip_tx: mpsc::Sender<PeerAnnouncement>,
+        local_peer_tx: mpsc::Sender<LocalPeerCmd>,
         wakeup: Arc<WakeSignal>,
     ) -> Result<Self, String> {
         let std_listener = std::net::TcpListener::bind(listen_addr)
@@ -622,9 +845,33 @@ impl MeshHttpServer {
             reply_inbox_dir,
             join_markdown,
             gossip_tx,
+            local_peer_tx,
             wakeup,
         );
+        Self::spawn_with_listener(std_listener, local_addr, shared)
+    }
 
+    /// Bind a new Mesh HTTP listener reusing an existing `Arc<MeshSharedState>` (for live hot-reload).
+    pub fn start_with_shared(
+        listen_addr: &str,
+        shared: Arc<MeshSharedState>,
+    ) -> Result<Self, String> {
+        let std_listener = std::net::TcpListener::bind(listen_addr)
+            .map_err(|e| format!("failed binding mesh HTTP listener on `{listen_addr}`: {e}"))?;
+        let local_addr = std_listener
+            .local_addr()
+            .map_err(|e| format!("failed reading mesh listener local_addr: {e}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed setting mesh listener nonblocking: {e}"))?;
+        Self::spawn_with_listener(std_listener, local_addr, shared)
+    }
+
+    fn spawn_with_listener(
+        std_listener: std::net::TcpListener,
+        local_addr: SocketAddr,
+        shared: Arc<MeshSharedState>,
+    ) -> Result<Self, String> {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router_state = Arc::clone(&shared);
         let handle = thread::spawn(move || {
@@ -665,16 +912,30 @@ impl MeshHttpServer {
         self.local_addr
     }
 
-    pub fn advertise(&self) -> &str {
-        &self.shared.advertise
+    pub fn advertise(&self) -> String {
+        self.shared.advertise()
     }
 
     pub fn shared(&self) -> Arc<MeshSharedState> {
         Arc::clone(&self.shared)
     }
 
-    pub fn update_capabilities(&self, revision: u64, capabilities: Vec<String>) {
-        self.shared.update_capabilities(revision, capabilities);
+    pub fn update_capabilities(
+        &self,
+        revision: u64,
+        capabilities: Vec<String>,
+        labels: BTreeMap<String, String>,
+        taints: Vec<String>,
+        known_peers: Vec<KnownPeerHint>,
+    ) {
+        self.shared.update_capabilities(
+            revision,
+            self.shared.advertise(),
+            capabilities,
+            labels,
+            taints,
+            known_peers,
+        );
     }
 
     pub fn update_topology(&self, snapshot: TopologySnapshot) {
@@ -697,16 +958,17 @@ impl Drop for MeshHttpServer {
     }
 }
 
-/// Extract `host:port` from `hive://host:port[/...]` or `http://host:port[/...]` or bare `host:port`.
+/// Extract `host:port` from `anixh://host:port[/...]`, `hive://host:port[/...]`, `http://host:port[/...]`, or bare `host:port`.
 pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
     let rest = endpoint
-        .strip_prefix("hive://")
+        .strip_prefix("anixh://")
+        .or_else(|| endpoint.strip_prefix("hive://"))
         .or_else(|| endpoint.strip_prefix("http://"))
         .unwrap_or(endpoint);
     let host_port = rest.split('/').next().unwrap_or("").trim();
     if host_port.is_empty() || !host_port.contains(':') {
         return Err(format!(
-            "invalid hive mesh address `{endpoint}` (expected `hive://host:port`)"
+            "invalid hive mesh address `{endpoint}` (expected `anixh://host:port`)"
         ));
     }
     Ok(host_port.to_string())
@@ -848,7 +1110,7 @@ pub fn default_join_markdown(
         None => String::new(),
     };
     let lan_line = match lan_hint {
-        Some(lan) => format!("- LAN 备选地址: `hive://{lan}` (`http://{lan}/join.md`)\n"),
+        Some(lan) => format!("- LAN 备选地址: `anixh://{lan}` (`http://{lan}/join.md`)\n"),
         None => String::new(),
     };
 
@@ -856,7 +1118,7 @@ pub fn default_join_markdown(
         r#"# Anix Hive 接入指南（`anix-agent`）
 
 当前主机节点：**`{node_id}`**
-- Tailscale 接入地址：`hive://{advertise}`
+- Tailscale 接入地址：`anixh://{advertise}`
 {lan_line}- 仓库地址：`{repo_url}`
 - 鉴权 Token：{token_note}
 
@@ -871,7 +1133,7 @@ anix-agent hive daemon `
   --inbox "$env:TEMP\anix-hive\gateway" `
   --listen 0.0.0.0:19001 `
   --advertise "${{PC_IP}}:19001" `
-  --seed "hive://{advertise}"{token_arg_ps} `
+  --seed "anixh://{advertise}"{token_arg_ps} `
   --verbose
 ```
 

@@ -13,7 +13,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
 
   if (approvals.length === 0) return null;
   const front = approvals[0];
-  const isEditing = editingId === front.id;
+  const isEditing = editingId === front.approval_id;
 
   return (
     <div className="dsh-approval-outer">
@@ -49,7 +49,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               onChange={(e) => setEditedCmd(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && editedCmd.trim()) {
-                  onResolve(front.id, { action: 'edit', cmd: editedCmd.trim() });
+                  onResolve(front.approval_id, { action: 'edit', cmd: editedCmd.trim() });
                   setEditingId(null);
                 }
                 if (e.key === 'Escape') setEditingId(null);
@@ -75,7 +75,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 className="dsh-btn-primary"
                 onClick={() => {
                   if (!editedCmd.trim()) return;
-                  onResolve(front.id, { action: 'edit', cmd: editedCmd.trim() });
+                  onResolve(front.approval_id, { action: 'edit', cmd: editedCmd.trim() });
                   setEditingId(null);
                 }}
               >
@@ -88,7 +88,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 type="button"
                 className="dsh-btn-ghost danger"
                 onClick={() =>
-                  onResolve(front.id, { action: 'deny', reason: 'Denied by user in WebUI' })
+                  onResolve(front.approval_id, { action: 'deny', reason: 'Denied by user in WebUI' })
                 }
               >
                 Deny
@@ -98,7 +98,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 className="dsh-btn-ghost"
                 onClick={() => {
                   setEditedCmd(front.cmd);
-                  setEditingId(front.id);
+                  setEditingId(front.approval_id);
                 }}
               >
                 Edit
@@ -108,14 +108,14 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                   <button
                     type="button"
                     className="dsh-btn-ghost"
-                    onClick={() => onResolve(front.id, { action: 'allow_always_session' })}
+                    onClick={() => onResolve(front.approval_id, { action: 'allow_always_session' })}
                   >
                     Allow `{front.always_allow_bin}` (session)
                   </button>
                   <button
                     type="button"
                     className="dsh-btn-ghost"
-                    onClick={() => onResolve(front.id, { action: 'allow_always_persistent' })}
+                    onClick={() => onResolve(front.approval_id, { action: 'allow_always_persistent' })}
                   >
                     Always
                   </button>
@@ -124,7 +124,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               <button
                 type="button"
                 className="dsh-btn-primary"
-                onClick={() => onResolve(front.id, { action: 'allow_once' })}
+                onClick={() => onResolve(front.approval_id, { action: 'allow_once' })}
               >
                 Allow once
               </button>
