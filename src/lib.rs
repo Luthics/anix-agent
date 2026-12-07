@@ -8,7 +8,7 @@ pub mod statusbar;
 pub mod update;
 
 pub use workbench_core::{
-    approve, config, hostclient, import, lockfile, mirror, models, platform, pricing, session,
-    wal_view, workbench, worker, worktree,
+    approve, config, hostclient, import, lockfile, models, platform, pricing, session, wal_view,
+    workbench, worker, worktree,
 };
 pub use workbench_proto as proto;

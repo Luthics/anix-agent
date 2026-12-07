@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::hostclient::HostClient;
 use crate::lockfile::SessionLock;
-use crate::mirror::{self, MirrorFrame};
 use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
 use workbench_proto::ClientCommand;
@@ -574,9 +573,9 @@ impl WorkerHandle {
             c
         };
 
-        let mirror_session = session_id_of(&spec);
-        if !mirror_session.is_empty() {
-            cmd.env("ANIX_SESSION_ID", &mirror_session);
+        let session_id = session_id_of(&spec);
+        if !session_id.is_empty() {
+            cmd.env("ANIX_SESSION_ID", &session_id);
         }
         if let Some(ref hive_inbox) = spec.hive_inbox {
             cmd.env("ANIX_HIVE", hive_inbox);
@@ -594,19 +593,10 @@ impl WorkerHandle {
         // Spawn trace JSONL reader thread.
         let worker_id_trace = spec.id.clone();
         let tx_trace = tx.clone();
-        let mirror_worker = spec.id.clone();
         prepared_trace.start_reader(Arc::clone(&silenced), move |line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 return;
-            }
-            if mirror::global().subscriber_count() > 0 {
-                mirror::global().publish(MirrorFrame {
-                    session_id: mirror_session.clone(),
-                    worker_id: mirror_worker.clone(),
-                    instance_id,
-                    line: trimmed.to_owned(),
-                });
             }
             if let Some(event) = parse_trace_line(&worker_id_trace, trimmed) {
                 let _ = tx_trace.send(WorkerMessage { instance_id, event });

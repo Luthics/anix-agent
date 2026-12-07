@@ -1718,67 +1718,29 @@ impl Workbench {
         name: Option<&str>,
         leaf: Option<u64>,
     ) -> io::Result<()> {
-        if self.live_host_client().is_some() && self.session().persisted {
-            let session_id = self.session().meta.id.clone();
-            return match self.send_host_command(&ClientCommand::ForkLeaf {
-                session_id,
-                leaf_id: leaf,
-                name: name.map(ToOwned::to_owned),
-            }) {
-                Ok(()) => self.push_notice(
-                    terminal,
-                    Color::Green,
-                    "⎇ requested host to fork conversation branch",
-                ),
-                Err(err) => self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("failed requesting host fork: {err}"),
-                ),
-            };
-        }
-        let (src_wal, cur_leaf) = self.focused_wal_and_leaf();
-        if !src_wal.is_file() {
+        if !self.session().persisted {
             return self.push_notice(
                 terminal,
                 Color::Yellow,
                 "cannot fork: active WAL does not exist yet (send a prompt first)",
             );
         }
-        let target_leaf = leaf.or(cur_leaf);
-        let dst_wal = self
-            .host
-            .store
-            .next_branch_wal_path(&self.session().session_dir, name);
-        match run_anix_fork(&self.host.anix_bin, &src_wal, target_leaf, &dst_wal) {
-            Ok(msg) => {
-                let wid = self.session().focused_worker.clone();
-                self.respawn_worker(
-                    terminal,
-                    &wid,
-                    Some(dst_wal.clone()),
-                    Some(None),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
-                self.push_notice(
-                    terminal,
-                    Color::Green,
-                    format!(
-                        "⎇ forked -> {} {}",
-                        dst_wal
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        msg
-                    ),
-                )
-            }
-            Err(err) => {
-                self.push_notice(terminal, Color::Red, format!("`anix fork` failed: {err}"))
-            }
+        let session_id = self.session().meta.id.clone();
+        match self.send_host_command(&ClientCommand::ForkLeaf {
+            session_id,
+            leaf_id: leaf,
+            name: name.map(ToOwned::to_owned),
+        }) {
+            Ok(()) => self.push_notice(
+                terminal,
+                Color::Green,
+                "⎇ requested host to fork conversation branch",
+            ),
+            Err(err) => self.push_notice(
+                terminal,
+                Color::Red,
+                format!("failed requesting host fork: {err}"),
+            ),
         }
     }
 
@@ -1795,16 +1757,13 @@ impl Workbench {
                 "usage: /spawn [--keep] [--fork [leaf_id]] [--worktree|--copy] <agent> [prompt...]",
             );
         }
-        let mut keep_alive = false;
         let mut do_fork = false;
-        let mut fork_leaf: Option<u64> = None;
         let mut want_worktree = false;
         let mut want_copy = false;
         let mut idx = 0usize;
         while idx < tokens.len() {
             match tokens[idx] {
                 "--keep" => {
-                    keep_alive = true;
                     idx += 1;
                 }
                 "--worktree" | "-w" => {
@@ -1818,10 +1777,7 @@ impl Workbench {
                 "--fork" => {
                     do_fork = true;
                     idx += 1;
-                    if idx < tokens.len()
-                        && let Ok(lid) = tokens[idx].parse::<u64>()
-                    {
-                        fork_leaf = Some(lid);
+                    if idx < tokens.len() && tokens[idx].parse::<u64>().is_ok() {
                         idx += 1;
                     }
                 }
@@ -1848,165 +1804,29 @@ impl Workbench {
             None
         };
 
-        let agent_path = match self.host.store.resolve_agent_path(Some(agent_spec)) {
-            Ok(p) => p,
-            Err(err) => return self.push_notice(terminal, Color::Red, err.to_string()),
-        };
+        if let Err(err) = self.host.store.resolve_agent_path(Some(agent_spec)) {
+            return self.push_notice(terminal, Color::Red, err.to_string());
+        }
 
         self.ensure_main_worker_ready(terminal)?;
 
-        if self.live_host_client().is_some() {
-            let session_id = self.session().meta.id.clone();
-            return match self.send_host_command(&ClientCommand::SpawnWorker {
-                session_id,
-                prompt,
-                worktree: want_worktree,
-                fork: do_fork,
-            }) {
-                Ok(()) => self.push_notice(
-                    terminal,
-                    Color::Cyan,
-                    "⚡ requested host daemon to spawn worker",
-                ),
-                Err(err) => self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("failed requesting host to spawn worker: {err}"),
-                ),
-            };
-        }
-
-        let worker_id = {
-            let sess = self.session_mut();
-            let id = format!("w{}", sess.next_worker_seq);
-            sess.next_worker_seq += 1;
-            id
-        };
-        let session_dir = self.session().session_dir.clone();
-        let worker_dir = session_dir.join("workers").join(&worker_id);
-        let worker_inbox = worker_dir.join("inbox");
-        ensure_maildir(&worker_inbox)?;
-
-        let wal_path = if do_fork {
-            let (src_wal, cur_leaf) = self.focused_wal_and_leaf();
-            if !src_wal.is_file() {
-                return self.push_notice(
-                    terminal,
-                    Color::Yellow,
-                    "cannot --fork: current WAL does not exist yet",
-                );
-            }
-            let dst = worker_dir.join("forked.wal.jsonl");
-            if let Err(err) =
-                run_anix_fork(&self.host.anix_bin, &src_wal, fork_leaf.or(cur_leaf), &dst)
-            {
-                return self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("`anix fork` for worker failed: {err}"),
-                );
-            }
-            dst
-        } else {
-            worker_dir.join("worker.wal.jsonl")
-        };
-
-        let isolation = if want_worktree {
-            let wt_dest = session_dir.join("worktrees").join(&worker_id);
-            match create_git_worktree(&self.host.store.cwd, &wt_dest) {
-                Ok(iso) => iso,
-                Err(err) => return self.push_notice(terminal, Color::Red, err),
-            }
-        } else if want_copy {
-            let cp_dest = session_dir.join("worktrees").join(&worker_id);
-            match create_cow_copy(&self.host.store.cwd, &cp_dest, &self.host.store.home_dir) {
-                Ok(iso) => iso,
-                Err(err) => return self.push_notice(terminal, Color::Red, err),
-            }
-        } else {
-            WorkerIsolation::Shared
-        };
-
-        // One-shot prompt workers idle-exit after 2s so `anix --notify` automatically posts back to `main`.
-        let idle_timeout_secs = if prompt.is_some() && !keep_alive {
-            2
-        } else {
-            0
-        };
-        let (meta_model, meta_provider, effort) = {
-            let sess = self.session();
-            let eff_model = sess.meta.model.as_deref().unwrap_or(&sess.draft_model);
-            let eff_provider = sess.meta.provider.as_deref().or_else(|| {
-                let p = sess.draft_provider.trim();
-                (!p.is_empty() && p != "-").then_some(p)
-            });
-            let effort = sess.meta.reasoning_effort.clone().or_else(|| {
-                self.host
-                    .agent_state
-                    .effort_for_provider_model(eff_provider, eff_model)
-                    .map(ToOwned::to_owned)
-            });
-            (sess.meta.model.clone(), sess.meta.provider.clone(), effort)
-        };
-        let mut spec = self.build_worker_spec(
-            worker_id.clone(),
-            agent_path.clone(),
-            wal_path,
-            worker_inbox,
-            None,
-            meta_model,
-            meta_provider,
-            effort,
-            Some(self.main_inbox_dir()),
-            idle_timeout_secs,
-        );
-        spec.cwd = isolation.worker_cwd(&self.host.store.cwd).to_path_buf();
-
-        match self.spawn_or_attach_worker(spec) {
-            Ok(mut handle) => {
-                if let Some(ref p) = prompt {
-                    let _ = handle.send_prompt(p, "main");
-                }
-                let pid = handle.pid;
-                let iso_note = match &isolation {
-                    WorkerIsolation::Shared => String::new(),
-                    WorkerIsolation::GitWorktree { worktree_root, .. } => {
-                        format!(", worktree={}", worktree_root.display())
-                    }
-                    WorkerIsolation::CowCopy { path } => {
-                        format!(", copy={}", path.display())
-                    }
-                };
-                let mut runtime = WorkerRuntime::new(handle);
-                runtime.isolation = isolation;
-                self.session_mut()
-                    .workers
-                    .insert(worker_id.clone(), runtime);
-                let mode_tag = if idle_timeout_secs > 0 {
-                    "auto-notify on completion"
-                } else {
-                    "persistent"
-                };
-                self.push_notice(
-                    terminal,
-                    Color::Cyan,
-                    format!(
-                        "⚡ spawned worker `{worker_id}` (pid={pid}, {mode_tag}, agent={}{iso_note})",
-                        agent_path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    ),
-                )
-            }
-            Err(err) => {
-                let _ = finalize_isolation(&isolation);
-                self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("failed spawning worker `{worker_id}`: {err}"),
-                )
-            }
+        let session_id = self.session().meta.id.clone();
+        match self.send_host_command(&ClientCommand::SpawnWorker {
+            session_id,
+            prompt,
+            worktree: want_worktree,
+            fork: do_fork,
+        }) {
+            Ok(()) => self.push_notice(
+                terminal,
+                Color::Cyan,
+                "⚡ requested host daemon to spawn worker",
+            ),
+            Err(err) => self.push_notice(
+                terminal,
+                Color::Red,
+                format!("failed requesting host to spawn worker: {err}"),
+            ),
         }
     }
 

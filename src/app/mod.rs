@@ -75,11 +75,8 @@ use crate::workbench::{
 use crate::workbench::{TurnTpsTracker, apply_live_llm_response_stats, reconcile_cycle_end_turns};
 use crate::worker::{
     PlanStep, PlanStepStatus, TrackedSubagent, WorkerHandle, WorkerMessage, WorkerSpec,
-    ensure_maildir, run_anix_fork,
 };
-use crate::worktree::{
-    IsolationExitStatus, WorkerIsolation, create_cow_copy, create_git_worktree, finalize_isolation,
-};
+use crate::worktree::{IsolationExitStatus, WorkerIsolation, finalize_isolation};
 
 use elicitation::{ElicitationFormState, ElicitationKeyOutcome};
 use overlays::{
@@ -1954,10 +1951,6 @@ impl Workbench {
             lines.push(Line::default());
         }
         self.push_lines(terminal, lines)
-    }
-
-    fn main_inbox_dir(&self) -> PathBuf {
-        self.session().main_inbox_dir()
     }
 
     #[allow(clippy::too_many_arguments)]
