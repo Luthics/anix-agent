@@ -40,6 +40,13 @@ struct DiffQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct FilesQuery {
+    session_id: Option<String>,
+    q: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TreeQuery {
     limit: Option<usize>,
     token: Option<String>,
@@ -88,6 +95,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))
+        .route("/api/files", get(api_files))
         .route("/api/media", post(api_upload_media))
         .route("/api/media/{id}", get(api_get_media))
         .route("/ws", get(ws_handler))
@@ -308,6 +316,27 @@ async fn api_diff(
     let sid = q.session_id;
     match tokio::task::spawn_blocking(move || engine.get_diff(sid.as_deref())).await {
         Ok(diff) => Json(diff).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    let sid = q.session_id;
+    let query = q.q;
+    match tokio::task::spawn_blocking(move || {
+        engine.list_workspace_files(sid.as_deref(), query.as_deref())
+    })
+    .await
+    {
+        Ok(files) => Json(files).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }

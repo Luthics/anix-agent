@@ -85,6 +85,14 @@ pub struct SessionListItem {
     pub has_pending_approval: bool,
 }
 
+/// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomSlashCommandDto {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+
 /// Host environment overview (`GET /api/host`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -98,6 +106,8 @@ pub struct HostInfo {
     pub active_session_id: String,
     pub known_models: Vec<String>,
     pub configured_providers: Vec<String>,
+    #[serde(default)]
+    pub custom_commands: Vec<CustomSlashCommandDto>,
 }
 
 /// Request payload for `POST /api/sessions` (create a new native or ACP session).

@@ -53,6 +53,7 @@ export function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState(390);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [newModalTab, setNewModalTab] = useState<'new' | 'external'>('new');
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
     setInspectorTab((prev) => (prev === tab ? null : tab));
@@ -124,6 +125,241 @@ export function App() {
 
   const activeSessionMeta = sessions.find((s) => s.id === snapshot?.session_id);
 
+  const handleSlashCommand = useCallback(
+    (rawLine: string): boolean => {
+      if (!snapshot) return false;
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith('/')) return false;
+
+      const spaceIdx = trimmed.indexOf(' ');
+      const cmd = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
+      const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+
+      switch (cmd) {
+        case '/new':
+        case '/clear': {
+          const acpProf =
+            snapshot.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : undefined;
+          void createNewSession({
+            acp_profile: acpProf,
+            cwd: snapshot.cwd,
+            policy: snapshot.policy,
+          }).catch((e: Error) => pushToast(e.message, 'error'));
+          return true;
+        }
+        case '/compact': {
+          if (!snapshot.capabilities.supports_compact) {
+            pushToast('/compact is only supported on native Anix sessions', 'error');
+            return true;
+          }
+          sendCommand({
+            type: 'compact',
+            session_id: snapshot.session_id,
+            worker_id: snapshot.focused_worker,
+          });
+          return true;
+        }
+        case '/tree': {
+          if (!snapshot.capabilities.supports_wal_tree) {
+            pushToast('/tree is only available on native Anix sessions', 'error');
+            return true;
+          }
+          setInspectorTab('tree');
+          return true;
+        }
+        case '/diff': {
+          setInspectorTab('diff');
+          return true;
+        }
+        case '/context':
+        case '/workers': {
+          setInspectorTab('info');
+          return true;
+        }
+        case '/mode': {
+          const next = rest.toLowerCase();
+          if (next === 'ask' || next === 'auto' || next === 'plan') {
+            sendCommand({
+              type: 'set_policy',
+              session_id: snapshot.session_id,
+              policy: next,
+            });
+            pushToast(`Approval policy → ${next}`, 'info');
+          } else {
+            pushToast('Usage: /mode <ask|auto|plan>', 'error');
+          }
+          return true;
+        }
+        case '/effort': {
+          if (!rest) {
+            pushToast('Usage: /effort <level>', 'error');
+            return true;
+          }
+          const focused = snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker);
+          const curModel = focused?.model || activeSessionMeta?.model || '';
+          sendCommand({
+            type: 'set_model',
+            session_id: snapshot.session_id,
+            model: curModel,
+            effort: rest,
+          });
+          pushToast(`Reasoning effort → ${rest}`, 'info');
+          return true;
+        }
+        case '/model': {
+          if (!rest) {
+            pushToast('Usage: /model <model> [effort] or /model effort <level>', 'info');
+            return true;
+          }
+          const parts = rest.split(/\s+/);
+          if (parts[0].toLowerCase() === 'effort') {
+            const lvl = parts[1];
+            if (!lvl) {
+              pushToast('Usage: /model effort <level>', 'error');
+              return true;
+            }
+            const focused = snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker);
+            const curModel = focused?.model || activeSessionMeta?.model || '';
+            sendCommand({
+              type: 'set_model',
+              session_id: snapshot.session_id,
+              model: curModel,
+              effort: lvl,
+            });
+            pushToast(`Reasoning effort → ${lvl}`, 'info');
+            return true;
+          }
+          sendCommand({
+            type: 'set_model',
+            session_id: snapshot.session_id,
+            model: parts[0],
+            effort: parts[1],
+          });
+          pushToast(`Switching model → ${parts[0]}`, 'info');
+          return true;
+        }
+        case '/acp': {
+          if (!rest || rest.toLowerCase() === 'load') {
+            setNewModalTab('external');
+            setNewModalOpen(true);
+            return true;
+          }
+          const parts = rest.split(/\s+/);
+          const sub = parts[0].toLowerCase();
+          if (sub === 'off' || sub === 'native') {
+            void createNewSession({ cwd: snapshot.cwd, policy: snapshot.policy }).catch(
+              (e: Error) => pushToast(e.message, 'error'),
+            );
+            return true;
+          }
+          if (['agy', 'claude', 'codex', 'gemini'].includes(sub)) {
+            void createNewSession({
+              acp_profile: sub,
+              acp_resume_session: parts[1],
+              cwd: snapshot.cwd,
+              policy: snapshot.policy,
+            }).catch((e: Error) => pushToast(e.message, 'error'));
+            return true;
+          }
+          pushToast('Usage: /acp <agy|claude|codex|gemini|load|off>', 'error');
+          return true;
+        }
+        case '/import': {
+          setNewModalTab('external');
+          setNewModalOpen(true);
+          return true;
+        }
+        case '/fork': {
+          if (!snapshot.capabilities.supports_fork) {
+            pushToast('/fork is only supported on native Anix sessions', 'error');
+            return true;
+          }
+          sendCommand({
+            type: 'fork_leaf',
+            session_id: snapshot.session_id,
+            name: rest || undefined,
+          });
+          pushToast(rest ? `Forked branch "${rest}"` : 'Forked new WAL branch', 'info');
+          return true;
+        }
+        case '/rewind':
+        case '/undo': {
+          if (!snapshot.capabilities.supports_rewind) {
+            pushToast('/rewind is only supported on native Anix sessions', 'error');
+            return true;
+          }
+          const leafNum = Number(rest);
+          if (rest && Number.isInteger(leafNum) && leafNum > 0) {
+            sendCommand({
+              type: 'rewind_leaf',
+              session_id: snapshot.session_id,
+              leaf_id: leafNum,
+            });
+            pushToast(`Rewound to WAL node #${leafNum}`, 'info');
+          } else {
+            setInspectorTab('tree');
+            pushToast('Select a WAL node in Tree panel to rewind', 'info');
+          }
+          return true;
+        }
+        case '/spawn': {
+          if (!snapshot.capabilities.supports_worktree_isolation) {
+            pushToast('/spawn is only supported on native Anix sessions', 'error');
+            return true;
+          }
+          sendCommand({
+            type: 'spawn_worker',
+            session_id: snapshot.session_id,
+            prompt: rest || undefined,
+            worktree: true,
+          });
+          setInspectorTab('info');
+          pushToast('Spawned parallel worker', 'info');
+          return true;
+        }
+        case '/rename': {
+          if (!rest) {
+            pushToast('Usage: /rename <title>', 'error');
+            return true;
+          }
+          const acpProf =
+            snapshot.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+          sendCommand({
+            type: 'rename_session',
+            session_id: snapshot.session_id,
+            title: acpProf ? `[acp:${acpProf}] ${rest}` : rest,
+          });
+          return true;
+        }
+        case '/copy': {
+          const lastAssistant = [...snapshot.timeline.items]
+            .reverse()
+            .find((it) => it.kind === 'assistant_message');
+          if (lastAssistant && lastAssistant.kind === 'assistant_message') {
+            void navigator.clipboard.writeText(lastAssistant.text).then(() => {
+              pushToast('Copied last reply to clipboard', 'info');
+            });
+          } else {
+            pushToast('No assistant reply to copy yet', 'error');
+          }
+          return true;
+        }
+        case '/help': {
+          pushToast(
+            'Slash: /new /model /effort /mode /compact /acp /tree /diff /context /fork /rewind /spawn /import /copy · ⌘B sidebar · ⌘J inspector · ⌘K new',
+            'info',
+          );
+          return true;
+        }
+        default:
+          // Unknown slash commands (custom skills, project commands, or ACP native commands like /goal, /plan)
+          // pass through to the backend / ACP engine cleanly!
+          return false;
+      }
+    },
+    [snapshot, activeSessionMeta?.model, createNewSession, sendCommand, pushToast],
+  );
+
   const composerElement = (variant: 'hero' | 'docked') => (
     <Composer
       variant={variant}
@@ -131,6 +367,7 @@ export function App() {
       snapshot={snapshot}
       fallbackModel={activeSessionMeta?.model}
       onSend={handleSend}
+      onSlashCommand={handleSlashCommand}
       onInterrupt={() => {
         if (!snapshot) return;
         sendCommand({
@@ -180,7 +417,10 @@ export function App() {
         activeSessionId={snapshot?.session_id ?? null}
         switchingSessionId={switchingSessionId}
         onSelectSession={selectSession}
-        onOpenNewModal={() => setNewModalOpen(true)}
+        onOpenNewModal={() => {
+          setNewModalTab('new');
+          setNewModalOpen(true);
+        }}
         onDeleteSession={(id) => {
           void removeSession(id).catch((e: Error) => pushToast(e.message, 'error'));
         }}
@@ -245,7 +485,10 @@ export function App() {
                   type="button"
                   className="dsh-hero-ws-btn"
                   title={snapshot.cwd}
-                  onClick={() => setNewModalOpen(true)}
+                  onClick={() => {
+                    setNewModalTab('new');
+                    setNewModalOpen(true);
+                  }}
                 >
                   <Folder size={14} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -327,6 +570,7 @@ export function App() {
 
       <NewSessionModal
         open={newModalOpen}
+        initialTab={newModalTab}
         host={host}
         onClose={() => setNewModalOpen(false)}
         onCreate={createNewSession}

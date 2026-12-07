@@ -11,6 +11,7 @@ import type {
 
 interface NewSessionModalProps {
   open: boolean;
+  initialTab?: 'new' | 'external';
   host: HostInfo | null;
   onClose: () => void;
   onCreate: (req: CreateSessionRequest) => Promise<unknown>;
@@ -27,8 +28,14 @@ const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: 
   { id: 'gemini', title: 'Gemini CLI', subtitle: 'ACP · gemini', acp: true },
 ];
 
-export function NewSessionModal({ open, host, onClose, onCreate }: NewSessionModalProps) {
-  const [tab, setTab] = useState<ModalTab>('new');
+export function NewSessionModal({
+  open,
+  initialTab = 'new',
+  host,
+  onClose,
+  onCreate,
+}: NewSessionModalProps) {
+  const [tab, setTab] = useState<ModalTab>(initialTab);
   const [engine, setEngine] = useState<EngineChoice>('native');
   const [policy, setPolicy] = useState<ApprovalPolicy>('ask');
   const [cwd, setCwd] = useState('');
@@ -43,11 +50,12 @@ export function NewSessionModal({ open, host, onClose, onCreate }: NewSessionMod
 
   useEffect(() => {
     if (!open) return;
+    setTab(initialTab);
     setError(null);
     setSubmitting(false);
     setResumeId('');
     setCwd(host?.cwd || '');
-  }, [open, host?.cwd]);
+  }, [open, initialTab, host?.cwd]);
 
   useEffect(() => {
     if (!open || tab !== 'external') return;

@@ -3,15 +3,23 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  FileText,
   Loader2,
   Minimize2,
   Plus,
   Shield,
   Square,
+  Terminal,
   X,
 } from 'lucide-react';
-import { fetchContext, uploadMedia } from '../api';
+import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { fmtCost, fmtTokens, shortModelLabel } from '../lib/format';
+import {
+  computeSlashCandidates,
+  detectAtMention,
+  type MentionSpan,
+  type PaletteCandidate,
+} from '../lib/slash';
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
@@ -26,6 +34,7 @@ interface ComposerProps {
   snapshot: SessionSnapshot | null;
   fallbackModel?: string | null;
   onSend: (text: string, mediaIds: string[]) => void;
+  onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
   onSetPolicy: (policy: ApprovalPolicy) => void;
@@ -82,6 +91,7 @@ export function Composer({
   snapshot,
   fallbackModel,
   onSend,
+  onSlashCommand,
   onInterrupt,
   onSetModel,
   onSetPolicy,
@@ -89,15 +99,22 @@ export function Composer({
   onError,
 }: ComposerProps) {
   const [text, setText] = useState('');
+  const [cursor, setCursor] = useState(0);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
   const [openMenu, setOpenMenu] = useState<'model' | 'effort' | 'policy' | 'context' | null>(null);
   const [modelSearch, setModelSearch] = useState('');
   const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
 
+  // Floating `/` slash & `@` file mention palette state
+  const [paletteDismissed, setPaletteDismissed] = useState(false);
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const [atFiles, setAtFiles] = useState<string[]>([]);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const paletteListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -167,6 +184,137 @@ export function Composer({
   const effortOptions = effortSpec?.available ?? [];
   const currentEffort = effortSpec?.current || 'default';
 
+  // Detect active `@mention` at cursor (takes priority when cursor is inside `@...`)
+  const activeMention: MentionSpan | null = useMemo(
+    () => (paletteDismissed ? null : detectAtMention(text, cursor)),
+    [text, cursor, paletteDismissed],
+  );
+
+  // Fetch matching workspace files when `@` mention is active
+  const sessionId = snapshot?.session_id;
+  const mentionQuery = activeMention?.query;
+  useEffect(() => {
+    if (mentionQuery === undefined) {
+      setAtFiles([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      fetchWorkspaceFiles(sessionId, mentionQuery)
+        .then((list) => {
+          if (!cancelled) setAtFiles(list);
+        })
+        .catch(() => {
+          if (!cancelled) setAtFiles([]);
+        });
+    }, 65);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [sessionId, mentionQuery]);
+
+  // Compute unified palette candidates (`@file` or `/slash` + sub-arguments)
+  const { paletteMode, paletteCandidates } = useMemo<{
+    paletteMode: 'file' | 'slash' | null;
+    paletteCandidates: PaletteCandidate[];
+  }>(() => {
+    if (paletteDismissed) return { paletteMode: null, paletteCandidates: [] };
+
+    if (activeMention) {
+      const items: PaletteCandidate[] = atFiles.map((filePath) => {
+        const slashIdx = filePath.lastIndexOf('/');
+        const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+        const dir = slashIdx >= 0 ? filePath.slice(0, slashIdx) : '';
+        return {
+          id: `file:${filePath}`,
+          label: base,
+          description: dir,
+          insertValue: `@${filePath} `,
+          executeOnEnter: false,
+          kind: 'file',
+        };
+      });
+      return { paletteMode: items.length > 0 ? 'file' : null, paletteCandidates: items };
+    }
+
+    const slashItems = computeSlashCandidates(
+      text,
+      snapshot?.capabilities ?? null,
+      selectableModels,
+      host?.acp_available ?? false,
+      host?.custom_commands ?? [],
+    );
+    if (slashItems && slashItems.length > 0) {
+      return { paletteMode: 'slash', paletteCandidates: slashItems };
+    }
+    return { paletteMode: null, paletteCandidates: [] };
+  }, [
+    paletteDismissed,
+    activeMention,
+    atFiles,
+    text,
+    snapshot?.capabilities,
+    selectableModels,
+    host?.acp_available,
+    host?.custom_commands,
+  ]);
+
+  // Clamp selection index whenever candidates list updates
+  useEffect(() => {
+    setPaletteIndex(0);
+  }, [paletteMode, text]);
+
+  // Keep selected palette item scrolled into view
+  useEffect(() => {
+    const list = paletteListRef.current;
+    if (!list) return;
+    const el = list.children[paletteIndex] as HTMLElement | undefined;
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [paletteIndex]);
+
+  const applyCandidate = (cand: PaletteCandidate, triggeredByEnter: boolean) => {
+    if (cand.kind === 'file' && activeMention) {
+      const nextText =
+        text.slice(0, activeMention.start) + cand.insertValue + text.slice(activeMention.end);
+      const nextCursor = activeMention.start + cand.insertValue.length;
+      setText(nextText);
+      setCursor(nextCursor);
+      setPaletteDismissed(false);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+      return;
+    }
+
+    // Slash command or sub-argument
+    if (triggeredByEnter && cand.executeOnEnter) {
+      const handled = onSlashCommand(cand.insertValue.trim());
+      setText('');
+      setCursor(0);
+      setPaletteDismissed(false);
+      if (!handled && snapshot) {
+        onSend(cand.insertValue.trim(), []);
+      }
+      return;
+    }
+
+    setText(cand.insertValue);
+    setCursor(cand.insertValue.length);
+    setPaletteDismissed(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(cand.insertValue.length, cand.insertValue.length);
+      }
+    });
+  };
+
   const handleFiles = async (files: FileList | File[]) => {
     const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
     if (imgs.length === 0) return;
@@ -188,12 +336,27 @@ export function Composer({
     if (!snapshot) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+
+    // Intercept built-in workbench slash commands just like `anix-tui`
+    if (trimmed.startsWith('/') && attachments.length === 0) {
+      const handled = onSlashCommand(trimmed);
+      if (handled) {
+        setText('');
+        setCursor(0);
+        setPaletteDismissed(false);
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        return;
+      }
+    }
+
     onSend(
       trimmed,
       attachments.map((a) => a.id),
     );
     setText('');
+    setCursor(0);
     setAttachments([]);
+    setPaletteDismissed(false);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
 
@@ -233,6 +396,64 @@ export function Composer({
           }
         }}
       >
+        {/* DSH-style floating `/` Slash Command & `@` File Mention Palette */}
+        {paletteMode && paletteCandidates.length > 0 && (
+          <div className="dsh-trigger-menu" role="listbox" aria-label="Command palette">
+            <div className="dsh-trigger-header">
+              <span>{paletteMode === 'file' ? 'Workspace files' : 'Commands'}</span>
+              <span>{paletteCandidates.length}</span>
+            </div>
+            <div ref={paletteListRef} className="dsh-trigger-list">
+              {paletteCandidates.map((cand, idx) => {
+                const selected = idx === paletteIndex;
+                return (
+                  <button
+                    key={cand.id}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className={`dsh-trigger-row${selected ? ' selected' : ''}`}
+                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyCandidate(cand, true);
+                    }}
+                  >
+                    {cand.kind === 'file' ? (
+                      <FileText
+                        size={14}
+                        style={{ flexShrink: 0, color: 'var(--dsw-alias-label-tertiary)' }}
+                      />
+                    ) : (
+                      <Terminal
+                        size={13}
+                        style={{
+                          flexShrink: 0,
+                          color: selected
+                            ? 'var(--dsw-alias-state-business-primary)'
+                            : 'var(--dsw-alias-label-tertiary)',
+                        }}
+                      />
+                    )}
+                    <span className="dsh-trigger-name">{cand.label}</span>
+                    {cand.argsHint && <span className="dsh-trigger-args">{cand.argsHint}</span>}
+                    {cand.badge && <span className="dsh-trigger-badge">{cand.badge}</span>}
+                    {cand.description && (
+                      <span className="dsh-trigger-desc">{cand.description}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="dsh-trigger-hint">
+              <span>↑↓ navigate</span>
+              <span>Tab complete</span>
+              <span>Enter {paletteMode === 'file' ? 'insert' : 'select / run'}</span>
+              <span>Esc dismiss</span>
+            </div>
+          </div>
+        )}
+
         {attachments.length > 0 && (
           <div className="dsh-composer-attachments">
             {attachments.map((att) => (
@@ -261,10 +482,18 @@ export function Composer({
             isBootingAcp
               ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
               : isBusy
-                ? 'Type to steer or queue next message…'
-                : 'Ask anything, inspect files, or run a task…'
+                ? 'Type to steer or queue next message… (/ commands, @ files)'
+                : 'Ask anything, type / for commands or @ for files…'
           }
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            setCursor(e.target.selectionStart ?? e.target.value.length);
+            setPaletteDismissed(false);
+          }}
+          onSelect={(e) => {
+            const el = e.currentTarget;
+            setCursor(el.selectionStart ?? el.value.length);
+          }}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files || []);
             if (files.some((f) => f.type.startsWith('image/'))) {
@@ -273,7 +502,43 @@ export function Composer({
             }
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.nativeEvent.isComposing) return;
+
+            if (paletteMode && paletteCandidates.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setPaletteIndex((i) => (i + 1) % paletteCandidates.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setPaletteIndex(
+                  (i) => (i - 1 + paletteCandidates.length) % paletteCandidates.length,
+                );
+                return;
+              }
+              if (e.key === 'Tab') {
+                e.preventDefault();
+                const cand = paletteCandidates[paletteIndex];
+                if (cand) applyCandidate(cand, false);
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setPaletteDismissed(true);
+                return;
+              }
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                const cand = paletteCandidates[paletteIndex];
+                if (cand) {
+                  applyCandidate(cand, true);
+                  return;
+                }
+              }
+            }
+
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               handleSend();
             }
@@ -307,7 +572,6 @@ export function Composer({
               )}
             </button>
 
-            {/* Approval policy ghost trigger */}
             {snapshot && (
               <div className="dsh-popover-anchor">
                 <button
@@ -350,14 +614,13 @@ export function Composer({
               </div>
             )}
 
-            {/* Compact trigger (native only) */}
             {snapshot?.capabilities.supports_compact && variant === 'docked' && (
               <button
                 type="button"
                 className="dsh-ghost-trigger"
                 disabled={isBusy}
                 onClick={onCompact}
-                title="Compact conversation context"
+                title="Compact conversation context (/compact)"
               >
                 <Minimize2 size={13} />
                 <span>Compact</span>
@@ -366,7 +629,6 @@ export function Composer({
           </div>
 
           <div className="dsh-toolbar-right">
-            {/* Effort / thought level ghost trigger */}
             {effortOptions.length > 0 && (
               <div className="dsh-popover-anchor">
                 <button
@@ -403,7 +665,6 @@ export function Composer({
               </div>
             )}
 
-            {/* Model ghost trigger */}
             <div className="dsh-popover-anchor">
               <button
                 type="button"
@@ -503,7 +764,6 @@ export function Composer({
         </div>
       </div>
 
-      {/* Bottom Dock: DSH ContextMeter SVG Ring + Stats Pills */}
       {variant === 'docked' && (
         <div className="dsh-composer-dock">
           {ctxPct !== null && (

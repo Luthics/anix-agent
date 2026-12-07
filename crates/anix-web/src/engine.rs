@@ -18,7 +18,7 @@ use workbench_core::models::{
     resolve_context_window,
 };
 use workbench_core::session::{
-    SessionStore, format_provider_model, now_rfc3339, parse_provider_model_spec,
+    CustomSlashKind, SessionStore, format_provider_model, now_rfc3339, parse_provider_model_spec,
     resolve_anix_acp_bin, resolve_anix_bin, save_session_meta,
 };
 use workbench_core::wal_view::{
@@ -33,9 +33,9 @@ use workbench_core::worker::{
 };
 use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_isolation};
 use workbench_proto::{
-    ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest, DiffFileDto,
-    DiffResponse, ExternalSessionDto, HostInfo, ServerEvent, SessionListItem, SessionSnapshot,
-    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
+    SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
 };
 
 /// Options passed from `anix-web` CLI to initialize [`WorkbenchEngine`].
@@ -481,6 +481,7 @@ impl WorkbenchEngine {
 
     pub fn host_info(&self) -> HostInfo {
         let (
+            store,
             cwd,
             known_models,
             configured_providers,
@@ -490,6 +491,7 @@ impl WorkbenchEngine {
         ) = {
             let guard = self.inner.lock().unwrap();
             (
+                guard.host.store.clone(),
                 guard.host.store.cwd.clone(),
                 collect_known_models(&guard.host),
                 guard
@@ -509,6 +511,15 @@ impl WorkbenchEngine {
             )
         };
         let (git_branch, git_dirty) = detect_git_status(&cwd);
+        let custom_commands = store
+            .discover_custom_slash_entries()
+            .into_iter()
+            .map(|e| CustomSlashCommandDto {
+                name: e.slash_name,
+                description: e.description,
+                source: e.source_tag.to_owned(),
+            })
+            .collect();
         HostInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             cwd: cwd.display().to_string(),
@@ -520,7 +531,33 @@ impl WorkbenchEngine {
             active_session_id,
             known_models,
             configured_providers,
+            custom_commands,
         }
+    }
+
+    pub fn list_workspace_files(
+        &self,
+        session_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Vec<String> {
+        let cwd = {
+            let guard = self.inner.lock().unwrap();
+            session_id
+                .and_then(|sid| guard.host.session(sid))
+                .and_then(|s| s.meta.cwd.is_dir().then(|| s.meta.cwd.clone()))
+                .unwrap_or_else(|| guard.host.store.cwd.clone())
+        };
+        let files = scan_workspace_files(&cwd);
+        let q = query.unwrap_or("").trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return files.into_iter().take(50).collect();
+        }
+        let mut scored: Vec<(i32, String)> = files
+            .into_iter()
+            .filter_map(|path| fuzzy_file_score(&path, &q).map(|score| (score, path)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        scored.into_iter().take(50).map(|(_, p)| p).collect()
     }
 
     pub fn list_sessions(&self) -> Vec<SessionListItem> {
@@ -1122,11 +1159,64 @@ impl WorkbenchEngine {
                     } else {
                         text.clone()
                     };
-                    let payload_text = if text.trim().is_empty() && !media.is_empty() {
+                    let mut payload_text = if text.trim().is_empty() && !media.is_empty() {
                         "Please inspect the attached image(s).".to_owned()
                     } else {
                         text
                     };
+
+                    // Expand custom slash commands (`commands/*.md`) and skills (`skills/*/SKILL.md`)
+                    // identically to `anix-tui`.
+                    let mut custom_notice: Option<String> = None;
+                    let trimmed_in = payload_text.trim();
+                    if trimmed_in.starts_with('/') {
+                        let (cmd_tok, rest_args) = match trimmed_in.find(char::is_whitespace) {
+                            Some(idx) => (&trimmed_in[..idx], trimmed_in[idx..].trim()),
+                            None => (trimmed_in, ""),
+                        };
+                        let entries = guard.host.store.discover_custom_slash_entries();
+                        if let Some(entry) = entries
+                            .into_iter()
+                            .find(|e| e.slash_name.eq_ignore_ascii_case(cmd_tok))
+                        {
+                            match entry.kind {
+                                CustomSlashKind::Command(path) => {
+                                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                                        let body = strip_frontmatter(&raw).trim();
+                                        payload_text = if body.contains("$ARGUMENTS") {
+                                            body.replace("$ARGUMENTS", rest_args)
+                                        } else if !rest_args.is_empty() {
+                                            format!("{body}\n\n{rest_args}")
+                                        } else {
+                                            body.to_owned()
+                                        };
+                                        custom_notice = Some(format!(
+                                            "running custom command {} ({})",
+                                            entry.slash_name, entry.source_tag
+                                        ));
+                                    }
+                                }
+                                CustomSlashKind::Skill(skill_md) => {
+                                    payload_text = if rest_args.is_empty() {
+                                        format!(
+                                            "Read and follow the skill instructions at `{}`.",
+                                            skill_md.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Read and follow the skill instructions at `{}` for this task:\n\n{rest_args}",
+                                            skill_md.display()
+                                        )
+                                    };
+                                    custom_notice = Some(format!(
+                                        "invoking skill {} ({})",
+                                        entry.slash_name,
+                                        skill_md.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
 
                     let wid = worker_id.unwrap_or_else(|| {
                         guard
@@ -1181,10 +1271,18 @@ impl WorkbenchEngine {
                     if was_busy {
                         st.queued_steering.push(truncate_line(&display, 64));
                     }
-                    let patch = sess.timeline.push_user_message(&wid, display, was_busy);
+                    let mut send_patches = Vec::new();
+                    if let Some(notice) = custom_notice {
+                        send_patches.push(sess.timeline.push_notice(
+                            NoticeSeverity::Info,
+                            Some(&wid),
+                            notice,
+                        ));
+                    }
+                    send_patches.push(sess.timeline.push_user_message(&wid, display, was_busy));
                     to_emit.push(ServerEvent::TimelinePatches {
                         session_id: session_id.clone(),
-                        patches: vec![patch],
+                        patches: send_patches,
                     });
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id: session_id.clone(),
@@ -2238,5 +2336,109 @@ fn collect_git_diff(cwd: &Path) -> DiffResponse {
         is_git_repo: true,
         files,
         raw_diff,
+    }
+}
+
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+        && let Some(idx) = rest.find("\n---")
+    {
+        let after = &rest[idx + 4..];
+        return after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after);
+    }
+    trimmed
+}
+
+fn scan_workspace_files(cwd: &Path) -> Vec<String> {
+    if let Ok(out) = Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(cwd)
+        .output()
+        && out.status.success()
+    {
+        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(4000)
+            .map(ToOwned::to_owned)
+            .collect();
+        if !files.is_empty() {
+            files.sort();
+            files.dedup();
+            return files;
+        }
+    }
+    let mut out = Vec::new();
+    walk_workspace_dir(cwd, cwd, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_workspace_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 || out.len() >= 2000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 2000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            walk_workspace_dir(root, &path, depth + 1, out);
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.display().to_string());
+        }
+    }
+}
+
+fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename == query_lower {
+        return Some(1000);
+    }
+    if basename.starts_with(query_lower) {
+        return Some(800);
+    }
+    if let Some(pos) = basename.find(query_lower) {
+        return Some(600 - pos as i32);
+    }
+    if let Some(pos) = lower.find(query_lower) {
+        return Some(400 - pos as i32);
+    }
+    let mut qi = query_lower.chars().peekable();
+    let mut matched = 0i32;
+    for ch in lower.chars() {
+        if qi.peek() == Some(&ch) {
+            qi.next();
+            matched += 1;
+        }
+    }
+    if qi.peek().is_none() {
+        Some(100 + matched)
+    } else {
+        None
     }
 }

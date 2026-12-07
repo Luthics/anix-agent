@@ -99,6 +99,14 @@ export function fetchDiff(sessionId?: string): Promise<DiffResponse> {
   return requestJson<DiffResponse>(`/api/diff${qs}`);
 }
 
+export function fetchWorkspaceFiles(sessionId?: string, query = ''): Promise<string[]> {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('session_id', sessionId);
+  if (query) params.set('q', query);
+  const qs = params.toString();
+  return requestJson<string[]>(`/api/files${qs ? `?${qs}` : ''}`);
+}
+
 export async function uploadMedia(file: File): Promise<UploadedMediaDto> {
   const form = new FormData();
   form.append('file', file, file.name || 'image.png');

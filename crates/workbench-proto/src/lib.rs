@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
 pub use protocol::{
-    ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest, DiffFileDto,
-    DiffResponse, ExternalSessionDto, HostInfo, ServerEvent, SessionListItem, SessionSnapshot,
-    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
+    ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
+    SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    WorkerSnapshot,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,

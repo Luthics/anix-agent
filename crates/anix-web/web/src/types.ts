@@ -193,6 +193,12 @@ export interface SessionListItem {
   has_pending_approval: boolean;
 }
 
+export interface CustomSlashCommandDto {
+  name: string;
+  description: string;
+  source: string;
+}
+
 export interface HostInfo {
   version: string;
   cwd: string;
@@ -204,6 +210,7 @@ export interface HostInfo {
   active_session_id: string;
   known_models: string[];
   configured_providers: string[];
+  custom_commands?: CustomSlashCommandDto[];
 }
 
 export interface CreateSessionRequest {
