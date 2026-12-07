@@ -1,0 +1,1530 @@
+//! Headless Layer 3 session and worker runtime state machine (`SessionRuntime` + `WorkerRuntime`).
+//!
+//! Strictly free of `ratatui` / `crossterm` dependencies so TUI, WebUI, and Desktop clients share
+//! the exact same event reduction, telemetry, billing, approval, and timeline logic.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anix_proto::provider::TokenUsage;
+use anix_proto::trace::ContextWatermark;
+use serde::{Deserialize, Serialize};
+
+use crate::cli::ApprovalPolicy;
+use crate::models::{TurnUsageRecord, now_unix_secs, parse_rfc3339_unix};
+use crate::platform::pid_is_alive;
+use crate::session::{SessionMeta, format_provider_model, now_rfc3339, save_session_meta};
+use crate::wal_view::{
+    DetailEntry, load_wal_reported_cost, load_wal_turn_usages, load_wal_usage_summary,
+    resolve_resumable_leaf,
+};
+use crate::worker::{
+    PlanStep, PlanStepStatus, TrackedHold, TrackedSubagent, WorkerEvent, WorkerHandle,
+    WorkerMessage,
+};
+use crate::worktree::WorkerIsolation;
+
+use super::approval::{ApprovalQueue, ApprovalSummary};
+use super::capabilities::BackendCapabilities;
+use super::timeline::{NoticeSeverity, TimelinePatch, TimelineProjection, TimelineSnapshot};
+
+/// Active or recently finished shell/tool invocation tracked by a worker.
+#[derive(Debug, Clone)]
+pub struct ToolRunState {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    pub output: Option<String>,
+    pub exit_code: Option<i32>,
+    pub turn_id: Option<u64>,
+    pub started_at: Instant,
+    pub duration: Option<Duration>,
+}
+
+/// Serializable snapshot of a running tool call for WebUI / Desktop clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveToolSnapshot {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    pub elapsed_ms: u64,
+}
+
+/// Tracks per-turn & per-cycle LLM throughput (TPS), TTFT, and non-overlapping LLM vs. tool
+/// durations so tool execution, interactive approval waits, and inter-turn gaps never drag down
+/// live throughput telemetry.
+#[derive(Debug, Default, Clone)]
+pub struct TurnTpsTracker {
+    /// Start of the current LLM API request (`LlmRequestStart`).
+    llm_req_started_at: Option<Instant>,
+    /// Start of current TTFT wait (set on `CycleStart`, `LlmRequestStart`, and when all tools end).
+    turn_wait_since: Option<Instant>,
+    /// Start of the active LLM streaming window (only `Some` while receiving deltas for this turn).
+    stream_started_at: Option<Instant>,
+    /// Timestamp of the latest received delta in this turn (prevents live TPS decay while tool
+    /// call JSON arguments stream silently before `LlmResponse`).
+    stream_last_delta_at: Option<Instant>,
+    /// Streamed reasoning + text characters for the current LLM turn only.
+    stream_chars: usize,
+    /// Wall-clock start of the active tool execution span (`active_tools` transitioning `0 -> 1`).
+    tool_phase_started_at: Option<Instant>,
+    /// Accumulated LLM generation duration (ms) across completed turns in this cycle (excludes
+    /// tool execution, interactive approvals, and inter-turn TTFT gaps).
+    cycle_gen_ms: u64,
+    /// Accumulated LLM request duration (ms) across completed turns in this cycle.
+    cycle_llm_ms: u64,
+    /// Accumulated non-overlapping wall-clock tool execution duration (ms) in this cycle.
+    cycle_tool_ms: u64,
+    pub last_ttft_ms: Option<u64>,
+    pub last_tps: Option<f64>,
+    pub last_llm_ms: Option<u64>,
+    pub last_tool_ms: Option<u64>,
+    pub last_elapsed_ms: Option<u64>,
+}
+
+impl TurnTpsTracker {
+    pub fn on_cycle_start(&mut self, now: Instant) {
+        self.llm_req_started_at = None;
+        self.turn_wait_since = Some(now);
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.tool_phase_started_at = None;
+        self.cycle_gen_ms = 0;
+        self.cycle_llm_ms = 0;
+        self.cycle_tool_ms = 0;
+    }
+
+    pub fn on_llm_request_start(&mut self, now: Instant) {
+        // Close any dangling tool span defensively before the next LLM request starts.
+        if let Some(phase_start) = self.tool_phase_started_at.take() {
+            self.cycle_tool_ms = self
+                .cycle_tool_ms
+                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+        }
+        self.llm_req_started_at = Some(now);
+        self.turn_wait_since = Some(now);
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+    }
+
+    pub fn on_stream_delta(&mut self, char_count: usize, now: Instant) {
+        if let Some(since) = self.turn_wait_since.take() {
+            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
+        }
+        if self.stream_started_at.is_none() {
+            self.stream_started_at = Some(now);
+        }
+        self.stream_last_delta_at = Some(now);
+        self.stream_chars = self.stream_chars.saturating_add(char_count);
+    }
+
+    pub fn on_llm_response(&mut self, usage: Option<&TokenUsage>, now: Instant) {
+        let req_ms = self
+            .llm_req_started_at
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let raw_gen_ms = self
+            .stream_started_at
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let wait_ms = self
+            .turn_wait_since
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        self.stream_last_delta_at = None;
+        let chars = std::mem::take(&mut self.stream_chars);
+
+        let turn_req_ms = req_ms.or(raw_gen_ms).or(wait_ms);
+        // Prefer pure decode duration (first delta -> llm_response) when streaming lasted >=100ms;
+        // fall back to full request duration for oneshot/single-chunk responses or silent tool calls.
+        let turn_gen_ms = match raw_gen_ms {
+            Some(g) if g >= 100 => Some(g),
+            _ => turn_req_ms
+                .filter(|&r| r > 0)
+                .or_else(|| raw_gen_ms.filter(|&g| g > 0)),
+        };
+
+        if let Some(r) = turn_req_ms {
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r);
+        }
+        if let Some(g) = turn_gen_ms {
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(g);
+        }
+
+        if let Some(u) = usage
+            && u.output_tokens > 0
+            && let Some(ms) = turn_gen_ms
+            && ms > 0
+        {
+            self.last_tps = Some(u.output_tokens as f64 / (ms as f64 / 1000.0));
+        } else if chars >= 8
+            && let Some(ms) = raw_gen_ms
+            && ms >= 250
+        {
+            self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+        }
+    }
+
+    pub fn on_tool_start(&mut self, active_tools_before: usize, now: Instant) {
+        if let Some(since) = self.turn_wait_since.take() {
+            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
+        }
+        // Defensive fallback if a trace stream emits `ToolStart` without a preceding `LlmResponse`:
+        // freeze the current LLM stream window immediately so tool time is never counted in TPS.
+        let had_stream = self.stream_started_at.is_some();
+        if let Some(started) = self.stream_started_at.take() {
+            let end_at = self.stream_last_delta_at.take().unwrap_or(now);
+            let ms = end_at.saturating_duration_since(started).as_millis() as u64;
+            let wall_ms = now.saturating_duration_since(started).as_millis() as u64;
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(wall_ms);
+            let chars = std::mem::take(&mut self.stream_chars);
+            if chars >= 8 && ms >= 250 {
+                self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+            }
+        } else {
+            self.stream_last_delta_at = None;
+            self.stream_chars = 0;
+        }
+        if let Some(req_start) = self.llm_req_started_at.take() {
+            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
+            if !had_stream {
+                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            }
+        }
+        if active_tools_before == 0 && self.tool_phase_started_at.is_none() {
+            self.tool_phase_started_at = Some(now);
+        }
+    }
+
+    pub fn on_tool_end(&mut self, active_tools_after: usize, now: Instant) {
+        if active_tools_after == 0 {
+            if let Some(phase_start) = self.tool_phase_started_at.take() {
+                self.cycle_tool_ms = self
+                    .cycle_tool_ms
+                    .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+            }
+            self.turn_wait_since = Some(now);
+        }
+    }
+
+    pub fn on_cycle_end(
+        &mut self,
+        cycle_elapsed: Option<Duration>,
+        cycle_usage: Option<&TokenUsage>,
+        now: Instant,
+    ) {
+        if let Some(phase_start) = self.tool_phase_started_at.take() {
+            self.cycle_tool_ms = self
+                .cycle_tool_ms
+                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
+        }
+        let had_stream = self.stream_started_at.is_some();
+        if let Some(started) = self.stream_started_at.take() {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(ms);
+        }
+        if let Some(req_start) = self.llm_req_started_at.take() {
+            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
+            if !had_stream {
+                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            }
+        }
+
+        let total_ms = cycle_elapsed.map(|d| d.as_millis() as u64);
+        let tool_ms = self.cycle_tool_ms;
+        let llm_ms = if self.cycle_llm_ms > 0 {
+            Some(self.cycle_llm_ms)
+        } else {
+            total_ms.map(|tot| tot.saturating_sub(tool_ms))
+        };
+
+        if let Some(tot) = total_ms {
+            self.last_elapsed_ms = Some(tot);
+        }
+        if let Some(llm) = llm_ms {
+            self.last_llm_ms = Some(llm);
+        }
+        self.last_tool_ms = Some(tool_ms);
+
+        if let Some(cu) = cycle_usage
+            && cu.output_tokens > 0
+        {
+            let denom_ms = if self.cycle_gen_ms >= 100 {
+                Some(self.cycle_gen_ms)
+            } else {
+                llm_ms
+                    .filter(|&ms| ms > 0)
+                    .or_else(|| (self.cycle_gen_ms > 0).then_some(self.cycle_gen_ms))
+            };
+            if let Some(ms) = denom_ms {
+                self.last_tps = Some(cu.output_tokens as f64 / (ms as f64 / 1000.0));
+            }
+        }
+
+        self.turn_wait_since = None;
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.llm_req_started_at = None;
+        self.tool_phase_started_at = None;
+    }
+
+    pub fn on_abort_or_idle(&mut self) {
+        self.turn_wait_since = None;
+        self.stream_started_at = None;
+        self.stream_last_delta_at = None;
+        self.stream_chars = 0;
+        self.llm_req_started_at = None;
+        self.tool_phase_started_at = None;
+    }
+
+    pub fn live_tps(
+        &self,
+        busy: bool,
+        has_active_tools: bool,
+        awaiting_approval: bool,
+    ) -> Option<f64> {
+        if busy
+            && !has_active_tools
+            && !awaiting_approval
+            && let Some(since) = self.stream_started_at
+            && let Some(last_delta) = self.stream_last_delta_at
+            && self.stream_chars >= 8
+        {
+            let secs = last_delta.saturating_duration_since(since).as_secs_f64();
+            if secs >= 0.25 {
+                // Approximate ~3.5 chars/token over the exact [first_delta, last_delta] window
+                // until exact `llm_response` / `cycle_usage` arrives.
+                return Some((self.stream_chars as f64 / 3.5) / secs);
+            }
+        }
+        self.last_tps
+    }
+}
+
+/// Apply per-turn `LlmResponse` telemetry live to a worker's session usage, context watermark,
+/// and turn counter so UIs stay accurate throughout long multi-tool cycles before `CycleEnd`
+/// arrives with the kernel's authoritative snapshot.
+pub fn apply_live_llm_response_stats(
+    session_usage: &mut TokenUsage,
+    session_cost_usd: &mut Option<f64>,
+    context: &mut Option<ContextWatermark>,
+    fallback_max_tokens: u32,
+    total_turns: &mut u64,
+    cycle_turns_seen: &mut u64,
+    usage: Option<&TokenUsage>,
+) {
+    *total_turns = total_turns.saturating_add(1);
+    *cycle_turns_seen = cycle_turns_seen.saturating_add(1);
+    if let Some(u) = usage {
+        session_usage.add_assign(u);
+        if let Some(c) = u.cost.filter(|v| v.is_finite() && *v >= 0.0) {
+            *session_cost_usd = Some(session_cost_usd.unwrap_or(0.0) + c);
+        }
+        let ctx_tokens = u.input_tokens.saturating_add(u.output_tokens);
+        if ctx_tokens > 0 {
+            let max_tokens = context
+                .as_ref()
+                .map(|c| c.max_tokens)
+                .filter(|&m| m > 0)
+                .unwrap_or(if fallback_max_tokens > 0 {
+                    fallback_max_tokens
+                } else {
+                    256_000
+                });
+            *context = Some(ContextWatermark {
+                tokens: ctx_tokens,
+                max_tokens,
+            });
+        }
+    }
+}
+
+/// Reconcile `CycleEnd.turns` against turns already counted live on `LlmResponse` so turns are
+/// neither missed (when a trace omits `llm_response`) nor double-counted.
+pub fn reconcile_cycle_end_turns(
+    total_turns: &mut u64,
+    cycle_turns_seen: &mut u64,
+    reported_turns: u32,
+) {
+    let remaining = u64::from(reported_turns).saturating_sub(*cycle_turns_seen);
+    *total_turns = total_turns.saturating_add(remaining);
+    *cycle_turns_seen = 0;
+}
+
+/// Pure, UI-agnostic runtime state of one supervised worker (`anix` or `anix-acp bridge`).
+#[derive(Debug)]
+pub struct WorkerRuntime {
+    pub handle: WorkerHandle,
+    pub streaming_reasoning: String,
+    pub receiving_reasoning: bool,
+    pub compacting: bool,
+    pub turn_reply_buf: String,
+    pub last_assistant_reply: String,
+    pub active_tools: Vec<ToolRunState>,
+    pub active_subagents: Vec<TrackedSubagent>,
+    pub plan_steps: Vec<PlanStep>,
+    pub isolation: WorkerIsolation,
+    pub awaiting_user_cycle: bool,
+    pub busy_since: Option<Instant>,
+    pub tps: TurnTpsTracker,
+    pub total_turns: u64,
+    /// Turns already counted live via `LlmResponse` within the active cycle (reconciled on `CycleEnd`).
+    pub cycle_turns_seen: u64,
+    pub total_tools: u64,
+    pub last_exit_code: Option<i32>,
+    pub queued_steering: Vec<String>,
+    pub detail_log: Vec<DetailEntry>,
+    /// Per-turn LLM usage records (with timestamps & model identity) for accurate tiered /
+    /// time-scheduled / expression billing across turns.
+    pub turn_usage_log: Vec<TurnUsageRecord>,
+}
+
+impl WorkerRuntime {
+    pub fn new(mut handle: WorkerHandle) -> Self {
+        // Pre-seed resumed session stats directly from WAL so UIs reflect prior usage immediately
+        // on frame 1 (overridden authoritatively once `RunStart` arrives).
+        let (wal_usage, wal_ctx) =
+            load_wal_usage_summary(&handle.spec.wal_path, handle.current_leaf);
+        if wal_usage.input_tokens > 0 || wal_usage.output_tokens > 0 {
+            handle.session_usage = wal_usage;
+        }
+        handle.session_cost_usd = load_wal_reported_cost(&handle.spec.wal_path);
+        let turn_usage_log = load_wal_turn_usages(
+            &handle.spec.wal_path,
+            handle.current_leaf,
+            handle.spec.provider.as_deref(),
+            handle.spec.model.as_deref().unwrap_or(""),
+        );
+        if let Some(tokens) = wal_ctx {
+            handle.context = Some(ContextWatermark {
+                tokens,
+                max_tokens: handle.spec.max_tokens.unwrap_or(256_000),
+            });
+        }
+        let is_acp_boot = handle.spec.acp_profile.is_some();
+        if is_acp_boot {
+            handle.busy = true;
+        }
+        Self {
+            handle,
+            streaming_reasoning: String::new(),
+            receiving_reasoning: false,
+            compacting: false,
+            turn_reply_buf: String::new(),
+            last_assistant_reply: String::new(),
+            active_tools: Vec::new(),
+            active_subagents: Vec::new(),
+            plan_steps: Vec::new(),
+            isolation: WorkerIsolation::Shared,
+            awaiting_user_cycle: false,
+            busy_since: is_acp_boot.then(Instant::now),
+            tps: TurnTpsTracker::default(),
+            total_turns: 0,
+            cycle_turns_seen: 0,
+            total_tools: 0,
+            last_exit_code: None,
+            queued_steering: Vec::new(),
+            detail_log: Vec::new(),
+            turn_usage_log,
+        }
+    }
+
+    pub fn push_detail(&mut self, entry: DetailEntry) {
+        self.detail_log.push(entry);
+        if self.detail_log.len() > 60 {
+            self.detail_log.drain(0..self.detail_log.len() - 60);
+        }
+    }
+
+    /// Drain buffered streaming reasoning into `detail_log` (if non-empty) and return it.
+    pub fn take_streaming_reasoning_to_detail(&mut self) -> String {
+        let reasoning = std::mem::take(&mut self.streaming_reasoning);
+        if !reasoning.trim().is_empty() {
+            self.push_detail(DetailEntry::Thought {
+                ts: now_rfc3339(),
+                text: reasoning.clone(),
+            });
+        }
+        reasoning
+    }
+
+    pub fn snapshot(
+        &self,
+        worker_id: &str,
+        now: Instant,
+        awaiting_approval: bool,
+    ) -> WorkerSnapshot {
+        WorkerSnapshot {
+            worker_id: worker_id.to_owned(),
+            alive: self.handle.alive,
+            busy: self.handle.busy,
+            compacting: self.compacting,
+            receiving_reasoning: self.receiving_reasoning,
+            provider: self.handle.current_provider.clone(),
+            model: self.handle.current_model.clone(),
+            current_leaf: self.handle.current_leaf,
+            session_usage: self.handle.session_usage,
+            session_cost_usd: self.handle.session_cost_usd,
+            context: self.handle.context,
+            total_turns: self.total_turns,
+            total_tools: self.total_tools,
+            last_exit_code: self.last_exit_code,
+            live_tps: self.tps.live_tps(
+                self.handle.busy,
+                !self.active_tools.is_empty(),
+                awaiting_approval,
+            ),
+            last_ttft_ms: self.tps.last_ttft_ms,
+            active_tools: self
+                .active_tools
+                .iter()
+                .map(|t| ActiveToolSnapshot {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    cmd: t.cmd.clone(),
+                    elapsed_ms: now.saturating_duration_since(t.started_at).as_millis() as u64,
+                })
+                .collect(),
+            plan_steps: self.plan_steps.clone(),
+            queued_steering_count: self.queued_steering.len(),
+            active_holds_count: self.handle.holds.len(),
+            active_subagents_count: self.active_subagents.len(),
+        }
+    }
+}
+
+/// Serializable telemetry & status snapshot for one worker (consumed by WebUI / Desktop).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSnapshot {
+    pub worker_id: String,
+    pub alive: bool,
+    pub busy: bool,
+    pub compacting: bool,
+    pub receiving_reasoning: bool,
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_leaf: Option<u64>,
+    pub session_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextWatermark>,
+    pub total_turns: u64,
+    pub total_tools: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ttft_ms: Option<u64>,
+    pub active_tools: Vec<ActiveToolSnapshot>,
+    pub plan_steps: Vec<PlanStep>,
+    pub queued_steering_count: usize,
+    pub active_holds_count: usize,
+    pub active_subagents_count: usize,
+}
+
+/// Complete serializable snapshot of one open workbench session (for WebUI / Desktop / attach).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub persisted: bool,
+    pub focused_worker: String,
+    pub policy: ApprovalPolicy,
+    pub capabilities: BackendCapabilities,
+    pub acp_replay_pending: bool,
+    pub workers: Vec<WorkerSnapshot>,
+    pub pending_approvals: Vec<ApprovalSummary>,
+    pub timeline: TimelineSnapshot,
+}
+
+/// UI-agnostic side effects emitted by [`SessionRuntime::apply_worker_event`].
+///
+/// Any frontend (Ratatui inline TUI, Axum WebSocket server, Tauri Desktop) consumes these effects
+/// without re-implementing trace state transitions.
+#[derive(Debug)]
+pub enum RuntimeEffect {
+    /// Reset any frontend-local incremental text streamer (e.g. TUI `MarkdownStreamer`) for a worker.
+    ResetTextStream { worker_id: String },
+    /// Push a newly arrived assistant text delta to a frontend-local streamer.
+    TextDelta { worker_id: String, text: String },
+    /// Flush buffered reasoning + assistant text stream for a worker (e.g. before `ToolStart` or at `CycleEnd`).
+    FlushTextStream {
+        worker_id: String,
+        reasoning: String,
+        add_trailing_blank: bool,
+    },
+    /// Background (non-focused) worker completed a cycle; frontend may display a concise summary.
+    BackgroundCycleDone {
+        worker_id: String,
+        reason: String,
+        turns: u32,
+        reply_preview: String,
+    },
+    /// A tool execution finished; frontend may render a completed tool card.
+    ToolCompleted {
+        worker_id: String,
+        tool: ToolRunState,
+    },
+    /// Record a canonical `<provider>/<model>` entry in host MRU state.
+    RecordRecentModel { canonical: String },
+    /// Persist `SessionMeta` to disk if the session has been materialized.
+    PersistMeta,
+    /// Emit a semantic notice line to the UI.
+    Notice {
+        severity: NoticeSeverity,
+        text: String,
+    },
+    /// Trigger an OS/terminal user notification after a long cycle.
+    NotifyCycleDone {
+        worker_id: String,
+        elapsed: Duration,
+    },
+    /// ACP `session/load` replayed historical turns ready for UI display.
+    AcpSessionReplayed { messages: Vec<(String, String)> },
+    /// A worker process exited; frontend/host should report and finalize its worktree isolation.
+    WorkerExited {
+        worker_id: String,
+        exit_code: i32,
+        isolation: WorkerIsolation,
+    },
+}
+
+/// Output of reducing a single [`WorkerMessage`] against [`SessionRuntime`].
+#[derive(Debug, Default)]
+pub struct WorkerEventOutcome {
+    /// False if the message belonged to a stale/replaced `instance_id` and was ignored.
+    pub accepted: bool,
+    /// Incremental timeline patches for live WebUI / Desktop / attach sync.
+    pub patches: Vec<TimelinePatch>,
+    /// UI-agnostic side effects for the active frontend to execute.
+    pub effects: Vec<RuntimeEffect>,
+}
+
+/// Single-session headless runtime owned by [`super::WorkbenchHost`].
+#[derive(Debug)]
+pub struct SessionRuntime {
+    pub session_dir: PathBuf,
+    pub meta: SessionMeta,
+    /// False for a fresh in-memory draft session until the user actually sends their first message.
+    pub persisted: bool,
+    /// One-shot `<system_notice type="conversation_rewind">` prepended to the next user prompt after
+    /// `/rewind` or switching to a historical `/tree` leaf (disk files are intentionally not reverted).
+    pub pending_rewind_notice: Option<String>,
+    pub draft_model: String,
+    pub draft_provider: String,
+    pub draft_max_tokens: u32,
+    pub capabilities: BackendCapabilities,
+    pub acp_replay_pending: bool,
+    pub workers: BTreeMap<String, WorkerRuntime>,
+    pub focused_worker: String,
+    pub next_worker_seq: u32,
+    pub approvals: ApprovalQueue,
+    pub timeline: TimelineProjection,
+}
+
+impl SessionRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session_dir: PathBuf,
+        meta: SessionMeta,
+        persisted: bool,
+        draft_model: String,
+        draft_provider: String,
+        draft_max_tokens: u32,
+        policy: ApprovalPolicy,
+        always_allowed: HashSet<String>,
+        acp_replay_pending: bool,
+    ) -> Self {
+        let capabilities = BackendCapabilities::from_session_meta(
+            meta.acp_profile.as_deref(),
+            meta.acp_session_id.as_deref(),
+            meta.reasoning_effort.as_deref(),
+        );
+        Self {
+            session_dir,
+            meta,
+            persisted,
+            pending_rewind_notice: None,
+            draft_model,
+            draft_provider,
+            draft_max_tokens,
+            capabilities,
+            acp_replay_pending,
+            workers: BTreeMap::new(),
+            focused_worker: "main".into(),
+            next_worker_seq: 1,
+            approvals: ApprovalQueue::new(policy, always_allowed),
+            timeline: TimelineProjection::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.meta.id
+    }
+
+    pub fn focused(&self) -> Option<&WorkerRuntime> {
+        self.workers.get(&self.focused_worker)
+    }
+
+    pub fn focused_mut(&mut self) -> Option<&mut WorkerRuntime> {
+        self.workers.get_mut(&self.focused_worker)
+    }
+
+    pub fn any_worker_busy(&self) -> bool {
+        self.workers.values().any(|w| w.handle.busy)
+    }
+
+    pub fn reset_capabilities_from_meta(&mut self) {
+        self.capabilities = BackendCapabilities::from_session_meta(
+            self.meta.acp_profile.as_deref(),
+            self.meta.acp_session_id.as_deref(),
+            self.meta.reasoning_effort.as_deref(),
+        );
+    }
+
+    pub fn persist_meta_if_materialized(&self) {
+        if self.persisted {
+            let _ = save_session_meta(&self.session_dir, &self.meta);
+        }
+    }
+
+    pub fn main_inbox_dir(&self) -> PathBuf {
+        self.session_dir.join("inbox")
+    }
+
+    /// Poll child process exits, prune expired hold leases and dead subagents, and auto-drain any
+    /// front approvals that match the current policy/always-allow list.
+    pub fn poll_tick(&mut self, now: Instant) -> Vec<(String, i32, WorkerIsolation)> {
+        let mut exited = Vec::new();
+        for (id, st) in &mut self.workers {
+            if let Some(code) = st.handle.poll_exit() {
+                let iso = std::mem::take(&mut st.isolation);
+                exited.push((id.clone(), code, iso));
+            }
+            st.handle.holds.retain(|h| h.deadline > now);
+            st.active_subagents
+                .retain(|s| s.pid.is_none_or(pid_is_alive));
+        }
+        self.approvals.drain_auto_decidable_front();
+        exited
+    }
+
+    /// Abort pending approvals and gracefully terminate all supervised workers and subagents.
+    pub fn shutdown_all_workers(&mut self) {
+        self.approvals.abort_all("workbench shutting down");
+        for (_, mut w) in std::mem::take(&mut self.workers) {
+            for sub in &w.active_subagents {
+                if let Some(pid) = sub.pid
+                    && pid > 0
+                {
+                    crate::platform::signal_pid(pid, crate::platform::StopSignal::Terminate);
+                }
+            }
+            w.handle.stop(crate::platform::StopSignal::Terminate);
+            let _ = crate::worktree::finalize_isolation(&w.isolation);
+        }
+    }
+
+    pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
+        let awaiting_approval = !self.approvals.is_empty();
+        SessionSnapshot {
+            session_id: self.meta.id.clone(),
+            title: self.meta.title.clone(),
+            cwd: self.meta.cwd.clone(),
+            persisted: self.persisted,
+            focused_worker: self.focused_worker.clone(),
+            policy: self.approvals.policy,
+            capabilities: self.capabilities.clone(),
+            acp_replay_pending: self.acp_replay_pending,
+            workers: self
+                .workers
+                .iter()
+                .map(|(wid, st)| st.snapshot(wid, now, awaiting_approval))
+                .collect(),
+            pending_approvals: self.approvals.summaries(),
+            timeline: self.timeline.snapshot(),
+        }
+    }
+
+    /// Pure reducer for a single [`WorkerMessage`] arriving from a supervised worker.
+    ///
+    /// Mutates worker telemetry, capabilities, session metadata, and [`TimelineProjection`], and
+    /// returns typed [`RuntimeEffect`]s + [`TimelinePatch`]es for any frontend to render/broadcast.
+    pub fn apply_worker_event(&mut self, msg: WorkerMessage, now: Instant) -> WorkerEventOutcome {
+        let wid = msg.event.worker_id();
+        match self.workers.get(wid) {
+            Some(st) if st.handle.instance_id == msg.instance_id => {}
+            _ => return WorkerEventOutcome::default(),
+        }
+
+        let mut out = WorkerEventOutcome {
+            accepted: true,
+            patches: Vec::new(),
+            effects: Vec::new(),
+        };
+
+        match msg.event {
+            WorkerEvent::RunStart {
+                worker_id,
+                model,
+                provider,
+                leaf_id,
+                session_usage,
+                session_cost_usd,
+                context,
+                acp_meta,
+                ..
+            } => {
+                if worker_id == "main"
+                    && let Some(meta) = acp_meta
+                {
+                    self.capabilities.apply_acp_run_start(&meta);
+                    if let Some(ref sid) = meta.session_id {
+                        self.meta.acp_session_id = Some(sid.clone());
+                        out.effects.push(RuntimeEffect::PersistMeta);
+                    }
+                    if let Some(ref lvl) = meta.thought_level {
+                        if let Some(st) = self.workers.get_mut(&worker_id) {
+                            st.handle.spec.reasoning_effort = Some(lvl.clone());
+                        }
+                        if self.meta.reasoning_effort.is_none() {
+                            self.meta.reasoning_effort = Some(lvl.clone());
+                        }
+                    }
+                }
+                if !provider.starts_with("acp:") {
+                    let canonical = format_provider_model(Some(&provider), &model);
+                    out.effects
+                        .push(RuntimeEffect::RecordRecentModel { canonical });
+                }
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.current_model = model;
+                    st.handle.current_provider = provider;
+                    // Backfill pre-seeded WAL turn records that lacked explicit `spec.model/provider`.
+                    for rec in &mut st.turn_usage_log {
+                        if rec.provider.is_none() && !st.handle.current_provider.is_empty() {
+                            rec.provider = Some(st.handle.current_provider.clone());
+                        }
+                        if rec.model.is_empty() && !st.handle.current_model.is_empty() {
+                            rec.model = st.handle.current_model.clone();
+                        }
+                    }
+                    if let Some(lid) = leaf_id {
+                        st.handle.current_leaf =
+                            resolve_resumable_leaf(&st.handle.spec.wal_path, Some(lid));
+                    }
+                    if let Some(u) = session_usage {
+                        st.handle.session_usage = u;
+                    }
+                    if session_cost_usd.is_some() {
+                        st.handle.session_cost_usd = session_cost_usd;
+                    }
+                    if let Some(c) = context {
+                        st.handle.context = Some(c);
+                    }
+                }
+            }
+            WorkerEvent::CycleStart {
+                worker_id,
+                cycle_id,
+                source,
+            } => {
+                let mut woke_async = false;
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.busy = true;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.turn_reply_buf.clear();
+                    if !st.plan_steps.is_empty()
+                        && st.plan_steps.iter().all(|s| {
+                            matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped)
+                        })
+                    {
+                        st.plan_steps.clear();
+                    }
+                    if st.busy_since.is_none() {
+                        st.busy_since = Some(now);
+                    }
+                    st.cycle_turns_seen = 0;
+                    st.tps.on_cycle_start(now);
+                    if !st.awaiting_user_cycle {
+                        woke_async = true;
+                    }
+                    st.awaiting_user_cycle = false;
+                }
+                out.effects.push(RuntimeEffect::ResetTextStream {
+                    worker_id: worker_id.clone(),
+                });
+                if woke_async && source == "inbox" {
+                    let text =
+                        format!("✉ [{worker_id}] woke from Maildir inbox (cycle #{cycle_id})");
+                    out.patches.push(self.timeline.push_notice(
+                        NoticeSeverity::Info,
+                        Some(&worker_id),
+                        text.clone(),
+                    ));
+                    out.effects.push(RuntimeEffect::Notice {
+                        severity: NoticeSeverity::Info,
+                        text,
+                    });
+                }
+            }
+            WorkerEvent::InboxSteered { worker_id, count } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    let drop_n = (count as usize).min(st.queued_steering.len());
+                    st.queued_steering.drain(0..drop_n);
+                }
+                let text =
+                    format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Info,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Info,
+                    text,
+                });
+            }
+            WorkerEvent::LlmRequestStart { worker_id } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_llm_request_start(now);
+                }
+            }
+            WorkerEvent::LlmResponse {
+                worker_id,
+                ts,
+                usage,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_llm_response(usage.as_ref(), now);
+                    let fallback_max = st
+                        .handle
+                        .context
+                        .as_ref()
+                        .map(|c| c.max_tokens)
+                        .filter(|&m| m > 0)
+                        .or_else(|| st.handle.spec.max_tokens.filter(|&m| m > 0))
+                        .unwrap_or(self.draft_max_tokens);
+                    // For ACP workers, `context_update` (driven by ACP `usage_update`) reports the
+                    // authoritative active context window; don't overwrite it with a multi-step
+                    // summed `llm_response` token total.
+                    let preserve_acp_ctx =
+                        st.handle.spec.acp_profile.is_some() && st.handle.context.is_some();
+                    let saved_acp_ctx = if preserve_acp_ctx {
+                        st.handle.context
+                    } else {
+                        None
+                    };
+                    apply_live_llm_response_stats(
+                        &mut st.handle.session_usage,
+                        &mut st.handle.session_cost_usd,
+                        &mut st.handle.context,
+                        fallback_max,
+                        &mut st.total_turns,
+                        &mut st.cycle_turns_seen,
+                        usage.as_ref(),
+                    );
+                    if preserve_acp_ctx {
+                        st.handle.context = saved_acp_ctx;
+                    }
+                    if let Some(u) = usage {
+                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
+                        let prov = (!st.handle.current_provider.is_empty())
+                            .then(|| st.handle.current_provider.clone())
+                            .or_else(|| st.handle.spec.provider.clone());
+                        let model = if !st.handle.current_model.is_empty() {
+                            st.handle.current_model.clone()
+                        } else {
+                            st.handle.spec.model.clone().unwrap_or_default()
+                        };
+                        st.turn_usage_log.push(TurnUsageRecord {
+                            ts_unix,
+                            provider: prov,
+                            model,
+                            usage: u,
+                            is_aggregate_baseline: false,
+                        });
+                    }
+                }
+            }
+            WorkerEvent::ReasoningDelta { worker_id, text } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_stream_delta(text.chars().count(), now);
+                    st.receiving_reasoning = true;
+                    st.streaming_reasoning.push_str(&text);
+                }
+                out.patches
+                    .push(self.timeline.push_reasoning_delta(&worker_id, &text));
+            }
+            WorkerEvent::TextDelta { worker_id, text } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_stream_delta(text.chars().count(), now);
+                    st.receiving_reasoning = false;
+                    st.turn_reply_buf.push_str(&text);
+                }
+                out.patches
+                    .extend(self.timeline.push_text_delta(&worker_id, &text));
+                out.effects
+                    .push(RuntimeEffect::TextDelta { worker_id, text });
+            }
+            WorkerEvent::ToolStart {
+                worker_id,
+                tool_call_id,
+                tool_name,
+                cmd,
+            } => {
+                let mut flushed_reasoning = String::new();
+                let is_focused = worker_id == self.focused_worker;
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.receiving_reasoning = false;
+                    if is_focused {
+                        flushed_reasoning = st.take_streaming_reasoning_to_detail();
+                    }
+                }
+                if is_focused {
+                    out.effects.push(RuntimeEffect::FlushTextStream {
+                        worker_id: worker_id.clone(),
+                        reasoning: flushed_reasoning,
+                        add_trailing_blank: false,
+                    });
+                }
+                out.patches.extend(self.timeline.on_tool_start(
+                    &worker_id,
+                    &tool_call_id,
+                    &tool_name,
+                    &cmd,
+                ));
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.tps.on_tool_start(st.active_tools.len(), now);
+                    st.total_tools = st.total_tools.saturating_add(1);
+                    if !st.turn_reply_buf.trim().is_empty() {
+                        st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
+                    } else {
+                        st.turn_reply_buf.clear();
+                    }
+                    st.active_tools.push(ToolRunState {
+                        id: tool_call_id,
+                        name: tool_name,
+                        cmd,
+                        output: None,
+                        exit_code: None,
+                        turn_id: None,
+                        started_at: now,
+                        duration: None,
+                    });
+                }
+            }
+            WorkerEvent::ToolOutput {
+                worker_id,
+                tool_call_id,
+                raw_output,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id)
+                    && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tool_call_id)
+                {
+                    t.output = Some(raw_output.clone());
+                }
+                if let Some(patch) =
+                    self.timeline
+                        .on_tool_output(&worker_id, &tool_call_id, &raw_output)
+                {
+                    out.patches.push(patch);
+                }
+            }
+            WorkerEvent::ToolEnd {
+                worker_id,
+                tool_call_id,
+                turn_id,
+                exit_code,
+                ..
+            } => {
+                let mut dur_ms = 0u64;
+                let finished = self.workers.get_mut(&worker_id).and_then(|st| {
+                    // Clean up any sync sub-agent that may have exited abruptly before emitting `finished`.
+                    st.active_subagents
+                        .retain(|s| s.is_async || s.pid.is_some_and(pid_is_alive));
+                    st.active_tools
+                        .iter()
+                        .position(|t| t.id == tool_call_id)
+                        .map(|idx| {
+                            let mut t = st.active_tools.remove(idx);
+                            let dur = now.saturating_duration_since(t.started_at);
+                            dur_ms = dur.as_millis() as u64;
+                            st.tps.on_tool_end(st.active_tools.len(), now);
+                            t.exit_code = Some(exit_code);
+                            t.turn_id = Some(turn_id);
+                            t.duration = Some(dur);
+                            st.push_detail(DetailEntry::Tool {
+                                ts: now_rfc3339(),
+                                name: t.name.clone(),
+                                cmd: t.cmd.clone(),
+                                exit_code: Some(exit_code),
+                                output: t.output.clone().unwrap_or_default(),
+                            });
+                            t
+                        })
+                });
+                if let Some(patch) =
+                    self.timeline
+                        .on_tool_end(&worker_id, &tool_call_id, exit_code, turn_id, dur_ms)
+                {
+                    out.patches.push(patch);
+                }
+                if let Some(tool) = finished {
+                    out.effects
+                        .push(RuntimeEffect::ToolCompleted { worker_id, tool });
+                }
+            }
+            WorkerEvent::HoldStarted {
+                worker_id,
+                id,
+                deadline_sec,
+                label,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.holds.retain(|h| h.id != id);
+                    st.handle.holds.push(TrackedHold {
+                        id: id.clone(),
+                        label: label.clone(),
+                        deadline: now + Duration::from_secs(deadline_sec),
+                    });
+                }
+                let lbl = label.unwrap_or_else(|| id.clone());
+                let text = format!("⏳ [{worker_id}] hold started: {lbl} ({deadline_sec}s lease)");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Accent,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Accent,
+                    text,
+                });
+            }
+            WorkerEvent::HoldReleased {
+                worker_id,
+                id,
+                reason,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.holds.retain(|h| h.id != id);
+                    st.active_subagents.retain(|s| s.id != id);
+                }
+                let text = format!("✓ [{worker_id}] hold released: {id} ({reason})");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Muted,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Muted,
+                    text,
+                });
+            }
+            WorkerEvent::HoldExpired {
+                worker_id,
+                id,
+                label,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.holds.retain(|h| h.id != id);
+                    st.active_subagents.retain(|s| s.id != id);
+                }
+                let lbl = label.unwrap_or(id);
+                let text = format!("⌛ [{worker_id}] hold expired: {lbl}");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Warning,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Warning,
+                    text,
+                });
+            }
+            WorkerEvent::Compact {
+                worker_id,
+                ts,
+                reason,
+                checkpoint_turn,
+                leaf_id,
+                compact_usage,
+                cumulative_usage,
+                cumulative_cost_usd,
+                context,
+            } => {
+                let mut resolved_leaf = None;
+                let mut ctx_pct = None;
+                let mut ctx_suffix = String::new();
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.streaming_reasoning.clear();
+                    st.receiving_reasoning = false;
+                    st.turn_reply_buf.clear();
+                    st.compacting = false;
+                    if reason.eq_ignore_ascii_case("Anix-Control: compact") {
+                        st.handle.busy = false;
+                        st.busy_since = None;
+                        st.tps.on_abort_or_idle();
+                    }
+                    if let Some(u) = cumulative_usage {
+                        st.handle.session_usage = u;
+                    }
+                    if cumulative_cost_usd.is_some() {
+                        st.handle.session_cost_usd = cumulative_cost_usd;
+                    }
+                    if let Some(cu) = compact_usage {
+                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
+                        let prov = (!st.handle.current_provider.is_empty())
+                            .then(|| st.handle.current_provider.clone())
+                            .or_else(|| st.handle.spec.provider.clone());
+                        let model = if !st.handle.current_model.is_empty() {
+                            st.handle.current_model.clone()
+                        } else {
+                            st.handle.spec.model.clone().unwrap_or_default()
+                        };
+                        st.turn_usage_log.push(TurnUsageRecord {
+                            ts_unix,
+                            provider: prov,
+                            model,
+                            usage: cu,
+                            is_aggregate_baseline: false,
+                        });
+                    }
+                    if let Some(c) = context {
+                        let pct = if c.max_tokens > 0 {
+                            (c.tokens.saturating_mul(100) / u64::from(c.max_tokens)).min(100)
+                        } else {
+                            0
+                        };
+                        ctx_pct = Some(pct);
+                        ctx_suffix = format!(" · ctx {pct}%");
+                        st.handle.context = Some(c);
+                    }
+                    if leaf_id.is_some() {
+                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
+                        st.handle.current_leaf = safe_leaf;
+                        resolved_leaf = safe_leaf;
+                    }
+                }
+                out.patches
+                    .extend(self.timeline.finalize_streams(&worker_id));
+                out.patches.push(self.timeline.push_compact(
+                    &worker_id,
+                    &reason,
+                    checkpoint_turn,
+                    ctx_pct,
+                ));
+                out.effects.push(RuntimeEffect::ResetTextStream {
+                    worker_id: worker_id.clone(),
+                });
+                if worker_id == "main" && resolved_leaf.is_some() {
+                    self.meta.active_leaf = resolved_leaf;
+                    let _ = save_session_meta(&self.session_dir, &self.meta);
+                }
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Info,
+                    text: format!(
+                        "🗜 [{worker_id}] compacted context ({reason}, checkpoint turn #{checkpoint_turn}{ctx_suffix})"
+                    ),
+                });
+            }
+            WorkerEvent::Fold {
+                worker_id,
+                from_turn,
+                to_turn,
+                summary,
+            } => {
+                out.patches.push(
+                    self.timeline
+                        .push_fold(&worker_id, from_turn, to_turn, &summary),
+                );
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Muted,
+                    text: format!("⊟ [{worker_id}] folded turns {from_turn}..{to_turn}: {summary}"),
+                });
+            }
+            WorkerEvent::PlanUpdate { worker_id, steps } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.plan_steps = steps;
+                }
+            }
+            WorkerEvent::SubagentUpdate {
+                worker_id,
+                id,
+                started,
+                pid,
+                agent,
+                model,
+                task,
+                is_async,
+                ..
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.active_subagents.retain(|s| s.id != id);
+                    if started {
+                        st.active_subagents.push(TrackedSubagent {
+                            id,
+                            pid,
+                            agent,
+                            model,
+                            task,
+                            is_async,
+                            started_at: now,
+                        });
+                    }
+                }
+            }
+            WorkerEvent::CycleEnd {
+                worker_id,
+                reason,
+                exit_code,
+                turns,
+                cycle_usage,
+                session_usage,
+                session_cost_usd,
+                context,
+                leaf_id,
+                ..
+            } => {
+                let mut cycle_elapsed: Option<Duration> = None;
+                let mut resolved_leaf: Option<u64> = None;
+                let mut has_leaf_update = false;
+                let mut flushed_reasoning = String::new();
+                let mut reply_preview = String::new();
+                let is_focused = worker_id == self.focused_worker;
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
+                    st.tps
+                        .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
+                    reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
+                    st.last_exit_code = Some(exit_code);
+                    st.handle.busy = false;
+                    st.busy_since = None;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.active_tools.clear();
+                    st.queued_steering.clear();
+                    if !st.turn_reply_buf.trim().is_empty() {
+                        reply_preview = st
+                            .turn_reply_buf
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .to_owned();
+                        st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
+                    } else {
+                        st.turn_reply_buf.clear();
+                    }
+                    if is_focused {
+                        flushed_reasoning = st.take_streaming_reasoning_to_detail();
+                    } else {
+                        st.streaming_reasoning.clear();
+                    }
+                    if let Some(u) = session_usage {
+                        st.handle.session_usage = u;
+                    }
+                    if session_cost_usd.is_some() {
+                        st.handle.session_cost_usd = session_cost_usd;
+                    }
+                    if context.is_some() {
+                        st.handle.context = context;
+                    }
+                    if leaf_id.is_some() {
+                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
+                        st.handle.current_leaf = safe_leaf;
+                        resolved_leaf = safe_leaf;
+                        has_leaf_update = true;
+                    }
+                }
+                out.patches
+                    .extend(self.timeline.finalize_streams(&worker_id));
+                if worker_id == "main" {
+                    if has_leaf_update {
+                        self.meta.active_leaf = resolved_leaf;
+                    }
+                    self.meta.updated_at = now_rfc3339();
+                    let _ = save_session_meta(&self.session_dir, &self.meta);
+                }
+
+                if is_focused {
+                    out.effects.push(RuntimeEffect::FlushTextStream {
+                        worker_id: worker_id.clone(),
+                        reasoning: flushed_reasoning,
+                        add_trailing_blank: true,
+                    });
+                } else {
+                    out.effects.push(RuntimeEffect::ResetTextStream {
+                        worker_id: worker_id.clone(),
+                    });
+                    out.effects.push(RuntimeEffect::BackgroundCycleDone {
+                        worker_id: worker_id.clone(),
+                        reason,
+                        turns,
+                        reply_preview,
+                    });
+                }
+
+                if let Some(elapsed) = cycle_elapsed {
+                    out.effects
+                        .push(RuntimeEffect::NotifyCycleDone { worker_id, elapsed });
+                }
+            }
+            WorkerEvent::Idle { worker_id, .. } => {
+                if worker_id == "main" {
+                    self.acp_replay_pending = false;
+                }
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.busy = false;
+                    st.busy_since = None;
+                    st.cycle_turns_seen = 0;
+                    st.compacting = false;
+                    st.tps.on_abort_or_idle();
+                    st.queued_steering.clear();
+                }
+            }
+            WorkerEvent::ProviderError {
+                worker_id,
+                code,
+                message,
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.busy = false;
+                    st.busy_since = None;
+                    st.cycle_turns_seen = 0;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.turn_reply_buf.clear();
+                    st.tps.on_abort_or_idle();
+                    st.queued_steering.clear();
+                }
+                out.patches
+                    .extend(self.timeline.finalize_streams(&worker_id));
+                out.effects.push(RuntimeEffect::ResetTextStream {
+                    worker_id: worker_id.clone(),
+                });
+                let text = format!("✗ [{worker_id}] provider error ({code}): {message}");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Error,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Error,
+                    text,
+                });
+            }
+            WorkerEvent::Warning { worker_id, message } => {
+                let text = format!("⚠ [{worker_id}] {message}");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Warning,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Warning,
+                    text,
+                });
+            }
+            WorkerEvent::ContextUpdate { worker_id, context } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.context = Some(context);
+                }
+            }
+            WorkerEvent::SessionReplay {
+                worker_id,
+                messages,
+            } => {
+                if worker_id == "main" && self.acp_replay_pending {
+                    self.acp_replay_pending = false;
+                    out.patches
+                        .push(self.timeline.seed_from_acp_replay(&worker_id, &messages));
+                    out.effects
+                        .push(RuntimeEffect::AcpSessionReplayed { messages });
+                }
+            }
+            WorkerEvent::StderrLine { worker_id, line } => {
+                let text = format!("[{worker_id} stderr] {line}");
+                out.patches.push(self.timeline.push_notice(
+                    NoticeSeverity::Muted,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice {
+                    severity: NoticeSeverity::Muted,
+                    text,
+                });
+            }
+            WorkerEvent::Exited {
+                worker_id,
+                exit_code,
+            } => {
+                if worker_id == "main" {
+                    self.acp_replay_pending = false;
+                }
+                let mut iso = WorkerIsolation::Shared;
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.handle.alive = false;
+                    st.handle.busy = false;
+                    st.busy_since = None;
+                    st.cycle_turns_seen = 0;
+                    st.compacting = false;
+                    st.receiving_reasoning = false;
+                    st.streaming_reasoning.clear();
+                    st.turn_reply_buf.clear();
+                    st.active_tools.clear();
+                    st.tps.on_abort_or_idle();
+                    st.queued_steering.clear();
+                    iso = std::mem::take(&mut st.isolation);
+                }
+                out.patches
+                    .extend(self.timeline.finalize_streams(&worker_id));
+                out.effects.push(RuntimeEffect::ResetTextStream {
+                    worker_id: worker_id.clone(),
+                });
+                if worker_id == "main" && exit_code != 0 {
+                    let safe_leaf =
+                        resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
+                    if safe_leaf != self.meta.active_leaf {
+                        self.meta.active_leaf = safe_leaf;
+                        if let Some(st) = self.workers.get_mut("main") {
+                            st.handle.current_leaf = safe_leaf;
+                        }
+                        out.effects.push(RuntimeEffect::PersistMeta);
+                    }
+                }
+                let severity = if exit_code == 0 {
+                    NoticeSeverity::Muted
+                } else {
+                    NoticeSeverity::Warning
+                };
+                let text = format!("● [{worker_id}] finished (exit={exit_code})");
+                out.patches.push(self.timeline.push_notice(
+                    severity,
+                    Some(&worker_id),
+                    text.clone(),
+                ));
+                out.effects.push(RuntimeEffect::Notice { severity, text });
+                out.effects.push(RuntimeEffect::WorkerExited {
+                    worker_id,
+                    exit_code,
+                    isolation: iso,
+                });
+            }
+        }
+
+        out
+    }
+}

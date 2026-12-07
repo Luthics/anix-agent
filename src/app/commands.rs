@@ -15,11 +15,11 @@ use super::*;
 
 impl Workbench {
     pub(super) fn provider_filter_tabs(&self) -> Vec<String> {
-        if let Some(ref prof) = self.meta.acp_profile {
+        if let Some(ref prof) = self.session().meta.acp_profile {
             return vec![format!("acp:{prof}")];
         }
         let mut tabs = Vec::new();
-        for cp in &self.configured_providers {
+        for cp in &self.host.configured_providers {
             if !tabs
                 .iter()
                 .any(|x: &String| x.eq_ignore_ascii_case(&cp.name))
@@ -32,12 +32,12 @@ impl Workbench {
         {
             tabs.push(act);
         }
-        for p in self.models_cache.providers.keys() {
+        for p in self.host.models_cache.providers.keys() {
             if !tabs.iter().any(|x| x.eq_ignore_ascii_case(p)) {
                 tabs.push(p.clone());
             }
         }
-        for p in self.models_file.models.keys() {
+        for p in self.host.models_file.models.keys() {
             if !tabs.iter().any(|x| x.eq_ignore_ascii_case(p)) {
                 tabs.push(p.clone());
             }
@@ -60,39 +60,41 @@ impl Workbench {
         push_unique(active_canon);
 
         // 1b. Live models advertised by the active ACP session (e.g. `acp:agy/claude-opus-5-5-high`).
-        if let Some(ref prof) = self.meta.acp_profile {
+        if let Some(ref prof) = self.session().meta.acp_profile {
             let acp_prov = format!("acp:{prof}");
-            for m in &self.acp_available_models {
+            let acp_models = &self.session().capabilities.available_models;
+            for m in acp_models {
                 push_unique(format_provider_model(Some(&acp_prov), m));
             }
-            if !self.acp_available_models.is_empty() {
+            if !acp_models.is_empty() {
                 return out;
             }
         }
 
         // 2. Static models from `anix models --json --offline` + explicit entries in `models.toml`.
-        for cp in &self.configured_providers {
+        for cp in &self.host.configured_providers {
             for m in &cp.models {
                 push_unique(format_provider_model(Some(&cp.name), m));
             }
         }
-        for (prov, entries) in &self.models_file.models {
+        for (prov, entries) in &self.host.models_file.models {
             for m in entries.keys() {
                 push_unique(format_provider_model(Some(prov), m));
             }
         }
 
         // 3. Session meta / draft defaults.
-        let draft_prov = (!self.draft_provider.trim().is_empty() && self.draft_provider != "-")
-            .then_some(self.draft_provider.as_str());
-        if let Some(ref m) = self.meta.model {
-            let p = self.meta.provider.as_deref().or(draft_prov);
+        let sess = self.session();
+        let draft_prov = (!sess.draft_provider.trim().is_empty() && sess.draft_provider != "-")
+            .then_some(sess.draft_provider.as_str());
+        if let Some(ref m) = sess.meta.model {
+            let p = sess.meta.provider.as_deref().or(draft_prov);
             push_unique(format_provider_model(p, m));
         }
-        push_unique(format_provider_model(draft_prov, &self.draft_model));
+        push_unique(format_provider_model(draft_prov, &sess.draft_model));
 
         // 4. Recently used models from `$XDG_STATE_HOME/anix-tui/state.json`.
-        for raw in &self.agent_state.recent_models {
+        for raw in &self.host.agent_state.recent_models {
             let r = raw.trim();
             if r.is_empty() || r == "default" || r == "-" || r.starts_with("acp:") {
                 continue;
@@ -100,13 +102,14 @@ impl Workbench {
             if !r.contains('/') {
                 let (p, m) = parse_provider_model_spec(
                     r,
-                    &self.configured_providers,
+                    &self.host.configured_providers,
                     active_prov.as_deref(),
                 );
                 push_unique(format_provider_model(p.as_deref(), &m));
             } else {
                 let (head, _) = r.split_once('/').unwrap_or(("", r));
                 let head_is_known = self
+                    .host
                     .configured_providers
                     .iter()
                     .any(|cp| cp.name.eq_ignore_ascii_case(head))
@@ -120,12 +123,13 @@ impl Workbench {
                 if head_is_known {
                     let (p, m) = parse_provider_model_spec(
                         r,
-                        &self.configured_providers,
+                        &self.host.configured_providers,
                         active_prov.as_deref(),
                     );
                     push_unique(format_provider_model(p.as_deref(), &m));
                 } else {
                     let owners: Vec<&ConfiguredProvider> = self
+                        .host
                         .configured_providers
                         .iter()
                         .filter(|cp| cp.models.iter().any(|m| m == r))
@@ -140,15 +144,20 @@ impl Workbench {
         }
 
         // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-tui/models-cache.json`.
-        for cp in &self.configured_providers {
-            if let Some(models) = self.models_cache.providers.get(&cp.name) {
+        for cp in &self.host.configured_providers {
+            if let Some(models) = self.host.models_cache.providers.get(&cp.name) {
                 for m in models {
                     push_unique(format_provider_model(Some(&cp.name), &m.id));
                 }
             }
         }
-        for (prov, models) in &self.models_cache.providers {
-            if self.configured_providers.iter().any(|cp| cp.name == *prov) {
+        for (prov, models) in &self.host.models_cache.providers {
+            if self
+                .host
+                .configured_providers
+                .iter()
+                .any(|cp| cp.name == *prov)
+            {
                 continue;
             }
             for m in models {
@@ -171,7 +180,7 @@ impl Workbench {
                 if let Some(pf) = provider_filter {
                     let (p, _) = parse_provider_model_spec(
                         spec,
-                        &self.configured_providers,
+                        &self.host.configured_providers,
                         active_prov.as_deref(),
                     );
                     if !p.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(pf)) {
@@ -184,7 +193,8 @@ impl Workbench {
     }
 
     pub(super) fn focused_provider(&self) -> Option<String> {
-        if let Some(st) = self.workers.get(&self.focused_worker) {
+        let sess = self.session();
+        if let Some(st) = sess.focused() {
             if !st.handle.current_provider.is_empty() {
                 return Some(st.handle.current_provider.clone());
             }
@@ -192,8 +202,8 @@ impl Workbench {
                 return Some(p.clone());
             }
         }
-        self.meta.provider.clone().or_else(|| {
-            let p = self.draft_provider.trim();
+        sess.meta.provider.clone().or_else(|| {
+            let p = sess.draft_provider.trim();
             (!p.is_empty() && p != "-").then(|| p.to_owned())
         })
     }
@@ -205,15 +215,17 @@ impl Workbench {
     }
 
     pub(super) fn resolve_effort_profile_for_spec(&self, spec: &str) -> ResolvedEffortProfile {
-        if let Some(ref prof) = self.meta.acp_profile
-            && !self.acp_thought_levels.is_empty()
+        let sess = self.session();
+        if let Some(ref prof) = sess.meta.acp_profile
+            && !sess.capabilities.effort_levels().is_empty()
         {
-            let cfg_id = self
-                .acp_thought_config_id
-                .as_deref()
+            let cfg_id = sess
+                .capabilities
+                .effort_config_id()
                 .unwrap_or("thought_level");
-            let tiers = self
-                .acp_thought_levels
+            let tiers = sess
+                .capabilities
+                .effort_levels()
                 .iter()
                 .map(|lvl| {
                     let mut map = BTreeMap::new();
@@ -227,15 +239,20 @@ impl Workbench {
             };
         }
         let active_prov = self.focused_provider();
-        let (prov, model) =
-            parse_provider_model_spec(spec, &self.configured_providers, active_prov.as_deref());
+        let (prov, model) = parse_provider_model_spec(
+            spec,
+            &self.host.configured_providers,
+            active_prov.as_deref(),
+        );
         let dialect = self.dialect_for_provider(prov.as_deref());
-        self.models_file
+        self.host
+            .models_file
             .resolve_effort_profile(prov.as_deref(), dialect, &model)
     }
 
     pub(super) fn focused_model_and_effort(&self) -> (String, Option<String>) {
-        if let Some(st) = self.workers.get(&self.focused_worker) {
+        let sess = self.session();
+        if let Some(st) = sess.focused() {
             let model = if !st.handle.current_model.is_empty() {
                 st.handle.current_model.clone()
             } else {
@@ -243,22 +260,23 @@ impl Workbench {
                     .spec
                     .model
                     .clone()
-                    .unwrap_or_else(|| self.draft_model.clone())
+                    .unwrap_or_else(|| sess.draft_model.clone())
             };
             let effort = st.handle.spec.reasoning_effort.clone();
             (model, effort)
         } else {
-            let model = self
+            let model = sess
                 .meta
                 .model
                 .clone()
-                .unwrap_or_else(|| self.draft_model.clone());
-            let prov = self.meta.provider.as_deref().or_else(|| {
-                let p = self.draft_provider.trim();
+                .unwrap_or_else(|| sess.draft_model.clone());
+            let prov = sess.meta.provider.as_deref().or_else(|| {
+                let p = sess.draft_provider.trim();
                 (!p.is_empty() && p != "-").then_some(p)
             });
-            let effort = self.meta.reasoning_effort.clone().or_else(|| {
-                self.agent_state
+            let effort = sess.meta.reasoning_effort.clone().or_else(|| {
+                self.host
+                    .agent_state
                     .effort_for_provider_model(prov, &model)
                     .map(ToOwned::to_owned)
             });
@@ -273,9 +291,13 @@ impl Workbench {
             active_effort
         } else {
             let active_prov = self.focused_provider();
-            let (prov, model) =
-                parse_provider_model_spec(spec, &self.configured_providers, active_prov.as_deref());
-            self.agent_state
+            let (prov, model) = parse_provider_model_spec(
+                spec,
+                &self.host.configured_providers,
+                active_prov.as_deref(),
+            );
+            self.host
+                .agent_state
                 .effort_for_provider_model(prov.as_deref(), &model)
                 .map(ToOwned::to_owned)
         }
@@ -320,13 +342,13 @@ impl Workbench {
     }
 
     pub(super) fn start_models_refresh(&mut self, provider_filter: Option<&str>) {
-        if self.models_refreshing {
+        if self.host.models_refreshing {
             return;
         }
         // Re-read read-only `models.toml` on every refresh (no file watcher needed).
         let _ = self.reload_catalog_offline();
 
-        self.models_refreshing = true;
+        self.host.models_refreshing = true;
         if let Overlay::Models(ref mut picker) = self.overlay {
             picker.status_msg = Some(match provider_filter {
                 Some(p) => format!("running `anix models --provider {p}`…"),
@@ -334,8 +356,8 @@ impl Workbench {
             });
         }
 
-        let anix_bin = self.anix_bin.clone();
-        let config_file = self.config_file.clone();
+        let anix_bin = self.host.anix_bin.clone();
+        let config_file = self.host.config_file.clone();
         let filter_owned = provider_filter.map(ToOwned::to_owned);
         let tx = self.app_tx.clone();
         thread::spawn(move || {
@@ -399,24 +421,24 @@ impl Workbench {
     }
 
     pub(super) fn handle_models_synced(&mut self, res: ModelSyncResult) {
-        self.models_refreshing = false;
+        self.host.models_refreshing = false;
         if let Some(configured) = res.configured {
-            self.configured_providers = configured;
+            self.host.configured_providers = configured;
         }
         if res.default_provider.is_some() {
-            self.kernel_default_provider = res.default_provider;
+            self.host.kernel_default_provider = res.default_provider;
         }
         if res.default_model.is_some() {
-            self.kernel_default_model = res.default_model;
+            self.host.kernel_default_model = res.default_model;
         }
         let mut total_models = 0usize;
         for (prov, models) in res.fetched {
             total_models += models.len();
-            self.models_cache.providers.insert(prov, models);
+            self.host.models_cache.providers.insert(prov, models);
         }
         if res.ok_providers > 0 {
-            self.models_cache.fetched_at = now_rfc3339();
-            let _ = self.models_cache.save_default();
+            self.host.models_cache.fetched_at = now_rfc3339();
+            let _ = self.host.models_cache.save_default();
         }
 
         let summary = if res.ok_providers > 0 && res.errors.is_empty() {
@@ -464,7 +486,7 @@ impl Workbench {
         let active_prov = self.focused_provider();
         let (active_model, _) = self.focused_model_and_effort();
         let (target_prov, target_model) =
-            parse_provider_model_spec(raw, &self.configured_providers, active_prov.as_deref());
+            parse_provider_model_spec(raw, &self.host.configured_providers, active_prov.as_deref());
         if target_model.is_empty() {
             return Ok(());
         }
@@ -474,6 +496,7 @@ impl Workbench {
         let final_effort = match effort_override {
             Some(explicit) => explicit.and_then(normalize_effort_input),
             None => self
+                .host
                 .agent_state
                 .effort_for_provider_model(target_prov.as_deref(), &target_model)
                 .map(ToOwned::to_owned),
@@ -482,8 +505,9 @@ impl Workbench {
         let eff_for_state = final_effort.clone();
         let write_effort = effort_override.is_some();
         let _ = self
+            .host
             .agent_state
-            .update_and_save(&self.agent_state_path, |st| {
+            .update_and_save(&self.host.agent_state_path, |st| {
                 if !canon_for_state.starts_with("acp:") {
                     st.record_recent_model(&canon_for_state);
                 }
@@ -492,7 +516,7 @@ impl Workbench {
                 }
             });
 
-        let wid = self.focused_worker.clone();
+        let wid = self.session().focused_worker.clone();
         self.respawn_worker(
             terminal,
             &wid,
@@ -524,34 +548,37 @@ impl Workbench {
         &mut self,
         terminal: &mut UiTerminal,
         new_dir: PathBuf,
-        new_meta: SessionMeta,
+        mut new_meta: SessionMeta,
     ) -> io::Result<()> {
+        let always_allowed = self.session().approvals.always_allowed.clone();
         self.shutdown_all_workers();
-        self.session_dir = new_dir;
-        self.policy = new_meta.approval_policy;
-        self.meta = new_meta;
-        let safe_leaf = resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
-        if safe_leaf != self.meta.active_leaf {
-            self.meta.active_leaf = safe_leaf;
-            let _ = save_session_meta(&self.session_dir, &self.meta);
+        let safe_leaf = resolve_resumable_leaf(&new_meta.active_wal, new_meta.active_leaf);
+        if safe_leaf != new_meta.active_leaf {
+            new_meta.active_leaf = safe_leaf;
+            let _ = save_session_meta(&new_dir, &new_meta);
         }
-        self.session_persisted = true;
-        self.pending_rewind_notice = None;
-        self.focused_worker = "main".into();
-        self.acp_available_models.clear();
-        self.acp_thought_config_id = None;
-        self.acp_thought_levels.clear();
-        self.acp_replay_pending = self.meta.acp_profile.is_some();
+        let policy = new_meta.approval_policy;
+        let acp_replay_pending = new_meta.acp_profile.is_some();
+        let next = SessionRuntime::new(
+            new_dir,
+            new_meta,
+            true,
+            "default".into(),
+            "-".into(),
+            256_000,
+            policy,
+            always_allowed,
+            acp_replay_pending,
+        );
+        self.host.replace_active_session(next);
         self.refresh_draft_defaults();
-        self.push_notice(
-            terminal,
-            Color::Green,
-            format!(
-                "◈ switched to session {} ({})",
-                self.meta.id, self.meta.title
-            ),
-        )?;
-        if self.meta.acp_profile.is_none() {
+        let notice = format!(
+            "◈ switched to session {} ({})",
+            self.session().meta.id,
+            self.session().meta.title
+        );
+        self.push_notice(terminal, Color::Green, notice)?;
+        if self.session().meta.acp_profile.is_none() {
             self.replay_active_wal(terminal)?;
         }
         self.spawn_main_worker(terminal)
@@ -583,17 +610,19 @@ impl Workbench {
         };
 
         // Update session title before materializing so `meta.json` lands on disk with the real title.
-        if self.meta.title == "New session" {
-            self.meta.title = truncate_single_line(&effective_display, 48);
-            self.meta.updated_at = now_rfc3339();
+        if self.session().meta.title == "New session" {
+            let sess = self.session_mut();
+            sess.meta.title = truncate_single_line(&effective_display, 48);
+            sess.meta.updated_at = now_rfc3339();
             self.persist_meta_if_materialized();
         }
 
         let width = self.term_width(terminal);
-        let prefix = if self.focused_worker == "main" {
+        let wid = self.session().focused_worker.clone();
+        let prefix = if wid == "main" {
             "❯ ".to_owned()
         } else {
-            format!("❯ [{}] ", self.focused_worker)
+            format!("❯ [{wid}] ")
         };
         let mut lines = wrap_prefixed_lines(
             &effective_display,
@@ -608,7 +637,7 @@ impl Workbench {
         self.push_lines(terminal, lines)?;
 
         let mut prefix_blocks: Vec<String> = Vec::new();
-        if let Some(notice) = self.pending_rewind_notice.take() {
+        if let Some(notice) = self.session_mut().pending_rewind_notice.take() {
             prefix_blocks.push(notice);
         }
         if !self.pending_bang_context.is_empty() {
@@ -620,12 +649,11 @@ impl Workbench {
             format!("{}\n\n{effective_payload_text}", prefix_blocks.join("\n\n"))
         };
 
-        let wid = self.focused_worker.clone();
         // Lazily materialize draft session & spawn `main` on the very first real user prompt.
         if wid == "main" {
             self.ensure_main_worker_ready(terminal)?;
         }
-        if let Some(st) = self.workers.get_mut(&wid) {
+        if let Some(st) = self.session_mut().workers.get_mut(&wid) {
             let was_busy = st.handle.busy;
             st.awaiting_user_cycle = true;
             if st.busy_since.is_none() {
@@ -637,9 +665,14 @@ impl Workbench {
                     Color::Red,
                     format!("failed delivering prompt to `{wid}`: {err}"),
                 )?;
-            } else if was_busy {
-                st.queued_steering
-                    .push(truncate_single_line(&effective_display, 64));
+            } else {
+                if was_busy {
+                    st.queued_steering
+                        .push(truncate_single_line(&effective_display, 64));
+                }
+                self.session_mut()
+                    .timeline
+                    .push_user_message(&wid, effective_display, was_busy);
             }
         }
         Ok(())
@@ -664,7 +697,7 @@ impl Workbench {
                 Color::DarkGray,
                 format!(
                     "usage: !<shell command> (current bang_mode={}, use `!!<cmd>` to force trigger model, or `/config bang_mode attach|trigger|silent`)",
-                    self.agent_config.bang_mode.as_str()
+                    self.host.agent_config.bang_mode.as_str()
                 ),
             );
         }
@@ -673,8 +706,8 @@ impl Workbench {
         self.running_bang_cmd = Some(cmd.clone());
         self.push_notice(terminal, Color::Yellow, format!("! $ {cmd}"))?;
 
-        let shell = self.agent_config.bang_shell.clone();
-        let cwd = self.store.cwd.clone();
+        let shell = self.host.agent_config.bang_shell.clone();
+        let cwd = self.host.store.cwd.clone();
         let tx = self.app_tx.clone();
         thread::spawn(move || {
             let result = match std::process::Command::new(&shell)
@@ -766,7 +799,7 @@ impl Workbench {
             )));
         }
 
-        if let Some(st) = self.workers.get_mut(&self.focused_worker) {
+        if let Some(st) = self.session_mut().focused_mut() {
             st.push_detail(DetailEntry::Tool {
                 ts: now_rfc3339(),
                 name: "!".into(),
@@ -776,7 +809,9 @@ impl Workbench {
             });
         }
 
-        let effective_mode = res.override_mode.unwrap_or(self.agent_config.bang_mode);
+        let effective_mode = res
+            .override_mode
+            .unwrap_or(self.host.agent_config.bang_mode);
         let formatted_block = format!(
             "<shell_command cmd=\"{}\" exit_code=\"{}\">\n{}\n</shell_command>",
             res.cmd.replace('"', "'"),
@@ -806,16 +841,17 @@ impl Workbench {
                 lines.push(Line::default());
                 self.push_lines(terminal, lines)?;
 
-                let wid = self.focused_worker.clone();
-                if self.meta.title == "New session" {
-                    self.meta.title = truncate_single_line(&format!("! {}", res.cmd), 48);
-                    self.meta.updated_at = now_rfc3339();
+                let wid = self.session().focused_worker.clone();
+                if self.session().meta.title == "New session" {
+                    let sess = self.session_mut();
+                    sess.meta.title = truncate_single_line(&format!("! {}", res.cmd), 48);
+                    sess.meta.updated_at = now_rfc3339();
                     self.persist_meta_if_materialized();
                 }
                 if wid == "main" {
                     self.ensure_main_worker_ready(terminal)?;
                 }
-                if let Some(st) = self.workers.get_mut(&wid) {
+                if let Some(st) = self.session_mut().workers.get_mut(&wid) {
                     let was_busy = st.handle.busy;
                     st.awaiting_user_cycle = true;
                     if st.busy_since.is_none() {
@@ -878,7 +914,7 @@ impl Workbench {
                         "usage: /copy [code|all] (default: copy full last assistant reply)",
                     );
                 }
-                let in_mem = self.workers.get(&self.focused_worker).and_then(|st| {
+                let in_mem = self.session().focused().and_then(|st| {
                     if !st.turn_reply_buf.trim().is_empty() {
                         Some(st.turn_reply_buf.clone())
                     } else if !st.last_assistant_reply.trim().is_empty() {
@@ -943,18 +979,20 @@ impl Workbench {
             BuiltinSlashCommand::Export => {
                 let (wal_path, leaf) = self.focused_wal_and_leaf();
                 let model = self.focused_canonical_model();
-                let title = if self.meta.title.trim().is_empty() {
-                    self.meta.id.as_str()
+                let sess_id = self.session().meta.id.clone();
+                let sess_title = self.session().meta.title.clone();
+                let title = if sess_title.trim().is_empty() {
+                    sess_id.as_str()
                 } else {
-                    self.meta.title.as_str()
+                    sess_title.as_str()
                 };
-                let cwd_str = self.store.cwd.display().to_string();
+                let cwd_str = self.host.store.cwd.display().to_string();
                 let exported_at = now_rfc3339();
                 let Some(markdown) = export_wal_to_markdown(
                     &wal_path,
                     leaf,
                     ExportMetadata {
-                        session_id: &self.meta.id,
+                        session_id: &sess_id,
                         title,
                         cwd: &cwd_str,
                         model: &model,
@@ -987,9 +1025,9 @@ impl Workbench {
                     };
                 }
 
-                let default_name = format!("anix-export-{}.md", self.meta.id);
+                let default_name = format!("anix-export-{sess_id}.md");
                 let dest = if rest.is_empty() {
-                    self.store.cwd.join(&default_name)
+                    self.host.store.cwd.join(&default_name)
                 } else {
                     let expanded = if let Some(after) = rest.strip_prefix("~/") {
                         crate::platform::discover_home_dir()
@@ -1000,7 +1038,7 @@ impl Workbench {
                         if p.is_absolute() {
                             p
                         } else {
-                            self.store.cwd.join(p)
+                            self.host.store.cwd.join(p)
                         }
                     };
                     if expanded.is_dir() {
@@ -1066,7 +1104,7 @@ impl Workbench {
                         Color::Gray,
                         format!(
                             "current status_bar:\n  {}\n\nDIY commands:\n  /statusbar vars                 List all {{variables}} with live values\n  /statusbar edit                 Pre-fill template in input to edit live\n  /statusbar preset <minimal|default|full|dsh|dsh2>\n  /statusbar reset                Restore default template\n  /statusbar <template>           Apply & save custom template (supports {{var}}, {{var:color+bold}}, {{?cond ...}}, {{right}}, {{nl}})",
-                            self.agent_config.status_bar
+                            self.host.agent_config.status_bar
                         ),
                     );
                 }
@@ -1087,7 +1125,7 @@ impl Workbench {
                 }
                 if rest.eq_ignore_ascii_case("edit") {
                     self.input
-                        .set_text(format!("/statusbar {}", self.agent_config.status_bar));
+                        .set_text(format!("/statusbar {}", self.host.agent_config.status_bar));
                     self.hint_line =
                         Some("Edit template above and press Enter to save live".into());
                     return Ok(());
@@ -1111,11 +1149,12 @@ impl Workbench {
                     rest.to_owned()
                 };
                 let tpl_save = new_tpl.clone();
-                if let Err(err) = self
-                    .agent_config
-                    .update_and_save(&self.agent_config_path, |c| {
-                        c.status_bar = tpl_save.clone();
-                    })
+                if let Err(err) =
+                    self.host
+                        .agent_config
+                        .update_and_save(&self.host.agent_config_path, |c| {
+                            c.status_bar = tpl_save.clone();
+                        })
                 {
                     self.push_notice(
                         terminal,
@@ -1128,7 +1167,7 @@ impl Workbench {
                         Color::Green,
                         format!(
                             "◈ saved status_bar -> {}\n  {new_tpl}",
-                            self.agent_config_path.display()
+                            self.host.agent_config_path.display()
                         ),
                     )
                 }
@@ -1155,20 +1194,25 @@ impl Workbench {
                         "usage: /config <key> <value> (e.g. `/config bang_mode trigger`)",
                     );
                 }
-                let mut preview_cfg = self.agent_config.clone();
+                let mut preview_cfg = self.host.agent_config.clone();
                 match preview_cfg.set_field(key, val) {
                     Ok(summary) => {
                         let key_s = key.to_owned();
                         let val_s = val.to_owned();
-                        let save_res =
-                            self.agent_config
-                                .update_and_save(&self.agent_config_path, |c| {
-                                    let _ = c.set_field(&key_s, &val_s);
-                                });
-                        self.expand_details = self.agent_config.expand_details;
+                        let save_res = self.host.agent_config.update_and_save(
+                            &self.host.agent_config_path,
+                            |c| {
+                                let _ = c.set_field(&key_s, &val_s);
+                            },
+                        );
+                        self.expand_details = self.host.agent_config.expand_details;
                         if key == "default_mode" {
-                            self.policy = self.agent_config.default_mode;
-                            self.meta.approval_policy = self.policy;
+                            let mode = self.host.agent_config.default_mode;
+                            {
+                                let sess = self.session_mut();
+                                sess.approvals.policy = mode;
+                                sess.meta.approval_policy = mode;
+                            }
                             self.persist_meta_if_materialized();
                         }
                         if let Err(err) = save_res {
@@ -1183,7 +1227,7 @@ impl Workbench {
                                 Color::Green,
                                 format!(
                                     "◈ saved {summary} -> {}",
-                                    self.agent_config_path.display()
+                                    self.host.agent_config_path.display()
                                 ),
                             )
                         }
@@ -1196,7 +1240,7 @@ impl Workbench {
                 Ok(())
             }
             BuiltinSlashCommand::Tree => {
-                if self.meta.acp_profile.is_some() {
+                if !self.session().capabilities.supports_wal_tree {
                     return self.push_notice(
                         terminal,
                         Color::Yellow,
@@ -1232,7 +1276,7 @@ impl Workbench {
                 }
             }
             BuiltinSlashCommand::Fork => {
-                if self.meta.acp_profile.is_some() {
+                if !self.session().capabilities.supports_fork {
                     return self.push_notice(
                         terminal,
                         Color::Yellow,
@@ -1266,9 +1310,9 @@ impl Workbench {
                 self.fork_focused_wal(terminal, name.as_deref(), leaf)
             }
             BuiltinSlashCommand::Compact => {
-                let wid = self.focused_worker.clone();
+                let wid = self.session().focused_worker.clone();
                 if wid == "main" {
-                    if !self.session_persisted || !self.meta.active_wal.is_file() {
+                    if !self.session().persisted || !self.session().meta.active_wal.is_file() {
                         return self.push_notice(
                             terminal,
                             Color::DarkGray,
@@ -1277,7 +1321,7 @@ impl Workbench {
                     }
                     self.ensure_main_worker_ready(terminal)?;
                 }
-                if let Some(st) = self.workers.get_mut(&wid) {
+                if let Some(st) = self.session_mut().workers.get_mut(&wid) {
                     if !st.handle.alive {
                         return self.push_notice(
                             terminal,
@@ -1313,13 +1357,14 @@ impl Workbench {
             }
             BuiltinSlashCommand::Resume => {
                 if !rest.is_empty() {
-                    return match self.store.find_session(rest) {
+                    return match self.host.store.find_session(rest) {
                         Some((dir, meta)) => {
-                            if meta.id == self.meta.id {
+                            if meta.id == self.session().meta.id {
+                                let cur_id = self.session().meta.id.clone();
                                 self.push_notice(
                                     terminal,
                                     Color::DarkGray,
-                                    format!("already on session {}", self.meta.id),
+                                    format!("already on session {cur_id}"),
                                 )
                             } else {
                                 self.switch_session(terminal, dir, meta)
@@ -1332,7 +1377,7 @@ impl Workbench {
                         ),
                     };
                 }
-                let all_items = self.store.list_all_sessions();
+                let all_items = self.host.store.list_all_sessions();
                 if all_items.is_empty() {
                     self.push_notice(terminal, Color::DarkGray, "no saved conversations yet")
                 } else {
@@ -1375,7 +1420,7 @@ impl Workbench {
                         "usage: /send <worker_id> <message>",
                     );
                 };
-                if let Some(st) = self.workers.get_mut(target) {
+                if let Some(st) = self.session_mut().workers.get_mut(target) {
                     match st.handle.send_prompt(msg, "user") {
                         Ok(_) => self.push_notice(
                             terminal,
@@ -1461,7 +1506,7 @@ impl Workbench {
             }
             BuiltinSlashCommand::Agent => {
                 if rest.is_empty() {
-                    let available = self.store.list_available_agents();
+                    let available = self.host.store.list_available_agents();
                     let names: Vec<String> = available.into_iter().map(|(n, _)| n).collect();
                     let listing = if names.is_empty() {
                         "none in ~/.config/anix/agents/".to_owned()
@@ -1474,9 +1519,9 @@ impl Workbench {
                         format!("usage: /agent <path|name> (discovered: {listing})"),
                     );
                 }
-                match self.store.resolve_agent_path(Some(rest)) {
+                match self.host.store.resolve_agent_path(Some(rest)) {
                     Ok(path) => {
-                        let wid = self.focused_worker.clone();
+                        let wid = self.session().focused_worker.clone();
                         self.respawn_worker(
                             terminal,
                             &wid,
@@ -1498,19 +1543,20 @@ impl Workbench {
             }
             BuiltinSlashCommand::Mode => {
                 if rest.is_empty() {
+                    let cur = self.session().approvals.policy.as_str();
                     return self.push_notice(
                         terminal,
                         Color::Gray,
-                        format!(
-                            "current mode: {} (usage: /mode ask|auto|plan or Shift+Tab)",
-                            self.policy.as_str()
-                        ),
+                        format!("current mode: {cur} (usage: /mode ask|auto|plan or Shift+Tab)"),
                     );
                 }
                 match ApprovalPolicy::parse_str(rest) {
                     Ok(p) => {
-                        self.policy = p;
-                        self.meta.approval_policy = p;
+                        {
+                            let sess = self.session_mut();
+                            sess.approvals.policy = p;
+                            sess.meta.approval_policy = p;
+                        }
                         self.persist_meta_if_materialized();
                         self.push_notice(
                             terminal,
@@ -1522,44 +1568,63 @@ impl Workbench {
                 }
             }
             BuiltinSlashCommand::New => {
-                let prev_session = if self.session_persisted {
-                    Some((self.meta.id.clone(), self.meta.title.clone()))
+                let prev_session = if self.session().persisted {
+                    Some((
+                        self.session().meta.id.clone(),
+                        self.session().meta.title.clone(),
+                    ))
                 } else {
                     self.last_cleared_session.clone()
                 };
                 self.last_cleared_session = prev_session.clone();
 
-                let prev_acp_profile = self.meta.acp_profile.clone();
-                let next_provider = if let Some(ref prof) = prev_acp_profile {
-                    Some(format!("acp:{prof}"))
-                } else {
-                    self.meta
-                        .provider
-                        .clone()
-                        .filter(|p| !p.starts_with("acp:"))
+                let (prev_acp_profile, next_provider, agent_path, model, policy, always_allowed) = {
+                    let sess = self.session();
+                    let prev_acp = sess.meta.acp_profile.clone();
+                    let next_prov = if let Some(ref prof) = prev_acp {
+                        Some(format!("acp:{prof}"))
+                    } else {
+                        sess.meta
+                            .provider
+                            .clone()
+                            .filter(|p| !p.starts_with("acp:"))
+                    };
+                    (
+                        prev_acp,
+                        next_prov,
+                        sess.meta.agent_path.clone(),
+                        sess.meta.model.clone(),
+                        sess.approvals.policy,
+                        sess.approvals.always_allowed.clone(),
+                    )
                 };
                 self.shutdown_all_workers();
-                let (dir, mut meta) = self.store.draft_session(
-                    self.meta.agent_path.clone(),
-                    self.meta.model.clone(),
-                    next_provider,
-                    self.policy,
-                );
+                let (dir, mut meta) =
+                    self.host
+                        .store
+                        .draft_session(agent_path, model, next_provider, policy);
                 meta.acp_profile = prev_acp_profile.clone();
                 meta.acp_session_id = None;
-                self.session_dir = dir;
-                self.meta = meta;
-                self.session_persisted = false;
-                self.acp_replay_pending = false;
-                self.pending_rewind_notice = None;
-                self.focused_worker = "main".into();
+                let next_sess = SessionRuntime::new(
+                    dir,
+                    meta,
+                    false,
+                    "default".into(),
+                    "-".into(),
+                    256_000,
+                    policy,
+                    always_allowed,
+                    false,
+                );
+                self.host.replace_active_session(next_sess);
                 self.hint_line = None;
                 self.pending_bang_context.clear();
                 self.refresh_draft_defaults();
                 if let Some(ref prof) = prev_acp_profile {
-                    self.draft_provider = format!("acp:{prof}");
-                    if self.draft_model == "default" {
-                        self.draft_model = prof.clone();
+                    let sess = self.session_mut();
+                    sess.draft_provider = format!("acp:{prof}");
+                    if sess.draft_model == "default" {
+                        sess.draft_model = prof.clone();
                     }
                 }
 
@@ -1593,10 +1658,11 @@ impl Workbench {
     }
 
     pub(super) fn focused_wal_and_leaf(&self) -> (PathBuf, Option<u64>) {
-        if let Some(st) = self.workers.get(&self.focused_worker) {
+        let sess = self.session();
+        if let Some(st) = sess.focused() {
             (st.handle.spec.wal_path.clone(), st.handle.current_leaf)
         } else {
-            (self.meta.active_wal.clone(), self.meta.active_leaf)
+            (sess.meta.active_wal.clone(), sess.meta.active_leaf)
         }
     }
 
@@ -1615,10 +1681,13 @@ impl Workbench {
             );
         }
         let target_leaf = leaf.or(cur_leaf);
-        let dst_wal = self.store.next_branch_wal_path(&self.session_dir, name);
-        match run_anix_fork(&self.anix_bin, &src_wal, target_leaf, &dst_wal) {
+        let dst_wal = self
+            .host
+            .store
+            .next_branch_wal_path(&self.session().session_dir, name);
+        match run_anix_fork(&self.host.anix_bin, &src_wal, target_leaf, &dst_wal) {
             Ok(msg) => {
-                let wid = self.focused_worker.clone();
+                let wid = self.session().focused_worker.clone();
                 self.respawn_worker(
                     terminal,
                     &wid,
@@ -1714,16 +1783,21 @@ impl Workbench {
             None
         };
 
-        let agent_path = match self.store.resolve_agent_path(Some(agent_spec)) {
+        let agent_path = match self.host.store.resolve_agent_path(Some(agent_spec)) {
             Ok(p) => p,
             Err(err) => return self.push_notice(terminal, Color::Red, err.to_string()),
         };
 
         self.ensure_main_worker_ready(terminal)?;
 
-        let worker_id = format!("w{}", self.next_worker_seq);
-        self.next_worker_seq += 1;
-        let worker_dir = self.session_dir.join("workers").join(&worker_id);
+        let worker_id = {
+            let sess = self.session_mut();
+            let id = format!("w{}", sess.next_worker_seq);
+            sess.next_worker_seq += 1;
+            id
+        };
+        let session_dir = self.session().session_dir.clone();
+        let worker_dir = session_dir.join("workers").join(&worker_id);
         let worker_inbox = worker_dir.join("inbox");
         ensure_maildir(&worker_inbox)?;
 
@@ -1737,7 +1811,8 @@ impl Workbench {
                 );
             }
             let dst = worker_dir.join("forked.wal.jsonl");
-            if let Err(err) = run_anix_fork(&self.anix_bin, &src_wal, fork_leaf.or(cur_leaf), &dst)
+            if let Err(err) =
+                run_anix_fork(&self.host.anix_bin, &src_wal, fork_leaf.or(cur_leaf), &dst)
             {
                 return self.push_notice(
                     terminal,
@@ -1751,14 +1826,14 @@ impl Workbench {
         };
 
         let isolation = if want_worktree {
-            let wt_dest = self.session_dir.join("worktrees").join(&worker_id);
-            match create_git_worktree(&self.store.cwd, &wt_dest) {
+            let wt_dest = session_dir.join("worktrees").join(&worker_id);
+            match create_git_worktree(&self.host.store.cwd, &wt_dest) {
                 Ok(iso) => iso,
                 Err(err) => return self.push_notice(terminal, Color::Red, err),
             }
         } else if want_copy {
-            let cp_dest = self.session_dir.join("worktrees").join(&worker_id);
-            match create_cow_copy(&self.store.cwd, &cp_dest, &self.store.home_dir) {
+            let cp_dest = session_dir.join("worktrees").join(&worker_id);
+            match create_cow_copy(&self.host.store.cwd, &cp_dest, &self.host.store.home_dir) {
                 Ok(iso) => iso,
                 Err(err) => return self.push_notice(terminal, Color::Red, err),
             }
@@ -1772,29 +1847,34 @@ impl Workbench {
         } else {
             0
         };
-        let eff_model = self.meta.model.as_deref().unwrap_or(&self.draft_model);
-        let eff_provider = self.meta.provider.as_deref().or_else(|| {
-            let p = self.draft_provider.trim();
-            (!p.is_empty() && p != "-").then_some(p)
-        });
-        let effort = self.meta.reasoning_effort.clone().or_else(|| {
-            self.agent_state
-                .effort_for_provider_model(eff_provider, eff_model)
-                .map(ToOwned::to_owned)
-        });
+        let (meta_model, meta_provider, effort) = {
+            let sess = self.session();
+            let eff_model = sess.meta.model.as_deref().unwrap_or(&sess.draft_model);
+            let eff_provider = sess.meta.provider.as_deref().or_else(|| {
+                let p = sess.draft_provider.trim();
+                (!p.is_empty() && p != "-").then_some(p)
+            });
+            let effort = sess.meta.reasoning_effort.clone().or_else(|| {
+                self.host
+                    .agent_state
+                    .effort_for_provider_model(eff_provider, eff_model)
+                    .map(ToOwned::to_owned)
+            });
+            (sess.meta.model.clone(), sess.meta.provider.clone(), effort)
+        };
         let mut spec = self.build_worker_spec(
             worker_id.clone(),
             agent_path.clone(),
             wal_path,
             worker_inbox,
             None,
-            self.meta.model.clone(),
-            self.meta.provider.clone(),
+            meta_model,
+            meta_provider,
             effort,
             Some(self.main_inbox_dir()),
             idle_timeout_secs,
         );
-        spec.cwd = isolation.worker_cwd(&self.store.cwd).to_path_buf();
+        spec.cwd = isolation.worker_cwd(&self.host.store.cwd).to_path_buf();
 
         match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
             Ok(mut handle) => {
@@ -1811,9 +1891,11 @@ impl Workbench {
                         format!(", copy={}", path.display())
                     }
                 };
-                let mut ui_state = WorkerUiState::new(handle);
-                ui_state.isolation = isolation;
-                self.workers.insert(worker_id.clone(), ui_state);
+                let mut runtime = WorkerRuntime::new(handle);
+                runtime.isolation = isolation;
+                self.session_mut()
+                    .workers
+                    .insert(worker_id.clone(), runtime);
                 let mode_tag = if idle_timeout_secs > 0 {
                     "auto-notify on completion"
                 } else {
@@ -1889,16 +1971,16 @@ impl Workbench {
         terminal: &mut UiTerminal,
         profile: &str,
     ) -> io::Result<bool> {
-        if self.acp_bin.is_none() {
+        if self.host.acp_bin.is_none() {
             match crate::session::resolve_anix_acp_bin(None) {
-                Ok(bin) => self.acp_bin = Some(bin),
+                Ok(bin) => self.host.acp_bin = Some(bin),
                 Err(err) => {
                     self.push_notice(terminal, Color::Red, format!("✗ {err}"))?;
                     return Ok(false);
                 }
             }
         }
-        if let Some(ref acp_bin) = self.acp_bin {
+        if let Some(ref acp_bin) = self.host.acp_bin {
             match std::process::Command::new(acp_bin)
                 .args(["check", profile])
                 .output()
@@ -1930,7 +2012,8 @@ impl Workbench {
     pub(super) fn cmd_acp(&mut self, terminal: &mut UiTerminal, rest: &str) -> io::Result<()> {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         if tokens.is_empty() {
-            let cur = match (&self.meta.acp_profile, &self.meta.acp_session_id) {
+            let sess = self.session();
+            let cur = match (&sess.meta.acp_profile, &sess.meta.acp_session_id) {
                 (Some(p), Some(sid)) => format!("acp:{p} (session={sid})"),
                 (Some(p), None) => format!("acp:{p} (connecting)"),
                 (None, _) => "native anix kernel".to_owned(),
@@ -1963,20 +2046,21 @@ impl Workbench {
                         return self.open_import_overlay(terminal, tab);
                     }
                     // Treat `/acp load <session_id>` as loading on the active ACP profile (or `agy`).
-                    let prof = self.meta.acp_profile.as_deref().unwrap_or("agy");
+                    let prof = self.session().meta.acp_profile.as_deref().unwrap_or("agy");
                     (prof.to_owned(), Some(tokens[1].to_owned()), false)
                 }
                 _ => (tokens[1].to_owned(), Some(tokens[2].to_owned()), false),
             }
         } else if tokens[0].eq_ignore_ascii_case("off") || tokens[0].eq_ignore_ascii_case("anix") {
-            self.meta.acp_profile = None;
-            self.meta.acp_session_id = None;
-            self.meta.provider = None;
-            self.meta.model = None;
-            self.meta.reasoning_effort = None;
-            self.acp_available_models.clear();
-            self.acp_thought_config_id = None;
-            self.acp_thought_levels.clear();
+            {
+                let sess = self.session_mut();
+                sess.meta.acp_profile = None;
+                sess.meta.acp_session_id = None;
+                sess.meta.provider = None;
+                sess.meta.model = None;
+                sess.meta.reasoning_effort = None;
+                sess.reset_capabilities_from_meta();
+            }
             self.refresh_draft_defaults();
             self.persist_meta_if_materialized();
             self.spawn_main_worker(terminal)?;
@@ -2015,17 +2099,18 @@ impl Workbench {
             return self.open_acp_resumed_session(terminal, &profile, &sid, None);
         }
 
-        self.meta.acp_profile = Some(profile.clone());
-        self.meta.acp_session_id = None;
-        self.meta.provider = Some(format!("acp:{profile}"));
-        self.meta.model = None;
-        self.meta.reasoning_effort = None;
-        self.acp_available_models.clear();
-        self.acp_thought_config_id = None;
-        self.acp_thought_levels.clear();
-        self.acp_replay_pending = false;
-        self.draft_provider = format!("acp:{profile}");
-        self.draft_model = profile.clone();
+        {
+            let sess = self.session_mut();
+            sess.meta.acp_profile = Some(profile.clone());
+            sess.meta.acp_session_id = None;
+            sess.meta.provider = Some(format!("acp:{profile}"));
+            sess.meta.model = None;
+            sess.meta.reasoning_effort = None;
+            sess.reset_capabilities_from_meta();
+            sess.acp_replay_pending = false;
+            sess.draft_provider = format!("acp:{profile}");
+            sess.draft_model = profile.clone();
+        }
         self.persist_meta_if_materialized();
         self.spawn_main_worker(terminal)?;
         self.push_notice(
@@ -2056,7 +2141,7 @@ impl Workbench {
         // it to the full native UUID discovered on disk.
         if let Some(src) = ImportSource::parse_filter(profile) {
             let discovered =
-                discover_all_sessions(&self.store.home_dir, &self.store.cwd, Some(src));
+                discover_all_sessions(&self.host.store.home_dir, &self.host.store.cwd, Some(src));
             if let Some(exact) = discovered.iter().find(|s| s.id == resolved_sid) {
                 if resolved_title.is_none() {
                     resolved_title = Some(exact.title.clone());
@@ -2075,11 +2160,11 @@ impl Workbench {
                 }
             }
         }
-        let (new_dir, mut new_meta) = self.store.create_session(
-            self.meta.agent_path.clone(),
+        let (new_dir, mut new_meta) = self.host.store.create_session(
+            self.session().meta.agent_path.clone(),
             None,
             Some(format!("acp:{profile}")),
-            self.policy,
+            self.session().approvals.policy,
         )?;
         let display_title = resolved_title.as_deref().unwrap_or(&resolved_sid);
         new_meta.acp_profile = Some(profile.to_owned());
@@ -2127,13 +2212,13 @@ impl Workbench {
 
         // Direct path import (`/import /path/to/transcript.jsonl`).
         let expanded = if let Some(after) = arg.strip_prefix("~/") {
-            self.store.home_dir.join(after)
+            self.host.store.home_dir.join(after)
         } else {
             let p = PathBuf::from(arg);
             if p.is_absolute() {
                 p
             } else {
-                self.store.cwd.join(p)
+                self.host.store.cwd.join(p)
             }
         };
         if expanded.is_file() {
@@ -2163,27 +2248,34 @@ impl Workbench {
             }
         };
 
-        let base_prompt = std::fs::read_to_string(&self.meta.agent_path)
+        let (agent_path, model, provider, policy) = {
+            let sess = self.session();
+            (
+                sess.meta.agent_path.clone(),
+                sess.meta.model.clone(),
+                sess.meta.provider.clone(),
+                sess.approvals.policy,
+            )
+        };
+        let base_prompt = std::fs::read_to_string(&agent_path)
             .map(|raw| strip_frontmatter(&raw).to_owned())
             .unwrap_or_default();
-        let (new_dir, mut new_meta) = self.store.create_session(
-            self.meta.agent_path.clone(),
-            self.meta.model.clone(),
-            self.meta.provider.clone(),
-            self.policy,
-        )?;
+        let (new_dir, mut new_meta) = self
+            .host
+            .store
+            .create_session(agent_path, model, provider, policy)?;
         let wal_path = new_meta.active_wal.clone();
-        let shell_name = self.base_shell.as_deref().unwrap_or("msh");
+        let shell_name = self.host.base_shell.as_deref().unwrap_or("msh");
 
         let leaf_id = match write_imported_wal(
             &wal_path,
             &new_meta.id,
             &base_prompt,
-            &self.store.cwd,
+            &self.host.store.cwd,
             &anix_hooks_pre_context_dir(),
             shell_name,
             &conv,
-            &self.anix_bin,
+            &self.host.anix_bin,
         ) {
             Ok(leaf) => leaf,
             Err(err) => {
@@ -2406,16 +2498,17 @@ impl Workbench {
     }
 
     pub(super) fn print_context_grid(&self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if let Some(ref acp_prof) = self.meta.acp_profile {
+        let sess = self.session();
+        if let Some(ref acp_prof) = sess.meta.acp_profile {
             let model = self.focused_canonical_model();
-            let st = self.workers.get(&self.focused_worker);
+            let st = sess.focused();
             let ctx = st.and_then(|w| w.handle.context);
             let session_usage = st.map(|w| w.handle.session_usage);
             let width = self.term_width(terminal);
             let out = build_acp_context_map(
                 acp_prof,
                 &model,
-                self.meta.acp_session_id.as_deref(),
+                sess.meta.acp_session_id.as_deref(),
                 ctx,
                 session_usage.as_ref(),
                 width,
@@ -2426,12 +2519,12 @@ impl Workbench {
         let model = self.focused_canonical_model();
         let prov = self.focused_provider();
         let (raw_model, effort) = self.focused_model_and_effort();
-        let st = self.workers.get(&self.focused_worker);
+        let st = sess.focused();
         let (max_tokens, reported_tokens, session_usage, reported_cost) = match st {
             Some(w) => {
                 let (max_t, rep_t) = match w.handle.context.as_ref() {
                     Some(c) => (u64::from(c.max_tokens), Some(c.tokens)),
-                    None => (u64::from(self.draft_max_tokens), None),
+                    None => (u64::from(sess.draft_max_tokens), None),
                 };
                 (
                     max_t,
@@ -2440,12 +2533,12 @@ impl Workbench {
                     w.handle.session_cost_usd,
                 )
             }
-            None => (u64::from(self.draft_max_tokens), Some(0), None, None),
+            None => (u64::from(sess.draft_max_tokens), Some(0), None, None),
         };
 
         let ctx_source = resolve_context_window(
-            &self.models_file,
-            &self.models_cache,
+            &self.host.models_file,
+            &self.host.models_cache,
             prov.as_deref(),
             &raw_model,
         )
@@ -2456,13 +2549,13 @@ impl Workbench {
         let cost_bd = evaluate_session_cost(
             turns_slice,
             reported_cost,
-            &self.models_file,
-            &self.models_cache,
+            &self.host.models_file,
+            &self.host.models_cache,
             prov.as_deref(),
             &raw_model,
             session_usage.as_ref(),
-            &self.agent_config.currency,
-            &self.agent_config.fx_rates,
+            &self.host.agent_config.currency,
+            &self.host.agent_config.fx_rates,
         );
 
         let bd: ContextBreakdown =

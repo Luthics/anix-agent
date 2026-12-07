@@ -14,5 +14,6 @@ pub mod session;
 pub mod statusbar;
 pub mod update;
 pub mod wal_view;
+pub mod workbench;
 pub mod worker;
 pub mod worktree;

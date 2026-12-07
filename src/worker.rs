@@ -15,7 +15,7 @@ static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::{ContextWatermark, TraceEnvelope};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
 
 /// Status of an ephemeral live progress checklist step published via `aplan` / `plan_update`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStepStatus {
     Pending,
@@ -34,7 +34,7 @@ pub enum PlanStepStatus {
 }
 
 /// Single checklist item emitted by `anix-core` on `--trace-fd` as a `plan_update` event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub title: String,
     pub status: PlanStepStatus,

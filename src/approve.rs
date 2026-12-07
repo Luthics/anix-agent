@@ -64,7 +64,7 @@ pub struct ApprovalRequestWire {
     pub cwd: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalResponseWire {
     Allow { cmd: String },
@@ -82,6 +82,24 @@ pub struct PendingApproval {
 }
 
 impl PendingApproval {
+    #[cfg(test)]
+    pub fn new_for_test(
+        worker_id: impl Into<String>,
+        cmd: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> (Self, mpsc::Receiver<ApprovalResponseWire>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                worker_id: worker_id.into(),
+                cmd: cmd.into(),
+                cwd: cwd.into(),
+                reply_tx: Some(tx),
+            },
+            rx,
+        )
+    }
+
     pub fn allow(mut self, cmd: String) {
         if let Some(tx) = self.reply_tx.take() {
             let _ = tx.send(ApprovalResponseWire::Allow { cmd });
