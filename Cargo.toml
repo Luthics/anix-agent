@@ -4,6 +4,8 @@ members = [
     ".",
     "crates/workbench-proto",
     "crates/workbench-core",
+    "crates/workbench-client",
+    "crates/workbench-host",
     "crates/acp-codec",
     "crates/anix-acp",
     "crates/hive-router",
@@ -42,7 +44,9 @@ time = { version = "0.3", features = ["formatting"] }
 toml = "0.8"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
+workbench-client = { path = "crates/workbench-client" }
 workbench-core = { path = "crates/workbench-core" }
+workbench-host = { path = "crates/workbench-host" }
 workbench-proto = { path = "crates/workbench-proto", features = ["clap"] }
 
 [dev-dependencies]

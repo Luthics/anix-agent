@@ -1,10 +1,9 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
-pub mod attach;
-pub mod engine;
 pub mod proxy;
 pub mod server;
 pub mod service;
+pub use workbench_host::{attach, engine};
 
 use std::io;
 use std::net::SocketAddr;

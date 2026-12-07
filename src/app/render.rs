@@ -41,6 +41,9 @@ impl Workbench {
         let stream_w = (width as usize).saturating_sub(1).max(30);
         let mut status_count = 0u16;
         let mut preview_count = 0u16;
+        if !self.reconnect_client.is_connected() {
+            status_count += 1;
+        }
         if self.running_bang_cmd.is_some() {
             status_count += 1;
         }
@@ -1952,6 +1955,28 @@ impl Workbench {
                 ]));
             }
         }
+        if !self.reconnect_client.is_connected() {
+            let spin = SPINNER_FRAMES[self.spinner_idx];
+            let attempt = match self.reconnect_client.state() {
+                ClientLinkState::Reconnecting { attempt, .. } => *attempt,
+                _ => 0,
+            };
+            let suffix = if attempt > 0 {
+                format!(" (attempt {attempt} · /reconnect to retry now)")
+            } else {
+                " (/reconnect to retry now)".to_owned()
+            };
+            status_lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    "reconnecting to host daemon…",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+            ]));
+        }
         if let Some(ref bang_cmd) = self.running_bang_cmd {
             let spin = SPINNER_FRAMES[self.spinner_idx];
             status_lines.push(Line::from(vec![
@@ -2718,7 +2743,9 @@ impl Workbench {
         let focused_has_visible = self
             .streamer(&self.session().focused_worker)
             .is_some_and(MarkdownStreamer::has_visible_content);
-        let state_label: &'static str = if self.has_active_approval() {
+        let state_label: &'static str = if !self.reconnect_client.is_connected() {
+            "reconnecting"
+        } else if self.has_active_approval() {
             "approve"
         } else if let Some(w) = st
             && w.handle.busy

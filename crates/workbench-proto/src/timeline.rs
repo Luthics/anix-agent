@@ -67,6 +67,8 @@ pub enum TimelineItemKind {
         duration_ms: Option<u64>,
         #[serde(default)]
         running: bool,
+        #[serde(default)]
+        waiting: bool,
     },
     Notice {
         severity: NoticeSeverity,
@@ -132,6 +134,11 @@ pub enum TimelinePatch {
         seq: u64,
         id: String,
         raw_output: String,
+    },
+    SetToolWaiting {
+        seq: u64,
+        id: String,
+        waiting: bool,
     },
     FinishTool {
         seq: u64,

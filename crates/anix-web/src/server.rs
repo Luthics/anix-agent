@@ -724,6 +724,8 @@ async fn handle_ws_client(
                             ServerEvent::SessionsChanged
                             | ServerEvent::ApprovalRequested { .. }
                             | ServerEvent::ApprovalResolved { .. }
+                            | ServerEvent::ElicitationRequested { .. }
+                            | ServerEvent::ElicitationResolved { .. }
                             | ServerEvent::Error { .. } => true,
                             ServerEvent::Snapshot { snapshot } => {
                                 subscribed_session.as_deref() == Some(snapshot.session_id.as_str())
@@ -759,7 +761,7 @@ async fn handle_ws_client(
                     Some(Ok(Message::Text(txt))) => {
                         match serde_json::from_str::<ClientCommand>(&txt) {
                             Ok(cmd) => {
-                                if let ClientCommand::Subscribe { ref session_id } = cmd {
+                                if let ClientCommand::Subscribe { ref session_id, .. } = cmd {
                                     subscribed_session = Some(session_id.clone());
                                 }
                                 let eng_cmd = engine.clone();

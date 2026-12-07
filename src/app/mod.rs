@@ -7,7 +7,7 @@ mod render;
 mod terminal;
 mod util;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ use crate::cli::{ApprovalPolicy, Cli};
 use crate::config::{
     AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
 };
-use crate::hostclient::HostClient;
+use crate::hostclient::{ClientEvent, ClientLinkState, HostClient, ReconnectClient, WakeCallback};
 use crate::import::{
     ExternalSessionSummary, ImportSource, discover_all_sessions, load_external_session,
     write_imported_wal,
@@ -47,7 +47,7 @@ use crate::models::{
     resolve_session_cost,
 };
 use crate::proto::{
-    ClientCommand, HostFrame, ServerEvent, TimelineItem, TimelineItemKind, TimelinePatch,
+    ClientCommand, DeltaField, ServerEvent, TimelineItem, TimelineItemKind, TimelinePatch,
     WorkerSnapshot,
 };
 use crate::session::{
@@ -121,8 +121,20 @@ enum AppEvent {
     Approval(PendingApproval),
     BangDone(BangResult),
     ModelsSynced(ModelSyncResult),
-    Host(HostFrame),
-    HostDisconnected,
+    HostWake,
+}
+
+/// CLI options retained so [`ReconnectClient`] can lazily auto-start a fresh local
+/// `anix-agent daemon` if the daemon exits or upgrades.
+#[derive(Clone)]
+struct DaemonLaunchOpts {
+    cwd: PathBuf,
+    config: Option<PathBuf>,
+    shell: Option<String>,
+    mode: Option<ApprovalPolicy>,
+    anix_bin: Option<PathBuf>,
+    acp_bin: Option<PathBuf>,
+    sandbox: Option<String>,
 }
 
 enum ApprovalSubMode {
@@ -155,10 +167,14 @@ struct Workbench {
     worker_event_tx: mpsc::Sender<WorkerMessage>,
     app_tx: mpsc::Sender<AppEvent>,
 
-    /// Live client attached to a running `anix-agent daemon` / `anix-agent web` host socket.
-    host_client: Option<HostClient>,
-    /// `(pid, hostname)` received from the host daemon's `HostFrame::Hello`.
-    host_info: Option<(u32, String)>,
+    /// Auto-reconnecting thin client attached to the authoritative `anix-agent daemon` socket.
+    reconnect_client: ReconnectClient,
+    /// CLI options used to lazily auto-spawn a local daemon in default mode (when `allow_auto_spawn`).
+    daemon_opts: DaemonLaunchOpts,
+    /// Authoritative remote timeline items indexed by `TimelineItem.id` (drives incremental patch rendering).
+    remote_items: HashMap<String, TimelineItem>,
+    /// Timeline item IDs already committed to terminal scrollback (prevents duplicate prints on reconnect).
+    printed_items: HashSet<String>,
     /// Prompts submitted by this TUI in attached mode, used to suppress printing our own
     /// echoed `TimelineItem::UserMessage` while still printing prompts sent from WebUI/other TUIs.
     local_submitted_prompts: VecDeque<(String, String)>,
@@ -324,48 +340,51 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // Resolve optional host daemon attachment BEFORE entering raw terminal mode so explicit
-    // `--attach <bad-path>` exits cleanly with a readable error.
-    let initial_host_client: Option<HostClient> = if cli.no_host {
-        None
-    } else if let Some(ref raw_path) = cli.attach {
+    let daemon_opts = DaemonLaunchOpts {
+        cwd: cwd.clone(),
+        config: cli.config.clone(),
+        shell: cli.shell.clone(),
+        mode: cli.mode,
+        anix_bin: cli.anix_bin.clone(),
+        acp_bin: cli.acp_bin.clone(),
+        sandbox: cli.sandbox.clone(),
+    };
+    let wake_tx = app_tx.clone();
+    let wake_cb: WakeCallback = Arc::new(move || {
+        let _ = wake_tx.send(AppEvent::HostWake);
+    });
+
+    // Resolve host daemon attachment BEFORE entering raw terminal mode.
+    // TUI is strictly a thin client: `--attach <path>` connects without auto-spawn; default mode
+    // connects to or auto-spawns the local `anix-agent daemon`.
+    let reconnect_client: ReconnectClient = if let Some(ref raw_path) = cli.attach {
         let path = if raw_path.as_os_str().is_empty() {
             HostClient::default_socket_path()
         } else {
             raw_path.clone()
         };
-        let client = HostClient::connect(&path)
+        let client = HostClient::connect_with_wake(&path, Some(Arc::clone(&wake_cb)))
             .map_err(|err| format!("failed to attach to host socket {}: {err}", path.display()))?;
-        Some(client)
+        ReconnectClient::from_connected(client, false, Some(wake_cb))
     } else {
         let default_sock = HostClient::default_socket_path();
-        match HostClient::try_connect(&default_sock) {
-            Some(client) => Some(client),
-            None => match spawn_detached_host_daemon(&cli, &cwd, &default_sock) {
-                Ok(client) => Some(client),
-                Err(err) => {
-                    startup_warnings.push(format!(
-                        "auto-daemon unavailable ({err}); running in local single-frontend mode"
-                    ));
-                    None
-                }
-            },
-        }
+        let client =
+            match HostClient::try_connect_with_wake(&default_sock, Some(Arc::clone(&wake_cb))) {
+                Some(client) => client,
+                None => spawn_detached_host_daemon(
+                    &daemon_opts,
+                    &default_sock,
+                    Some(Arc::clone(&wake_cb)),
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to connect or auto-start host daemon at {}: {err}",
+                        default_sock.display()
+                    )
+                })?,
+            };
+        ReconnectClient::from_connected(client, true, Some(wake_cb))
     };
-    if let Some(ref client) = initial_host_client {
-        let rx = client.subscribe();
-        let tx = app_tx.clone();
-        let _ = thread::Builder::new()
-            .name("anix-agent-host-events".into())
-            .spawn(move || {
-                for frame in rx {
-                    if tx.send(AppEvent::Host(frame)).is_err() {
-                        return;
-                    }
-                }
-                let _ = tx.send(AppEvent::HostDisconnected);
-            });
-    }
 
     // Start session-scoped 0600 UDS approval server.
     let tx_a = app_tx.clone();
@@ -499,8 +518,10 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         approval_submode: ApprovalSubMode::Choose,
         worker_event_tx: worker_tx,
         app_tx,
-        host_client: initial_host_client,
-        host_info: None,
+        reconnect_client,
+        daemon_opts,
+        remote_items: HashMap::new(),
+        printed_items: HashSet::new(),
         local_submitted_prompts: VecDeque::new(),
         last_cleared_session: None,
         expand_details,
@@ -526,6 +547,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
 
     app.print_banner(&mut terminal, is_resumed)?;
+    app.poll_host_client(&mut terminal)?;
     if is_resumed {
         if app.session().meta.acp_profile.is_none() {
             app.replay_active_wal(&mut terminal)?;
@@ -581,11 +603,8 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             AppEvent::ModelsSynced(res) => {
                 app.handle_models_synced(res);
             }
-            AppEvent::Host(frame) => {
-                app.handle_host_frame(&mut terminal, frame)?;
-            }
-            AppEvent::HostDisconnected => {
-                app.handle_host_disconnected(&mut terminal)?;
+            AppEvent::HostWake => {
+                app.poll_host_client(&mut terminal)?;
             }
         }
         // Drain any immediately queued events before redrawing to keep streaming ultra-smooth.
@@ -599,8 +618,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(AppEvent::Approval(a)) => app.handle_incoming_approval(&mut terminal, a)?,
                 Ok(AppEvent::BangDone(r)) => app.handle_bang_done(&mut terminal, r)?,
                 Ok(AppEvent::ModelsSynced(r)) => app.handle_models_synced(r),
-                Ok(AppEvent::Host(f)) => app.handle_host_frame(&mut terminal, f)?,
-                Ok(AppEvent::HostDisconnected) => app.handle_host_disconnected(&mut terminal)?,
+                Ok(AppEvent::HostWake) => app.poll_host_client(&mut terminal)?,
                 Err(_) => break,
             }
         }
@@ -659,33 +677,118 @@ impl Workbench {
     }
 
     pub(super) fn live_host_client(&self) -> Option<HostClient> {
-        self.host_client.as_ref().filter(|c| c.is_alive()).cloned()
-    }
-
-    pub(super) fn attach_host_client(&mut self, client: HostClient) {
-        let rx = client.subscribe();
-        let tx = self.app_tx.clone();
-        let _ = thread::Builder::new()
-            .name("anix-agent-host-events".into())
-            .spawn(move || {
-                for frame in rx {
-                    if tx.send(AppEvent::Host(frame)).is_err() {
-                        return;
-                    }
-                }
-                let _ = tx.send(AppEvent::HostDisconnected);
-            });
-        self.host_client = Some(client);
+        self.reconnect_client.raw_client()
     }
 
     pub(super) fn send_host_command(&self, cmd: &ClientCommand) -> io::Result<()> {
         let Some(client) = self.live_host_client() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "not attached to host daemon",
+                "not connected to host daemon (reconnecting…)",
             ));
         };
         client.send(cmd)
+    }
+
+    pub(super) fn reconnect_host_now(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        self.reconnect_client.trigger_reconnect_now();
+        self.push_notice(
+            terminal,
+            Color::Cyan,
+            format!(
+                "◈ reconnecting to host daemon at {}…",
+                self.reconnect_client.socket_path().display()
+            ),
+        )?;
+        self.poll_host_client(terminal)
+    }
+
+    pub(super) fn poll_host_client(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        let opts = self.daemon_opts.clone();
+        let events = self
+            .reconnect_client
+            .poll(|sock, wake| spawn_detached_host_daemon(&opts, sock, wake));
+        for ev in events {
+            match ev {
+                ClientEvent::Connected {
+                    info,
+                    reconnected,
+                    pid_changed,
+                } => {
+                    let msg = if reconnected {
+                        if pid_changed {
+                            format!(
+                                "◈ reconnected to restarted host daemon (pid={}@{})",
+                                info.pid, info.hostname
+                            )
+                        } else {
+                            format!(
+                                "◈ reconnected to host daemon (pid={}@{})",
+                                info.pid, info.hostname
+                            )
+                        }
+                    } else {
+                        format!(
+                            "◈ attached to host daemon (pid={}@{})",
+                            info.pid, info.hostname
+                        )
+                    };
+                    self.push_notice(
+                        terminal,
+                        if reconnected {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        },
+                        msg,
+                    )?;
+                    if info.is_outdated() {
+                        self.push_notice(
+                            terminal,
+                            Color::Yellow,
+                            format!(
+                                "⚠ host daemon protocol v{} is older than this TUI (v{}); run `anix-agent daemon restart` when convenient",
+                                info.protocol_version,
+                                workbench_proto::PROTOCOL_VERSION,
+                            ),
+                        )?;
+                    }
+                    if self.session().persisted {
+                        let sid = self.session().meta.id.clone();
+                        let use_since_seq = reconnected && !pid_changed;
+                        let _ = self
+                            .reconnect_client
+                            .send_subscribe(sid, use_since_seq, Some(30));
+                        // Re-bind remote worker handles to the new live socket connection.
+                        if reconnected && let Some(client) = self.live_host_client() {
+                            let specs: Vec<(String, WorkerSpec)> = self
+                                .session()
+                                .workers
+                                .iter()
+                                .map(|(wid, st)| (wid.clone(), st.handle.spec.clone()))
+                                .collect();
+                            for (wid, spec) in specs {
+                                if let Ok(handle) = WorkerHandle::attach_existing(
+                                    spec,
+                                    self.worker_event_tx.clone(),
+                                    client.clone(),
+                                ) && let Some(st) = self.session_mut().workers.get_mut(&wid)
+                                {
+                                    st.handle = handle;
+                                }
+                            }
+                        }
+                    }
+                }
+                ClientEvent::Disconnected => {
+                    self.handle_host_disconnected(terminal)?;
+                }
+                ClientEvent::Server { event, .. } => {
+                    self.handle_server_event(terminal, event)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn set_session_policy(&mut self, policy: ApprovalPolicy) {
@@ -707,50 +810,41 @@ impl Workbench {
     }
 
     pub(super) fn spawn_or_attach_worker(&mut self, spec: WorkerSpec) -> io::Result<WorkerHandle> {
-        if let Some(client) = self.live_host_client() {
-            return WorkerHandle::attach(spec, self.worker_event_tx.clone(), client);
-        }
-        match WorkerHandle::spawn(spec.clone(), self.worker_event_tx.clone()) {
-            Ok(handle) => Ok(handle),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
-                ) =>
-            {
-                if let Some(client) = HostClient::try_connect(&HostClient::default_socket_path()) {
-                    self.attach_host_client(client.clone());
-                    WorkerHandle::attach(spec, self.worker_event_tx.clone(), client)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
+        let Some(client) = self.live_host_client() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "not connected to host daemon (reconnecting…)",
+            ));
+        };
+        WorkerHandle::attach(spec, self.worker_event_tx.clone(), client)
     }
 
     fn handle_host_disconnected(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if self.host_client.is_none() {
-            return Ok(());
+        // Flush any partial streamed markdown cleanly before entering reconnecting state;
+        // preserve scrollback, input draft, and session metadata. Never spawn local workers!
+        let width = self.term_width(terminal);
+        let focused = self.session().focused_worker.clone();
+        let (tail_lines, _) = self.streamer_mut(&focused).finish(width);
+        if !tail_lines.is_empty() {
+            let _ = self.push_lines(terminal, tail_lines);
         }
-        self.host_client = None;
-        self.host_info = None;
+        self.clear_streamers();
         self.local_submitted_prompts.clear();
         self.session_mut().approvals.clear_remote();
         if !self.has_active_approval() {
             self.approval_submode = ApprovalSubMode::Choose;
         }
         for st in self.session_mut().workers.values_mut() {
-            if st.handle.is_remote() {
-                st.handle.alive = false;
-                st.handle.busy = false;
-                st.busy_since = None;
-            }
+            st.handle.alive = false;
+            st.handle.busy = false;
+            st.busy_since = None;
+            st.active_tools.clear();
+            st.receiving_reasoning = false;
         }
         self.push_notice(
             terminal,
             Color::Yellow,
-            "⚠ disconnected from host daemon (workers detached; send a prompt to continue locally)",
+            "⚠ disconnected from host daemon — reconnecting… (scrollback & draft preserved; run `/reconnect` to retry immediately)",
         )
     }
 
@@ -816,6 +910,7 @@ impl Workbench {
                 st.handle.alive = ws.alive;
                 st.handle.busy = ws.busy;
                 st.compacting = ws.compacting;
+                st.receiving_reasoning = ws.receiving_reasoning;
                 if !ws.model.is_empty() {
                     st.handle.current_model = ws.model.clone();
                 }
@@ -832,13 +927,50 @@ impl Workbench {
                 if ws.session_cost_usd.is_some() {
                     st.handle.session_cost_usd = ws.session_cost_usd;
                 }
+                if ws.live_tps.is_some() {
+                    st.tps.last_tps = ws.live_tps;
+                }
+                if ws.last_ttft_ms.is_some() {
+                    st.tps.last_ttft_ms = ws.last_ttft_ms;
+                }
+                if ws.last_exit_code.is_some() {
+                    st.last_exit_code = ws.last_exit_code;
+                }
                 st.total_turns = st.total_turns.max(ws.total_turns);
                 st.total_tools = st.total_tools.max(ws.total_tools);
                 st.plan_steps = ws.plan_steps.clone();
+                if ws.active_tools.is_empty() {
+                    st.active_tools.clear();
+                } else {
+                    let now = Instant::now();
+                    let prev_starts: HashMap<String, Instant> = st
+                        .active_tools
+                        .iter()
+                        .map(|t| (t.id.clone(), t.started_at))
+                        .collect();
+                    st.active_tools = ws
+                        .active_tools
+                        .iter()
+                        .map(|t| ToolRunState {
+                            id: t.id.clone(),
+                            name: t.name.clone(),
+                            cmd: t.cmd.clone(),
+                            output: None,
+                            exit_code: None,
+                            turn_id: None,
+                            started_at: prev_starts.get(&t.id).copied().unwrap_or_else(|| {
+                                now.checked_sub(Duration::from_millis(t.elapsed_ms))
+                                    .unwrap_or(now)
+                            }),
+                            duration: None,
+                        })
+                        .collect();
+                }
                 if ws.busy && st.busy_since.is_none() {
                     st.busy_since = Some(Instant::now());
                 } else if !ws.busy {
                     st.busy_since = None;
+                    st.queued_steering.clear();
                 }
             }
         }
@@ -873,200 +1005,626 @@ impl Workbench {
         Ok(())
     }
 
-    fn handle_host_frame(&mut self, terminal: &mut UiTerminal, frame: HostFrame) -> io::Result<()> {
-        match frame {
-            HostFrame::Hello { pid, hostname, .. } => {
-                self.host_info = Some((pid, hostname.clone()));
-                self.push_notice(
-                    terminal,
-                    Color::DarkGray,
-                    format!("◈ attached to host daemon (pid={pid}@{hostname})"),
-                )?;
-            }
-            HostFrame::Trace { .. } => {
-                // Mirrored raw trace lines are consumed directly by `WorkerHandle::attach`.
-            }
-            HostFrame::Event { event } => match event {
-                ServerEvent::Snapshot { snapshot } => {
-                    let active_sid = self.session().meta.id.clone();
-                    if snapshot.session_id != active_sid {
-                        return Ok(());
-                    }
-                    let prev_front_id = self.active_approval().map(|a| a.approval_id.clone());
-                    {
-                        let sess = self.session_mut();
-                        sess.approvals.policy = snapshot.policy;
-                        sess.meta.approval_policy = snapshot.policy;
-                        sess.capabilities = snapshot.capabilities;
-                        sess.acp_replay_pending = snapshot.acp_replay_pending;
-                        if !snapshot.title.is_empty() {
-                            sess.meta.title = snapshot.title;
-                        }
-                        if !snapshot.focused_worker.is_empty() {
-                            sess.focused_worker = snapshot.focused_worker;
-                        }
-                        if !snapshot.draft_model.is_empty() {
-                            sess.draft_model = snapshot.draft_model;
-                        }
-                        if !snapshot.draft_provider.is_empty() {
-                            sess.draft_provider = snapshot.draft_provider;
-                        }
-                        if snapshot.draft_effort.is_some() {
-                            sess.meta.reasoning_effort = snapshot.draft_effort;
-                        }
-                        sess.approvals.clear_remote();
-                        for apr in snapshot.pending_approvals {
-                            sess.approvals.enqueue_remote(apr);
-                        }
-                    }
-                    let new_front_id = self.active_approval().map(|a| a.approval_id.clone());
-                    if new_front_id != prev_front_id {
-                        self.approval_submode = ApprovalSubMode::Choose;
-                    }
-                    self.sync_remote_workers(terminal, &snapshot.workers)?;
+    fn handle_server_event(
+        &mut self,
+        terminal: &mut UiTerminal,
+        event: ServerEvent,
+    ) -> io::Result<()> {
+        match event {
+            ServerEvent::Snapshot { snapshot } => {
+                let active_sid = self.session().meta.id.clone();
+                if snapshot.session_id != active_sid {
+                    return Ok(());
                 }
-                ServerEvent::WorkersUpdated {
-                    session_id,
-                    focused_worker,
-                    policy,
-                    capabilities,
-                    acp_replay_pending,
-                    workers,
-                } => {
-                    if session_id != self.session().meta.id {
-                        return Ok(());
+                let prev_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                {
+                    let sess = self.session_mut();
+                    sess.approvals.policy = snapshot.policy;
+                    sess.meta.approval_policy = snapshot.policy;
+                    sess.capabilities = snapshot.capabilities;
+                    sess.acp_replay_pending = snapshot.acp_replay_pending;
+                    if !snapshot.title.is_empty() {
+                        sess.meta.title = snapshot.title;
                     }
-                    {
-                        let sess = self.session_mut();
-                        sess.approvals.policy = policy;
-                        sess.meta.approval_policy = policy;
-                        sess.capabilities = capabilities;
-                        sess.acp_replay_pending = acp_replay_pending;
-                        if !focused_worker.is_empty() {
-                            sess.focused_worker = focused_worker;
-                        }
+                    if !snapshot.focused_worker.is_empty() {
+                        sess.focused_worker = snapshot.focused_worker;
                     }
-                    self.sync_remote_workers(terminal, &workers)?;
+                    if !snapshot.draft_model.is_empty() {
+                        sess.draft_model = snapshot.draft_model;
+                    }
+                    if !snapshot.draft_provider.is_empty() {
+                        sess.draft_provider = snapshot.draft_provider;
+                    }
+                    if snapshot.draft_effort.is_some() {
+                        sess.meta.reasoning_effort = snapshot.draft_effort;
+                    }
+                    sess.approvals.clear_remote();
+                    for apr in snapshot.pending_approvals {
+                        sess.approvals.enqueue_remote(apr);
+                    }
                 }
-                ServerEvent::TimelinePatches {
-                    session_id,
-                    patches,
-                } => {
-                    if session_id != self.session().meta.id {
-                        return Ok(());
+                // Record snapshot items in `remote_items` and mark historical completed items as
+                // already known so reconnects never re-dump scrollback.
+                self.remote_items.clear();
+                for item in snapshot.timeline.items {
+                    let is_completed = match &item.kind {
+                        TimelineItemKind::AssistantMessage { streaming, .. }
+                        | TimelineItemKind::Reasoning { streaming, .. } => !streaming,
+                        TimelineItemKind::ToolCall { running, .. } => !running,
+                        _ => true,
+                    };
+                    if is_completed {
+                        self.printed_items.insert(item.id.clone());
                     }
-                    let width = self.term_width(terminal);
-                    for patch in patches {
-                        if let TimelinePatch::Append {
-                            item:
-                                TimelineItem {
-                                    kind:
-                                        TimelineItemKind::UserMessage {
-                                            worker_id,
-                                            text,
-                                            steering,
-                                        },
-                                    ..
-                                },
-                        } = patch
-                        {
-                            if let Some(pos) = self
-                                .local_submitted_prompts
-                                .iter()
-                                .position(|(w, t)| w == &worker_id && t == &text)
-                            {
-                                self.local_submitted_prompts.remove(pos);
-                                continue;
+                    self.remote_items.insert(item.id.clone(), item);
+                }
+                let new_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                if new_front_id != prev_front_id {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                }
+                self.sync_remote_workers(terminal, &snapshot.workers)?;
+            }
+            ServerEvent::WorkersUpdated {
+                session_id,
+                focused_worker,
+                policy,
+                capabilities,
+                acp_replay_pending,
+                workers,
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                {
+                    let sess = self.session_mut();
+                    sess.approvals.policy = policy;
+                    sess.meta.approval_policy = policy;
+                    sess.capabilities = capabilities;
+                    sess.acp_replay_pending = acp_replay_pending;
+                    if !focused_worker.is_empty() {
+                        sess.focused_worker = focused_worker;
+                    }
+                }
+                self.sync_remote_workers(terminal, &workers)?;
+            }
+            ServerEvent::TimelinePatches {
+                session_id,
+                patches,
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                for patch in patches {
+                    self.apply_timeline_patch(terminal, patch)?;
+                }
+            }
+            ServerEvent::ApprovalRequested {
+                session_id,
+                approval,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                let became_front = self
+                    .session_mut()
+                    .approvals
+                    .enqueue_remote(approval.clone());
+                if became_front {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                    if self.host.agent_config.notify_after_secs > 0 {
+                        let cmd_preview = truncate_single_line(&approval.cmd, 48);
+                        terminal
+                            .notify_user(&format!("anix-tui: approval required — {cmd_preview}"));
+                    }
+                }
+            }
+            ServerEvent::ApprovalResolved {
+                session_id,
+                approval_id,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                if self.session_mut().approvals.dismiss_remote(&approval_id) {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                    self.push_notice(
+                        terminal,
+                        Color::DarkGray,
+                        format!("◈ approval {approval_id} resolved by another client"),
+                    )?;
+                }
+            }
+            ServerEvent::ElicitationRequested { .. } | ServerEvent::ElicitationResolved { .. } => {
+                // Interactive ACP elicitation cards are wired in Wave 3.
+            }
+            ServerEvent::Error {
+                session_id,
+                message,
+            } => {
+                if session_id
+                    .as_deref()
+                    .is_none_or(|sid| sid == self.session().meta.id)
+                {
+                    self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
+                }
+            }
+            ServerEvent::SessionsChanged => {
+                if let Overlay::Sessions(ref mut picker) = self.overlay {
+                    picker.all_items = self.host.store.list_all_sessions();
+                    picker.clamp_selection();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_timeline_patch(
+        &mut self,
+        terminal: &mut UiTerminal,
+        patch: TimelinePatch,
+    ) -> io::Result<()> {
+        let width = self.term_width(terminal);
+        let focused = self.session().focused_worker.clone();
+        match patch {
+            TimelinePatch::Reset { items, .. } => {
+                let was_acp_replay = self.session().meta.acp_profile.is_some()
+                    && !items.is_empty()
+                    && self.remote_items.is_empty();
+                self.remote_items.clear();
+                self.printed_items.clear();
+                if was_acp_replay {
+                    let messages: Vec<(String, String)> = items
+                        .iter()
+                        .filter_map(|it| match &it.kind {
+                            TimelineItemKind::UserMessage { text, .. } => {
+                                Some(("user".to_owned(), text.clone()))
                             }
-                            // Prompt came from another client (WebUI / mobile / another TUI).
-                            self.commit_ready_stream(terminal)?;
-                            let prefix = if worker_id == "main" {
-                                "❯ ".to_owned()
+                            TimelineItemKind::AssistantMessage { text, .. } => {
+                                Some(("assistant".to_owned(), text.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !messages.is_empty() {
+                        let keep = self.host.agent_config.replay_turns.saturating_mul(2).max(2);
+                        let total_user_turns = messages.iter().filter(|(r, _)| r == "user").count();
+                        let slice = if messages.len() > keep {
+                            &messages[messages.len() - keep..]
+                        } else {
+                            &messages[..]
+                        };
+                        let user_turns = slice.iter().filter(|(r, _)| r == "user").count();
+                        let header = if slice.len() < messages.len()
+                            && total_user_turns > user_turns
+                        {
+                            format!(
+                                "─── resumed ACP session (last {user_turns} of {total_user_turns} turns · /config replay_turns) ───"
+                            )
+                        } else if user_turns > 0 {
+                            format!("─── resumed ACP session ({user_turns} turn(s)) ───")
+                        } else {
+                            format!("─── resumed ACP session ({} msg(s)) ───", slice.len())
+                        };
+                        let mut lines = vec![Line::from(Span::styled(
+                            header,
+                            Style::default().fg(Color::DarkGray),
+                        ))];
+                        for (role, text) in slice {
+                            if role == "user" {
+                                lines.extend(wrap_prefixed_lines(
+                                    text,
+                                    "❯ ",
+                                    Style::default()
+                                        .fg(Color::Cyan)
+                                        .add_modifier(Modifier::BOLD),
+                                    Style::default().fg(Color::White),
+                                    width,
+                                ));
+                                lines.push(Line::default());
                             } else {
-                                format!("❯ [{worker_id}] ")
-                            };
-                            let mut lines = wrap_prefixed_lines(
-                                &text,
-                                &prefix,
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                                Style::default().fg(Color::White),
-                                width,
-                            );
+                                lines.extend(render_markdown(text, width));
+                                lines.push(Line::default());
+                            }
+                        }
+                        self.push_lines(terminal, lines)?;
+                    }
+                }
+                for item in items {
+                    self.printed_items.insert(item.id.clone());
+                    self.remote_items.insert(item.id.clone(), item);
+                }
+            }
+            TimelinePatch::Append { item } => {
+                let item_id = item.id.clone();
+                self.remote_items.insert(item_id.clone(), item.clone());
+                match item.kind {
+                    TimelineItemKind::UserMessage {
+                        worker_id,
+                        text,
+                        steering,
+                    } => {
+                        if let Some(pos) = self
+                            .local_submitted_prompts
+                            .iter()
+                            .position(|(w, t)| w == &worker_id && t == &text)
+                        {
+                            self.local_submitted_prompts.remove(pos);
+                            self.printed_items.insert(item_id);
+                            return Ok(());
+                        }
+                        if !self.printed_items.insert(item_id) {
+                            return Ok(());
+                        }
+                        self.commit_ready_stream(terminal)?;
+                        let prefix = if worker_id == "main" {
+                            "❯ ".to_owned()
+                        } else {
+                            format!("❯ [{worker_id}] ")
+                        };
+                        let mut lines = wrap_prefixed_lines(
+                            &text,
+                            &prefix,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(Color::White),
+                            width,
+                        );
+                        lines.push(Line::default());
+                        self.push_lines(terminal, lines)?;
+                        let sess = self.session_mut();
+                        if let Some(st) = sess.workers.get_mut(&worker_id) {
+                            st.awaiting_user_cycle = true;
+                            st.handle.busy = true;
+                            if st.busy_since.is_none() {
+                                st.busy_since = Some(Instant::now());
+                            }
+                        }
+                        sess.timeline.push_user_message(&worker_id, text, steering);
+                    }
+                    TimelineItemKind::Reasoning {
+                        worker_id,
+                        text,
+                        streaming,
+                    } => {
+                        if streaming {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = true;
+                                st.streaming_reasoning.push_str(&text);
+                            }
+                        } else if !text.is_empty()
+                            && worker_id == focused
+                            && self.printed_items.insert(item_id)
+                        {
+                            let lines = self.format_reasoning_lines(&text, width);
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    TimelineItemKind::AssistantMessage {
+                        worker_id,
+                        text,
+                        streaming,
+                        ..
+                    } => {
+                        if streaming {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = false;
+                            }
+                            if !text.is_empty() {
+                                self.streamer_mut(&worker_id).push_delta(&text);
+                            }
+                        } else if !text.is_empty()
+                            && worker_id == focused
+                            && self.printed_items.insert(item_id)
+                        {
+                            let mut lines = render_markdown(&text, width);
                             lines.push(Line::default());
                             self.push_lines(terminal, lines)?;
-                            {
-                                let sess = self.session_mut();
-                                if let Some(st) = sess.workers.get_mut(&worker_id) {
-                                    st.awaiting_user_cycle = true;
-                                    st.handle.busy = true;
-                                    if st.busy_since.is_none() {
-                                        st.busy_since = Some(Instant::now());
-                                    }
+                        }
+                    }
+                    TimelineItemKind::ToolCall {
+                        tool_call_id,
+                        worker_id,
+                        name,
+                        cmd,
+                        output,
+                        exit_code,
+                        turn_id,
+                        duration_ms,
+                        running,
+                        ..
+                    } => {
+                        if running {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                if !st.active_tools.iter().any(|t| t.id == tool_call_id) {
+                                    st.active_tools.push(ToolRunState {
+                                        id: tool_call_id,
+                                        name,
+                                        cmd,
+                                        output,
+                                        exit_code,
+                                        turn_id,
+                                        started_at: Instant::now(),
+                                        duration: None,
+                                    });
                                 }
-                                sess.timeline.push_user_message(&worker_id, text, steering);
+                            }
+                        } else if worker_id == focused && self.printed_items.insert(item_id) {
+                            self.commit_ready_stream(terminal)?;
+                            let lines = self.format_tool_card_lines(
+                                &name,
+                                &cmd,
+                                exit_code.unwrap_or(0),
+                                duration_ms.map(Duration::from_millis),
+                                output.as_deref(),
+                                width,
+                            );
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    TimelineItemKind::Notice { severity, text, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(terminal, severity_to_color(severity), text)?;
+                        }
+                    }
+                    TimelineItemKind::Compact { reason, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(terminal, Color::DarkGray, format!("🗜 {reason}"))?;
+                        }
+                    }
+                    TimelineItemKind::Fold {
+                        from_turn,
+                        to_turn,
+                        summary,
+                        ..
+                    } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(
+                                terminal,
+                                Color::DarkGray,
+                                format!("⊟ folded turns {from_turn}..{to_turn}: {summary}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            TimelinePatch::AppendDelta {
+                id, field, delta, ..
+            } => {
+                if let Some(item) = self.remote_items.get_mut(&id) {
+                    match (&mut item.kind, field) {
+                        (
+                            TimelineItemKind::AssistantMessage {
+                                worker_id, text, ..
+                            },
+                            DeltaField::AssistantText,
+                        ) => {
+                            text.push_str(&delta);
+                            let wid = worker_id.clone();
+                            if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                                st.receiving_reasoning = false;
+                            }
+                            self.streamer_mut(&wid).push_delta(&delta);
+                        }
+                        (
+                            TimelineItemKind::Reasoning {
+                                worker_id, text, ..
+                            },
+                            DeltaField::Reasoning,
+                        ) => {
+                            text.push_str(&delta);
+                            let wid = worker_id.clone();
+                            if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                                st.receiving_reasoning = true;
+                                st.streaming_reasoning.push_str(&delta);
                             }
                         }
+                        _ => {}
                     }
                 }
-                ServerEvent::ApprovalRequested {
-                    session_id,
-                    approval,
-                    ..
-                } => {
-                    if session_id != self.session().meta.id {
-                        return Ok(());
+            }
+            TimelinePatch::UpdateAssistantMeta {
+                id,
+                model,
+                provider,
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::AssistantMessage {
+                        model: m,
+                        provider: p,
+                        input_tokens: in_t,
+                        output_tokens: out_t,
+                        ..
+                    } = &mut item.kind
+                {
+                    if model.is_some() {
+                        *m = model;
                     }
-                    let became_front = self
-                        .session_mut()
-                        .approvals
-                        .enqueue_remote(approval.clone());
-                    if became_front {
-                        self.approval_submode = ApprovalSubMode::Choose;
-                        if self.host.agent_config.notify_after_secs > 0 {
-                            let cmd_preview = truncate_single_line(&approval.cmd, 48);
-                            terminal.notify_user(&format!(
-                                "anix-tui: approval required — {cmd_preview}"
-                            ));
+                    if provider.is_some() {
+                        *p = provider;
+                    }
+                    if input_tokens.is_some() {
+                        *in_t = input_tokens;
+                    }
+                    if output_tokens.is_some() {
+                        *out_t = output_tokens;
+                    }
+                }
+            }
+            TimelinePatch::UpdateToolOutput { id, raw_output, .. } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall {
+                        output: slot,
+                        worker_id,
+                        tool_call_id,
+                        ..
+                    } = &mut item.kind
+                {
+                    *slot = Some(raw_output.clone());
+                    let wid = worker_id.clone();
+                    let tcid = tool_call_id.clone();
+                    if let Some(st) = self.session_mut().workers.get_mut(&wid)
+                        && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tcid)
+                    {
+                        t.output = Some(raw_output);
+                    }
+                }
+            }
+            TimelinePatch::SetToolWaiting { id, waiting, .. } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall { waiting: slot, .. } = &mut item.kind
+                {
+                    *slot = waiting;
+                }
+            }
+            TimelinePatch::FinishTool {
+                id,
+                exit_code,
+                turn_id,
+                duration_ms,
+                ..
+            } => {
+                let finished = if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall {
+                        tool_call_id,
+                        worker_id,
+                        name,
+                        cmd,
+                        output: slot_out,
+                        exit_code: slot_rc,
+                        turn_id: slot_turn,
+                        duration_ms: slot_dur,
+                        running,
+                        waiting,
+                        ..
+                    } = &mut item.kind
+                {
+                    *running = false;
+                    *waiting = false;
+                    *slot_rc = Some(exit_code);
+                    *slot_turn = Some(turn_id);
+                    *slot_dur = Some(duration_ms);
+                    Some((
+                        worker_id.clone(),
+                        tool_call_id.clone(),
+                        name.clone(),
+                        cmd.clone(),
+                        exit_code,
+                        duration_ms,
+                        slot_out.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((wid, tcid, name, cmd, rc, dur_ms, out)) = finished {
+                    if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                        st.active_tools.retain(|t| t.id != tcid);
+                    }
+                    if wid == focused && self.printed_items.insert(id) {
+                        self.commit_ready_stream(terminal)?;
+                        let lines = self.format_tool_card_lines(
+                            &name,
+                            &cmd,
+                            rc,
+                            Some(Duration::from_millis(dur_ms)),
+                            out.as_deref(),
+                            width,
+                        );
+                        self.push_lines(terminal, lines)?;
+                    }
+                }
+            }
+            TimelinePatch::Finalize { id, .. } => {
+                enum FinalizeAction {
+                    Reasoning { worker_id: String, text: String },
+                    Assistant { worker_id: String, text: String },
+                }
+                let action = if let Some(item) = self.remote_items.get_mut(&id) {
+                    match &mut item.kind {
+                        TimelineItemKind::Reasoning {
+                            worker_id,
+                            text,
+                            streaming,
+                        } => {
+                            *streaming = false;
+                            Some(FinalizeAction::Reasoning {
+                                worker_id: worker_id.clone(),
+                                text: text.clone(),
+                            })
+                        }
+                        TimelineItemKind::AssistantMessage {
+                            worker_id,
+                            text,
+                            streaming,
+                            ..
+                        } => {
+                            *streaming = false;
+                            Some(FinalizeAction::Assistant {
+                                worker_id: worker_id.clone(),
+                                text: text.clone(),
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                match action {
+                    Some(FinalizeAction::Reasoning { worker_id, text }) => {
+                        let pending_reason =
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = false;
+                                let taken = st.take_streaming_reasoning_to_detail();
+                                if taken.trim().is_empty() { text } else { taken }
+                            } else {
+                                text
+                            };
+                        if worker_id == focused
+                            && !pending_reason.trim().is_empty()
+                            && self.printed_items.insert(id)
+                        {
+                            let lines = self.format_reasoning_lines(&pending_reason, width);
+                            self.push_lines(terminal, lines)?;
                         }
                     }
-                }
-                ServerEvent::ApprovalResolved {
-                    session_id,
-                    approval_id,
-                    ..
-                } => {
-                    if session_id != self.session().meta.id {
-                        return Ok(());
+                    Some(FinalizeAction::Assistant { worker_id, text }) => {
+                        let reasoning = self
+                            .session_mut()
+                            .workers
+                            .get_mut(&worker_id)
+                            .map(WorkerRuntime::take_streaming_reasoning_to_detail)
+                            .unwrap_or_default();
+                        if worker_id == focused {
+                            if self.printed_items.insert(id) {
+                                let (tail_lines, emitted_text) =
+                                    self.streamer_mut(&worker_id).finish(width);
+                                let mut lines = self.format_reasoning_lines(&reasoning, width);
+                                if !emitted_text && !text.trim().is_empty() {
+                                    lines.extend(render_markdown(&text, width));
+                                    lines.push(Line::default());
+                                } else {
+                                    lines.extend(tail_lines);
+                                    if emitted_text {
+                                        lines.push(Line::default());
+                                    }
+                                }
+                                self.push_lines(terminal, lines)?;
+                            } else {
+                                self.reset_streamer(&worker_id);
+                            }
+                        } else {
+                            self.reset_streamer(&worker_id);
+                        }
                     }
-                    if self.session_mut().approvals.dismiss_remote(&approval_id) {
-                        self.approval_submode = ApprovalSubMode::Choose;
-                        self.push_notice(
-                            terminal,
-                            Color::DarkGray,
-                            format!("◈ approval {approval_id} resolved by another client"),
-                        )?;
-                    }
+                    None => {}
                 }
-                ServerEvent::Error {
-                    session_id,
-                    message,
-                } => {
-                    if session_id
-                        .as_deref()
-                        .is_none_or(|sid| sid == self.session().meta.id)
-                    {
-                        self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
-                    }
-                }
-                ServerEvent::SessionsChanged => {
-                    if let Overlay::Sessions(ref mut picker) = self.overlay {
-                        picker.all_items = self.host.store.list_all_sessions();
-                        picker.clamp_selection();
-                    }
-                }
-            },
+            }
         }
         Ok(())
     }
@@ -1144,10 +1702,10 @@ impl Workbench {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "default.agent".into());
         let tag = if resumed { "resumed" } else { "new" };
-        let attach_badge = if self.host_client.is_some() {
+        let attach_badge = if self.reconnect_client.is_connected() {
             " · attached"
         } else {
-            ""
+            " · reconnecting"
         };
         let header = Line::from(vec![
             Span::styled(
@@ -1605,6 +2163,7 @@ impl Workbench {
 
     fn on_tick(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         self.spinner_idx = (self.spinner_idx + 1) % SPINNER_FRAMES.len();
+        self.poll_host_client(terminal)?;
         if self.last_git_check.elapsed() >= Duration::from_secs(3) {
             self.last_git_check = Instant::now();
             self.sys_telemetry = sample_system_telemetry();
@@ -2633,9 +3192,9 @@ impl Workbench {
 /// Spawn a detached background `anix-agent daemon` owning `sock_path` (tmux-style auto-host)
 /// and wait briefly until it accepts connections.
 fn spawn_detached_host_daemon(
-    cli: &Cli,
-    cwd: &std::path::Path,
+    opts: &DaemonLaunchOpts,
     sock_path: &std::path::Path,
+    wake: Option<WakeCallback>,
 ) -> io::Result<HostClient> {
     use std::process::{Command, Stdio};
 
@@ -2649,23 +3208,23 @@ fn spawn_detached_host_daemon(
         .arg("--socket")
         .arg(sock_path)
         .arg("--cwd")
-        .arg(cwd);
-    if let Some(ref cfg) = cli.config {
+        .arg(&opts.cwd);
+    if let Some(ref cfg) = opts.config {
         cmd.arg("--config").arg(cfg);
     }
-    if let Some(ref shell) = cli.shell {
+    if let Some(ref shell) = opts.shell {
         cmd.arg("--shell").arg(shell);
     }
-    if let Some(mode) = cli.mode {
+    if let Some(mode) = opts.mode {
         cmd.arg("--mode").arg(mode.as_str());
     }
-    if let Some(ref anix_bin) = cli.anix_bin {
+    if let Some(ref anix_bin) = opts.anix_bin {
         cmd.arg("--anix-bin").arg(anix_bin);
     }
-    if let Some(ref acp_bin) = cli.acp_bin {
+    if let Some(ref acp_bin) = opts.acp_bin {
         cmd.arg("--acp-bin").arg(acp_bin);
     }
-    if let Some(ref sandbox) = cli.sandbox {
+    if let Some(ref sandbox) = opts.sandbox {
         cmd.arg(format!("--sandbox={sandbox}"));
     }
 
@@ -2701,7 +3260,7 @@ fn spawn_detached_host_daemon(
     let _child = cmd.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
-        if let Some(client) = HostClient::try_connect(sock_path) {
+        if let Some(client) = HostClient::try_connect_with_wake(sock_path, wake.clone()) {
             return Ok(client);
         }
         thread::sleep(Duration::from_millis(25));

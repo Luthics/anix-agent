@@ -45,6 +45,31 @@ impl TimelineProjection {
         }
     }
 
+    /// Return a tail-windowed snapshot containing at most `limit_turns` recent user turns
+    /// (plus all trailing items after the Nth-from-last `UserMessage`), keeping large session
+    /// reconnects sub-millisecond.
+    pub fn snapshot_limited(&self, limit_turns: Option<usize>) -> TimelineSnapshot {
+        let Some(limit) = limit_turns.filter(|&n| n > 0) else {
+            return self.snapshot();
+        };
+        let mut user_positions: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i)
+            })
+            .collect();
+        if user_positions.len() <= limit {
+            return self.snapshot();
+        }
+        let cut_idx = user_positions.remove(user_positions.len() - limit);
+        TimelineSnapshot {
+            seq: self.seq,
+            items: self.items[cut_idx..].to_vec(),
+        }
+    }
+
     fn bump_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
@@ -153,6 +178,7 @@ impl TimelineProjection {
                             turn_id: None,
                             duration_ms: None,
                             running: false,
+                            waiting: false,
                         },
                     );
                 }
@@ -526,6 +552,7 @@ impl TimelineProjection {
                 turn_id: None,
                 duration_ms: None,
                 running: true,
+                waiting: false,
             },
         );
         self.active_tools
@@ -556,6 +583,32 @@ impl TimelineProjection {
         })
     }
 
+    pub fn on_tool_waiting(
+        &mut self,
+        worker_id: &str,
+        tool_call_id: &str,
+        waiting: bool,
+    ) -> Option<TimelinePatch> {
+        let &idx = self
+            .active_tools
+            .get(&(worker_id.to_owned(), tool_call_id.to_owned()))?;
+        let item = self.items.get_mut(idx)?;
+        if let TimelineItemKind::ToolCall {
+            waiting: w,
+            running,
+            ..
+        } = &mut item.kind
+        {
+            *w = waiting;
+            if waiting {
+                *running = true;
+            }
+        }
+        let id = item.id.clone();
+        let seq = self.bump_seq();
+        Some(TimelinePatch::SetToolWaiting { seq, id, waiting })
+    }
+
     pub fn on_tool_end(
         &mut self,
         worker_id: &str,
@@ -573,6 +626,7 @@ impl TimelineProjection {
             turn_id: tid,
             duration_ms: dur,
             running,
+            waiting,
             ..
         } = &mut item.kind
         {
@@ -580,6 +634,7 @@ impl TimelineProjection {
             *tid = Some(turn_id);
             *dur = Some(duration_ms);
             *running = false;
+            *waiting = false;
         }
         let id = item.id.clone();
         let seq = self.bump_seq();

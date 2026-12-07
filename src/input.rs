@@ -32,6 +32,7 @@ pub enum BuiltinSlashCommand {
     Model,
     New,
     Quit,
+    Reconnect,
     Resume,
     Rewind,
     Send,
@@ -190,7 +191,14 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         command: BuiltinSlashCommand::Quit,
         name: "/quit",
         args_hint: "",
-        description: "Gracefully stop all workers and exit",
+        description: "Detach from host daemon and exit TUI",
+        execute_on_enter: true,
+    },
+    SlashCommandSpec {
+        command: BuiltinSlashCommand::Reconnect,
+        name: "/reconnect",
+        args_hint: "",
+        description: "Immediately reconnect to the host daemon socket",
         execute_on_enter: true,
     },
     SlashCommandSpec {

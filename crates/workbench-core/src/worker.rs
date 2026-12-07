@@ -23,8 +23,8 @@ use crate::lockfile::SessionLock;
 use crate::mirror::{self, MirrorFrame};
 use crate::platform::{self, PreparedTrace, StopSignal};
 use crate::session::ensure_dir_0700;
+use workbench_proto::ClientCommand;
 pub use workbench_proto::{AcpRunStartMeta, PlanStep, PlanStepStatus};
-use workbench_proto::{ClientCommand, HostFrame};
 
 /// Configuration used to launch or respawn a single persistent `anix --inbox` worker.
 #[derive(Debug, Clone)]
@@ -116,6 +116,11 @@ pub enum WorkerEvent {
         tool_call_id: String,
         tool_name: String,
         cmd: String,
+    },
+    ToolWaiting {
+        worker_id: String,
+        tool_call_id: String,
+        status: String,
     },
     ToolOutput {
         worker_id: String,
@@ -232,6 +237,7 @@ impl WorkerEvent {
             | Self::ReasoningDelta { worker_id, .. }
             | Self::TextDelta { worker_id, .. }
             | Self::ToolStart { worker_id, .. }
+            | Self::ToolWaiting { worker_id, .. }
             | Self::ToolOutput { worker_id, .. }
             | Self::ToolEnd { worker_id, .. }
             | Self::HoldStarted { worker_id, .. }
@@ -362,49 +368,20 @@ impl WorkerHandle {
 
     fn attach_inner(
         spec: WorkerSpec,
-        tx: mpsc::Sender<WorkerMessage>,
+        _tx: mpsc::Sender<WorkerMessage>,
         client: HostClient,
         send_subscribe: bool,
     ) -> io::Result<Self> {
         let session_id = session_id_of(&spec);
-        let worker_id = spec.id.clone();
         let instance_id = NEXT_WORKER_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let silenced = Arc::new(AtomicBool::new(false));
-        let silenced_reader = Arc::clone(&silenced);
-        let frames = client.subscribe();
         if send_subscribe {
             let _ = client.send(&ClientCommand::Subscribe {
                 session_id: session_id.clone(),
+                since_seq: None,
+                limit_turns: Some(30),
             });
         }
-        let filter_session = session_id.clone();
-
-        thread::Builder::new()
-            .name(format!("anix-agent-attach-{worker_id}"))
-            .spawn(move || {
-                for frame in frames {
-                    if silenced_reader.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let HostFrame::Trace {
-                        session_id: sid,
-                        worker_id: wid,
-                        instance_id: _,
-                        line,
-                    } = frame
-                    else {
-                        continue;
-                    };
-                    if sid != filter_session || wid != worker_id {
-                        continue;
-                    }
-                    if let Some(event) = parse_trace_line(&worker_id, line.trim())
-                        && tx.send(WorkerMessage { instance_id, event }).is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
 
         Ok(Self {
             instance_id,
@@ -1029,6 +1006,11 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             tool_call_id: str_field(f.get("tool_call_id")),
             tool_name: str_field(f.get("tool_name")),
             cmd: str_field(f.get("cmd")),
+        }),
+        "tool_waiting" => Some(WorkerEvent::ToolWaiting {
+            worker_id: wid,
+            tool_call_id: str_field(f.get("tool_call_id")),
+            status: str_field(f.get("status")),
         }),
         "wire_shell_output" => Some(WorkerEvent::ToolOutput {
             worker_id: wid,

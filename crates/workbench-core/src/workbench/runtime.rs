@@ -689,6 +689,10 @@ impl SessionRuntime {
     }
 
     pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
+        self.snapshot_limited(now, None)
+    }
+
+    pub fn snapshot_limited(&self, now: Instant, limit_turns: Option<usize>) -> SessionSnapshot {
         SessionSnapshot {
             session_id: self.meta.id.clone(),
             title: self.meta.title.clone(),
@@ -704,7 +708,8 @@ impl SessionRuntime {
             import_source: effective_import_source(&self.meta),
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
-            timeline: self.timeline.snapshot(),
+            pending_elicitations: Vec::new(),
+            timeline: self.timeline.snapshot_limited(limit_turns),
         }
     }
 
@@ -1034,6 +1039,18 @@ impl SessionRuntime {
                         started_at: now,
                         duration: None,
                     });
+                }
+            }
+            WorkerEvent::ToolWaiting {
+                worker_id,
+                tool_call_id,
+                ..
+            } => {
+                if let Some(patch) = self
+                    .timeline
+                    .on_tool_waiting(&worker_id, &tool_call_id, true)
+                {
+                    out.patches.push(patch);
                 }
             }
             WorkerEvent::ToolOutput {

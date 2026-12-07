@@ -576,6 +576,8 @@ impl Workbench {
         let always_allowed = self.session().approvals.always_allowed.clone();
         self.shutdown_all_workers();
         self.local_submitted_prompts.clear();
+        self.remote_items.clear();
+        self.printed_items.clear();
         let safe_leaf = resolve_resumable_leaf(&new_meta.active_wal, new_meta.active_leaf);
         if safe_leaf != new_meta.active_leaf {
             new_meta.active_leaf = safe_leaf;
@@ -620,6 +622,17 @@ impl Workbench {
         }
         if media.is_empty() && payload_text.starts_with('!') {
             return self.run_bang_command(terminal, &payload_text);
+        }
+
+        if !self.reconnect_client.is_connected() {
+            if self.input.is_empty() && !display.trim().is_empty() {
+                self.input.set_text(display);
+            }
+            return self.push_notice(
+                terminal,
+                Color::Yellow,
+                "⚠ host daemon is reconnecting — draft preserved in input box (run `/reconnect` to retry immediately)",
+            );
         }
 
         let effective_display = if display.trim().is_empty() && !media.is_empty() {
@@ -1274,6 +1287,7 @@ impl Workbench {
                 self.should_quit = true;
                 Ok(())
             }
+            BuiltinSlashCommand::Reconnect => self.reconnect_host_now(terminal),
             BuiltinSlashCommand::Tree => {
                 if !self.session().capabilities.supports_wal_tree {
                     return self.push_notice(

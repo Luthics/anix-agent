@@ -9,7 +9,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::BackendCapabilities;
 use crate::timeline::{TimelinePatch, TimelineSnapshot};
-use crate::{ApprovalDecision, ApprovalPolicy, ApprovalSummary, PlanStep};
+use crate::{
+    ApprovalDecision, ApprovalPolicy, ApprovalSummary, ElicitationDecision, ElicitationSummary,
+    PlanStep,
+};
+
+/// Wire protocol version negotiated during `HostFrame::Hello`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Capability flags advertised by this host daemon in `HostFrame::Hello`.
+pub const HOST_CAPABILITIES: &[&str] = &[
+    "local_media",
+    "seq_replay",
+    "elicitation",
+    "hive_reload",
+    "ttl_register",
+];
 
 /// Serializable snapshot of a running tool call for WebUI / Desktop clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +88,8 @@ pub struct SessionSnapshot {
     pub import_source: Option<String>,
     pub workers: Vec<WorkerSnapshot>,
     pub pending_approvals: Vec<ApprovalSummary>,
+    #[serde(default)]
+    pub pending_elicitations: Vec<ElicitationSummary>,
     pub timeline: TimelineSnapshot,
 }
 
@@ -252,8 +269,15 @@ pub struct UploadedMediaDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
-    /// Subscribe to a session's live events and receive an immediate `SessionSnapshot`.
-    Subscribe { session_id: String },
+    /// Subscribe to a session's live events and receive either missed events since `since_seq`
+    /// or an immediate `SessionSnapshot` (optionally capped to the last `limit_turns` turns).
+    Subscribe {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_turns: Option<usize>,
+    },
     /// Send a user prompt (or steering prompt if busy) to the focused or target worker.
     SendPrompt {
         session_id: String,
@@ -277,6 +301,12 @@ pub enum ClientCommand {
         session_id: String,
         approval_id: String,
         decision: ApprovalDecision,
+    },
+    /// Atomically answer/decline/cancel a pending ACP `elicitation/create` across all clients.
+    ResolveElicitation {
+        session_id: String,
+        elicitation_id: String,
+        decision: ElicitationDecision,
     },
     /// Change live approval policy (`ask` | `auto` | `plan`).
     SetPolicy {
@@ -377,6 +407,18 @@ pub enum ServerEvent {
         approval_id: String,
         remaining_count: usize,
     },
+    /// New interactive ACP `elicitation/create` question/form waiting for user response.
+    ElicitationRequested {
+        session_id: String,
+        elicitation: ElicitationSummary,
+        pending_count: usize,
+    },
+    /// An elicitation was answered/declined/canceled by any connected client; dismiss modal.
+    ElicitationResolved {
+        session_id: String,
+        elicitation_id: String,
+        remaining_count: usize,
+    },
     /// The list of sessions changed (created, renamed, deleted, or busy state flipped).
     SessionsChanged,
     /// Non-fatal command or runtime error message for toast display.
@@ -389,26 +431,29 @@ pub enum ServerEvent {
 
 /// Frames streamed from the `anix-agent` host daemon to attached frontends over a local socket.
 ///
-/// One process owns every worker; TUI / WebUI / mobile clients attach, send
-/// [`ClientCommand`]s, and mirror the exact same live stream.
+/// One process (`workbench-host`) owns every worker and authoritative timeline; TUI / WebUI /
+/// Desktop clients attach, send [`ClientCommand`]s, and consume identical sequenced [`ServerEvent`]s.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostFrame {
-    /// Handshake sent immediately after the socket is accepted.
+    /// Handshake sent immediately after the socket is accepted, carrying version & capabilities.
     Hello {
         pid: u32,
         version: String,
+        #[serde(default)]
+        protocol_version: u32,
+        #[serde(default)]
+        build_id: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
         socket: String,
         hostname: String,
     },
-    /// High-level workbench event (snapshots, timeline patches, approvals, worker telemetry).
-    Event { event: ServerEvent },
-    /// Raw `--trace-fd` JSONL line mirrored from the host-owned worker process.
-    Trace {
-        session_id: String,
-        worker_id: String,
-        instance_id: u64,
-        line: String,
+    /// Sequenced workbench event (snapshots, timeline patches, approvals, elicitations, worker telemetry).
+    Event {
+        #[serde(default)]
+        seq: u64,
+        event: ServerEvent,
     },
 }
 

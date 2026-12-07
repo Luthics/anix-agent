@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
 pub use protocol::{
     ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
-    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostFrame, HostInfo,
-    ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse, WorkerSnapshot,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,
+    HostFrame, HostInfo, PROTOCOL_VERSION, ServerEvent, SessionListItem, SessionSnapshot,
+    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
@@ -108,4 +108,43 @@ pub enum ApprovalDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+/// Presentation mode for a standard ACP `elicitation/create` interactive request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationMode {
+    #[default]
+    Form,
+    Url,
+}
+
+/// Serializable summary of a pending ACP `elicitation/create` question/form waiting for user input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationSummary {
+    pub elicitation_id: String,
+    pub session_id: String,
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub mode: ElicitationMode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// JSON Schema (`type: "object"`, `properties`, `required`, `oneOf`, `enum`, `items`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<serde_json::Value>,
+}
+
+/// User response to an interactive ACP `elicitation/create` request (maps directly to ACP wire spec).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ElicitationDecision {
+    Accept {
+        #[serde(default)]
+        content: serde_json::Map<String, serde_json::Value>,
+    },
+    Decline,
+    Cancel,
 }

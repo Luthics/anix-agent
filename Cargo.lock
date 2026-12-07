@@ -55,7 +55,9 @@ dependencies = [
  "unicode-width 0.2.0",
  "uuid",
  "windows-sys 0.59.0",
+ "workbench-client",
  "workbench-core",
+ "workbench-host",
  "workbench-proto",
 ]
 
@@ -107,6 +109,7 @@ dependencies = [
  "tokio-tungstenite",
  "uuid",
  "workbench-core",
+ "workbench-host",
  "workbench-proto",
 ]
 
@@ -1869,6 +1872,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "workbench-client"
+version = "0.0.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "workbench-proto",
+]
+
+[[package]]
 name = "workbench-core"
 version = "0.0.5"
 dependencies = [
@@ -1882,6 +1894,21 @@ dependencies = [
  "toml",
  "uuid",
  "windows-sys 0.59.0",
+ "workbench-client",
+ "workbench-proto",
+]
+
+[[package]]
+name = "workbench-host"
+version = "0.0.5"
+dependencies = [
+ "anix-hive",
+ "anix-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "workbench-core",
  "workbench-proto",
 ]
 

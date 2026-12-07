@@ -36,10 +36,6 @@ pub struct Cli {
     )]
     pub attach: Option<PathBuf>,
 
-    /// Never connect to a host daemon; always spawn local workers (legacy single-frontend mode).
-    #[arg(long = "no-host", conflicts_with = "attach")]
-    pub no_host: bool,
-
     /// Explicit `config.toml` forwarded to `anix --config`.
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,

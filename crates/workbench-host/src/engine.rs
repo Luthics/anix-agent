@@ -1,9 +1,10 @@
 //! Multi-session headless engine bridging [`WorkbenchHost`] to `anix-web`'s Axum HTTP/WS server.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,8 +38,12 @@ use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_is
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
-    SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    SessionListItem, SessionSnapshot, TimelinePatch, UploadedMediaDto, WalTreeNodeDto,
+    WalTreeResponse,
 };
+
+const MAX_EVENT_RING: usize = 512;
+const PATCH_COALESCE_WINDOW: Duration = Duration::from_millis(20);
 
 /// Options passed from `anix-web` CLI to initialize [`WorkbenchEngine`].
 #[derive(Debug, Clone)]
@@ -77,13 +82,19 @@ struct EngineInner {
     hive_mesh: Option<Arc<anix_hive::MeshSharedState>>,
 }
 
-/// Thread-safe multi-session workbench engine powering `anix-web`.
+type StdEventSubscribers = Arc<Mutex<Vec<mpsc::Sender<(u64, ServerEvent)>>>>;
+
+/// Thread-safe multi-session workbench engine powering `anix-agent daemon` and `anix-web`.
 #[derive(Clone, Debug)]
 pub struct WorkbenchEngine {
     inner: Arc<Mutex<EngineInner>>,
     events_tx: broadcast::Sender<ServerEvent>,
-    /// Blocking (std) fan-out used by attached local frontends over the host socket.
-    std_subs: Arc<Mutex<Vec<mpsc::Sender<ServerEvent>>>>,
+    /// Monotonic event sequence cursor for gap-free incremental reconnect (`since_seq`).
+    next_seq: Arc<AtomicU64>,
+    /// Bounded replay ring buffer of recent `(seq, ServerEvent)` frames.
+    event_ring: Arc<Mutex<VecDeque<(u64, ServerEvent)>>>,
+    /// Blocking (std) sequenced fan-out used by attached local frontends over `host.sock`.
+    std_subs: StdEventSubscribers,
 }
 
 impl WorkbenchEngine {
@@ -235,6 +246,8 @@ impl WorkbenchEngine {
         let engine = Self {
             inner,
             events_tx,
+            next_seq: Arc::new(AtomicU64::new(0)),
+            event_ring: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENT_RING))),
             std_subs: Arc::new(Mutex::new(Vec::new())),
         };
         let pump_engine = engine.clone();
@@ -270,13 +283,58 @@ impl WorkbenchEngine {
             .unwrap_or_else(|_| PathBuf::from("anix"))
     }
 
-    /// Subscribe using a plain `std` channel (used by the host socket accept loop).
-    pub fn subscribe_events_std(&self) -> mpsc::Receiver<ServerEvent> {
+    /// Current monotonic event sequence cursor.
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
+    }
+
+    /// Subscribe using a plain `std` channel receiving `(seq, ServerEvent)` pairs (used by `host.sock`).
+    pub fn subscribe_events_std(&self) -> mpsc::Receiver<(u64, ServerEvent)> {
         let (tx, rx) = mpsc::channel();
         if let Ok(mut subs) = self.std_subs.lock() {
             subs.push(tx);
         }
         rx
+    }
+
+    /// Replay missed events since `since_seq` if still in the ring buffer, or return a fresh
+    /// (optionally turn-limited) `SessionSnapshot`.
+    pub fn subscribe_session(
+        &self,
+        session_id: &str,
+        since_seq: Option<u64>,
+        limit_turns: Option<usize>,
+    ) -> Result<Vec<(u64, ServerEvent)>, String> {
+        if let Some(last_seq) = since_seq
+            && last_seq > 0
+            && let Ok(ring) = self.event_ring.lock()
+        {
+            let cur = self.current_seq();
+            if last_seq == cur {
+                // Already fully caught up; still ensure the session is open.
+                drop(ring);
+                let _ = self.open_or_get_session_limited(session_id, limit_turns)?;
+                return Ok(Vec::new());
+            }
+            if let Some(&(oldest_seq, _)) = ring.front()
+                && oldest_seq <= last_seq.saturating_add(1)
+            {
+                let replayed: Vec<(u64, ServerEvent)> = ring
+                    .iter()
+                    .filter(|(seq, ev)| *seq > last_seq && event_matches_session(ev, session_id))
+                    .cloned()
+                    .collect();
+                return Ok(replayed);
+            }
+        }
+
+        let snap = self.open_or_get_session_limited(session_id, limit_turns)?;
+        Ok(vec![(
+            self.current_seq(),
+            ServerEvent::Snapshot {
+                snapshot: Box::new(snap),
+            },
+        )])
     }
 
     pub fn shutdown(&self) {
@@ -285,30 +343,86 @@ impl WorkbenchEngine {
         }
     }
 
-    fn emit(&self, ev: ServerEvent) {
+    fn emit(&self, ev: ServerEvent) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut ring) = self.event_ring.lock() {
+            if ring.len() >= MAX_EVENT_RING {
+                ring.pop_front();
+            }
+            ring.push_back((seq, ev.clone()));
+        }
         let _ = self.events_tx.send(ev.clone());
         if let Ok(mut subs) = self.std_subs.lock() {
-            subs.retain(|tx| tx.send(ev.clone()).is_ok());
+            subs.retain(|tx| tx.send((seq, ev.clone())).is_ok());
         }
+        seq
+    }
+
+    fn flush_coalesced_patches(
+        &self,
+        pending: &mut HashMap<String, Vec<TimelinePatch>>,
+        last_flush: &mut Instant,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        for (session_id, patches) in pending.drain() {
+            if !patches.is_empty() {
+                self.emit(ServerEvent::TimelinePatches {
+                    session_id,
+                    patches,
+                });
+            }
+        }
+        *last_flush = Instant::now();
     }
 
     fn run_pump_loop(&self, pump_rx: mpsc::Receiver<PumpEvent>) {
+        let mut pending_deltas: HashMap<String, Vec<TimelinePatch>> = HashMap::new();
+        let mut last_flush = Instant::now();
         while let Ok(ev) = pump_rx.recv() {
             match ev {
                 PumpEvent::Worker { session_id, msg } => {
-                    self.handle_worker_message(&session_id, *msg);
+                    let is_pure_delta = matches!(
+                        msg.event,
+                        workbench_core::worker::WorkerEvent::TextDelta { .. }
+                            | workbench_core::worker::WorkerEvent::ReasoningDelta { .. }
+                    );
+                    if !is_pure_delta {
+                        self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
+                    }
+                    let buffered = self.handle_worker_message_inner(
+                        &session_id,
+                        *msg,
+                        if is_pure_delta {
+                            Some(&mut pending_deltas)
+                        } else {
+                            None
+                        },
+                    );
+                    if !buffered || last_flush.elapsed() >= PATCH_COALESCE_WINDOW {
+                        self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
+                    }
                 }
                 PumpEvent::Approval(pending) => {
+                    self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
                     self.handle_incoming_approval(pending);
                 }
                 PumpEvent::Tick => {
+                    self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
                     self.handle_tick();
                 }
             }
         }
+        self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
     }
 
-    fn handle_worker_message(&self, session_id: &str, msg: WorkerMessage) {
+    fn handle_worker_message_inner(
+        &self,
+        session_id: &str,
+        msg: WorkerMessage,
+        mut coalesce_buf: Option<&mut HashMap<String, Vec<TimelinePatch>>>,
+    ) -> bool {
         let is_delta = matches!(
             msg.event,
             workbench_core::worker::WorkerEvent::TextDelta { .. }
@@ -316,9 +430,10 @@ impl WorkbenchEngine {
         );
         let wid_for_delta = msg.event.worker_id().to_owned();
         let mut to_emit: Vec<ServerEvent> = Vec::new();
+        let mut buffered_only = false;
         {
             let Ok(mut guard) = self.inner.lock() else {
-                return;
+                return false;
             };
             let now = Instant::now();
             let prev_receiving_reasoning = guard
@@ -328,18 +443,31 @@ impl WorkbenchEngine {
                 .is_some_and(|w| w.receiving_reasoning);
             let outcome = {
                 let Some(sess) = guard.host.session_mut(session_id) else {
-                    return;
+                    return false;
                 };
                 sess.apply_worker_event(msg, now)
             };
             if !outcome.accepted {
-                return;
+                return false;
             }
             if !outcome.patches.is_empty() {
-                to_emit.push(ServerEvent::TimelinePatches {
-                    session_id: session_id.to_owned(),
-                    patches: outcome.patches,
-                });
+                if let Some(ref mut buf) = coalesce_buf
+                    && outcome
+                        .patches
+                        .iter()
+                        .all(|p| matches!(p, TimelinePatch::AppendDelta { .. }))
+                {
+                    let slot = buf.entry(session_id.to_owned()).or_default();
+                    for patch in outcome.patches {
+                        coalesce_push_patch(slot, patch);
+                    }
+                    buffered_only = true;
+                } else {
+                    to_emit.push(ServerEvent::TimelinePatches {
+                        session_id: session_id.to_owned(),
+                        patches: outcome.patches,
+                    });
+                }
             }
             let mut sessions_changed = false;
             for effect in outcome.effects {
@@ -424,9 +552,11 @@ impl WorkbenchEngine {
                 to_emit.push(ServerEvent::SessionsChanged);
             }
         }
+        let emitted_immediate = !to_emit.is_empty();
         for ev in to_emit {
             self.emit(ev);
         }
+        buffered_only && !emitted_immediate
     }
 
     fn handle_incoming_approval(&self, pending: PendingApproval) {
@@ -750,6 +880,14 @@ impl WorkbenchEngine {
     }
 
     pub fn open_or_get_session(&self, session_id: &str) -> Result<SessionSnapshot, String> {
+        self.open_or_get_session_limited(session_id, None)
+    }
+
+    pub fn open_or_get_session_limited(
+        &self,
+        session_id: &str,
+        limit_turns: Option<usize>,
+    ) -> Result<SessionSnapshot, String> {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
         if guard.host.session(session_id).is_some() {
@@ -770,7 +908,10 @@ impl WorkbenchEngine {
                     format!("failed to start ACP worker: {err}"),
                 );
             }
-            return Ok(guard.host.active_session().snapshot(now));
+            return Ok(guard
+                .host
+                .active_session()
+                .snapshot_limited(now, limit_turns));
         }
 
         let Some((dir, mut meta)) = guard.host.store.find_session(session_id) else {
@@ -920,7 +1061,11 @@ impl WorkbenchEngine {
                 }
             }
         }
-        let snap = guard.host.session(&id).unwrap().snapshot(now);
+        let snap = guard
+            .host
+            .session(&id)
+            .unwrap()
+            .snapshot_limited(now, limit_turns);
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(snap)
@@ -1346,12 +1491,23 @@ impl WorkbenchEngine {
 
     pub fn execute_command(&self, cmd: ClientCommand) -> Result<Option<ServerEvent>, String> {
         match cmd {
-            ClientCommand::Subscribe { session_id } => {
-                let snap = self.open_or_get_session(&session_id)?;
+            ClientCommand::Subscribe {
+                session_id,
+                limit_turns,
+                ..
+            } => {
+                let snap = self.open_or_get_session_limited(&session_id, limit_turns)?;
                 Ok(Some(ServerEvent::Snapshot {
                     snapshot: Box::new(snap),
                 }))
             }
+            ClientCommand::ResolveElicitation {
+                session_id,
+                elicitation_id,
+                decision: _,
+            } => Err(format!(
+                "no pending elicitation `{elicitation_id}` in session `{session_id}`"
+            )),
             ClientCommand::SendPrompt {
                 session_id,
                 worker_id,
@@ -2283,6 +2439,66 @@ fn ensure_main_worker_ready_locked(guard: &mut EngineInner, session_id: &str) ->
         spawn_main_worker_locked(guard, session_id)?;
     }
     Ok(())
+}
+
+fn coalesce_push_patch(buf: &mut Vec<TimelinePatch>, patch: TimelinePatch) {
+    if let TimelinePatch::AppendDelta {
+        seq,
+        id,
+        field,
+        delta,
+    } = patch
+    {
+        if let Some(TimelinePatch::AppendDelta {
+            seq: prev_seq,
+            id: prev_id,
+            field: prev_field,
+            delta: prev_delta,
+        }) = buf.last_mut()
+            && *prev_id == id
+            && *prev_field == field
+        {
+            *prev_seq = seq;
+            prev_delta.push_str(&delta);
+            return;
+        }
+        buf.push(TimelinePatch::AppendDelta {
+            seq,
+            id,
+            field,
+            delta,
+        });
+    } else {
+        buf.push(patch);
+    }
+}
+
+fn event_matches_session(ev: &ServerEvent, session_id: &str) -> bool {
+    match ev {
+        ServerEvent::Snapshot { snapshot } => snapshot.session_id == session_id,
+        ServerEvent::TimelinePatches {
+            session_id: sid, ..
+        }
+        | ServerEvent::WorkersUpdated {
+            session_id: sid, ..
+        }
+        | ServerEvent::ApprovalRequested {
+            session_id: sid, ..
+        }
+        | ServerEvent::ApprovalResolved {
+            session_id: sid, ..
+        }
+        | ServerEvent::ElicitationRequested {
+            session_id: sid, ..
+        }
+        | ServerEvent::ElicitationResolved {
+            session_id: sid, ..
+        } => sid == session_id,
+        ServerEvent::SessionsChanged => true,
+        ServerEvent::Error {
+            session_id: sid, ..
+        } => sid.as_deref().is_none_or(|s| s == session_id),
+    }
 }
 
 fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Result<()> {

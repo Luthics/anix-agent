@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tokio-tungstenite = "0.29"
 uuid = { version = "1", features = ["v4"] }
 workbench-core = { path = "../workbench-core" }
+workbench-host = { path = "../workbench-host" }
 workbench-proto = { path = "../workbench-proto", features = ["clap"] }
 
 [target.'cfg(unix)'.dependencies]

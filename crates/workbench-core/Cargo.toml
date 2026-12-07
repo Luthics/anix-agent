@@ -15,6 +15,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
+workbench-client = { path = "../workbench-client" }
 workbench-proto = { path = "../workbench-proto" }
 
 [target.'cfg(unix)'.dependencies]
