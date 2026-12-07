@@ -815,13 +815,7 @@ export function Composer({
                         </div>
                       </>
                     )}
-                    {filteredModels
-                      .filter(
-                        (m) =>
-                          Boolean(modelSearch.trim()) ||
-                          !recentSelectableModels.includes(m),
-                      )
-                      .map((m) => {
+                    {filteredModels.map((m) => {
                         const active =
                           m === currentModelRaw ||
                           m === `${currentProvider}/${currentModelRaw}` ||
