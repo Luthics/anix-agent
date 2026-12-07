@@ -3,7 +3,7 @@ import {
   Activity,
   FileDiff,
   GitBranch,
-  PanelLeftOpen,
+  PanelRight,
   WifiOff,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
@@ -12,8 +12,7 @@ import type { SessionSnapshot } from '../types';
 export type InspectorTab = 'tree' | 'diff' | 'info';
 
 interface HeaderProps {
-  sidebarCollapsed: boolean;
-  onExpandSidebar: () => void;
+  isHero: boolean;
   snapshot: SessionSnapshot | null;
   wsStatus: WsStatus;
   inspectorTab: InspectorTab | null;
@@ -22,9 +21,14 @@ interface HeaderProps {
   onRenameSession: (title: string) => void;
 }
 
+function folderBaseName(path: string | undefined): string {
+  if (!path) return 'Workspace';
+  const parts = path.replace(/\/+$/, '').split('/').filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
+
 export function Header({
-  sidebarCollapsed,
-  onExpandSidebar,
+  isHero,
   snapshot,
   wsStatus,
   inspectorTab,
@@ -39,10 +43,11 @@ export function Header({
     setEditing(false);
   }, [snapshot?.session_id]);
 
-  const rawTitle = snapshot?.title || 'Anix Workbench';
+  const rawTitle = snapshot?.title || 'New session';
   const cleanTitle = rawTitle.replace(/^\[acp:[^\]]+\]\s*/, '');
-  const isAcp = snapshot?.capabilities.kind.type === 'acp';
-  const acpProfile = snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+  const acpProfile =
+    snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+  const wsName = folderBaseName(snapshot?.cwd);
 
   const startEdit = () => {
     if (!snapshot) return;
@@ -59,103 +64,109 @@ export function Header({
   };
 
   return (
-    <header className="dsw-header">
-      <div className="dsw-header-left">
-        {sidebarCollapsed && (
-          <button
-            type="button"
-            className="dsw-icon-btn"
-            title="Expand sidebar (⌘B)"
-            onClick={onExpandSidebar}
-          >
-            <PanelLeftOpen size={16} />
-          </button>
-        )}
+    <header className={`dsh-header${isHero ? ' blank' : ''}`}>
+      <div className="dsh-crumbs">
+        {!isHero && snapshot && (
+          <>
+            <span className="dsh-crumb-ws" title={snapshot.cwd}>
+              {wsName}
+            </span>
+            <span className="dsh-crumb-sep">/</span>
+            {editing ? (
+              <input
+                className="dsh-crumb-input"
+                value={draftTitle}
+                autoFocus
+                onChange={(e) => setDraftTitle(e.target.value)}
+                onBlur={commitEdit}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitEdit();
+                  if (e.key === 'Escape') setEditing(false);
+                }}
+              />
+            ) : (
+              <span
+                className="dsh-crumb-current"
+                title="Click to rename session"
+                onClick={startEdit}
+              >
+                {cleanTitle}
+              </span>
+            )}
 
-        {editing ? (
-          <input
-            className="dsw-header-title-input"
-            value={draftTitle}
-            autoFocus
-            onChange={(e) => setDraftTitle(e.target.value)}
-            onBlur={commitEdit}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') commitEdit();
-              if (e.key === 'Escape') setEditing(false);
-            }}
-          />
-        ) : (
-          <div
-            className="dsw-header-title"
-            title="Click to rename session"
-            onClick={startEdit}
-          >
-            {cleanTitle}
-          </div>
-        )}
+            {acpProfile && (
+              <span
+                className="dsh-header-badge"
+                title={snapshot.capabilities.external_session_id || `ACP ${acpProfile}`}
+              >
+                acp:{acpProfile}
+              </span>
+            )}
 
-        {isAcp && acpProfile && (
-          <span
-            className="dsw-pill acp"
-            title={snapshot?.capabilities.external_session_id || `ACP ${acpProfile}`}
-          >
-            ACP · {acpProfile}
-          </span>
+            {snapshot.workers.length > 1 && (
+              <div className="dsh-worker-tabs">
+                {snapshot.workers.map((w) => (
+                  <button
+                    key={w.worker_id}
+                    type="button"
+                    className={`dsh-worker-tab${w.worker_id === snapshot.focused_worker ? ' active' : ''}`}
+                    onClick={() => onFocusWorker(w.worker_id)}
+                  >
+                    {w.busy && <span className="dsh-state-dot busy" />}
+                    <span>{w.worker_id}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
         )}
 
         {wsStatus !== 'connected' && (
-          <span className="dsw-pill warn">
+          <span className="dsh-header-badge warn">
             <WifiOff size={11} />
             {wsStatus === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
           </span>
         )}
-
-        {snapshot && snapshot.workers.length > 1 && (
-          <div className="dsw-worker-tabs">
-            {snapshot.workers.map((w) => (
-              <button
-                key={w.worker_id}
-                type="button"
-                className={`dsw-worker-tab${w.worker_id === snapshot.focused_worker ? ' active' : ''}`}
-                onClick={() => onFocusWorker(w.worker_id)}
-              >
-                {w.busy && <span className="dsw-session-dot busy" style={{ width: 5, height: 5 }} />}
-                <span>{w.worker_id}</span>
-              </button>
-            ))}
-          </div>
-        )}
       </div>
 
-      <div className="dsw-header-right">
+      <div className="dsh-header-utils">
         {snapshot?.capabilities.supports_wal_tree && (
           <button
             type="button"
-            className={`dsw-panel-toggle${inspectorTab === 'tree' ? ' active' : ''}`}
+            className={`dsh-icon-btn${inspectorTab === 'tree' ? ' active' : ''}`}
             onClick={() => onToggleInspector('tree')}
-            title="WAL Tree (⌘J)"
+            title="WAL DAG Tree (⌘J)"
           >
-            <GitBranch size={14} />
-            <span>Tree</span>
+            <GitBranch size={15} />
           </button>
         )}
         <button
           type="button"
-          className={`dsw-panel-toggle${inspectorTab === 'diff' ? ' active' : ''}`}
+          className={`dsh-icon-btn${inspectorTab === 'diff' ? ' active' : ''}`}
           onClick={() => onToggleInspector('diff')}
           title="Git Diff"
         >
-          <FileDiff size={14} />
-          <span>Diff</span>
+          <FileDiff size={15} />
         </button>
         <button
           type="button"
-          className={`dsw-panel-toggle${inspectorTab === 'info' ? ' active' : ''}`}
+          className={`dsh-icon-btn${inspectorTab === 'info' ? ' active' : ''}`}
           onClick={() => onToggleInspector('info')}
           title="Telemetry & Workers"
         >
-          <Activity size={14} />
-          <span>Info</span>
+          <Activity size={15} />
+        </button>
+        <button
+          type="button"
+          className={`dsh-icon-btn${inspectorTab !== null ? ' active' : ''}`}
+          onClick={() =>
+            onToggleInspector(
+              inspectorTab ?? (snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff'),
+            )
+          }
+          title="Toggle Right Sidebar (⌘J)"
+        >
+          <PanelRight size={15} />
         </button>
       </div>
     </header>

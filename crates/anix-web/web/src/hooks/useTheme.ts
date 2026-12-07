@@ -21,6 +21,11 @@ export function useTheme() {
       const next = resolveTheme(pref);
       setResolved(next);
       document.documentElement.dataset.theme = next;
+      if (next === 'dark') {
+        document.body.setAttribute('data-ds-dark-theme', '');
+      } else {
+        document.body.removeAttribute('data-ds-dark-theme');
+      }
     };
     apply();
     if (pref !== 'system') return;

@@ -36,7 +36,14 @@ interface InspectorPanelProps {
   onSpawnWorker: (prompt: string, worktree: boolean, fork: boolean) => void;
 }
 
-const LANE_COLORS = ['#4d7cfe', '#34d399', '#fbbf24', '#c084fc', '#f87171', '#38bdf8'];
+const LANE_COLORS = [
+  'var(--dsw-static-deepseek-500)',
+  'var(--dsw-static-violet-400)',
+  'var(--dsw-static-green-400)',
+  'var(--dsw-static-amber-400)',
+  'var(--dsw-static-red-400)',
+  'var(--dsw-static-blue-450)',
+];
 
 export function InspectorPanel({
   tab,
@@ -51,18 +58,15 @@ export function InspectorPanel({
 }: InspectorPanelProps) {
   const [dragging, setDragging] = useState(false);
 
-  // WAL Tree state
   const [tree, setTree] = useState<WalTreeResponse | null>(null);
   const [treeLoading, setTreeLoading] = useState(false);
   const [selectedNode, setSelectedNode] = useState<WalTreeNodeDto | null>(null);
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
-  // Diff state
   const [diff, setDiff] = useState<DiffResponse | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [openDiffFiles, setOpenDiffFiles] = useState<Record<string, boolean>>({});
 
-  // Context / Info state
   const [ctxInfo, setCtxInfo] = useState<ContextBreakdownDto | null>(null);
   const [ctxLoading, setCtxLoading] = useState(false);
   const [spawnPrompt, setSpawnPrompt] = useState('');
@@ -124,11 +128,10 @@ export function InspectorPanel({
     getItemKey: (i) => nodes[i]?.id ?? i,
   });
 
-  // Resize sash drag handling
   useEffect(() => {
     if (!dragging) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.min(680, Math.max(280, window.innerWidth - e.clientX));
+      const next = Math.min(720, Math.max(300, window.innerWidth - e.clientX));
       onResize(next);
     };
     const onUp = () => setDragging(false);
@@ -151,16 +154,16 @@ export function InspectorPanel({
   return (
     <>
       <div
-        className={`dsw-sash${dragging ? ' dragging' : ''}`}
+        className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
         onMouseDown={() => setDragging(true)}
       />
-      <aside className="dsw-inspector" style={{ width }}>
-        <div className="dsw-inspector-head">
-          <div className="dsw-inspector-tabs">
+      <aside className="dsh-right-panel" style={{ width }}>
+        <div className="dsh-dock-strip">
+          <div className="dsh-dock-tabs">
             {snapshot?.capabilities.supports_wal_tree && (
               <button
                 type="button"
-                className={`dsw-panel-toggle${tab === 'tree' ? ' active' : ''}`}
+                className={`dsh-dock-tab${tab === 'tree' ? ' active' : ''}`}
                 onClick={() => onChangeTab('tree')}
               >
                 <GitBranch size={13} />
@@ -169,7 +172,7 @@ export function InspectorPanel({
             )}
             <button
               type="button"
-              className={`dsw-panel-toggle${tab === 'diff' ? ' active' : ''}`}
+              className={`dsh-dock-tab${tab === 'diff' ? ' active' : ''}`}
               onClick={() => onChangeTab('diff')}
             >
               <FileDiff size={13} />
@@ -177,7 +180,7 @@ export function InspectorPanel({
             </button>
             <button
               type="button"
-              className={`dsw-panel-toggle${tab === 'info' ? ' active' : ''}`}
+              className={`dsh-dock-tab${tab === 'info' ? ' active' : ''}`}
               onClick={() => onChangeTab('info')}
             >
               <Activity size={13} />
@@ -185,54 +188,54 @@ export function InspectorPanel({
             </button>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-            <button type="button" className="dsw-icon-btn" title="Refresh" onClick={refreshCurrent}>
+            <button type="button" className="dsh-icon-btn" title="Refresh" onClick={refreshCurrent}>
               <RefreshCw size={14} />
             </button>
-            <button type="button" className="dsw-icon-btn" title="Close panel" onClick={onClose}>
+            <button type="button" className="dsh-icon-btn" title="Close panel" onClick={onClose}>
               <X size={15} />
             </button>
           </div>
         </div>
 
-        <div className="dsw-inspector-body">
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
           {tab === 'tree' && (
             <>
               {treeLoading ? (
-                <div style={{ padding: 24, textAlign: 'center', color: 'var(--dsw-text-muted)' }}>
-                  <Loader2 size={16} className="dsw-spin" />
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <Loader2 size={16} className="dsh-spin" />
                 </div>
               ) : !tree || !tree.supported ? (
-                <div style={{ padding: 20, fontSize: 12.5, color: 'var(--dsw-text-muted)' }}>
+                <div style={{ padding: 20, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
                   WAL DAG tree is available on native Anix sessions.
                 </div>
               ) : nodes.length === 0 ? (
-                <div style={{ padding: 20, fontSize: 12.5, color: 'var(--dsw-text-muted)' }}>
+                <div style={{ padding: 20, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
                   No WAL nodes recorded yet.
                 </div>
               ) : (
                 <>
                   <div
                     style={{
-                      padding: '8px 12px',
-                      fontSize: 11.5,
-                      color: 'var(--dsw-text-muted)',
-                      borderBottom: '1px solid var(--dsw-border-subtle)',
+                      padding: '8px 14px',
+                      fontSize: 12,
+                      color: 'var(--dsw-alias-label-tertiary)',
+                      borderBottom: '0.5px solid var(--dsw-alias-border-l2)',
                       display: 'flex',
                       justifyContent: 'space-between',
                     }}
                   >
                     <span>
-                      Showing {nodes.length} / {tree.total_nodes} nodes · {tree.branch_count} branch
+                      {nodes.length} / {tree.total_nodes} nodes · {tree.branch_count} branch
                       {tree.branch_count === 1 ? '' : 'es'}
                     </span>
                     {tree.active_leaf != null && (
-                      <span style={{ fontFamily: 'var(--dsw-font-mono)' }}>
+                      <span style={{ fontFamily: 'var(--ds-font-family-code)' }}>
                         HEAD #{tree.active_leaf}
                       </span>
                     )}
                   </div>
 
-                  <div ref={treeScrollRef} style={{ flex: 1, overflowY: 'auto', padding: '4px 6px' }}>
+                  <div ref={treeScrollRef} style={{ flex: 1, overflowY: 'auto', padding: '6px 8px' }}>
                     <div
                       style={{
                         height: treeVirtualizer.getTotalSize(),
@@ -248,7 +251,6 @@ export function InspectorPanel({
                         return (
                           <div
                             key={vRow.key}
-                            className={`dsw-tree-row${isSel ? ' selected' : ''}`}
                             onClick={() => setSelectedNode(n)}
                             style={{
                               position: 'absolute',
@@ -257,6 +259,19 @@ export function InspectorPanel({
                               width: '100%',
                               height: 30,
                               transform: `translateY(${vRow.start}px)`,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              padding: '0 8px',
+                              borderRadius: 'var(--dsw-radius-sm)',
+                              cursor: 'pointer',
+                              fontSize: 12.5,
+                              background: isSel
+                                ? 'var(--dsw-alias-interactive-bg-active)'
+                                : 'transparent',
+                              color: isSel
+                                ? 'var(--dsw-alias-label-primary)'
+                                : 'var(--dsw-alias-label-secondary)',
                               opacity: n.on_active_lineage ? 1 : 0.6,
                             }}
                           >
@@ -278,16 +293,16 @@ export function InspectorPanel({
                                 cx={laneX}
                                 cy={15}
                                 r={n.is_head ? 4.5 : n.is_branch_point ? 3.8 : 2.8}
-                                fill={n.is_head ? color : 'var(--dsw-bg-sidebar)'}
+                                fill={n.is_head ? color : 'var(--dsw-alias-bg-base)'}
                                 stroke={color}
                                 strokeWidth={1.8}
                               />
                             </svg>
                             <span
                               style={{
-                                fontFamily: 'var(--dsw-font-mono)',
-                                fontSize: 10.5,
-                                color: 'var(--dsw-text-muted)',
+                                fontFamily: 'var(--ds-font-family-code)',
+                                fontSize: 11,
+                                color: 'var(--dsw-alias-label-tertiary)',
                                 flexShrink: 0,
                               }}
                             >
@@ -310,7 +325,17 @@ export function InspectorPanel({
                   </div>
 
                   {selectedNode && (
-                    <div className="dsw-tree-detail">
+                    <div
+                      style={{
+                        borderTop: '0.5px solid var(--dsw-alias-border-l3)',
+                        padding: '12px 14px',
+                        background: 'var(--dsw-alias-markdown-code-block)',
+                        maxHeight: 220,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
                       <div
                         style={{
                           display: 'flex',
@@ -321,9 +346,9 @@ export function InspectorPanel({
                       >
                         <span
                           style={{
-                            fontFamily: 'var(--dsw-font-mono)',
-                            fontSize: 11.5,
-                            fontWeight: 600,
+                            fontFamily: 'var(--ds-font-family-code)',
+                            fontSize: 12,
+                            fontWeight: 500,
                           }}
                         >
                           Node #{selectedNode.id} · {selectedNode.kind}
@@ -332,28 +357,40 @@ export function InspectorPanel({
                           {snapshot?.capabilities.supports_rewind && (
                             <button
                               type="button"
-                              className="dsw-btn-secondary"
-                              style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                              className="dsh-btn-ghost"
+                              style={{ height: 26, fontSize: 12, padding: '0 8px' }}
                               onClick={() => onRewindLeaf(selectedNode.id)}
                             >
-                              <RotateCcw size={11} />
+                              <RotateCcw size={12} />
                               <span>Rewind</span>
                             </button>
                           )}
                           {snapshot?.capabilities.supports_fork && (
                             <button
                               type="button"
-                              className="dsw-btn-secondary"
-                              style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                              className="dsh-btn-ghost"
+                              style={{ height: 26, fontSize: 12, padding: '0 8px' }}
                               onClick={() => onForkLeaf(selectedNode.id)}
                             >
-                              <GitFork size={11} />
+                              <GitFork size={12} />
                               <span>Fork</span>
                             </button>
                           )}
                         </div>
                       </div>
-                      <pre className="dsw-tree-detail-pre">
+                      <pre
+                        style={{
+                          margin: 0,
+                          flex: 1,
+                          overflowY: 'auto',
+                          fontFamily: 'var(--ds-font-family-code)',
+                          fontSize: 11.5,
+                          lineHeight: '18px',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                          color: 'var(--dsw-alias-label-secondary)',
+                        }}
+                      >
                         {selectedNode.full_text || selectedNode.preview}
                       </pre>
                     </div>
@@ -364,27 +401,27 @@ export function InspectorPanel({
           )}
 
           {tab === 'diff' && (
-            <div className="dsw-inspector-scroll">
+            <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
               {diffLoading ? (
-                <div style={{ padding: 24, textAlign: 'center', color: 'var(--dsw-text-muted)' }}>
-                  <Loader2 size={16} className="dsw-spin" />
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <Loader2 size={16} className="dsh-spin" />
                 </div>
               ) : !diff || !diff.is_git_repo ? (
-                <div style={{ fontSize: 12.5, color: 'var(--dsw-text-muted)' }}>
+                <div style={{ fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
                   Not a Git repository.
                 </div>
               ) : diff.files.length === 0 ? (
-                <div style={{ fontSize: 12.5, color: 'var(--dsw-text-muted)' }}>
+                <div style={{ fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
                   Working tree is clean ({diff.branch}).
                 </div>
               ) : (
                 diff.files.map((f) => {
                   const isOpen = Boolean(openDiffFiles[f.path]);
                   return (
-                    <div key={f.path} className="dsw-diff-file">
+                    <div key={f.path} className="dsh-diff-card">
                       <button
                         type="button"
-                        className="dsw-diff-file-head"
+                        className="dsh-diff-head"
                         onClick={() =>
                           setOpenDiffFiles((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
                         }
@@ -399,18 +436,22 @@ export function InspectorPanel({
                             textOverflow: 'ellipsis',
                           }}
                         >
-                          {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {f.path}
                           </span>
                         </span>
                         <span style={{ flexShrink: 0, display: 'inline-flex', gap: 6 }}>
-                          <span style={{ color: 'var(--dsw-success)' }}>+{f.additions}</span>
-                          <span style={{ color: 'var(--dsw-danger)' }}>-{f.deletions}</span>
+                          <span style={{ color: 'var(--dsw-alias-state-success-primary)' }}>
+                            +{f.additions}
+                          </span>
+                          <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+                            -{f.deletions}
+                          </span>
                         </span>
                       </button>
                       {isOpen && f.diff && (
-                        <div className="dsw-diff-lines">
+                        <div className="dsh-diff-lines">
                           {f.diff.split('\n').map((line, i) => {
                             const cls =
                               line.startsWith('+') && !line.startsWith('+++')
@@ -421,7 +462,7 @@ export function InspectorPanel({
                                     ? ' hunk'
                                     : '';
                             return (
-                              <div key={i} className={`dsw-diff-line${cls}`}>
+                              <div key={i} className={`dsh-diff-line${cls}`}>
                                 {line || ' '}
                               </div>
                             );
@@ -436,80 +477,101 @@ export function InspectorPanel({
           )}
 
           {tab === 'info' && (
-            <div className="dsw-inspector-scroll">
+            <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
               {ctxLoading ? (
-                <div style={{ padding: 24, textAlign: 'center', color: 'var(--dsw-text-muted)' }}>
-                  <Loader2 size={16} className="dsw-spin" />
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <Loader2 size={16} className="dsh-spin" />
                 </div>
               ) : (
                 <>
                   {ctxInfo && (
-                    <div className="dsw-stat-card">
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          fontSize: 12,
-                          fontWeight: 600,
-                        }}
-                      >
+                    <div
+                      style={{
+                        padding: 14,
+                        borderRadius: 'var(--dsw-radius-lg)',
+                        border: '0.5px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-markdown-code-block)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 500 }}>
                         <span>Context & Usage</span>
-                        <span style={{ fontFamily: 'var(--dsw-font-mono)' }}>
+                        <span style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}>
                           {fmtTokens(ctxInfo.active_tokens)} / {fmtTokens(ctxInfo.max_tokens)}
                         </span>
                       </div>
 
                       {ctxInfo.max_tokens > 0 && (
-                        <div className="dsw-bar-track">
+                        <div className="dsh-ctx-bar">
                           {[
-                            ['#4d7cfe', ctxInfo.system_tokens],
-                            ['#34d399', ctxInfo.user_tokens],
-                            ['#a78bfa', ctxInfo.assistant_tokens],
-                            ['#fbbf24', ctxInfo.tool_call_tokens + ctxInfo.tool_output_tokens],
+                            ['var(--dsw-alias-chart-system)', ctxInfo.system_tokens],
+                            [
+                              'var(--dsw-alias-chart-messages)',
+                              ctxInfo.user_tokens + ctxInfo.assistant_tokens,
+                            ],
+                            [
+                              'var(--dsw-alias-chart-tools)',
+                              ctxInfo.tool_call_tokens + ctxInfo.tool_output_tokens,
+                            ],
                           ].map(([bg, val], i) => {
                             const pct = Math.min(100, ((val as number) / ctxInfo.max_tokens) * 100);
                             if (pct <= 0) return null;
-                            return (
-                              <div
-                                key={i}
-                                style={{ width: `${pct}%`, background: bg as string }}
-                              />
-                            );
+                            return <div key={i} style={{ width: `${pct}%`, background: bg as string }} />;
                           })}
                         </div>
                       )}
 
-                      <div className="dsw-stat-grid">
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 1fr',
+                          gap: 10,
+                          marginTop: 10,
+                          fontSize: 12,
+                        }}
+                      >
                         <div>
-                          <div className="dsw-stat-label">Input / Output</div>
-                          <div className="dsw-stat-val">
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Input / Output</div>
+                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
                             {fmtTokens(ctxInfo.input_tokens)} / {fmtTokens(ctxInfo.output_tokens)}
                           </div>
                         </div>
                         <div>
-                          <div className="dsw-stat-label">Cached</div>
-                          <div className="dsw-stat-val">{fmtTokens(ctxInfo.cache_read_tokens)}</div>
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cached</div>
+                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                            {fmtTokens(ctxInfo.cache_read_tokens)}
+                          </div>
                         </div>
                         <div>
-                          <div className="dsw-stat-label">Turns</div>
-                          <div className="dsw-stat-val">{ctxInfo.turns}</div>
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Turns</div>
+                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                            {ctxInfo.turns}
+                          </div>
                         </div>
                         <div>
-                          <div className="dsw-stat-label">Cost</div>
-                          <div className="dsw-stat-val">{ctxInfo.cost_display || '—'}</div>
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cost</div>
+                          <div style={{ fontFamily: 'var(--ds-font-family-code)', fontWeight: 500 }}>
+                            {ctxInfo.cost_display || '—'}
+                          </div>
                         </div>
                       </div>
                     </div>
                   )}
 
                   {snapshot && (
-                    <div className="dsw-stat-card">
-                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+                    <div
+                      style={{
+                        padding: 14,
+                        borderRadius: 'var(--dsw-radius-lg)',
+                        border: '0.5px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-markdown-code-block)',
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>
                         Workers ({snapshot.workers.length})
                       </div>
                       {snapshot.workers.length === 0 ? (
-                        <div style={{ fontSize: 12, color: 'var(--dsw-text-muted)' }}>
-                          Worker starts on first prompt.
+                        <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                          Worker starts automatically on first prompt.
                         </div>
                       ) : (
                         snapshot.workers.map((w) => (
@@ -519,18 +581,24 @@ export function InspectorPanel({
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
-                              padding: '5px 0',
-                              borderTop: '1px solid var(--dsw-border-subtle)',
-                              fontSize: 12,
+                              padding: '6px 0',
+                              borderTop: '0.5px solid var(--dsw-alias-border-l1)',
+                              fontSize: 12.5,
                             }}
                           >
-                            <span style={{ fontFamily: 'var(--dsw-font-mono)' }}>
+                            <span style={{ fontFamily: 'var(--ds-font-family-code)' }}>
                               {w.worker_id} · {w.model || w.provider || 'booting'}
                             </span>
                             <span
-                              className={`dsw-tool-badge ${
-                                w.busy ? 'run' : w.alive ? 'ok' : 'err'
-                              }`}
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: w.busy
+                                  ? 'var(--dsw-alias-state-business-primary)'
+                                  : w.alive
+                                    ? 'var(--dsw-alias-state-success-primary)'
+                                    : 'var(--dsw-alias-state-error-primary)',
+                              }}
                             >
                               {w.busy ? 'busy' : w.alive ? 'idle' : 'exited'}
                             </span>
@@ -541,27 +609,27 @@ export function InspectorPanel({
                   )}
 
                   {snapshot?.capabilities.supports_worktree_isolation && (
-                    <div className="dsw-stat-card">
-                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
-                        Spawn Parallel Worker
-                      </div>
+                    <div
+                      style={{
+                        padding: 14,
+                        borderRadius: 'var(--dsw-radius-lg)',
+                        border: '0.5px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-markdown-code-block)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 500 }}>Spawn Parallel Worker</div>
                       <input
                         type="text"
-                        className="dsw-input"
-                        style={{ width: '100%', marginBottom: 8, height: 30, fontSize: 12 }}
+                        className="dsh-modal-input"
+                        style={{ height: 34, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12.5 }}
                         placeholder="Optional initial task prompt…"
                         value={spawnPrompt}
                         onChange={(e) => setSpawnPrompt(e.target.value)}
                       />
-                      <div
-                        style={{
-                          display: 'flex',
-                          gap: 12,
-                          fontSize: 12,
-                          color: 'var(--dsw-text-secondary)',
-                          marginBottom: 10,
-                        }}
-                      >
+                      <div style={{ display: 'flex', gap: 14, fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)' }}>
                         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <input
                             type="checkbox"
@@ -581,14 +649,14 @@ export function InspectorPanel({
                       </div>
                       <button
                         type="button"
-                        className="dsw-btn-secondary"
-                        style={{ width: '100%', height: 28, fontSize: 12 }}
+                        className="dsh-btn-ghost"
+                        style={{ height: 32, width: '100%' }}
                         onClick={() => {
                           onSpawnWorker(spawnPrompt.trim(), spawnWorktree, spawnFork);
                           setSpawnPrompt('');
                         }}
                       >
-                        <Plus size={13} />
+                        <Plus size={14} />
                         <span>Spawn Worker</span>
                       </button>
                     </div>

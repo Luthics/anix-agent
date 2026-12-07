@@ -16,34 +16,34 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
   const isEditing = editingId === front.id;
 
   return (
-    <div className="dsw-dock-wrap">
-      <div className="dsw-approval-card">
-        <div className="dsw-approval-head">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+    <div className="dsh-approval-outer">
+      <div className="dsh-approval-card">
+        <div className="dsh-approval-strip">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <ShieldAlert size={15} />
             <span>
               Command approval required [{front.worker_id}]
-              {approvals.length > 1 ? ` (+${approvals.length - 1} queued)` : ''}
+              {approvals.length > 1 ? ` · +${approvals.length - 1} queued` : ''}
             </span>
           </span>
           <span
             style={{
-              fontFamily: 'var(--dsw-font-mono)',
-              fontSize: 11,
+              fontFamily: 'var(--ds-font-family-code)',
+              fontSize: 11.5,
               fontWeight: 400,
-              color: 'var(--dsw-text-muted)',
+              opacity: 0.85,
             }}
           >
             {front.cwd}
           </span>
         </div>
 
-        {isEditing ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+        <div className="dsh-approval-body">
+          {isEditing ? (
             <input
               type="text"
-              className="dsw-input"
-              style={{ fontFamily: 'var(--dsw-font-mono)', fontSize: 12 }}
+              className="dsh-modal-input"
+              style={{ height: 38, fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
               value={editedCmd}
               autoFocus
               onChange={(e) => setEditedCmd(e.target.value)}
@@ -55,65 +55,47 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 if (e.key === 'Escape') setEditingId(null);
               }}
             />
-            <div className="dsw-approval-actions">
+          ) : (
+            <pre className="dsh-approval-cmd">$ {front.cmd}</pre>
+          )}
+        </div>
+
+        <div className="dsh-approval-actions">
+          {isEditing ? (
+            <>
               <button
                 type="button"
-                className="dsw-btn-primary"
-                style={{ height: 28, fontSize: 12 }}
+                className="dsh-btn-ghost"
+                onClick={() => setEditingId(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="dsh-btn-primary"
                 onClick={() => {
                   if (!editedCmd.trim()) return;
                   onResolve(front.id, { action: 'edit', cmd: editedCmd.trim() });
                   setEditingId(null);
                 }}
               >
-                Run edited command
+                Run edited
               </button>
+            </>
+          ) : (
+            <>
               <button
                 type="button"
-                className="dsw-btn-secondary"
-                style={{ height: 28, fontSize: 12 }}
-                onClick={() => setEditingId(null)}
+                className="dsh-btn-ghost danger"
+                onClick={() =>
+                  onResolve(front.id, { action: 'deny', reason: 'Denied by user in WebUI' })
+                }
               >
-                Cancel
+                Deny
               </button>
-            </div>
-          </div>
-        ) : (
-          <>
-            <pre className="dsw-approval-cmd">$ {front.cmd}</pre>
-            <div className="dsw-approval-actions">
               <button
                 type="button"
-                className="dsw-btn-primary"
-                style={{ height: 28, fontSize: 12 }}
-                onClick={() => onResolve(front.id, { action: 'allow_once' })}
-              >
-                Allow once
-              </button>
-              {front.always_allow_bin && (
-                <>
-                  <button
-                    type="button"
-                    className="dsw-btn-secondary"
-                    style={{ height: 28, fontSize: 12 }}
-                    onClick={() => onResolve(front.id, { action: 'allow_always_session' })}
-                  >
-                    Allow `{front.always_allow_bin}` (session)
-                  </button>
-                  <button
-                    type="button"
-                    className="dsw-btn-secondary"
-                    style={{ height: 28, fontSize: 12 }}
-                    onClick={() => onResolve(front.id, { action: 'allow_always_persistent' })}
-                  >
-                    Always allow
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="dsw-btn-secondary"
-                style={{ height: 28, fontSize: 12 }}
+                className="dsh-btn-ghost"
                 onClick={() => {
                   setEditedCmd(front.cmd);
                   setEditingId(front.id);
@@ -121,19 +103,34 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               >
                 Edit
               </button>
+              {front.always_allow_bin && (
+                <>
+                  <button
+                    type="button"
+                    className="dsh-btn-ghost"
+                    onClick={() => onResolve(front.id, { action: 'allow_always_session' })}
+                  >
+                    Allow `{front.always_allow_bin}` (session)
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-btn-ghost"
+                    onClick={() => onResolve(front.id, { action: 'allow_always_persistent' })}
+                  >
+                    Always
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                className="dsw-btn-secondary"
-                style={{ height: 28, fontSize: 12, color: 'var(--dsw-danger)' }}
-                onClick={() =>
-                  onResolve(front.id, { action: 'deny', reason: 'Denied by user in WebUI' })
-                }
+                className="dsh-btn-primary"
+                onClick={() => onResolve(front.id, { action: 'allow_once' })}
               >
-                Deny
+                Allow once
               </button>
-            </div>
-          </>
-        )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

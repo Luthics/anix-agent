@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { ChevronDown, Folder, Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
@@ -9,6 +9,26 @@ import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
+import { shortPath } from './lib/format';
+
+const STARTERS = [
+  'Summarize this repository architecture',
+  'Review uncommitted git changes',
+  'Run tests and diagnose failures',
+  'Explain the recent commits',
+];
+
+function HeroBrandMark() {
+  return (
+    <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect width="24" height="24" rx="7" fill="currentColor" />
+      <path
+        d="M12 5.4L17.9 18.2H14.95L13.7 15.35H10.3L9.05 18.2H6.1L12 5.4ZM12 10.4L10.95 13.15H13.05L12 10.4Z"
+        fill="var(--dsw-alias-label-primary-inverted)"
+      />
+    </svg>
+  );
+}
 
 export function App() {
   const { pref: themePref, setPref: setThemePref } = useTheme();
@@ -28,22 +48,38 @@ export function App() {
   } = useWorkbench();
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(260);
+  const [sidebarDragging, setSidebarDragging] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
-  const [inspectorWidth, setInspectorWidth] = useState(380);
+  const [inspectorWidth, setInspectorWidth] = useState(390);
   const [newModalOpen, setNewModalOpen] = useState(false);
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
     setInspectorTab((prev) => (prev === tab ? null : tab));
   }, []);
 
-  // Close WAL Tree tab automatically if user switches to an ACP session
+  // Resizable left sidebar sash
+  useEffect(() => {
+    if (!sidebarDragging) return;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.min(400, Math.max(210, e.clientX));
+      setSidebarWidth(next);
+    };
+    const onUp = () => setSidebarDragging(false);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [sidebarDragging]);
+
   useEffect(() => {
     if (inspectorTab === 'tree' && snapshot && !snapshot.capabilities.supports_wal_tree) {
       setInspectorTab('info');
     }
   }, [inspectorTab, snapshot]);
 
-  // Global keyboard shortcuts (DSH style: Mod+B sidebar, Mod+J inspector, Mod+K new session)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -80,11 +116,65 @@ export function App() {
     [sendCommand, snapshot],
   );
 
+  const isHero = Boolean(
+    snapshot && snapshot.timeline.items.length === 0 && !snapshot.acp_replay_pending,
+  );
+  const acpProfile =
+    snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+
+  const activeSessionMeta = sessions.find((s) => s.id === snapshot?.session_id);
+
+  const composerElement = (variant: 'hero' | 'docked') => (
+    <Composer
+      variant={variant}
+      host={host}
+      snapshot={snapshot}
+      fallbackModel={activeSessionMeta?.model}
+      onSend={handleSend}
+      onInterrupt={() => {
+        if (!snapshot) return;
+        sendCommand({
+          type: 'interrupt',
+          session_id: snapshot.session_id,
+          worker_id: snapshot.focused_worker,
+        });
+      }}
+      onSetModel={(model, effort) => {
+        if (!snapshot) return;
+        sendCommand({
+          type: 'set_model',
+          session_id: snapshot.session_id,
+          model,
+          effort,
+        });
+      }}
+      onSetPolicy={(policy) => {
+        if (!snapshot) return;
+        sendCommand({
+          type: 'set_policy',
+          session_id: snapshot.session_id,
+          policy,
+        });
+      }}
+      onCompact={() => {
+        if (!snapshot) return;
+        sendCommand({
+          type: 'compact',
+          session_id: snapshot.session_id,
+          worker_id: snapshot.focused_worker,
+        });
+      }}
+      onError={(msg) => pushToast(msg, 'error')}
+    />
+  );
+
   return (
-    <div className="dsw-shell">
+    <div className="dsh-frame">
       <Sidebar
+        width={sidebarWidth}
+        dragging={sidebarDragging}
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed(true)}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         host={host}
         sessions={sessions}
         activeSessionId={snapshot?.session_id ?? null}
@@ -98,10 +188,16 @@ export function App() {
         onChangeTheme={setThemePref}
       />
 
-      <main className="dsw-main">
+      {!sidebarCollapsed && (
+        <div
+          className={`dsh-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
+          onMouseDown={() => setSidebarDragging(true)}
+        />
+      )}
+
+      <main className="dsh-center">
         <Header
-          sidebarCollapsed={sidebarCollapsed}
-          onExpandSidebar={() => setSidebarCollapsed(false)}
+          isHero={isHero}
           snapshot={snapshot}
           wsStatus={wsStatus}
           inspectorTab={inspectorTab}
@@ -124,61 +220,74 @@ export function App() {
           }}
         />
 
-        <Timeline snapshot={snapshot} onQuickPrompt={(t) => handleSend(t, [])} />
+        {!snapshot ? (
+          <div className="dsh-hero-root">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
+              <Loader2 size={16} className="dsh-spin" />
+              <span>Connecting to Anix Workbench…</span>
+            </div>
+          </div>
+        ) : isHero ? (
+          <div className="dsh-hero-root">
+            <div className="dsh-hero-stack">
+              <div className="dsh-hero-headline">
+                <span className="dsh-hero-mark">
+                  <HeroBrandMark />
+                </span>
+                <span>Anix Workbench</span>
+                <span className="dsh-hero-sup">
+                  {acpProfile ? `acp:${acpProfile}` : host ? `v${host.version}` : 'local'}
+                </span>
+              </div>
 
-        {snapshot && (
-          <ApprovalBanner
-            approvals={snapshot.pending_approvals}
-            onResolve={(approval_id, decision) =>
-              sendCommand({
-                type: 'resolve_approval',
-                session_id: snapshot.session_id,
-                approval_id,
-                decision,
-              })
-            }
-          />
+              <div className="dsh-hero-ws-row">
+                <button
+                  type="button"
+                  className="dsh-hero-ws-btn"
+                  title={snapshot.cwd}
+                  onClick={() => setNewModalOpen(true)}
+                >
+                  <Folder size={14} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {shortPath(snapshot.cwd)}
+                  </span>
+                  <ChevronDown size={13} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                </button>
+              </div>
+
+              {composerElement('hero')}
+
+              <div className="dsh-hero-starters">
+                {STARTERS.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className="dsh-starter-pill"
+                    onClick={() => handleSend(s, [])}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <Timeline snapshot={snapshot} />
+            <ApprovalBanner
+              approvals={snapshot.pending_approvals}
+              onResolve={(approval_id, decision) =>
+                sendCommand({
+                  type: 'resolve_approval',
+                  session_id: snapshot.session_id,
+                  approval_id,
+                  decision,
+                })
+              }
+            />
+            {composerElement('docked')}
+          </>
         )}
-
-        <Composer
-          host={host}
-          snapshot={snapshot}
-          onSend={handleSend}
-          onInterrupt={() => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'interrupt',
-              session_id: snapshot.session_id,
-              worker_id: snapshot.focused_worker,
-            });
-          }}
-          onSetModel={(model, effort) => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'set_model',
-              session_id: snapshot.session_id,
-              model,
-              effort,
-            });
-          }}
-          onSetPolicy={(policy) => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'set_policy',
-              session_id: snapshot.session_id,
-              policy,
-            });
-          }}
-          onCompact={() => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'compact',
-              session_id: snapshot.session_id,
-              worker_id: snapshot.focused_worker,
-            });
-          }}
-          onError={(msg) => pushToast(msg, 'error')}
-        />
       </main>
 
       <InspectorPanel
@@ -224,10 +333,10 @@ export function App() {
       />
 
       {toasts.length > 0 && (
-        <div className="dsw-toasts">
+        <div className="dsh-toasts">
           {toasts.map((t) => (
-            <div key={t.id} className={`dsw-toast${t.kind === 'error' ? ' error' : ''}`}>
-              <span style={{ flex: 1 }}>{t.text}</span>
+            <div key={t.id} className={`dsh-toast${t.kind === 'error' ? ' error' : ''}`}>
+              <span>{t.text}</span>
               <button type="button" onClick={() => dismissToast(t.id)}>
                 <X size={13} />
               </button>
