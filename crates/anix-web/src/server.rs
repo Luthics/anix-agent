@@ -41,6 +41,12 @@ struct DiffQuery {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct TreeQuery {
+    limit: Option<usize>,
+    token: Option<String>,
+}
+
 fn check_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -123,7 +129,11 @@ async fn api_host(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    Json(state.engine.host_info()).into_response()
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.host_info()).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn api_list_sessions(
@@ -134,7 +144,11 @@ async fn api_list_sessions(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    Json(state.engine.list_sessions()).into_response()
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.list_sessions()).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn api_create_session(
@@ -198,18 +212,21 @@ async fn api_session_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<TreeQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    match state.engine.get_wal_tree(&id) {
-        Ok(tree) => Json(tree).into_response(),
-        Err(msg) => (
+    let limit = Some(q.limit.unwrap_or(120));
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.get_wal_tree(&id, limit)).await {
+        Ok(Ok(tree)) => Json(tree).into_response(),
+        Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
@@ -222,13 +239,15 @@ async fn api_session_context(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    match state.engine.get_context_breakdown(&id) {
-        Ok(bd) => Json(bd).into_response(),
-        Err(msg) => (
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.get_context_breakdown(&id)).await {
+        Ok(Ok(bd)) => Json(bd).into_response(),
+        Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
@@ -240,7 +259,12 @@ async fn api_diff(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    Json(state.engine.get_diff(q.session_id.as_deref())).into_response()
+    let engine = state.engine.clone();
+    let sid = q.session_id;
+    match tokio::task::spawn_blocking(move || engine.get_diff(sid.as_deref())).await {
+        Ok(diff) => Json(diff).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn api_upload_media(
@@ -324,11 +348,14 @@ async fn handle_ws_client(
     let mut rx = engine.subscribe_events();
     let mut subscribed_session: Option<String> = initial_session;
 
-    // Immediately push snapshot for initial or active session.
+    // Immediately push snapshot for initial or active session (without blocking Tokio workers).
     let init_sid = subscribed_session
         .clone()
-        .unwrap_or_else(|| engine.host_info().active_session_id);
-    if let Ok(snap) = engine.open_or_get_session(&init_sid) {
+        .unwrap_or_else(|| engine.active_session_id());
+    let eng_init = engine.clone();
+    if let Ok(Ok(snap)) =
+        tokio::task::spawn_blocking(move || eng_init.open_or_get_session(&init_sid)).await
+    {
         subscribed_session = Some(snap.session_id.clone());
         let ev = ServerEvent::Snapshot {
             snapshot: Box::new(snap),
@@ -385,19 +412,33 @@ async fn handle_ws_client(
                                 if let ClientCommand::Subscribe { ref session_id } = cmd {
                                     subscribed_session = Some(session_id.clone());
                                 }
-                                match engine.execute_command(cmd) {
-                                    Ok(Some(direct_ev)) => {
+                                let eng_cmd = engine.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    eng_cmd.execute_command(cmd)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(Some(direct_ev))) => {
                                         if let Ok(json) = serde_json::to_string(&direct_ev)
                                             && ws_tx.send(Message::Text(json.into())).await.is_err()
                                         {
                                             break;
                                         }
                                     }
-                                    Ok(None) => {}
-                                    Err(message) => {
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(message)) => {
                                         let err_ev = ServerEvent::Error {
                                             session_id: subscribed_session.clone(),
                                             message,
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&err_ev) {
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let err_ev = ServerEvent::Error {
+                                            session_id: subscribed_session.clone(),
+                                            message: err.to_string(),
                                         };
                                         if let Ok(json) = serde_json::to_string(&err_ev) {
                                             let _ = ws_tx.send(Message::Text(json.into())).await;

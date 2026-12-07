@@ -182,7 +182,7 @@ impl WorkbenchEngine {
             let replay = load_recent_replay(
                 &initial_session.meta.active_wal,
                 initial_session.meta.active_leaf,
-                200,
+                40,
             );
             if !replay.is_empty() {
                 initial_session
@@ -452,96 +452,132 @@ impl WorkbenchEngine {
         }
     }
 
-    pub fn host_info(&self) -> HostInfo {
-        let guard = self.inner.lock().unwrap();
-        let cwd = guard.host.store.cwd.clone();
-        let (git_branch, git_dirty) = detect_git_status(&cwd);
-        let known_models = collect_known_models(&guard.host);
-        let configured_providers = guard
+    pub fn active_session_id(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap()
             .host
-            .configured_providers
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
+            .active_session_id()
+            .to_owned()
+    }
+
+    pub fn host_info(&self) -> HostInfo {
+        let (
+            cwd,
+            known_models,
+            configured_providers,
+            acp_available,
+            open_sessions,
+            active_session_id,
+        ) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.host.store.cwd.clone(),
+                collect_known_models(&guard.host),
+                guard
+                    .host
+                    .configured_providers
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect(),
+                guard.host.acp_bin.is_some(),
+                guard
+                    .host
+                    .open_session_ids()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                guard.host.active_session_id().to_owned(),
+            )
+        };
+        let (git_branch, git_dirty) = detect_git_status(&cwd);
         HostInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             cwd: cwd.display().to_string(),
             hostname: detect_hostname(),
             git_branch,
             git_dirty,
-            acp_available: guard.host.acp_bin.is_some(),
-            open_sessions: guard
-                .host
-                .open_session_ids()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            active_session_id: guard.host.active_session_id().to_owned(),
+            acp_available,
+            open_sessions,
+            active_session_id,
             known_models,
             configured_providers,
         }
     }
 
     pub fn list_sessions(&self) -> Vec<SessionListItem> {
-        let guard = self.inner.lock().unwrap();
-        let mut out: Vec<SessionListItem> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        // Include open in-memory draft sessions first (so newly created unpersisted drafts appear).
-        for sid in guard.host.open_session_ids() {
-            if let Some(sess) = guard.host.session(sid)
-                && !sess.persisted
-            {
-                seen.insert(sess.meta.id.clone());
-                out.push(SessionListItem {
-                    id: sess.meta.id.clone(),
-                    title: sess.meta.title.clone(),
-                    cwd: sess.meta.cwd.display().to_string(),
-                    is_current_project: true,
-                    updated_at: sess.meta.updated_at.clone(),
-                    model: sess
-                        .meta
-                        .model
-                        .clone()
-                        .or_else(|| Some(sess.draft_model.clone())),
-                    provider: sess
-                        .meta
-                        .provider
-                        .clone()
-                        .or_else(|| Some(sess.draft_provider.clone())),
-                    acp_profile: sess.meta.acp_profile.clone(),
-                    acp_session_id: sess.meta.acp_session_id.clone(),
-                    turn_count: 0,
-                    is_open: true,
-                    is_busy: sess.any_worker_busy(),
-                    has_pending_approval: !sess.approvals.is_empty(),
-                });
+        let (store, open_meta, drafts) = {
+            let guard = self.inner.lock().unwrap();
+            let mut open_meta: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+            let mut drafts: Vec<SessionListItem> = Vec::new();
+            for sid in guard.host.open_session_ids() {
+                if let Some(sess) = guard.host.session(sid) {
+                    let is_busy = sess.any_worker_busy();
+                    let has_apr = !sess.approvals.is_empty();
+                    open_meta.insert(
+                        sess.meta.id.clone(),
+                        (
+                            sess.meta.title.clone(),
+                            sess.meta.updated_at.clone(),
+                            is_busy,
+                            has_apr,
+                        ),
+                    );
+                    if !sess.persisted {
+                        drafts.push(SessionListItem {
+                            id: sess.meta.id.clone(),
+                            title: sess.meta.title.clone(),
+                            cwd: sess.meta.cwd.display().to_string(),
+                            is_current_project: true,
+                            updated_at: sess.meta.updated_at.clone(),
+                            model: sess
+                                .meta
+                                .model
+                                .clone()
+                                .or_else(|| Some(sess.draft_model.clone())),
+                            provider: sess
+                                .meta
+                                .provider
+                                .clone()
+                                .or_else(|| Some(sess.draft_provider.clone())),
+                            acp_profile: sess.meta.acp_profile.clone(),
+                            acp_session_id: sess.meta.acp_session_id.clone(),
+                            turn_count: 0,
+                            is_open: true,
+                            is_busy,
+                            has_pending_approval: has_apr,
+                        });
+                    }
+                }
             }
-        }
+            (guard.host.store.clone(), open_meta, drafts)
+        };
 
-        for item in guard.host.store.list_all_sessions() {
+        let mut out = drafts;
+        let mut seen: HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
+        for item in store.list_all_sessions() {
             if !seen.insert(item.meta.id.clone()) {
                 continue;
             }
-            let open_sess = guard.host.session(&item.meta.id);
+            let open = open_meta.get(&item.meta.id);
             out.push(SessionListItem {
                 id: item.meta.id,
-                title: open_sess
-                    .map(|s| s.meta.title.clone())
+                title: open
+                    .map(|(t, _, _, _)| t.clone())
                     .unwrap_or(item.meta.title),
                 cwd: item.meta.cwd.display().to_string(),
                 is_current_project: item.is_current_project,
-                updated_at: open_sess
-                    .map(|s| s.meta.updated_at.clone())
+                updated_at: open
+                    .map(|(_, u, _, _)| u.clone())
                     .unwrap_or(item.meta.updated_at),
                 model: item.meta.model,
                 provider: item.meta.provider,
                 acp_profile: item.meta.acp_profile,
                 acp_session_id: item.meta.acp_session_id,
                 turn_count: item.turn_count,
-                is_open: open_sess.is_some(),
-                is_busy: open_sess.is_some_and(SessionRuntime::any_worker_busy),
-                has_pending_approval: open_sess.is_some_and(|s| !s.approvals.is_empty()),
+                is_open: open.is_some(),
+                is_busy: open.is_some_and(|(_, _, b, _)| *b),
+                has_pending_approval: open.is_some_and(|(_, _, _, a)| *a),
             });
         }
         out
@@ -605,7 +641,7 @@ impl WorkbenchEngine {
             acp_replay_pending,
         );
         if sess.meta.acp_profile.is_none() {
-            let replay = load_recent_replay(&sess.meta.active_wal, sess.meta.active_leaf, 200);
+            let replay = load_recent_replay(&sess.meta.active_wal, sess.meta.active_leaf, 40);
             if !replay.is_empty() {
                 sess.timeline.seed_from_wal_replay("main", &replay);
             }
@@ -725,23 +761,29 @@ impl WorkbenchEngine {
         Ok(())
     }
 
-    pub fn get_wal_tree(&self, session_id: &str) -> Result<WalTreeResponse, String> {
-        let guard = self.inner.lock().unwrap();
-        let (wal_path, leaf, is_acp) = if let Some(sess) = guard.host.session(session_id) {
-            let is_acp = !sess.capabilities.supports_wal_tree;
-            let (w, l) = sess
-                .focused()
-                .map(|st| (st.handle.spec.wal_path.clone(), st.handle.current_leaf))
-                .unwrap_or_else(|| (sess.meta.active_wal.clone(), sess.meta.active_leaf));
-            (w, l, is_acp)
-        } else if let Some((_, meta)) = guard.host.store.find_session(session_id) {
-            (
-                meta.active_wal,
-                meta.active_leaf,
-                meta.acp_profile.is_some(),
-            )
-        } else {
-            return Err(format!("session `{session_id}` not found"));
+    pub fn get_wal_tree(
+        &self,
+        session_id: &str,
+        max_nodes: Option<usize>,
+    ) -> Result<WalTreeResponse, String> {
+        let (wal_path, leaf, is_acp) = {
+            let guard = self.inner.lock().unwrap();
+            if let Some(sess) = guard.host.session(session_id) {
+                let is_acp = !sess.capabilities.supports_wal_tree;
+                let (w, l) = sess
+                    .focused()
+                    .map(|st| (st.handle.spec.wal_path.clone(), st.handle.current_leaf))
+                    .unwrap_or_else(|| (sess.meta.active_wal.clone(), sess.meta.active_leaf));
+                (w, l, is_acp)
+            } else if let Some((_, meta)) = guard.host.store.find_session(session_id) {
+                (
+                    meta.active_wal,
+                    meta.active_leaf,
+                    meta.acp_profile.is_some(),
+                )
+            } else {
+                return Err(format!("session `{session_id}` not found"));
+            }
         };
 
         if is_acp {
@@ -818,13 +860,20 @@ impl WorkbenchEngine {
             });
         }
 
+        let total_nodes = nodes.len();
         let branch_count =
-            children_count.values().filter(|&&c| c > 1).count() + usize::from(!nodes.is_empty());
+            children_count.values().filter(|&&c| c > 1).count() + usize::from(total_nodes > 0);
+        if let Some(limit) = max_nodes
+            && limit > 0
+            && nodes.len() > limit
+        {
+            nodes = nodes.split_off(nodes.len() - limit);
+        }
         Ok(WalTreeResponse {
             session_id: session_id.to_owned(),
             supported: true,
             active_leaf: graph.head_id.or(leaf),
-            total_nodes: nodes.len(),
+            total_nodes,
             branch_count,
             nodes,
         })
