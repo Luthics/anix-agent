@@ -1,0 +1,314 @@
+//! Stateless stdio MCP Server (`anix-acp mcp`) injected into ACP sessions via `session/new` /
+//! `session/load` (`mcpServers`).
+//!
+//! Acts purely as a thin JSON-RPC 2.0 stdio <-> `ANIX_ACP_CTL` UDS proxy to the parent
+//! `anix-acp bridge` Supervisor. Never writes diagnostics to `stdout` (JSON-RPC only).
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::supervisor::{DelegateRequest, discover_agents, run_once};
+
+const MCP_PROTOCOL_FALLBACK: &str = "2024-11-05";
+
+/// Run the stdio MCP server loop until EOF on stdin.
+pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
+    let ctl_sock = ctl_sock_override.or_else(|| {
+        std::env::var("ANIX_ACP_CTL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line_res in BufReader::new(stdin.lock()).lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let resp = match method {
+            "initialize" => {
+                let ver = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(MCP_PROTOCOL_FALLBACK);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": ver,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "anix",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                    }
+                }))
+            }
+            "notifications/initialized" | "notifications/cancelled" => None,
+            "ping" => id.map(|req_id| json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })),
+            "tools/list" => id.map(|req_id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "tools": tool_definitions() }
+                })
+            }),
+            "tools/call" => id.map(|req_id| {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (text, is_error) = handle_tool_call(ctl_sock.as_deref(), name, args);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error,
+                    }
+                })
+            }),
+            _ => id.map(|req_id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("method `{method}` not supported") }
+                })
+            }),
+        };
+
+        if let Some(frame) = resp
+            && let Ok(encoded) = serde_json::to_string(&frame)
+            && (writeln!(out, "{encoded}").is_err() || out.flush().is_err())
+        {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "list_agents",
+            "description": "List available heterogeneous coding agents managed by Anix (e.g. `codex`, `agy`, `claude`, `gemini`, and native `anix`), including installation status, native models, remaining delegation budget, and supported workspace modes. Use this before delegating across different CLI agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "delegate",
+            "description": "Start a new delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`). Use this for cross-vendor / heterogeneous delegation (use your own native subagent tool for same-vendor tasks). Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}`. Once finished, you can continue the SAME conversation (preserving full history & worktree) via `send(id, message)`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "description": "Target agent backend: `codex`, `agy`, `claude`, `gemini`, or `anix`."
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Self-contained task instructions (goal, constraints, expected output)."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "enum": ["readonly", "worktree"],
+                        "description": "`readonly` (default, safe inspection) or `worktree` (isolated git worktree branch; never auto-merged)."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional target model ID (e.g. `gpt-6.2-sol`, `claude-opus-5-5`, or `provider/model` for `anix`)."
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "Optional reasoning effort level (e.g. `low`, `medium`, `high`, `xhigh`, `max`)."
+                    },
+                    "context_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional relevant file paths for the subagent to inspect."
+                    },
+                    "wait_s": {
+                        "type": "integer",
+                        "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."
+                    }
+                },
+                "required": ["profile", "task"]
+            }
+        },
+        {
+            "name": "send",
+            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `main.1`), resuming its exact prior conversation history (via ACP `session/load` or native `anix` Tree WAL) and reusing its same worktree/workspace. Waits up to `wait_s` seconds (default 45s).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Existing subagent ID returned by `delegate` (e.g. `main.1`)."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Follow-up instruction or question for the subagent."
+                    },
+                    "wait_s": {
+                        "type": "integer",
+                        "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."
+                    }
+                },
+                "required": ["id", "message"]
+            }
+        },
+        {
+            "name": "wait",
+            "description": "Wait for one or more delegated Anix subagents to finish (returns as soon as any completes or when `timeout_s` elapses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Subagent IDs returned by `delegate` (omit or pass [] to wait on any active subagent)."
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "Max seconds to wait (default 45, max 120)."
+                    }
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "cancel",
+            "description": "Cancel a running delegated Anix subagent by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Subagent ID returned by `delegate`."
+                    }
+                },
+                "required": ["id"]
+            }
+        }
+    ])
+}
+
+fn handle_tool_call(ctl_sock: Option<&Path>, name: &str, args: Value) -> (String, bool) {
+    if let Some(sock) = ctl_sock {
+        match query_supervisor_uds(sock, name, args.clone()) {
+            Ok(val) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if ok {
+                    let result = val.get("result").cloned().unwrap_or(Value::Null);
+                    return (
+                        serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into()),
+                        false,
+                    );
+                }
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("supervisor error");
+                return (err.to_owned(), true);
+            }
+            Err(err) => {
+                // Only fall back to standalone `run_once` if `delegate` or `list_agents` was called.
+                if name == "list_agents" {
+                    let fallback = json!({
+                        "agents": discover_agents(),
+                        "note": format!("supervisor UDS unavailable ({err}); standalone fallback"),
+                    });
+                    return (
+                        serde_json::to_string_pretty(&fallback).unwrap_or_else(|_| "{}".into()),
+                        false,
+                    );
+                }
+                if name != "delegate" {
+                    return (
+                        format!("failed connecting to Anix supervisor UDS: {err}"),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // Standalone fallback when `ANIX_ACP_CTL` is not set or unreachable.
+    match name {
+        "list_agents" => {
+            let out = json!({ "agents": discover_agents() });
+            (
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()),
+                false,
+            )
+        }
+        "delegate" => match serde_json::from_value::<DelegateRequest>(args) {
+            Ok(dreq) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                match run_once(dreq, &cwd, None) {
+                    Ok(snap) => (
+                        serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into()),
+                        false,
+                    ),
+                    Err(err) => (err, true),
+                }
+            }
+            Err(err) => (format!("invalid delegate arguments: {err}"), true),
+        },
+        _ => (
+            format!("tool `{name}` requires an active Anix supervisor (`ANIX_ACP_CTL`)"),
+            true,
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, String> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock)
+        .map_err(|e| format!("connect `{}` failed: {e}", sock.display()))?;
+    let payload = json!({ "op": op, "params": params });
+    let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    stream
+        .write_all(format!("{encoded}\n").as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write to supervisor failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read from supervisor failed: {e}"))?;
+    if n == 0 {
+        return Err("supervisor closed connection".to_owned());
+    }
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid supervisor response: {e}"))
+}
+
+#[cfg(not(unix))]
+fn query_supervisor_uds(_sock: &Path, _op: &str, _params: Value) -> Result<Value, String> {
+    Err("supervisor UDS is only supported on Unix targets".to_owned())
+}

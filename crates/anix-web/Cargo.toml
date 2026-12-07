@@ -3,14 +3,11 @@ name = "anix-web"
 version = "0.0.5"
 edition = "2024"
 rust-version = "1.85"
-description = "Single-binary Layer 3 WebUI workbench server for Anix (Axum HTTP/WS + embedded frontend)"
+description = "Unified WebUI + Hive Mesh Axum server crate for anix-agent"
 license = "Apache-2.0"
 
-[[bin]]
-name = "anix-web"
-path = "src/main.rs"
-
 [dependencies]
+anix-hive = { path = "../anix-hive" }
 anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 clap = { version = "4", features = ["derive", "env"] }

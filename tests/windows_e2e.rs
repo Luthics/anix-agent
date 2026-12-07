@@ -13,15 +13,15 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anix_tui::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval};
-use anix_tui::platform::{
+use anix_agent::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval};
+use anix_agent::platform::{
     StopSignal, canonicalize_display, detect_hostname, local_time_hm_hms, local_tz_offset_secs,
     sample_cpu_pct, sample_mem_pct,
 };
-use anix_tui::worker::{WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec};
+use anix_agent::worker::{WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec};
 
 fn anix_tui_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anix-tui"))
+    PathBuf::from(env!("CARGO_BIN_EXE_anix-agent"))
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -184,7 +184,7 @@ fn approve_wrap_loopback_ipc_allow_edit_deny_fail_closed_and_auth() {
 
 #[test]
 fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
-    let Ok(anix_bin) = anix_tui::session::resolve_anix_bin(None) else {
+    let Ok(anix_bin) = anix_agent::session::resolve_anix_bin(None) else {
         // Skip if Layer 1 `anix.exe` is not installed yet.
         return;
     };

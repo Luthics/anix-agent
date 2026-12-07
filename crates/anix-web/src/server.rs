@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use anix_hive::{MeshSharedState, build_mesh_router};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -13,19 +15,29 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::Embed;
 use serde::Deserialize;
-use workbench_proto::{ClientCommand, CreateSessionRequest, ServerEvent};
+use workbench_proto::{ClientCommand, CreateSessionRequest, HostInfo, ServerEvent};
 
 use crate::engine::WorkbenchEngine;
+
+const HOST_CACHE_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Embed)]
 #[folder = "web/dist"]
 struct WebAssets;
 
 #[derive(Clone, Debug)]
+pub struct HiveWebState {
+    pub mesh_shared: Arc<MeshSharedState>,
+    pub gateway_inbox: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct AppState {
     pub engine: WorkbenchEngine,
     pub auth_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
+    pub hive: Option<HiveWebState>,
+    pub host_cache: Arc<tokio::sync::RwLock<Option<(Instant, HostInfo)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,10 +91,17 @@ fn check_auth(
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let mesh_router = state
+        .hive
+        .as_ref()
+        .map(|h| build_mesh_router(Arc::clone(&h.mesh_shared)));
+
+    let base = Router::new()
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_asset))
         .route("/api/host", get(api_host))
+        .route("/api/hive/status", get(api_hive_status))
+        .route("/api/hive/send", post(api_hive_send))
         .route("/api/external-sessions", get(api_external_sessions))
         .route(
             "/api/sessions",
@@ -100,7 +119,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/media/{id}", get(api_get_media))
         .route("/ws", get(ws_handler))
         .fallback(get(serve_spa_fallback))
-        .with_state(state)
+        .with_state(state);
+
+    match mesh_router {
+        Some(mesh) => base.merge(mesh),
+        None => base,
+    }
 }
 
 fn serve_embedded_file(path: &str, immutable: bool) -> Option<Response> {
@@ -167,10 +191,121 @@ async fn api_host(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    {
+        let guard = state.host_cache.read().await;
+        if let Some((ts, ref cached)) = *guard
+            && ts.elapsed() < HOST_CACHE_TTL
+        {
+            return Json(cached.clone()).into_response();
+        }
+    }
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.host_info()).await {
-        Ok(info) => Json(info).into_response(),
+        Ok(info) => {
+            let mut guard = state.host_cache.write().await;
+            *guard = Some((Instant::now(), info.clone()));
+            Json(info).into_response()
+        }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HiveSendRequest {
+    target: String,
+    message: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    #[serde(default = "default_hive_timeout")]
+    timeout_sec: u64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_hive_timeout() -> u64 {
+    15
+}
+
+async fn api_hive_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return Json(serde_json::json!({
+            "enabled": false,
+            "hint": "Start with `anix-agent web --hive` to enable embedded Hive Mesh routing."
+        }))
+        .into_response();
+    };
+    let topology = hive.mesh_shared.topology_snapshot();
+    Json(serde_json::json!({
+        "enabled": true,
+        "node_id": hive.mesh_shared.node_id,
+        "advertise": hive.mesh_shared.advertise,
+        "gateway_inbox": hive.gateway_inbox.display().to_string(),
+        "topology": topology,
+    }))
+    .into_response()
+}
+
+async fn api_hive_send(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveSendRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this server (restart with `anix-agent web --hive`)."
+            })),
+        )
+            .into_response();
+    };
+    let gateway = hive.gateway_inbox.clone();
+    let target = req.target;
+    let message = req.message;
+    let wait = req.wait;
+    let timeout_sec = req.timeout_sec.clamp(1, 120);
+    match tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway(
+            &gateway,
+            &target,
+            &message,
+            wait,
+            timeout_sec,
+            Some("anix-web"),
+        )
+    })
+    .await
+    {
+        Ok(Ok((exit_code, reply))) => Json(serde_json::json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "reply": reply,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 

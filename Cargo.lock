@@ -3,15 +3,8 @@
 version = 4
 
 [[package]]
-name = "allocator-api2"
-version = "0.2.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
-
-[[package]]
-name = "anix-proto"
-version = "0.0.14"
-source = "git+https://github.com/Luthics/anix.git?branch=main#69854c55295712305a067ae96c92af51fb240791"
+name = "acp-codec"
+version = "0.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -19,10 +12,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "anix-tui"
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
+name = "anix-acp"
 version = "0.0.5"
 dependencies = [
+ "acp-codec",
  "anix-proto",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "anix-agent"
+version = "0.0.5"
+dependencies = [
+ "acp-codec",
+ "anix-acp",
+ "anix-hive",
+ "anix-proto",
+ "anix-web",
  "clap",
  "crossterm",
  "libc",
@@ -41,9 +60,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "anix-hive"
+version = "0.0.5"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "hive-router",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "anix-proto"
+version = "0.0.14"
+source = "git+https://github.com/Luthics/anix.git?branch=main#69854c55295712305a067ae96c92af51fb240791"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "anix-web"
 version = "0.0.5"
 dependencies = [
+ "anix-hive",
  "anix-proto",
  "axum",
  "clap",
@@ -593,6 +640,14 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "hive-router"
+version = "0.0.5"
+dependencies = [
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "http"

@@ -8,16 +8,19 @@ import {
   GitBranch,
   GitFork,
   Loader2,
+  Network,
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   X,
 } from 'lucide-react';
-import { fetchContext, fetchDiff, fetchWalTree } from '../api';
+import { fetchContext, fetchDiff, fetchHiveStatus, fetchWalTree, sendHiveMessage } from '../api';
 import { fmtTokens } from '../lib/format';
 import type {
   ContextBreakdownDto,
   DiffResponse,
+  HiveStatusResponse,
   SessionSnapshot,
   WalTreeNodeDto,
   WalTreeResponse,
@@ -73,6 +76,13 @@ export function InspectorPanel({
   const [spawnWorktree, setSpawnWorktree] = useState(true);
   const [spawnFork, setSpawnFork] = useState(false);
 
+  const [hiveStatus, setHiveStatus] = useState<HiveStatusResponse | null>(null);
+  const [hiveLoading, setHiveLoading] = useState(false);
+  const [hiveTarget, setHiveTarget] = useState('');
+  const [hiveMessage, setHiveMessage] = useState('');
+  const [hiveSending, setHiveSending] = useState(false);
+  const [hiveResult, setHiveResult] = useState<string | null>(null);
+
   const sessionId = snapshot?.session_id ?? null;
 
   const loadTree = useCallback(() => {
@@ -112,12 +122,25 @@ export function InspectorPanel({
       .finally(() => setCtxLoading(false));
   }, [sessionId]);
 
+  const loadHive = useCallback(() => {
+    setHiveLoading(true);
+    fetchHiveStatus()
+      .then((res) => setHiveStatus(res))
+      .catch(() => {})
+      .finally(() => setHiveLoading(false));
+  }, []);
+
   useEffect(() => {
-    if (!tab || !sessionId) return;
+    if (!tab) return;
+    if (tab === 'hive') {
+      loadHive();
+      return;
+    }
+    if (!sessionId) return;
     if (tab === 'tree') loadTree();
     else if (tab === 'diff') loadDiff();
     else if (tab === 'info') loadContext();
-  }, [tab, sessionId, loadTree, loadDiff, loadContext]);
+  }, [tab, sessionId, loadTree, loadDiff, loadContext, loadHive]);
 
   const nodes = tree?.nodes ?? [];
   const treeVirtualizer = useVirtualizer({
@@ -148,6 +171,7 @@ export function InspectorPanel({
   const refreshCurrent = () => {
     if (tab === 'tree') loadTree();
     else if (tab === 'diff') loadDiff();
+    else if (tab === 'hive') loadHive();
     else loadContext();
   };
 
@@ -185,6 +209,14 @@ export function InspectorPanel({
             >
               <Activity size={13} />
               <span>Info</span>
+            </button>
+            <button
+              type="button"
+              className={`dsh-dock-tab${tab === 'hive' ? ' active' : ''}`}
+              onClick={() => onChangeTab('hive')}
+            >
+              <Network size={13} />
+              <span>Hive</span>
             </button>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
@@ -678,6 +710,170 @@ export function InspectorPanel({
                       </button>
                     </div>
                   )}
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === 'hive' && (
+            <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {hiveLoading && !hiveStatus ? (
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <Loader2 size={16} className="dsh-spin" />
+                </div>
+              ) : !hiveStatus?.enabled ? (
+                <div
+                  style={{
+                    padding: 14,
+                    borderRadius: 'var(--dsw-radius-lg)',
+                    border: '0.5px solid var(--dsw-alias-border-l2)',
+                    background: 'var(--dsw-alias-markdown-code-block)',
+                    fontSize: 12.5,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 500, marginBottom: 6, color: 'var(--dsw-alias-label-primary)' }}>
+                    Hive Mesh Not Enabled
+                  </div>
+                  <div>{hiveStatus?.hint || 'Restart with `anix-agent web --hive` to expose Mesh routing and peers on this server.'}</div>
+                </div>
+              ) : (
+                <>
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 'var(--dsw-radius-lg)',
+                      border: '0.5px solid var(--dsw-alias-border-l2)',
+                      background: 'var(--dsw-alias-markdown-code-block)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ fontSize: 13, fontWeight: 500 }}>{hiveStatus.node_id}</div>
+                    <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)' }}>
+                      hive://{hiveStatus.advertise}
+                    </div>
+                    <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5 }}>
+                      peers: {hiveStatus.topology?.peers.length ?? 0} · inflight: {hiveStatus.topology?.inflight ?? 0} · caps: {(hiveStatus.topology?.capabilities ?? []).join(', ') || 'none'}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 'var(--dsw-radius-lg)',
+                      border: '0.5px solid var(--dsw-alias-border-l2)',
+                      background: 'var(--dsw-alias-markdown-code-block)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 500 }}>Peers ({hiveStatus.topology?.peers.length ?? 0})</div>
+                    {(hiveStatus.topology?.peers ?? []).length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        No remote or local peers discovered yet.
+                      </div>
+                    ) : (
+                      (hiveStatus.topology?.peers ?? []).map((p) => (
+                        <div
+                          key={p.id}
+                          style={{
+                            padding: 8,
+                            borderRadius: 'var(--dsw-radius-sm)',
+                            border: '0.5px solid var(--dsw-alias-border-l2)',
+                            fontSize: 11.5,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 2,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 500 }}>
+                            <span>{p.id}</span>
+                            <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
+                              {p.scheme} · {Math.round(p.ewma_latency_ms)}ms
+                            </span>
+                          </div>
+                          <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {p.capabilities.join(', ') || p.endpoint}
+                          </div>
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
+                            ok:{p.successes} err:{p.failures} inflight:{p.inflight}/{p.max_concurrency}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 'var(--dsw-radius-lg)',
+                      border: '0.5px solid var(--dsw-alias-border-l2)',
+                      background: 'var(--dsw-alias-markdown-code-block)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 500 }}>Send Routed Envelope</div>
+                    <input
+                      type="text"
+                      className="dsh-modal-input"
+                      style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
+                      placeholder={`peer://${hiveStatus.node_id} or cap://...`}
+                      value={hiveTarget}
+                      onChange={(e) => setHiveTarget(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="dsh-modal-input"
+                      style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
+                      placeholder="Message body…"
+                      value={hiveMessage}
+                      onChange={(e) => setHiveMessage(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="dsh-btn-ghost"
+                      disabled={hiveSending || !hiveTarget.trim() || !hiveMessage.trim()}
+                      style={{ height: 32, width: '100%' }}
+                      onClick={() => {
+                        setHiveSending(true);
+                        setHiveResult(null);
+                        sendHiveMessage(hiveTarget.trim(), hiveMessage.trim())
+                          .then((res) => {
+                            setHiveResult(res.ok ? (res.reply ?? 'OK') : (res.error ?? `exit=${res.exit_code}`));
+                            loadHive();
+                          })
+                          .catch((err: Error) => setHiveResult(`Error: ${err.message}`))
+                          .finally(() => setHiveSending(false));
+                      }}
+                    >
+                      <Send size={13} />
+                      <span>{hiveSending ? 'Sending…' : 'Send & Wait'}</span>
+                    </button>
+                    {hiveResult !== null && (
+                      <pre
+                        style={{
+                          margin: 0,
+                          padding: 8,
+                          borderRadius: 'var(--dsw-radius-sm)',
+                          background: 'var(--dsw-alias-surface-primary)',
+                          fontSize: 11.5,
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                          maxHeight: 160,
+                          overflowY: 'auto',
+                        }}
+                      >
+                        {hiveResult}
+                      </pre>
+                    )}
+                  </div>
                 </>
               )}
             </div>

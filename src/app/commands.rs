@@ -966,6 +966,7 @@ impl Workbench {
                 }
             }
             BuiltinSlashCommand::Diff => self.open_diff_overlay(terminal, rest),
+            BuiltinSlashCommand::Hive => self.cmd_hive(terminal, rest),
             BuiltinSlashCommand::Import => self.cmd_import_session(terminal, rest),
             BuiltinSlashCommand::Memory => {
                 let sub = rest.trim().to_ascii_lowercase();
@@ -2007,6 +2008,194 @@ impl Workbench {
             }
         }
         Ok(true)
+    }
+
+    pub(super) fn cmd_hive(&mut self, terminal: &mut UiTerminal, rest: &str) -> io::Result<()> {
+        let trimmed = rest.trim();
+        let (sub, tail) = match trimmed.split_once(char::is_whitespace) {
+            Some((a, b)) => (a.to_ascii_lowercase(), b.trim()),
+            None => (trimmed.to_ascii_lowercase(), ""),
+        };
+
+        let default_gateway = std::env::var("ANIX_HIVE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/anix-hive/gateway"));
+        let default_peers_dir = default_gateway
+            .parent()
+            .unwrap_or(default_gateway.as_path())
+            .join("peers");
+
+        match sub.as_str() {
+            "" | "peers" | "status" => {
+                let dir = if !tail.is_empty() {
+                    PathBuf::from(tail)
+                } else {
+                    default_peers_dir.clone()
+                };
+                let cards = anix_hive::registry::load_peers(None, Some(&dir)).unwrap_or_default();
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(
+                        "◈ Hive Mesh ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "gateway={} · peers_dir={}",
+                            default_gateway.display(),
+                            dir.display()
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])];
+                if cards.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  (no local peer cards found; run `anix-agent hive up` or `anix-agent web --hive`)",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    for c in &cards {
+                        let caps = if c.capabilities.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            c.capabilities.join(", ")
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("  • {} ", c.id),
+                                Style::default().fg(Color::Green),
+                            ),
+                            Span::styled(
+                                format!("[{}] ", c.endpoint.as_str()),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                            Span::styled(caps, Style::default().fg(Color::White)),
+                        ]));
+                    }
+                }
+                lines.push(Line::from(Span::styled(
+                    "  usage: /hive peers | /hive resolve <uri> | /hive send <peer://...|cap://...> <msg>",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                self.push_lines(terminal, lines)
+            }
+            "resolve" => {
+                if tail.is_empty() {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "usage: /hive resolve <peer://...|cap://...|swarm://...>",
+                    );
+                }
+                let target = match anix_hive::LogicalTarget::parse(tail) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return self.push_notice(
+                            terminal,
+                            Color::Red,
+                            format!("✗ /hive resolve: {err}"),
+                        );
+                    }
+                };
+                let cards = anix_hive::registry::load_peers(None, Some(&default_peers_dir))
+                    .unwrap_or_default();
+                let mut router =
+                    anix_hive::HiveRouter::new("local-hive", anix_hive::RouterConfig::default());
+                for c in cards {
+                    router.register_peer(c);
+                }
+                let meta = anix_hive::RoutingMeta {
+                    target: target.clone(),
+                    hop_limit: 4,
+                    route_path: Vec::new(),
+                    budget: None,
+                    trace_id: None,
+                    attempt: 0,
+                    exclude: Vec::new(),
+                };
+                let ranked = router.rank_candidates(&target, &meta, &[]);
+                if ranked.is_empty() {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        format!("no eligible Hive peer found for `{tail}`"),
+                    );
+                }
+                let mut lines = vec![Line::from(Span::styled(
+                    format!("◈ Hive resolve `{tail}` ({} candidate(s)):", ranked.len()),
+                    Style::default().fg(Color::Cyan),
+                ))];
+                for (i, c) in ranked.iter().enumerate() {
+                    lines.push(Line::from(format!(
+                        "  {}. {} ({}) score={:.3}",
+                        i + 1,
+                        c.peer_id,
+                        c.endpoint.as_str(),
+                        c.score
+                    )));
+                }
+                self.push_lines(terminal, lines)
+            }
+            "send" => {
+                let Some((target, msg)) = tail.split_once(char::is_whitespace) else {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "usage: /hive send <peer://...|cap://...> <message>",
+                    );
+                };
+                let msg = msg.trim();
+                if msg.is_empty() {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "usage: /hive send <peer://...|cap://...> <message>",
+                    );
+                }
+                match anix_hive::cli::send_via_gateway(
+                    &default_gateway,
+                    target,
+                    msg,
+                    true,
+                    15,
+                    Some("anix-agent-tui"),
+                ) {
+                    Ok((code, reply)) => {
+                        let color = if code == 0 {
+                            Color::Green
+                        } else {
+                            Color::Yellow
+                        };
+                        let preview = reply.trim();
+                        self.push_notice(
+                            terminal,
+                            color,
+                            format!(
+                                "◈ Hive reply ({target}, exit={code}): {}",
+                                if preview.is_empty() {
+                                    "(empty)"
+                                } else {
+                                    preview
+                                }
+                            ),
+                        )
+                    }
+                    Err(err) => self.push_notice(
+                        terminal,
+                        Color::Red,
+                        format!("✗ /hive send `{target}` failed: {err}"),
+                    ),
+                }
+            }
+            _ => self.push_notice(
+                terminal,
+                Color::Yellow,
+                "usage: /hive [peers | resolve <uri> | send <peer://...|cap://...> <msg>]",
+            ),
+        }
     }
 
     pub(super) fn cmd_acp(&mut self, terminal: &mut UiTerminal, rest: &str) -> io::Result<()> {

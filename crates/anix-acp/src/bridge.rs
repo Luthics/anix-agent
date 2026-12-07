@@ -1,0 +1,1522 @@
+//! Maildir Peer Bridge (`anix-acp bridge`) connecting any ACP-compliant local agent into Anix
+//! and Layer 3 frontends (`anix-tui`, future `anix-web` / `anix-gui`).
+//!
+//! Speaks the external POSIX Anix worker contract:
+//! - Polls `<inbox>/new/`, batches concurrent deliveries at turn boundaries, and claims into `cur/`.
+//! - Translates `Anix-Control: compact` into `/compact` if advertised by the ACP server.
+//! - Optionally streams structured [`TraceEnvelope`] JSONL events to `--trace-fd <N>` for live
+//!   TUI/Web rendering (text/thinking deltas, tool cards, plan steps, usage & context watermarks).
+//! - Optionally delegates `session/request_permission` live to `--approve-ipc <SOCK>`.
+//! - Delivers replies atomically to `Anix-Reply-To` (preserving `Anix-In-Reply-To`, `Anix-From`,
+//!   and `Anix-Exit-Code`) and optional `--notify` Maildir.
+//! - Appends structured JSONL observation logs (never mutating or forging an `anix` Tree WAL).
+
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use acp_codec::{
+    AcpEvent, ClientCapabilities, ContentBlock, EnvVarSpec, FsCapabilities, McpServerSpec,
+    SessionUpdate,
+};
+use anix_proto::ir::MediaAttachment;
+use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
+use anix_proto::provider::TokenUsage;
+use anix_proto::trace::{ContextWatermark, TraceEnvelope};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::client::{AcpProcess, ApprovalBroker, PermissionPolicy, ensure_parent};
+use crate::maildir;
+use crate::supervisor::{Supervisor, SupervisorConfig};
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigint(_sig: libc::c_int) {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" fn handle_sigterm(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    // SAFETY: Standard POSIX async-signal-safe handlers setting only AtomicBool flags.
+    unsafe {
+        let mut sa_int: libc::sigaction = std::mem::zeroed();
+        sa_int.sa_sigaction = handle_sigint as *const () as usize;
+        libc::sigemptyset(&mut sa_int.sa_mask);
+        sa_int.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa_int, std::ptr::null_mut());
+
+        let mut sa_term: libc::sigaction = std::mem::zeroed();
+        sa_term.sa_sigaction = handle_sigterm as *const () as usize;
+        libc::sigemptyset(&mut sa_term.sa_mask);
+        sa_term.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa_term, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeOptions {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub inbox: PathBuf,
+    pub cwd: PathBuf,
+    pub notify: Option<PathBuf>,
+    pub log_path: Option<PathBuf>,
+    pub trace_fd: Option<i32>,
+    pub approve_ipc: Option<PathBuf>,
+    pub worker_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub resume_session: Option<String>,
+    pub permission: PermissionPolicy,
+    pub advertise_fs: bool,
+    pub advertise_terminal: bool,
+    pub mcp_servers: Vec<McpServerSpec>,
+    pub enable_orchestrator_mcp: bool,
+    pub turn_timeout_sec: u64,
+    pub poll_interval_ms: u64,
+    pub max_cycles: Option<usize>,
+    pub show_stderr: bool,
+    pub raw_trace: bool,
+    pub install_hint: Option<String>,
+}
+
+#[derive(Clone)]
+struct TraceSink {
+    file: Option<Arc<Mutex<File>>>,
+    pid: u32,
+    ppid: u32,
+    agent: String,
+}
+
+impl TraceSink {
+    fn open(fd: Option<i32>, agent: String) -> Result<Self, String> {
+        let file = match fd {
+            Some(raw_fd) => Some(Arc::new(Mutex::new(open_trace_fd(raw_fd)?))),
+            None => None,
+        };
+        #[cfg(unix)]
+        let ppid = unsafe { libc::getppid() as u32 };
+        #[cfg(not(unix))]
+        let ppid = 0;
+        Ok(Self {
+            file,
+            pid: std::process::id(),
+            ppid,
+            agent,
+        })
+    }
+
+    fn is_attached(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn emit(&self, event_type: &str, fields: Value) {
+        let Some(ref f_lock) = self.file else {
+            return;
+        };
+        let map = match fields {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let env = TraceEnvelope {
+            v: 1,
+            ts: now_rfc3339(),
+            pid: self.pid,
+            ppid: self.ppid,
+            agent: self.agent.clone(),
+            event_type: event_type.to_owned(),
+            fields: map,
+        };
+        if let Ok(line) = serde_json::to_string(&env)
+            && let Ok(mut f) = f_lock.lock()
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_trace_fd(fd: i32) -> Result<File, String> {
+    use std::os::unix::io::FromRawFd;
+    if fd < 3 {
+        return Err(format!("invalid --trace-fd `{fd}` (must be >= 3)"));
+    }
+    // SAFETY: Caller passed an inherited open writable pipe FD (matching `anix --trace-fd`).
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_trace_fd(_fd: i32) -> Result<File, String> {
+    Err("--trace-fd is only supported on Unix targets".to_owned())
+}
+
+pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
+    install_signal_handlers();
+
+    maildir::ensure_maildir(&opts.inbox)
+        .map_err(|e| format!("failed preparing inbox `{}`: {e}", opts.inbox.display()))?;
+
+    let trace = TraceSink::open(opts.trace_fd, format!("acp:{}", opts.name))?;
+
+    // Start root Subagent Supervisor when orchestration MCP is enabled (depth < max_depth).
+    let depth = std::env::var("ANIX_ACP_DEPTH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let max_depth = 1usize;
+    let mut effective_mcp_servers = opts.mcp_servers.clone();
+    let max_concurrency = std::env::var("ANIX_ACP_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4);
+    let max_spawns = std::env::var("ANIX_ACP_MAX_SPAWNS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(12);
+    let supervisor = if opts.enable_orchestrator_mcp && depth < max_depth {
+        let trace_sub = trace.clone();
+        match Supervisor::start(SupervisorConfig {
+            root_worker_id: opts.worker_id.clone(),
+            cwd: opts.cwd.clone(),
+            approve_ipc: opts.approve_ipc.clone(),
+            depth,
+            max_depth,
+            max_concurrency,
+            max_spawns,
+            on_trace: Some(Arc::new(move |payload| {
+                trace_sub.emit("subagent_update", payload);
+            })),
+        }) {
+            Ok(sup) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    effective_mcp_servers.push(McpServerSpec {
+                        name: "anix".to_owned(),
+                        command: exe.display().to_string(),
+                        args: vec!["acp".to_owned(), "mcp".to_owned()],
+                        env: vec![
+                            EnvVarSpec {
+                                name: "ANIX_ACP_CTL".to_owned(),
+                                value: sup.ctl_socket_path().display().to_string(),
+                            },
+                            EnvVarSpec {
+                                name: "ANIX_ACP_DEPTH".to_owned(),
+                                value: depth.to_string(),
+                            },
+                        ],
+                    });
+                }
+                Some(sup)
+            }
+            Err(err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("orchestrator supervisor disabled: {err}") }),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut proc = match AcpProcess::spawn(
+        &opts.command,
+        &opts.args,
+        &opts.cwd,
+        opts.permission,
+        false,
+        opts.show_stderr,
+        opts.raw_trace,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = if let Some(ref hint) = opts.install_hint {
+                format!("{err}\nInstall hint: {hint}")
+            } else {
+                err
+            };
+            trace.emit(
+                "provider_error",
+                json!({ "code": "spawn_failed", "message": msg }),
+            );
+            trace.emit("run_end", json!({ "exit_code": 1 }));
+            return Err(msg);
+        }
+    };
+
+    if let Some(ref ipc_path) = opts.approve_ipc {
+        proc.set_approval_broker(Some(ApprovalBroker {
+            ipc_path: ipc_path.clone(),
+            worker_id: opts.worker_id.clone(),
+        }));
+    }
+
+    let boot_timeout = if opts.turn_timeout_sec == 0 {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(opts.turn_timeout_sec.clamp(15, 120))
+    };
+    let caps = ClientCapabilities {
+        fs: FsCapabilities {
+            read_text_file: opts.advertise_fs,
+            write_text_file: opts.advertise_fs && opts.permission == PermissionPolicy::AllowAll,
+        },
+        terminal: opts.advertise_terminal && opts.permission == PermissionPolicy::AllowAll,
+    };
+
+    let init = proc.initialize(caps, boot_timeout)?;
+    let supports_load = init
+        .agent_capabilities
+        .get("loadSession")
+        .or_else(|| init.agent_capabilities.get("load_session"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_image = init
+        .agent_capabilities
+        .get("promptCapabilities")
+        .or_else(|| init.agent_capabilities.get("prompt_capabilities"))
+        .and_then(|pc| pc.get("image"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut replayed_msgs: Vec<(String, String)> = Vec::new();
+    let mut latest_context: Option<ContextWatermark> = None;
+    let session = if let Some(ref resume_id) = opts.resume_session
+        && supports_load
+    {
+        match proc.load_session_with_events(resume_id, &effective_mcp_servers, boot_timeout, |ev| {
+            if let AcpEvent::SessionUpdate { update, .. } = ev {
+                match update {
+                    SessionUpdate::UserMessageChunk { text } if !text.is_empty() => {
+                        if let Some((last_role, last_buf)) = replayed_msgs.last_mut()
+                            && last_role == "user"
+                        {
+                            last_buf.push_str(text);
+                        } else {
+                            replayed_msgs.push(("user".to_owned(), text.clone()));
+                        }
+                    }
+                    SessionUpdate::AgentMessageChunk { text } if !text.is_empty() => {
+                        if let Some((last_role, last_buf)) = replayed_msgs.last_mut()
+                            && last_role == "assistant"
+                        {
+                            last_buf.push_str(text);
+                        } else {
+                            replayed_msgs.push(("assistant".to_owned(), text.clone()));
+                        }
+                    }
+                    SessionUpdate::UsageUpdate {
+                        used: Some(u),
+                        size: Some(s),
+                        ..
+                    } if *s > 0 => {
+                        latest_context = Some(ContextWatermark {
+                            tokens: *u,
+                            max_tokens: (*s).min(u32::MAX as u64) as u32,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }) {
+            Ok(s) => s,
+            Err(err) => {
+                replayed_msgs.clear();
+                latest_context = None;
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP session/load `{resume_id}` failed ({err}); starting fresh session") }),
+                );
+                proc.new_session(&effective_mcp_servers, boot_timeout)?
+            }
+        }
+    } else {
+        proc.new_session(&effective_mcp_servers, boot_timeout)?
+    };
+
+    let mut session_opts = extract_session_options(&session.raw, &opts.name);
+
+    if let Some(ref requested_model) = opts.model
+        && !requested_model.trim().is_empty()
+        && requested_model.trim() != "default"
+    {
+        let target = requested_model.trim();
+        let set_res = if let Some(ref model_cfg_id) = session_opts.model_config_id {
+            proc.set_config_option(&session.session_id, model_cfg_id, target, boot_timeout)
+                .or_else(|_| proc.set_model(&session.session_id, target, boot_timeout))
+        } else {
+            proc.set_model(&session.session_id, target, boot_timeout)
+                .or_else(|_| {
+                    proc.set_config_option(&session.session_id, "model", target, boot_timeout)
+                })
+        };
+        match set_res {
+            Ok(resp_val) => {
+                session_opts.active_model = target.to_owned();
+                // Refresh `thought_level` options if server returned updated `configOptions`.
+                if resp_val.get("configOptions").is_some() {
+                    let updated = extract_session_options(&resp_val, &opts.name);
+                    if !updated.available_thought_levels.is_empty() {
+                        session_opts.thought_config_id = updated.thought_config_id;
+                        session_opts.active_thought_level = updated.active_thought_level;
+                        session_opts.available_thought_levels = updated.available_thought_levels;
+                    }
+                }
+            }
+            Err(err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
+                );
+            }
+        }
+    }
+
+    if let Some(ref requested_effort) = opts.effort
+        && !requested_effort.trim().is_empty()
+        && !requested_effort.trim().eq_ignore_ascii_case("default")
+    {
+        let target_effort = requested_effort.trim();
+        let cfg_id = session_opts
+            .thought_config_id
+            .as_deref()
+            .unwrap_or("thought_level");
+        match proc.set_config_option(&session.session_id, cfg_id, target_effort, boot_timeout) {
+            Ok(_) => {
+                session_opts.active_thought_level = Some(target_effort.to_owned());
+            }
+            Err(err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
+                );
+            }
+        }
+    }
+
+    let active_model = session_opts.active_model;
+    let available_models = session_opts.available_models;
+    let active_thought_level = session_opts.active_thought_level;
+    let thought_config_id = session_opts.thought_config_id;
+    let available_thought_levels = session_opts.available_thought_levels;
+
+    if let Some(ref requested_mode) = opts.mode
+        && !requested_mode.trim().is_empty()
+    {
+        let target = requested_mode.trim();
+        if let Err(err) = proc.set_config_option(&session.session_id, "mode", target, boot_timeout)
+        {
+            trace.emit(
+                "warning",
+                json!({ "message": format!("ACP mode `{target}` not applied ({err})") }),
+            );
+        }
+    }
+
+    let provider_label = format!("acp:{}", opts.name);
+    trace.emit(
+        "run_start",
+        json!({
+            "model": active_model,
+            "provider": provider_label,
+            "shell": "acp",
+            "acp_session_id": session.session_id,
+            "available_models": available_models,
+            "thought_level": active_thought_level,
+            "thought_config_id": thought_config_id,
+            "available_thought_levels": available_thought_levels,
+            "context": latest_context,
+        }),
+    );
+    if !replayed_msgs.is_empty() {
+        let msgs_json: Vec<Value> = replayed_msgs
+            .into_iter()
+            .map(|(role, text)| json!({ "role": role, "text": text }))
+            .collect();
+        trace.emit("session_replay", json!({ "messages": msgs_json }));
+    }
+    trace.emit("idle", json!({ "active_holds": 0 }));
+
+    append_log(
+        opts.log_path.as_deref(),
+        &json!({
+            "ts": now_rfc3339(),
+            "event": "bridge_started",
+            "peer": opts.name,
+            "session_id": session.session_id,
+            "model": active_model,
+            "protocol_version": init.protocol_version,
+            "agent_capabilities": init.agent_capabilities,
+        }),
+    );
+
+    if !trace.is_attached() {
+        eprintln!(
+            "anix-acp bridge [{}]: ready (session={}, model={}, inbox={})",
+            opts.name,
+            session.session_id,
+            active_model,
+            opts.inbox.display()
+        );
+    }
+
+    let poll = Duration::from_millis(opts.poll_interval_ms.max(25));
+    let turn_timeout = if opts.turn_timeout_sec == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(opts.turn_timeout_sec.max(10))
+    };
+    let mut cycles_completed = 0usize;
+    let mut cycle_id = 0u64;
+    let mut session_usage = TokenUsage::default();
+
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(limit) = opts.max_cycles
+            && cycles_completed >= limit
+        {
+            break;
+        }
+
+        let batch = maildir::drain_new(&opts.inbox)
+            .map_err(|e| format!("failed polling inbox `{}`: {e}", opts.inbox.display()))?;
+        if batch.is_empty() {
+            thread::sleep(poll);
+            continue;
+        }
+
+        let mut prompt_sections: Vec<String> = Vec::new();
+        let mut media_attachments: Vec<MediaAttachment> = Vec::new();
+        let mut reply_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut saw_compact = false;
+
+        for env in &batch {
+            if let Some(ref rt) = env.headers.reply_to
+                && !rt.trim().is_empty()
+            {
+                reply_targets.push((PathBuf::from(rt.trim()), env.headers.message_id.clone()));
+            }
+            if env
+                .headers
+                .control
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("compact"))
+            {
+                saw_compact = true;
+            }
+            media_attachments.extend(env.headers.media.iter().cloned());
+            let body = env.body.trim();
+            if !body.is_empty() {
+                let is_interactive_user = trace.is_attached()
+                    && env.headers.from.as_deref().is_some_and(|f| {
+                        f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-tui")
+                    });
+                if let Some(ref from) = env.headers.from
+                    && !is_interactive_user
+                {
+                    prompt_sections.push(format!("[from: {from}]\n{body}"));
+                } else {
+                    prompt_sections.push(body.to_owned());
+                }
+            }
+        }
+
+        let combined_prompt = if saw_compact && prompt_sections.is_empty() {
+            let has_compact_cmd = proc
+                .metrics
+                .available_commands
+                .iter()
+                .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"));
+            if has_compact_cmd {
+                "/compact".to_owned()
+            } else {
+                append_log(
+                    opts.log_path.as_deref(),
+                    &json!({
+                        "ts": now_rfc3339(),
+                        "event": "compact_unsupported",
+                        "peer": opts.name,
+                        "session_id": session.session_id,
+                    }),
+                );
+                trace.emit(
+                    "warning",
+                    json!({ "message": "ACP server does not advertise `/compact`; ignored." }),
+                );
+                trace.emit("idle", json!({ "active_holds": 0 }));
+                deliver_replies(
+                    &opts.name,
+                    &reply_targets,
+                    opts.notify.as_deref(),
+                    "ACP server does not advertise a `/compact` command; ignored.",
+                    0,
+                );
+                cycles_completed += 1;
+                continue;
+            }
+        } else {
+            prompt_sections.join("\n\n---\n\n")
+        };
+
+        let prompt_chars = combined_prompt.len();
+        let (prompt_blocks, media_warnings, image_count) =
+            build_prompt_blocks(combined_prompt, &media_attachments, supports_image);
+        for warn in media_warnings {
+            trace.emit("warning", json!({ "message": warn }));
+        }
+
+        if prompt_blocks.is_empty() {
+            continue;
+        }
+
+        // Clear any stale cancel flag and reset per-turn delegation budget before starting a fresh turn.
+        CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+        if let Some(ref sup) = supervisor {
+            sup.reset_turn_budget();
+        }
+        cycle_id = cycle_id.saturating_add(1);
+
+        trace.emit(
+            "cycle_start",
+            json!({
+                "cycle_id": cycle_id,
+                "source": "inbox",
+            }),
+        );
+        trace.emit(
+            "llm_request_start",
+            json!({
+                "provider": provider_label,
+                "model": active_model,
+            }),
+        );
+
+        append_log(
+            opts.log_path.as_deref(),
+            &json!({
+                "ts": now_rfc3339(),
+                "event": "prompt_submitted",
+                "peer": opts.name,
+                "session_id": session.session_id,
+                "envelope_count": batch.len(),
+                "prompt_chars": prompt_chars,
+                "image_count": image_count,
+            }),
+        );
+
+        let log_path = opts.log_path.as_deref();
+        let peer_name = &opts.name;
+        let mut started_tools: HashSet<String> = HashSet::new();
+        let mut ended_tools: HashSet<String> = HashSet::new();
+        let mut tool_seq = 0u64;
+
+        let turn_res = proc.run_prompt_cancellable(
+            &session.session_id,
+            &prompt_blocks,
+            turn_timeout,
+            Some(&CANCEL_REQUESTED),
+            |ev| {
+                if let AcpEvent::SessionUpdate { update, .. } = ev {
+                    match update {
+                        SessionUpdate::AgentMessageChunk { text } => {
+                            if !text.is_empty() {
+                                trace.emit("text_delta", json!({ "text": text }));
+                            }
+                        }
+                        SessionUpdate::AgentThoughtChunk { text } => {
+                            if !text.is_empty() {
+                                trace.emit("reasoning_delta", json!({ "text": text }));
+                            }
+                        }
+                        SessionUpdate::ToolCall {
+                            tool_call_id,
+                            title,
+                            kind,
+                            status,
+                            raw_input,
+                            raw,
+                        } => {
+                            if started_tools.insert(tool_call_id.clone()) {
+                                let tool_name = raw
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .or(kind.as_deref())
+                                    .unwrap_or("tool");
+                                let cmd =
+                                    extract_tool_cmd(title, raw_input.as_ref(), raw.get("args"));
+                                trace.emit(
+                                    "tool_start",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "tool_name": tool_name,
+                                        "cmd": cmd,
+                                    }),
+                                );
+                            }
+                            if let Some(out_text) =
+                                extract_tool_output(raw.get("rawOutput"), raw.get("content"))
+                                && !out_text.is_empty()
+                            {
+                                trace.emit(
+                                    "wire_shell_output",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "raw_output": out_text,
+                                    }),
+                                );
+                            }
+                            if let Some(st) = status.as_deref()
+                                && is_terminal_tool_status(st)
+                                && ended_tools.insert(tool_call_id.clone())
+                            {
+                                tool_seq = tool_seq.saturating_add(1);
+                                let exit_code = if st.eq_ignore_ascii_case("completed") {
+                                    0
+                                } else {
+                                    1
+                                };
+                                trace.emit(
+                                    "tool_end",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "turn_id": tool_seq,
+                                        "exit_code": exit_code,
+                                        "media_count": 0,
+                                    }),
+                                );
+                            }
+                            append_log(
+                                log_path,
+                                &json!({
+                                    "ts": now_rfc3339(),
+                                    "event": "tool_call",
+                                    "peer": peer_name,
+                                    "tool_call_id": tool_call_id,
+                                    "title": title,
+                                    "kind": kind,
+                                }),
+                            );
+                        }
+                        SessionUpdate::ToolCallUpdate {
+                            tool_call_id,
+                            status,
+                            title,
+                            content,
+                            raw_output,
+                            raw,
+                        } => {
+                            if started_tools.insert(tool_call_id.clone()) {
+                                let tool_name = raw
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| raw.get("kind").and_then(Value::as_str))
+                                    .unwrap_or("tool");
+                                let cmd = extract_tool_cmd(
+                                    title.as_deref().unwrap_or(tool_name),
+                                    raw.get("rawInput"),
+                                    raw.get("args"),
+                                );
+                                trace.emit(
+                                    "tool_start",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "tool_name": tool_name,
+                                        "cmd": cmd,
+                                    }),
+                                );
+                            }
+                            if let Some(out_text) =
+                                extract_tool_output(raw_output.as_ref(), content.as_ref())
+                                && !out_text.is_empty()
+                            {
+                                trace.emit(
+                                    "wire_shell_output",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "raw_output": out_text,
+                                    }),
+                                );
+                            }
+                            if let Some(st) = status.as_deref()
+                                && is_terminal_tool_status(st)
+                                && ended_tools.insert(tool_call_id.clone())
+                            {
+                                tool_seq = tool_seq.saturating_add(1);
+                                let exit_code = if st.eq_ignore_ascii_case("completed") {
+                                    0
+                                } else {
+                                    1
+                                };
+                                trace.emit(
+                                    "tool_end",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "turn_id": tool_seq,
+                                        "exit_code": exit_code,
+                                        "media_count": 0,
+                                    }),
+                                );
+                            }
+                        }
+                        SessionUpdate::Plan { entries } => {
+                            let steps: Vec<Value> = entries
+                                .iter()
+                                .filter_map(|e| {
+                                    let title = e
+                                        .get("content")
+                                        .or_else(|| e.get("title"))
+                                        .and_then(Value::as_str)?;
+                                    let raw_st = e
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending")
+                                        .to_ascii_lowercase();
+                                    let status = match raw_st.as_str() {
+                                        "completed" | "done" => "done",
+                                        "in_progress" | "running" => "in_progress",
+                                        "skipped" | "cancelled" => "skipped",
+                                        "failed" | "error" => "failed",
+                                        _ => "pending",
+                                    };
+                                    Some(json!({ "title": title, "status": status }))
+                                })
+                                .collect();
+                            trace.emit("plan_update", json!({ "steps": steps }));
+                        }
+                        SessionUpdate::UsageUpdate {
+                            used, size, cost, ..
+                        } => {
+                            if let (Some(u), Some(s)) = (*used, *size)
+                                && s > 0
+                            {
+                                let cw = ContextWatermark {
+                                    tokens: u,
+                                    max_tokens: s.min(u32::MAX as u64) as u32,
+                                };
+                                latest_context = Some(cw);
+                                trace.emit("context_update", json!({ "context": cw }));
+                            }
+                            append_log(
+                                log_path,
+                                &json!({
+                                    "ts": now_rfc3339(),
+                                    "event": "usage_update",
+                                    "peer": peer_name,
+                                    "used": used,
+                                    "size": size,
+                                    "cost": cost,
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        );
+
+        // Close any tool cards that didn't emit an explicit terminal update.
+        for tc_id in started_tools.difference(&ended_tools) {
+            tool_seq = tool_seq.saturating_add(1);
+            trace.emit(
+                "tool_end",
+                json!({
+                    "tool_call_id": tc_id,
+                    "turn_id": tool_seq,
+                    "exit_code": 0,
+                    "media_count": 0,
+                }),
+            );
+        }
+
+        match turn_res {
+            Ok(turn) => {
+                let cycle_usage = turn.usage.as_ref().and_then(parse_acp_usage);
+                if let Some(ref u) = cycle_usage {
+                    accumulate_usage(&mut session_usage, u);
+                }
+                trace.emit(
+                    "llm_response",
+                    json!({
+                        "provider": provider_label,
+                        "model": active_model,
+                        "finish_reason": turn.stop_reason,
+                        "usage": cycle_usage,
+                    }),
+                );
+                trace.emit(
+                    "cycle_end",
+                    json!({
+                        "cycle_id": cycle_id,
+                        "source": "inbox",
+                        "reason": turn.stop_reason,
+                        "exit_code": 0,
+                        "turns": 1,
+                        "cycle_usage": cycle_usage,
+                        "session_usage": session_usage,
+                        "context": latest_context,
+                    }),
+                );
+                trace.emit("idle", json!({ "active_holds": 0 }));
+
+                append_log(
+                    opts.log_path.as_deref(),
+                    &json!({
+                        "ts": now_rfc3339(),
+                        "event": "prompt_done",
+                        "peer": opts.name,
+                        "session_id": session.session_id,
+                        "stop_reason": turn.stop_reason,
+                        "reply_chars": turn.text.len(),
+                        "thought_chars": turn.thought.len(),
+                        "usage": turn.usage,
+                        "mediation": proc.metrics,
+                    }),
+                );
+                deliver_replies(
+                    &opts.name,
+                    &reply_targets,
+                    opts.notify.as_deref(),
+                    &turn.text,
+                    0,
+                );
+            }
+            Err(err) => {
+                if !trace.is_attached() {
+                    eprintln!("anix-acp bridge [{}]: turn error: {err}", opts.name);
+                }
+                trace.emit(
+                    "provider_error",
+                    json!({
+                        "code": "acp_error",
+                        "message": err,
+                    }),
+                );
+                trace.emit(
+                    "cycle_end",
+                    json!({
+                        "cycle_id": cycle_id,
+                        "source": "inbox",
+                        "reason": "error",
+                        "exit_code": 1,
+                        "turns": 1,
+                        "session_usage": session_usage,
+                        "context": latest_context,
+                    }),
+                );
+                trace.emit("idle", json!({ "active_holds": 0 }));
+
+                append_log(
+                    opts.log_path.as_deref(),
+                    &json!({
+                        "ts": now_rfc3339(),
+                        "event": "prompt_error",
+                        "peer": opts.name,
+                        "session_id": session.session_id,
+                        "error": err,
+                    }),
+                );
+                deliver_replies(
+                    &opts.name,
+                    &reply_targets,
+                    opts.notify.as_deref(),
+                    &format!("ACP turn failed: {err}"),
+                    1,
+                );
+            }
+        }
+
+        if CANCEL_REQUESTED.load(Ordering::Acquire)
+            && let Some(ref sup) = supervisor
+        {
+            sup.cancel_all();
+        }
+        cycles_completed += 1;
+    }
+
+    if let Some(ref sup) = supervisor {
+        sup.shutdown();
+    }
+    trace.emit("run_end", json!({ "exit_code": 0 }));
+    proc.shutdown();
+    Ok(())
+}
+
+pub(crate) struct SessionModelOptions {
+    pub(crate) model_config_id: Option<String>,
+    pub(crate) active_model: String,
+    pub(crate) available_models: Vec<String>,
+    pub(crate) thought_config_id: Option<String>,
+    pub(crate) active_thought_level: Option<String>,
+    pub(crate) available_thought_levels: Vec<String>,
+}
+
+pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> SessionModelOptions {
+    // 1. Prefer structured ACP `configOptions` (`category == "model"` & `category == "thought_level"`),
+    // which cleanly separate base model IDs from reasoning effort tiers (avoiding flat `[low]`/`[max]`
+    // combinatorial duplication in legacy `models.availableModels`).
+    let mut model_config_id = None;
+    let mut cfg_current_model = None;
+    let mut cfg_models: Vec<String> = Vec::new();
+    let mut thought_config_id = None;
+    let mut active_thought_level = None;
+    let mut available_thought_levels: Vec<String> = Vec::new();
+
+    if let Some(opts) = raw.get("configOptions").and_then(Value::as_array) {
+        for opt in opts {
+            let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+
+            if cat.eq_ignore_ascii_case("model") || id.eq_ignore_ascii_case("model") {
+                if model_config_id.is_none() && !id.is_empty() {
+                    model_config_id = Some(id.to_owned());
+                }
+                if cfg_current_model.is_none() {
+                    cfg_current_model = opt
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    for choice in choices {
+                        if let Some(val) = choice.get("value").and_then(Value::as_str)
+                            && !cfg_models.iter().any(|x| x == val)
+                        {
+                            cfg_models.push(val.to_owned());
+                        }
+                    }
+                }
+            } else if cat.eq_ignore_ascii_case("thought_level")
+                || id.eq_ignore_ascii_case("thought_level")
+                || id.eq_ignore_ascii_case("reasoning_effort")
+            {
+                if thought_config_id.is_none() && !id.is_empty() {
+                    thought_config_id = Some(id.to_owned());
+                }
+                if active_thought_level.is_none() {
+                    active_thought_level = opt
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    for choice in choices {
+                        if let Some(val) = choice.get("value").and_then(Value::as_str)
+                            && !available_thought_levels.iter().any(|x| x == val)
+                        {
+                            available_thought_levels.push(val.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to legacy top-level `models` object only if `configOptions` has no `model` entry.
+    let legacy_current = raw
+        .get("models")
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let legacy_models: Vec<String> = raw
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.get("modelId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (active_model, available_models) = if !cfg_models.is_empty() || cfg_current_model.is_some()
+    {
+        (
+            cfg_current_model
+                .or(legacy_current)
+                .unwrap_or_else(|| fallback_name.to_owned()),
+            if cfg_models.is_empty() {
+                legacy_models
+            } else {
+                cfg_models
+            },
+        )
+    } else {
+        (
+            legacy_current.unwrap_or_else(|| fallback_name.to_owned()),
+            legacy_models,
+        )
+    };
+
+    SessionModelOptions {
+        model_config_id,
+        active_model,
+        available_models,
+        thought_config_id,
+        active_thought_level,
+        available_thought_levels,
+    }
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "cancelled" | "canceled" | "error"
+    )
+}
+
+fn extract_tool_cmd(title: &str, raw_input: Option<&Value>, args: Option<&Value>) -> String {
+    for container in [raw_input, args] {
+        if let Some(obj) = container.and_then(Value::as_object) {
+            for key in ["CommandLine", "command", "cmd", "Path", "path", "query"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    return s.trim().to_owned();
+                }
+            }
+        }
+    }
+    title.trim().to_owned()
+}
+
+fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> Option<String> {
+    if let Some(v) = raw_output {
+        if let Some(s) = v.as_str() {
+            return Some(s.to_owned());
+        }
+        if !v.is_null() {
+            return serde_json::to_string_pretty(v).ok();
+        }
+    }
+    if let Some(arr) = content.and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                parts.push(t);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn parse_acp_usage(v: &Value) -> Option<TokenUsage> {
+    let raw_input = v
+        .get("inputTokens")
+        .or_else(|| v.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = v
+        .get("outputTokens")
+        .or_else(|| v.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = v
+        .get("cachedReadTokens")
+        .or_else(|| v.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let cache_write = v
+        .get("cachedWriteTokens")
+        .or_else(|| v.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let reasoning = v
+        .get("thoughtTokens")
+        .or_else(|| v.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let total_tokens = v
+        .get("totalTokens")
+        .or_else(|| v.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let cost = v.get("cost").and_then(Value::as_f64);
+
+    if raw_input == 0 && output == 0 && cached.is_none() && reasoning.is_none() && cost.is_none() {
+        return None;
+    }
+
+    // Normalize `input_tokens` to Anix's inclusive-input convention (total input including cached
+    // read/write tokens, so `cache % = cached / input_tokens` and `uncached = input - cached`).
+    // ACP servers like `agy` / Anthropic report `inputTokens` excluding `cachedReadTokens` (e.g.,
+    // `inputTokens=5024, cachedReadTokens=486869, outputTokens=1312, totalTokens=493205`), while
+    // OpenAI-style servers report inclusive `inputTokens`.
+    let cached_sum = cached.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
+    let input_is_exclusive = if cached_sum == 0 {
+        false
+    } else if raw_input < cached_sum {
+        true
+    } else if let Some(total) = total_tokens {
+        let thought = reasoning.unwrap_or(0);
+        let excl_base = raw_input.saturating_add(cached_sum).saturating_add(output);
+        let incl_base = raw_input.saturating_add(output);
+        let dist_excl = total
+            .abs_diff(excl_base)
+            .min(total.abs_diff(excl_base.saturating_add(thought)));
+        let dist_incl = total
+            .abs_diff(incl_base)
+            .min(total.abs_diff(incl_base.saturating_add(thought)));
+        dist_excl < dist_incl
+    } else {
+        false
+    };
+    let input = if input_is_exclusive {
+        raw_input.saturating_add(cached_sum)
+    } else {
+        raw_input
+    };
+
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        cost,
+    })
+}
+
+fn accumulate_usage(acc: &mut TokenUsage, delta: &TokenUsage) {
+    acc.input_tokens = acc.input_tokens.saturating_add(delta.input_tokens);
+    acc.output_tokens = acc.output_tokens.saturating_add(delta.output_tokens);
+    if let Some(c) = delta.cached_tokens {
+        acc.cached_tokens = Some(acc.cached_tokens.unwrap_or(0).saturating_add(c));
+    }
+    if let Some(cw) = delta.cache_write_tokens {
+        acc.cache_write_tokens = Some(acc.cache_write_tokens.unwrap_or(0).saturating_add(cw));
+    }
+    if let Some(r) = delta.reasoning_tokens {
+        acc.reasoning_tokens = Some(acc.reasoning_tokens.unwrap_or(0).saturating_add(r));
+    }
+    if let Some(cost) = delta.cost {
+        acc.cost = Some(acc.cost.unwrap_or(0.0) + cost);
+    }
+}
+
+fn deliver_replies(
+    peer_name: &str,
+    reply_targets: &[(PathBuf, Option<String>)],
+    notify: Option<&Path>,
+    body: &str,
+    exit_code: i32,
+) {
+    for (dir, in_reply_to) in reply_targets {
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some(format!("acp-{}", Uuid::new_v4().simple())),
+                reply_to: None,
+                in_reply_to: in_reply_to.clone(),
+                from: Some(format!("anix-acp:{peer_name}")),
+                control: None,
+                exit_code: Some(exit_code),
+                media: Vec::new(),
+                ..Default::default()
+            },
+            body: body.to_owned(),
+        };
+        if let Err(err) = maildir::deliver(dir, &env) {
+            eprintln!(
+                "anix-acp bridge [{peer_name}]: failed delivering reply to `{}`: {err}",
+                dir.display()
+            );
+        }
+    }
+
+    if let Some(notify_dir) = notify {
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some(format!("acp-notify-{}", Uuid::new_v4().simple())),
+                reply_to: None,
+                in_reply_to: reply_targets.first().and_then(|(_, id)| id.clone()),
+                from: Some(format!("anix-acp:{peer_name}")),
+                control: None,
+                exit_code: Some(exit_code),
+                media: Vec::new(),
+                ..Default::default()
+            },
+            body: body.to_owned(),
+        };
+        if let Err(err) = maildir::deliver(notify_dir, &env) {
+            eprintln!(
+                "anix-acp bridge [{peer_name}]: failed delivering notify to `{}`: {err}",
+                notify_dir.display()
+            );
+        }
+    }
+}
+
+fn append_log(path: Option<&Path>, entry: &Value) {
+    let Some(p) = path else {
+        return;
+    };
+    if ensure_parent(p).is_err() {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(p)
+        && let Ok(line) = serde_json::to_string(entry)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+const MAX_ACP_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Convert combined Maildir prompt text and `Anix-Media: <mime> <path>` attachments into ACP
+/// `session/prompt` [`ContentBlock`]s (inline base64 `image` blocks when supported by the ACP
+/// server, or clean local-path text fallbacks otherwise).
+fn build_prompt_blocks(
+    combined_prompt: String,
+    media: &[MediaAttachment],
+    supports_image: bool,
+) -> (Vec<ContentBlock>, Vec<String>, usize) {
+    let mut text = combined_prompt;
+    let mut images: Vec<ContentBlock> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for att in media {
+        let mime = att.mime.trim();
+        let path = att.path.trim();
+        if mime.is_empty() || path.is_empty() {
+            continue;
+        }
+        let is_image = mime.to_ascii_lowercase().starts_with("image/");
+        if is_image && supports_image {
+            match fs::metadata(path) {
+                Ok(meta) if meta.len() > MAX_ACP_IMAGE_BYTES => {
+                    let mb = meta.len() / (1024 * 1024);
+                    warnings.push(format!(
+                        "skipping oversized image attachment `{path}` ({mb} MiB > 20 MiB limit)"
+                    ));
+                    append_attachment_note(&mut text, mime, path, "oversized");
+                }
+                Ok(_) => match fs::read(path) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        images.push(ContentBlock::Image {
+                            data: base64_encode(&bytes),
+                            mime_type: mime.to_owned(),
+                        });
+                    }
+                    Ok(_) => {
+                        warnings.push(format!("skipping empty image attachment `{path}`"));
+                        append_attachment_note(&mut text, mime, path, "empty");
+                    }
+                    Err(err) => {
+                        warnings.push(format!("failed reading image attachment `{path}`: {err}"));
+                        append_attachment_note(&mut text, mime, path, "unreadable");
+                    }
+                },
+                Err(err) => {
+                    warnings.push(format!("image attachment not found `{path}`: {err}"));
+                    append_attachment_note(&mut text, mime, path, "missing");
+                }
+            }
+        } else {
+            append_attachment_note(
+                &mut text,
+                mime,
+                path,
+                if is_image {
+                    "ACP server does not advertise image prompts"
+                } else {
+                    "local file"
+                },
+            );
+        }
+    }
+
+    let image_count = images.len();
+    let mut blocks = Vec::with_capacity(image_count + 1);
+    if !text.trim().is_empty() {
+        blocks.push(ContentBlock::Text { text });
+    }
+    blocks.extend(images);
+    (blocks, warnings, image_count)
+}
+
+fn append_attachment_note(text: &mut String, mime: &str, path: &str, reason: &str) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("[Attached ({mime}; {reason}): {path}]"));
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_encodes_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn build_prompt_blocks_encodes_images_and_falls_back_cleanly() {
+        let tmp =
+            std::env::temp_dir().join(format!("anix-acp-img-test-{}.png", std::process::id()));
+        let png_stub = b"\x89PNG\r\n\x1a\nhello";
+        fs::write(&tmp, png_stub).unwrap();
+
+        let att = MediaAttachment {
+            mime: "image/png".into(),
+            path: tmp.display().to_string(),
+        };
+
+        // When ACP server advertises `promptCapabilities.image = true`, emit `ContentBlock::Image`.
+        let (blocks, warns, img_n) =
+            build_prompt_blocks("inspect this".into(), std::slice::from_ref(&att), true);
+        assert!(warns.is_empty());
+        assert_eq!(img_n, 1);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            ContentBlock::Text {
+                text: "inspect this".into()
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            ContentBlock::Image {
+                data: base64_encode(png_stub),
+                mime_type: "image/png".into()
+            }
+        );
+
+        // When ACP server does not support images, fall back to a local path note.
+        let (fallback, warns2, img_n2) =
+            build_prompt_blocks("inspect this".into(), std::slice::from_ref(&att), false);
+        assert!(warns2.is_empty());
+        assert_eq!(img_n2, 0);
+        assert_eq!(fallback.len(), 1);
+        match &fallback[0] {
+            ContentBlock::Text { text } => {
+                assert!(text.contains(&tmp.display().to_string()));
+                assert!(text.contains("image/png"));
+            }
+            other => panic!("expected text fallback, got {other:?}"),
+        }
+
+        let _ = fs::remove_file(&tmp);
+
+        // Missing file produces a warning and fallback note without dropping the prompt.
+        let (missing_blocks, warns3, img_n3) = build_prompt_blocks("hello".into(), &[att], true);
+        assert_eq!(img_n3, 0);
+        assert_eq!(warns3.len(), 1);
+        assert_eq!(missing_blocks.len(), 1);
+    }
+
+    #[test]
+    fn parse_acp_usage_normalizes_exclusive_and_inclusive_input_tokens() {
+        // 1. Live Antigravity ACP payload: `inputTokens` is uncached-only (`5024 + 486869 + 1312 = 493205`).
+        let agy = json!({
+            "inputTokens": 5024,
+            "cachedReadTokens": 486869,
+            "cachedWriteTokens": 0,
+            "outputTokens": 1312,
+            "thoughtTokens": 424,
+            "totalTokens": 493205
+        });
+        let u = parse_acp_usage(&agy).expect("agy usage parses");
+        assert_eq!(u.input_tokens, 491_893);
+        assert_eq!(u.cached_tokens, Some(486_869));
+        assert_eq!(u.output_tokens, 1312);
+        assert_eq!(u.reasoning_tokens, Some(424));
+
+        // 2. Exclusive payload with low cache hit (`raw_input >= cached`, disambiguated via `totalTokens`).
+        let low_cache_excl = json!({
+            "inputTokens": 9000,
+            "cachedReadTokens": 1000,
+            "outputTokens": 500,
+            "totalTokens": 10500
+        });
+        let u2 = parse_acp_usage(&low_cache_excl).expect("low-cache exclusive parses");
+        assert_eq!(u2.input_tokens, 10_000);
+        assert_eq!(u2.cached_tokens, Some(1000));
+
+        // 3. Inclusive OpenAI-style payload (`inputTokens` already includes `cachedReadTokens`).
+        let openai_incl = json!({
+            "inputTokens": 10000,
+            "cachedReadTokens": 8000,
+            "outputTokens": 500,
+            "totalTokens": 10500
+        });
+        let u3 = parse_acp_usage(&openai_incl).expect("inclusive usage parses");
+        assert_eq!(u3.input_tokens, 10_000);
+        assert_eq!(u3.cached_tokens, Some(8000));
+    }
+}

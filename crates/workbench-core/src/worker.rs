@@ -298,12 +298,15 @@ impl WorkerHandle {
         ensure_maildir(&spec.inbox_dir)?;
 
         let mut cmd = if let Some(ref acp_profile) = spec.acp_profile {
-            let acp_bin = spec.acp_bin.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "anix-acp binary not configured")
-            })?;
-            let mut c = Command::new(acp_bin);
+            let acp_bin = spec
+                .acp_bin
+                .clone()
+                .or_else(|| spec.self_exe.clone())
+                .unwrap_or_else(env_self_exe);
+            let mut c = Command::new(&acp_bin);
             c.current_dir(&spec.cwd)
                 .args([
+                    "acp",
                     "bridge",
                     "--profile",
                     acp_profile,

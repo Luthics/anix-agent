@@ -24,6 +24,7 @@ pub enum BuiltinSlashCommand {
     Export,
     Fork,
     Help,
+    Hive,
     Import,
     Inspect,
     Memory,
@@ -134,6 +135,13 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "/help",
         args_hint: "",
         description: "Show all slash commands and keybindings",
+        execute_on_enter: true,
+    },
+    SlashCommandSpec {
+        command: BuiltinSlashCommand::Hive,
+        name: "/hive",
+        args_hint: "[peers|resolve <uri>|send <uri> <msg>]",
+        description: "Inspect Hive Mesh peers or send a routed message",
         execute_on_enter: true,
     },
     SlashCommandSpec {

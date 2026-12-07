@@ -3,13 +3,14 @@ import {
   Activity,
   FileDiff,
   GitBranch,
+  Network,
   PanelRight,
   WifiOff,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
 import type { SessionSnapshot } from '../types';
 
-export type InspectorTab = 'tree' | 'diff' | 'info';
+export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive';
 
 interface HeaderProps {
   isHero: boolean;
@@ -155,6 +156,14 @@ export function Header({
           title="Telemetry & Workers"
         >
           <Activity size={15} />
+        </button>
+        <button
+          type="button"
+          className={`dsh-icon-btn${inspectorTab === 'hive' ? ' active' : ''}`}
+          onClick={() => onToggleInspector('hive')}
+          title="Hive Mesh"
+        >
+          <Network size={15} />
         </button>
         <button
           type="button"

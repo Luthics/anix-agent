@@ -3,6 +3,8 @@ import type {
   CreateSessionRequest,
   DiffResponse,
   ExternalSessionDto,
+  HiveSendResponse,
+  HiveStatusResponse,
   HostInfo,
   SessionListItem,
   SessionSnapshot,
@@ -113,5 +115,22 @@ export async function uploadMedia(file: File): Promise<UploadedMediaDto> {
   return requestJson<UploadedMediaDto>('/api/media', {
     method: 'POST',
     body: form,
+  });
+}
+
+export function fetchHiveStatus(): Promise<HiveStatusResponse> {
+  return requestJson<HiveStatusResponse>('/api/hive/status');
+}
+
+export function sendHiveMessage(
+  target: string,
+  message: string,
+  wait = true,
+  timeoutSec = 15,
+): Promise<HiveSendResponse> {
+  return requestJson<HiveSendResponse>('/api/hive/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, message, wait, timeout_sec: timeoutSec }),
   });
 }

@@ -1,0 +1,6 @@
+name = "claude"
+command = "claude-agent-acp"
+args = []
+default_permission = "readonly"
+notes = "ACP adapter wrapping official Anthropic Claude Code CLI (authenticate official CLI or set ANTHROPIC_API_KEY)."
+install_hint = "npm i -g @agentclientprotocol/claude-agent-acp  (or: bun add -g @agentclientprotocol/claude-agent-acp)"

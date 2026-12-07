@@ -351,3 +351,59 @@ export type ServerEvent =
   | { type: 'approval_resolved'; session_id: string; approval_id: string; remaining_count: number }
   | { type: 'sessions_changed' }
   | { type: 'error'; session_id?: string | null; message: string };
+
+export interface HivePeerView {
+  id: string;
+  endpoint: string;
+  scheme: string;
+  capabilities: string[];
+  is_relay: boolean;
+  dynamic: boolean;
+  enabled: boolean;
+  cost_tier: number;
+  max_concurrency: number;
+  inflight: number;
+  ewma_latency_ms: number;
+  successes: number;
+  failures: number;
+}
+
+export interface HiveRouteEvent {
+  seq: number;
+  ts_ms: number;
+  kind: string;
+  node_id: string;
+  target: string;
+  peer_id?: string | null;
+  exit_code?: number | null;
+  detail: string;
+}
+
+export interface HiveTopologySnapshot {
+  ok: boolean;
+  node_id: string;
+  advertise: string;
+  os: string;
+  arch: string;
+  uptime_ms: number;
+  inflight: number;
+  capabilities: string[];
+  peers: HivePeerView[];
+  recent_events: HiveRouteEvent[];
+}
+
+export interface HiveStatusResponse {
+  enabled: boolean;
+  hint?: string;
+  node_id?: string;
+  advertise?: string;
+  gateway_inbox?: string;
+  topology?: HiveTopologySnapshot;
+}
+
+export interface HiveSendResponse {
+  ok: boolean;
+  exit_code?: number;
+  reply?: string;
+  error?: string;
+}

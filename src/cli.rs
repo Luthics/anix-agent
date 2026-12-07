@@ -1,15 +1,18 @@
-//! CLI parsing for `anix-tui` interactive workbench and internal `approve-wrap` subcommand.
+//! CLI parsing for the unified `anix-agent` platform (TUI + WebUI + Hive Mesh + ACP Bridge).
 
 use std::path::PathBuf;
 
+use anix_acp::cli::AcpCommand;
+use anix_hive::cli::HiveCommand;
+use anix_web::WebCliArgs;
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "anix-tui",
+    name = "anix-agent",
     version,
-    about = "Lightweight POSIX-native interactive terminal workbench (Layer 3) for Anix",
+    about = "Unified POSIX-native Agent Workbench & Mesh platform (TUI + WebUI + Hive + ACP) for Anix",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -36,7 +39,7 @@ pub struct Cli {
     #[arg(long = "shell")]
     pub shell: Option<String>,
 
-    /// Initial approval policy (`ask`, `auto`, or `plan`). Defaults to `~/.config/anix-tui/config.json`.
+    /// Initial approval policy (`ask`, `auto`, or `plan`). Defaults to `~/.config/anix-agent/config.json`.
     #[arg(long = "mode", value_enum)]
     pub mode: Option<ApprovalPolicy>,
 
@@ -44,11 +47,11 @@ pub struct Cli {
     #[arg(long = "anix-bin", value_name = "PATH")]
     pub anix_bin: Option<PathBuf>,
 
-    /// Drive an ACP coding agent via `anix-acp bridge` (e.g. `agy`, `claude`, `codex`, `gemini`, or `.toml` path).
+    /// Drive an ACP coding agent via built-in `anix-agent acp bridge` (e.g. `agy`, `claude`, `codex`, `gemini`, or `.toml` path).
     #[arg(long = "acp", value_name = "PROFILE")]
     pub acp: Option<String>,
 
-    /// Explicit path to the Layer 4 `anix-acp` executable (defaults to `$ANIX_ACP_BIN` / `$PATH` / `~/.local/bin/anix-acp`).
+    /// Explicit path to an external ACP bridge executable (defaults to this `anix-agent` binary).
     #[arg(long = "acp-bin", value_name = "PATH")]
     pub acp_bin: Option<PathBuf>,
 
@@ -71,35 +74,54 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum SubCommand {
-    /// Update `anix-tui` (and the underlying `anix` runtime) from GitHub Releases.
+    /// Start the unified WebUI workbench server (optionally with `--hive` Mesh on the same port).
+    #[command(name = "web")]
+    Web(Box<WebCliArgs>),
+
+    /// Hive Agent Mesh router, spawner, stack supervisor, and logical addressing CLI.
+    #[command(name = "hive")]
+    Hive {
+        #[command(subcommand)]
+        command: HiveCommand,
+    },
+
+    /// Agent Client Protocol (ACP) peer bridge, capability probe, orchestrator MCP, and one-shot runner.
+    #[command(name = "acp")]
+    Acp {
+        #[command(subcommand)]
+        command: AcpCommand,
+    },
+
+    /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.
     #[command(name = "update")]
     Update {
         /// Check for available updates without downloading or installing anything.
         #[arg(long = "check")]
         check: bool,
-        /// Pin a specific `anix-tui` release tag (e.g. `v0.0.5`). Defaults to latest release.
+        /// Pin a specific `anix-agent` release tag (e.g. `v0.0.5`). Defaults to latest release.
         #[arg(long = "version", value_name = "TAG")]
         version: Option<String>,
         /// Pin a specific `anix` kernel release tag (e.g. `v0.0.14`). Defaults to latest release.
         #[arg(long = "anix-version", value_name = "TAG")]
         anix_version: Option<String>,
-        /// Only update `anix-tui` (skip updating the `anix` kernel/tools).
+        /// Only update `anix-agent` (skip updating the `anix` kernel/tools).
         #[arg(long = "tui-only", conflicts_with = "anix_only")]
         tui_only: bool,
-        /// Only update the `anix` kernel/tools (skip updating `anix-tui`).
+        /// Only update the `anix` kernel/tools (skip updating `anix-agent`).
         #[arg(long = "anix-only", conflicts_with = "tui_only")]
         anix_only: bool,
-        /// Install prefix (defaults to parent of current `anix-tui` binary, or `~/.local`).
+        /// Install prefix (defaults to parent of current `anix-agent` binary, or `~/.local`).
         #[arg(long = "prefix", value_name = "DIR")]
         prefix: Option<PathBuf>,
         /// Reinstall even if the installed version already matches the target release.
         #[arg(long = "force")]
         force: bool,
     },
-    /// Internal Layer 3 shell wrapper invoked by `anix` via `--shell "anix-tui approve-wrap --ipc <SOCK> -- <SHELL>"`.
+
+    /// Internal shell approval wrapper invoked by `anix` via `--shell "anix-agent approve-wrap --ipc <SOCK> -- <SHELL>"`.
     #[command(name = "approve-wrap")]
     ApproveWrap {
-        /// Path to the parent `anix-tui` Unix domain socket.
+        /// Path to the parent `anix-agent` Unix domain socket.
         #[arg(long = "ipc", value_name = "SOCK")]
         ipc: PathBuf,
         /// Worker identifier shown in approval prompts.

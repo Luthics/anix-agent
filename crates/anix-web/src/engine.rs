@@ -771,44 +771,43 @@ impl WorkbenchEngine {
             }
         }
 
-        let (draft_model, draft_provider, draft_max_tokens) = if let Some(ref prof) =
-            meta.acp_profile
-        {
-            let m = meta.model.clone().unwrap_or_else(|| prof.clone());
-            let p = format!("acp:{prof}");
-            let max_t = acp_telemetry
-                .as_ref()
-                .and_then(|t| t.context.map(|c| c.max_tokens))
-                .or(meta.last_context_max_tokens)
-                .unwrap_or(0);
-            (m, p, max_t)
-        } else {
-            let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
-                &meta.agent_path,
-                guard.host.kernel_default_provider.as_deref(),
-                guard.host.kernel_default_model.as_deref(),
-                &guard.host.configured_providers,
-            );
-            let m = meta
-                .model
-                .clone()
-                .or(cfg_model)
-                .unwrap_or_else(|| "default".into());
-            let p = meta
-                .provider
-                .clone()
-                .or(cfg_provider)
-                .unwrap_or_else(|| "-".into());
-            if let Some(win) = resolve_context_window(
-                &guard.host.models_file,
-                &guard.host.models_cache,
-                Some(&p),
-                &m,
-            ) {
-                max_t = win.tokens;
-            }
-            (m, p, max_t)
-        };
+        let (draft_model, draft_provider, draft_max_tokens) =
+            if let Some(ref prof) = meta.acp_profile {
+                let m = meta.model.clone().unwrap_or_else(|| prof.clone());
+                let p = format!("acp:{prof}");
+                let max_t = acp_telemetry
+                    .as_ref()
+                    .and_then(|t| t.context.map(|c| c.max_tokens))
+                    .or(meta.last_context_max_tokens)
+                    .unwrap_or(0);
+                (m, p, max_t)
+            } else {
+                let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
+                    &meta.agent_path,
+                    guard.host.kernel_default_provider.as_deref(),
+                    guard.host.kernel_default_model.as_deref(),
+                    &guard.host.configured_providers,
+                );
+                let m = meta
+                    .model
+                    .clone()
+                    .or(cfg_model)
+                    .unwrap_or_else(|| "default".into());
+                let p = meta
+                    .provider
+                    .clone()
+                    .or(cfg_provider)
+                    .unwrap_or_else(|| "-".into());
+                if let Some(win) = resolve_context_window(
+                    &guard.host.models_file,
+                    &guard.host.models_cache,
+                    Some(&p),
+                    &m,
+                ) {
+                    max_t = win.tokens;
+                }
+                (m, p, max_t)
+            };
 
         let mut sess = SessionRuntime::new(
             dir,
@@ -964,7 +963,9 @@ impl WorkbenchEngine {
         }
 
         let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
-        let init_max = meta.last_context_max_tokens.unwrap_or(if is_acp { 0 } else { 256_000 });
+        let init_max = meta
+            .last_context_max_tokens
+            .unwrap_or(if is_acp { 0 } else { 256_000 });
         let sess = SessionRuntime::new(
             dir,
             meta,

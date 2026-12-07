@@ -17,18 +17,18 @@ use workbench_proto::ApprovalPolicy;
 const BUILTIN_DEFAULT_AGENT: &str = "\
 #!/usr/bin/env anix
 ---
-name: anix-tui
+name: anix-agent
 shell: msh
 output: reply
 stderr: auto
 max_turns: 40
 ---
-You are an expert POSIX systems and software engineering agent running inside the interactive `anix-tui` TUI workbench.
+You are an expert POSIX systems and software engineering agent running inside the interactive `anix-agent` workbench.
 Be concise, accurate, and pragmatic. Inspect before editing, verify changes with real commands/tests, and summarize results clearly in Markdown.
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-acp list` & `anix-acp run --profile <agy|codex|claude> [--workspace readonly|worktree] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace readonly|worktree] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive send --wait <peer://...|cap://...> \"<msg>\"` to route across the Hive Mesh; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -234,10 +234,10 @@ impl SessionStore {
             .unwrap_or_else(|| home_dir.join(".local/share"));
 
         let sessions_dir = xdg_data_root.join("anix/sessions");
-        let data_dir = xdg_data_root.join("anix-tui");
+        let data_dir = xdg_data_root.join("anix-agent");
 
         let runtime_dir = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir).join("anix-tui"),
+            Some(dir) => PathBuf::from(dir).join("anix-agent"),
             None => crate::platform::default_runtime_dir(),
         };
 
@@ -689,7 +689,7 @@ pub fn resolve_anix_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
     ))
 }
 
-/// Locate the Layer 4 `anix-acp` executable (explicit flag -> `$ANIX_ACP_BIN` -> `$PATH` -> `~/.local/bin/anix-acp` -> sibling of `anix-tui`).
+/// Locate the ACP bridge executable (explicit flag -> `$ANIX_ACP_BIN` -> current unified `anix-agent` binary).
 pub fn resolve_anix_acp_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(p) = explicit {
         if let Some(found) = crate::platform::resolve_exe_candidate(p) {
@@ -708,29 +708,7 @@ pub fn resolve_anix_acp_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
             return Ok(found);
         }
     }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            if let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix-acp")) {
-                return Ok(found);
-            }
-        }
-    }
-    if let Some(home) = crate::platform::discover_home_dir()
-        && let Some(found) =
-            crate::platform::resolve_exe_candidate(&home.join(".local/bin/anix-acp"))
-    {
-        return Ok(found);
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-        && let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix-acp"))
-    {
-        return Ok(found);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Layer 4 `anix-acp` binary not found in $PATH or ~/.local/bin/anix-acp (build/install anix-acp or pass --acp-bin)",
-    ))
+    env::current_exe()
 }
 
 pub fn now_rfc3339() -> String {
@@ -883,7 +861,11 @@ pub fn effective_import_source(meta: &SessionMeta) -> Option<String> {
     }
     for prefix in ["[agy] ", "[claude] ", "[codex] "] {
         if meta.title.starts_with(prefix) {
-            return Some(prefix.trim_matches(|c| c == '[' || c == ']' || c == ' ').to_owned());
+            return Some(
+                prefix
+                    .trim_matches(|c| c == '[' || c == ']' || c == ' ')
+                    .to_owned(),
+            );
         }
     }
     None
@@ -1060,12 +1042,18 @@ pub fn inspect_acp_session_telemetry(
                     last_model = Some(base);
                     last_effort = eff;
                 }
-                let in_tok = v.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let in_tok = v
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
                 let cache_tok = v
                     .get("cache_read_tokens")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
-                let out_tok = v.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let out_tok = v
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
                 total_in = total_in.saturating_add(in_tok);
                 total_cache = total_cache.saturating_add(cache_tok);
                 total_out = total_out.saturating_add(out_tok);
@@ -1116,9 +1104,7 @@ pub fn inspect_acp_session_telemetry(
                 (Some(_), None) => true,
                 _ => false,
             };
-            if !bridge_is_fresher
-                && let Some(ctx_toks) = last_ctx_tokens
-            {
+            if !bridge_is_fresher && let Some(ctx_toks) = last_ctx_tokens {
                 let max_toks = bridge
                     .context
                     .map(|c| c.max_tokens)
@@ -1390,8 +1376,8 @@ mod tests {
         );
 
         // Write mock Antigravity transcript.jsonl & acp-bridge.jsonl.
-        let transcript_dir = tmp
-            .join(".gemini/antigravity-cli/brain/conv-uuid-123/.system_generated/logs");
+        let transcript_dir =
+            tmp.join(".gemini/antigravity-cli/brain/conv-uuid-123/.system_generated/logs");
         fs::create_dir_all(&transcript_dir).unwrap();
         let transcript = [
             r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-07T03:07:50Z","content":"<USER_REQUEST>\nping\n</USER_REQUEST>"}"#,
@@ -1400,7 +1386,8 @@ mod tests {
         .join("\n");
         fs::write(transcript_dir.join("transcript.jsonl"), transcript).unwrap();
 
-        let tel = inspect_acp_session_telemetry(&tmp, Some(&sess_dir), "agy", Some("conv-uuid-123"));
+        let tel =
+            inspect_acp_session_telemetry(&tmp, Some(&sess_dir), "agy", Some("conv-uuid-123"));
         assert_eq!(tel.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(tel.effort.as_deref(), Some("high"));
         assert_eq!(tel.turn_count, 1);
@@ -1412,7 +1399,10 @@ mod tests {
         assert_eq!(usage.cached_tokens, Some(109_738));
         assert_eq!(usage.output_tokens, 583);
         assert_eq!(tel.per_turn_models.len(), 1);
-        assert_eq!(tel.per_turn_models[0].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            tel.per_turn_models[0].model.as_deref(),
+            Some("gemini-4-neon")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -34,7 +34,7 @@ fn default_models_version() -> u32 {
     MODELS_FILE_VERSION
 }
 
-/// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-tui` (strict XDG, even on macOS).
+/// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_config_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -45,10 +45,10 @@ pub fn xdg_config_dir() -> io::Result<PathBuf> {
             home.join(".config")
         }
     };
-    Ok(root.join("anix-tui"))
+    Ok(root.join("anix-agent"))
 }
 
-/// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-tui` (strict XDG, even on macOS).
+/// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_cache_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -59,10 +59,10 @@ pub fn xdg_cache_dir() -> io::Result<PathBuf> {
             home.join(".cache")
         }
     };
-    Ok(root.join("anix-tui"))
+    Ok(root.join("anix-agent"))
 }
 
-/// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-tui` (strict XDG, even on macOS).
+/// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_state_dir() -> io::Result<PathBuf> {
     let root = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -73,7 +73,7 @@ pub fn xdg_state_dir() -> io::Result<PathBuf> {
             home.join(".local/state")
         }
     };
-    Ok(root.join("anix-tui"))
+    Ok(root.join("anix-agent"))
 }
 
 /// Optional provider-level pricing defaults declared under `[providers.<name>]` in `models.toml`.

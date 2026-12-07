@@ -15,15 +15,15 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anix_tui::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval, try_auto_decide};
-use anix_tui::cli::ApprovalPolicy;
-use anix_tui::wal_view::{WalGraph, load_recent_replay};
-use anix_tui::worker::{
+use anix_agent::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval, try_auto_decide};
+use anix_agent::cli::ApprovalPolicy;
+use anix_agent::wal_view::{WalGraph, load_recent_replay};
+use anix_agent::worker::{
     WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
 };
 
 fn anix_tui_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anix-tui"))
+    PathBuf::from(env!("CARGO_BIN_EXE_anix-agent"))
 }
 
 fn find_real_anix_bin() -> Option<PathBuf> {
@@ -45,7 +45,7 @@ fn find_real_anix_bin() -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    anix_tui::session::resolve_anix_bin(None).ok()
+    anix_agent::session::resolve_anix_bin(None).ok()
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -549,8 +549,8 @@ for line in sys.stdin:
 
     // Drain any buffered events before intentional stop, then verify stop(SIGTERM) emits no exit=143.
     while ev_rx.try_recv().is_ok() {}
-    w1.stop(anix_tui::platform::StopSignal::Terminate);
-    main_worker.stop(anix_tui::platform::StopSignal::Terminate);
+    w1.stop(anix_agent::platform::StopSignal::Terminate);
+    main_worker.stop(anix_agent::platform::StopSignal::Terminate);
     let drain_deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < drain_deadline {
         if let Ok(msg) = ev_rx.recv_timeout(Duration::from_millis(50)) {

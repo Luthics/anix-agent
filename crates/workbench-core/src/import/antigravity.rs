@@ -167,16 +167,15 @@ impl ImportAdapter for AntigravityAdapter {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let out_tok = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let turn_usage = (in_tok > 0 || cache_tok > 0 || out_tok > 0).then_some(
-                        TokenUsage {
+                    let turn_usage =
+                        (in_tok > 0 || cache_tok > 0 || out_tok > 0).then_some(TokenUsage {
                             input_tokens: in_tok.saturating_add(cache_tok),
                             output_tokens: out_tok,
                             cached_tokens: (cache_tok > 0).then_some(cache_tok),
                             cache_write_tokens: None,
                             reasoning_tokens: None,
                             cost: None,
-                        },
-                    );
+                        });
                     let text = v
                         .get("content")
                         .and_then(Value::as_str)

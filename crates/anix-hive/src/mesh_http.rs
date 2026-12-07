@@ -1,0 +1,890 @@
+//! Event-driven Axum HTTP/1.1 Mesh transport server & client for Mac <-> Windows/Linux gateway links.
+//!
+//! Endpoints (mountable either standalone via [`MeshHttpServer`] or inside `anix-web` via [`build_mesh_router`]):
+//! - `GET  /join.md` (and `GET /` on standalone server): human/agent-readable Markdown join guide.
+//! - `GET  /v1/health`: liveness & basic node metadata.
+//! - `GET  /v1/events`: Server-Sent Events stream of live [`TopologySnapshot`] updates.
+//! - `GET  /v1/topology`: full local topology snapshot with peers, latencies, and recent route events.
+//! - `GET  /v1/peers`: this gateway's announcement (`node_id`, `advertise`, aggregated capabilities).
+//! - `POST /v1/gossip`: bidirectional peer announcement exchange.
+//! - `POST /v1/envelope`: inject a routed `MaildirEnvelope` from a remote gateway into local inbox.
+//! - `POST /v1/reply`: deliver a correlated reply envelope from a remote gateway into `.hive-replies`.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::stream;
+use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, oneshot};
+
+use crate::maildir;
+
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lightweight cross-thread wakeup signal used to wake [`crate::HiveGateway`] immediately
+/// when an HTTP `/v1/envelope`, `/v1/reply`, or `/v1/gossip` arrives.
+#[derive(Debug)]
+pub struct WakeSignal {
+    notified: Mutex<bool>,
+    cv: Condvar,
+    wake_fd: AtomicI32,
+}
+
+impl Default for WakeSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeSignal {
+    pub fn new() -> Self {
+        Self {
+            notified: Mutex::new(false),
+            cv: Condvar::new(),
+            wake_fd: AtomicI32::new(-1),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn set_wake_fd(&self, fd: i32) {
+        self.wake_fd.store(fd, Ordering::Release);
+    }
+
+    pub fn notify(&self) {
+        if let Ok(mut flag) = self.notified.lock() {
+            *flag = true;
+            self.cv.notify_all();
+        }
+        #[cfg(unix)]
+        {
+            let fd = self.wake_fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                let b = 1u8;
+                // SAFETY: Non-blocking 1-byte write to attached self-pipe FD.
+                unsafe {
+                    let _ = libc::write(fd, (&b as *const u8).cast(), 1);
+                }
+            }
+        }
+    }
+
+    /// Block until notified or `timeout` elapses. Returns `true` if woken by signal.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let Ok(mut flag) = self.notified.lock() else {
+            thread::sleep(timeout);
+            return false;
+        };
+        if *flag {
+            *flag = false;
+            return true;
+        }
+        let Ok((mut guard, _)) = self.cv.wait_timeout(flag, timeout) else {
+            return false;
+        };
+        if *guard {
+            *guard = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bidirectional gossip payload advertised by a Hive gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerAnnouncement {
+    pub node_id: String,
+    pub advertise: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+}
+
+impl PeerAnnouncement {
+    /// Convert a remote gateway's announcement into a routable `PeerCard`.
+    pub fn into_peer_card(self) -> PeerCard {
+        let ep = if self.advertise.contains("://") {
+            self.advertise
+        } else {
+            format!("hive://{}", self.advertise)
+        };
+        let mut caps = self.capabilities;
+        let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
+        if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
+            caps.push(ping_cap);
+        }
+        PeerCard {
+            id: self.node_id,
+            endpoint: Endpoint::from(ep),
+            capabilities: caps,
+            is_relay: true,
+            cost_tier: 1,
+            max_concurrency: 16,
+            timeout_ms: 60_000,
+            enabled: true,
+        }
+    }
+}
+
+/// Single peer entry exposed in `GET /v1/topology`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyPeerView {
+    pub id: String,
+    pub endpoint: String,
+    pub scheme: String,
+    pub capabilities: Vec<String>,
+    pub is_relay: bool,
+    pub dynamic: bool,
+    pub enabled: bool,
+    pub cost_tier: u8,
+    pub max_concurrency: u32,
+    pub inflight: u32,
+    pub ewma_latency_ms: f64,
+    pub successes: u64,
+    pub failures: u64,
+    pub pheromones: BTreeMap<String, f64>,
+}
+
+/// Recent routing event record exposed in `GET /v1/topology` for live traffic animation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteEventRecord {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub kind: String,
+    pub node_id: String,
+    pub target: String,
+    pub peer_id: Option<String>,
+    pub exit_code: Option<i32>,
+    pub detail: String,
+}
+
+/// Full local topology snapshot returned by `GET /v1/topology`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologySnapshot {
+    pub ok: bool,
+    pub node_id: String,
+    pub advertise: String,
+    pub os: String,
+    pub arch: String,
+    pub uptime_ms: u64,
+    pub inflight: usize,
+    pub capabilities: Vec<String>,
+    pub peers: Vec<TopologyPeerView>,
+    pub recent_events: Vec<RouteEventRecord>,
+}
+
+/// Shared state read by Axum handlers (both standalone and mounted inside `anix-web`).
+#[derive(Debug)]
+pub struct MeshSharedState {
+    pub node_id: String,
+    pub advertise: String,
+    pub token: Option<String>,
+    pub inbox_dir: PathBuf,
+    pub reply_inbox_dir: PathBuf,
+    pub self_announcement: RwLock<PeerAnnouncement>,
+    pub topology: RwLock<TopologySnapshot>,
+    pub sse_tx: broadcast::Sender<String>,
+    pub join_markdown: RwLock<String>,
+    pub gossip_tx: mpsc::Sender<PeerAnnouncement>,
+    pub wakeup: Arc<WakeSignal>,
+}
+
+impl MeshSharedState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        node_id: String,
+        advertise: String,
+        token: Option<String>,
+        inbox_dir: PathBuf,
+        reply_inbox_dir: PathBuf,
+        join_markdown: String,
+        gossip_tx: mpsc::Sender<PeerAnnouncement>,
+        wakeup: Arc<WakeSignal>,
+    ) -> Arc<Self> {
+        let initial_ann = PeerAnnouncement {
+            node_id: node_id.clone(),
+            advertise: advertise.clone(),
+            revision: 1,
+            capabilities: vec![format!("ping.{}", node_id.to_ascii_lowercase())],
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+        };
+
+        let initial_topology = TopologySnapshot {
+            ok: true,
+            node_id: node_id.clone(),
+            advertise: advertise.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            uptime_ms: 0,
+            inflight: 0,
+            capabilities: initial_ann.capabilities.clone(),
+            peers: Vec::new(),
+            recent_events: Vec::new(),
+        };
+
+        let (sse_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            node_id,
+            advertise,
+            token,
+            inbox_dir,
+            reply_inbox_dir,
+            self_announcement: RwLock::new(initial_ann),
+            topology: RwLock::new(initial_topology),
+            sse_tx,
+            join_markdown: RwLock::new(join_markdown),
+            gossip_tx,
+            wakeup,
+        })
+    }
+
+    pub fn update_capabilities(&self, revision: u64, capabilities: Vec<String>) {
+        if let Ok(mut ann) = self.self_announcement.write() {
+            ann.revision = revision;
+            ann.capabilities = capabilities;
+        }
+    }
+
+    pub fn update_topology(&self, snapshot: TopologySnapshot) {
+        let json = serde_json::to_string(&snapshot).ok();
+        if let Ok(mut slot) = self.topology.write() {
+            *slot = snapshot;
+        }
+        if let Some(payload) = json {
+            let _ = self.sse_tx.send(payload);
+        }
+    }
+
+    pub fn update_join_markdown(&self, md: String) {
+        if let Ok(mut slot) = self.join_markdown.write() {
+            *slot = md;
+        }
+    }
+
+    pub fn topology_snapshot(&self) -> TopologySnapshot {
+        self.topology
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| TopologySnapshot {
+                ok: true,
+                node_id: self.node_id.clone(),
+                advertise: self.advertise.clone(),
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                uptime_ms: 0,
+                inflight: 0,
+                capabilities: Vec::new(),
+                peers: Vec::new(),
+                recent_events: Vec::new(),
+            })
+    }
+}
+
+/// Build the Axum router exposing all Hive Mesh endpoints (`/join.md`, `/v1/*`).
+///
+/// Can be mounted directly onto `anix-web`'s router so WebUI and Hive Mesh share a single port.
+pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
+    Router::new()
+        .route("/join.md", get(handle_join_md))
+        .route("/v1/health", get(handle_health))
+        .route("/v1/events", get(handle_events))
+        .route("/v1/topology", get(handle_topology))
+        .route("/v1/peers", get(handle_peers))
+        .route("/v1/gossip", post(handle_gossip))
+        .route("/v1/envelope", post(handle_envelope))
+        .route("/v1/reply", post(handle_reply))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .with_state(state)
+}
+
+fn check_mesh_auth(headers: &HeaderMap, state: &MeshSharedState) -> Result<(), Response> {
+    let Some(ref expected) = state.token else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get("x-hive-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                })
+        });
+    if supplied == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":false,"error":"invalid or missing hive token"}"#,
+        )
+            .into_response())
+    }
+}
+
+async fn handle_join_md(State(state): State<Arc<MeshSharedState>>) -> Response {
+    let md = state
+        .join_markdown
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        md,
+    )
+        .into_response()
+}
+
+async fn handle_health(State(state): State<Arc<MeshSharedState>>) -> Response {
+    let caps = state
+        .self_announcement
+        .read()
+        .map(|g| g.capabilities.clone())
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "ok": true,
+        "node_id": state.node_id,
+        "advertise": state.advertise,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "capabilities": caps,
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_topology(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    let bytes = state
+        .topology
+        .read()
+        .ok()
+        .and_then(|g| serde_json::to_vec(&*g).ok())
+        .unwrap_or_else(|| b"{}".to_vec());
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_peers(State(state): State<Arc<MeshSharedState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    let ann = state.self_announcement.read().map(|g| g.clone()).ok();
+    let bytes = serde_json::to_vec(&ann).unwrap_or_else(|_| b"{}".to_vec());
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_events(State(state): State<Arc<MeshSharedState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    let rx = state.sse_tx.subscribe();
+    let initial = state
+        .topology
+        .read()
+        .ok()
+        .and_then(|g| serde_json::to_string(&*g).ok());
+
+    let stream = stream::unfold((initial, rx), |(mut init, mut rx)| async move {
+        if let Some(first) = init.take() {
+            let ev = Event::default().event("topology").data(first);
+            return Some((Ok::<Event, Infallible>(ev), (None, rx)));
+        }
+        loop {
+            match rx.recv().await {
+                Ok(payload) => {
+                    let ev = Event::default().event("topology").data(payload);
+                    return Some((Ok::<Event, Infallible>(ev), (None, rx)));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("keepalive"),
+        )
+        .into_response()
+}
+
+async fn handle_gossip(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    match serde_json::from_slice::<PeerAnnouncement>(&body) {
+        Ok(remote) => {
+            let _ = state.gossip_tx.send(remote);
+            state.wakeup.notify();
+            let mine = state.self_announcement.read().map(|g| g.clone()).ok();
+            let bytes = serde_json::to_vec(&mine).unwrap_or_else(|_| b"{}".to_vec());
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let resp = serde_json::json!({"ok": false, "error": format!("bad gossip JSON: {err}")});
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&resp).unwrap_or_default(),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_envelope(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    match serde_json::from_slice::<MaildirEnvelope>(&body) {
+        Ok(env) => {
+            let dir = state.inbox_dir.clone();
+            let res = tokio::task::spawn_blocking(move || maildir::deliver_maildir(&dir, &env))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(format!("task join error: {e}"))));
+            match res {
+                Ok(_) => {
+                    state.wakeup.notify();
+                    (
+                        StatusCode::ACCEPTED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"ok":true}"#,
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({"ok": false, "error": format!("inbox write failed: {err}")});
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        serde_json::to_vec(&resp).unwrap_or_default(),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        Err(err) => {
+            let resp =
+                serde_json::json!({"ok": false, "error": format!("bad envelope JSON: {err}")});
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&resp).unwrap_or_default(),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_reply(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_mesh_auth(&headers, &state) {
+        return resp;
+    }
+    match serde_json::from_slice::<MaildirEnvelope>(&body) {
+        Ok(env) => {
+            let dir = state.reply_inbox_dir.clone();
+            let res = tokio::task::spawn_blocking(move || maildir::deliver_maildir(&dir, &env))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(format!("task join error: {e}"))));
+            match res {
+                Ok(_) => {
+                    state.wakeup.notify();
+                    (
+                        StatusCode::ACCEPTED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"ok":true}"#,
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({"ok": false, "error": format!("reply write failed: {err}")});
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        serde_json::to_vec(&resp).unwrap_or_default(),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        Err(err) => {
+            let resp = serde_json::json!({"ok": false, "error": format!("bad reply JSON: {err}")});
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&resp).unwrap_or_default(),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Running standalone Axum Mesh HTTP server bound to a TCP socket.
+#[derive(Debug)]
+pub struct MeshHttpServer {
+    local_addr: SocketAddr,
+    shared: Arc<MeshSharedState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MeshHttpServer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        listen_addr: &str,
+        node_id: String,
+        advertise_override: Option<String>,
+        token: Option<String>,
+        inbox_dir: PathBuf,
+        reply_inbox_dir: PathBuf,
+        join_markdown: String,
+        gossip_tx: mpsc::Sender<PeerAnnouncement>,
+        wakeup: Arc<WakeSignal>,
+    ) -> Result<Self, String> {
+        let std_listener = std::net::TcpListener::bind(listen_addr)
+            .map_err(|e| format!("failed binding mesh HTTP listener on `{listen_addr}`: {e}"))?;
+        let local_addr = std_listener
+            .local_addr()
+            .map_err(|e| format!("failed reading mesh listener local_addr: {e}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed setting mesh listener nonblocking: {e}"))?;
+
+        let advertise = advertise_override.unwrap_or_else(|| local_addr.to_string());
+        let shared = MeshSharedState::new(
+            node_id,
+            advertise,
+            token,
+            inbox_dir,
+            reply_inbox_dir,
+            join_markdown,
+            gossip_tx,
+            wakeup,
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let router_state = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            rt.block_on(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                    return;
+                };
+                let app = build_mesh_router(Arc::clone(&router_state)).merge(
+                    Router::new()
+                        .route("/", get(handle_join_md))
+                        .with_state(router_state),
+                );
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+
+        Ok(Self {
+            local_addr,
+            shared,
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn advertise(&self) -> &str {
+        &self.shared.advertise
+    }
+
+    pub fn shared(&self) -> Arc<MeshSharedState> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn update_capabilities(&self, revision: u64, capabilities: Vec<String>) {
+        self.shared.update_capabilities(revision, capabilities);
+    }
+
+    pub fn update_topology(&self, snapshot: TopologySnapshot) {
+        self.shared.update_topology(snapshot);
+    }
+
+    pub fn update_join_markdown(&self, md: String) {
+        self.shared.update_join_markdown(md);
+    }
+}
+
+impl Drop for MeshHttpServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Extract `host:port` from `hive://host:port[/...]` or `http://host:port[/...]` or bare `host:port`.
+pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
+    let rest = endpoint
+        .strip_prefix("hive://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    let host_port = rest.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() || !host_port.contains(':') {
+        return Err(format!(
+            "invalid hive mesh address `{endpoint}` (expected `hive://host:port`)"
+        ));
+    }
+    Ok(host_port.to_string())
+}
+
+/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway.
+pub fn post_json(
+    endpoint: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+    timeout_ms: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let host_port = parse_mesh_host_port(endpoint)?;
+    let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("failed resolving `{host_port}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address resolved for `{host_port}`"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("failed connecting to `{host_port}`: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(tok) = token {
+        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    let mut frame = Vec::with_capacity(req.len() + body.len());
+    frame.extend_from_slice(req.as_bytes());
+    frame.extend_from_slice(body);
+
+    stream
+        .write_all(&frame)
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending HTTP request to `{host_port}{path}`: {e}"))?;
+
+    let mut raw_resp = Vec::new();
+    stream
+        .read_to_end(&mut raw_resp)
+        .map_err(|e| format!("failed reading HTTP response from `{host_port}{path}`: {e}"))?;
+
+    let split_pos = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response from `{host_port}{path}`"))?;
+    let head = String::from_utf8_lossy(&raw_resp[..split_pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing HTTP status from `{host_port}{path}`"))?;
+    let resp_body = raw_resp[split_pos + 4..].to_vec();
+    Ok((status, resp_body))
+}
+
+/// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope`.
+pub fn send_remote_envelope(
+    endpoint: &str,
+    token: Option<&str>,
+    envelope: &MaildirEnvelope,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let payload =
+        serde_json::to_vec(envelope).map_err(|e| format!("failed encoding envelope JSON: {e}"))?;
+    let (status, resp_body) = post_json(endpoint, "/v1/envelope", token, &payload, timeout_ms)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote gateway `{endpoint}` rejected envelope (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
+}
+
+/// Deliver a correlated reply back to a remote Hive gateway via `POST /v1/reply`.
+pub fn send_remote_reply(
+    endpoint: &str,
+    token: Option<&str>,
+    reply: &MaildirEnvelope,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let payload =
+        serde_json::to_vec(reply).map_err(|e| format!("failed encoding reply JSON: {e}"))?;
+    let (status, resp_body) = post_json(endpoint, "/v1/reply", token, &payload, timeout_ms)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote gateway `{endpoint}` rejected reply (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
+}
+
+/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`).
+pub fn gossip_with_seed(
+    seed_endpoint: &str,
+    token: Option<&str>,
+    mine: &PeerAnnouncement,
+) -> Result<PeerAnnouncement, String> {
+    let payload =
+        serde_json::to_vec(mine).map_err(|e| format!("failed encoding gossip JSON: {e}"))?;
+    let (status, resp_body) = post_json(seed_endpoint, "/v1/gossip", token, &payload, 5_000)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "gossip with `{seed_endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ));
+    }
+    serde_json::from_slice::<PeerAnnouncement>(&resp_body)
+        .map_err(|e| format!("invalid gossip response from `{seed_endpoint}`: {e}"))
+}
+
+/// Generate a ready-to-paste Markdown join guide for Windows/macOS/Linux peers.
+pub fn default_join_markdown(
+    repo_url: &str,
+    node_id: &str,
+    advertise: &str,
+    lan_hint: Option<&str>,
+    token: Option<&str>,
+) -> String {
+    let token_flag_ps = match token {
+        Some(t) => format!(" `--token {t}`"),
+        None => String::new(),
+    };
+    let token_arg_ps = match token {
+        Some(t) => format!(" --token \"{t}\""),
+        None => String::new(),
+    };
+    let lan_line = match lan_hint {
+        Some(lan) => format!("- LAN 备选地址: `hive://{lan}` (`http://{lan}/join.md`)\n"),
+        None => String::new(),
+    };
+
+    format!(
+        r#"# Anix Hive 接入指南（`anix-agent`）
+
+当前主机节点：**`{node_id}`**
+- Tailscale 接入地址：`hive://{advertise}`
+{lan_line}- 仓库地址：`{repo_url}`
+- 鉴权 Token：{token_note}
+
+---
+
+## 1. 启动远端节点并自动加入蜂巢
+
+```powershell
+$PC_IP = (tailscale ip -4 | Select-Object -First 1).Trim()
+anix-agent hive daemon `
+  --node-id win-pc `
+  --inbox "$env:TEMP\anix-hive\gateway" `
+  --listen 0.0.0.0:19001 `
+  --advertise "${{PC_IP}}:19001" `
+  --seed "hive://{advertise}"{token_arg_ps} `
+  --verbose
+```
+
+## 2. 双向连通性实测
+
+```sh
+anix-agent hive send --gateway /tmp/anix-hive/gateway --wait --timeout 15 peer://win-pc "hello from {node_id}"
+```
+"#,
+        token_note = if token.is_some() {
+            format!("已启用（启动时传{token_flag_ps}）")
+        } else {
+            "未设置（仅限 Tailscale 内网测试）".into()
+        },
+    )
+}
