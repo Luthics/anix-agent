@@ -24,32 +24,7 @@ pub struct AgentProfile {
 
 /// Check whether `command` exists as an executable path or on `$PATH`.
 pub fn resolve_command_on_path(command: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(command);
-    if direct.components().count() > 1 {
-        return is_executable(&direct).then_some(direct);
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(command);
-        if is_executable(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
-    }
+    workbench_proto::resolve_command_on_path(command)
 }
 
 const BUILTIN_PROFILES: &[(&str, &str)] = &[
@@ -72,10 +47,23 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     let filename = format!("{short}.toml");
 
     let mut candidates = vec![PathBuf::from("profiles").join(&filename)];
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
         let home = PathBuf::from(home);
-        candidates.push(home.join(".config/anix-agent/profiles").join(&filename));
-        candidates.push(home.join(".config/anix-acp/profiles").join(&filename));
+        candidates.push(
+            home.join(".config")
+                .join("anix-agent")
+                .join("profiles")
+                .join(&filename),
+        );
+        candidates.push(
+            home.join(".config")
+                .join("anix-acp")
+                .join("profiles")
+                .join(&filename),
+        );
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

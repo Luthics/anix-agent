@@ -59,7 +59,7 @@ impl Default for SpawnerConfig {
             state_dir: base.join("spawner"),
             peers_dir: base.join("peers"),
             agents_dir: default_agents_dir(),
-            anix_bin: resolve_bin("anix"),
+            anix_bin: workbench_proto::resolve_anix_bin(None).ok(),
             acp_bin: std::env::current_exe().ok(),
             max_agents: 8,
             poll_interval_ms: 50,
@@ -753,29 +753,17 @@ fn default_agents_dir() -> Option<PathBuf> {
 }
 
 pub fn resolve_bin(name: &str) -> Option<PathBuf> {
-    let candidates: Vec<String> = if cfg!(windows) {
-        vec![format!("{name}.exe"), name.to_string()]
-    } else {
-        vec![name.to_string()]
-    };
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let local_bin = PathBuf::from(home).join(".local").join("bin");
-        for c in &candidates {
-            let p = local_bin.join(c);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
+    if name == "anix" {
+        return workbench_proto::resolve_anix_bin(None).ok();
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for c in &candidates {
-                let p = dir.join(c);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    if name == "anix-agent" {
+        return workbench_proto::resolve_anix_agent_bin();
+    }
+    if let Some(found) = workbench_proto::resolve_command_on_path(name) {
+        return Some(found);
+    }
+    if let Some(home) = workbench_proto::discover_home_dir() {
+        return workbench_proto::resolve_exe_candidate(&home.join(".local").join("bin").join(name));
     }
     None
 }

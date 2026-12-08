@@ -3,12 +3,17 @@
 //! Shared by `workbench-core`, `anix-agent`, `anix-web`, and future Tauri Desktop clients.
 
 pub mod capabilities;
+pub mod paths;
 pub mod protocol;
 pub mod timeline;
 
 use serde::{Deserialize, Serialize};
 
 pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
+pub use paths::{
+    discover_home_dir, is_executable_file, resolve_anix_agent_bin, resolve_anix_bin,
+    resolve_command_on_path, resolve_exe_candidate,
+};
 pub use protocol::{
     ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,

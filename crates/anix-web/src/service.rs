@@ -133,22 +133,26 @@ pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
     cmd.spawn()
         .map_err(|e| format!("failed spawning background `anix-agent daemon`: {e}"))?;
 
-    wait_for_socket_ready(sock_path, Duration::from_secs(5))
+    wait_for_socket_ready(sock_path, Duration::from_secs(6))
 }
 
 pub fn wait_for_socket_ready(sock_path: &Path, timeout: Duration) -> Result<(), String> {
-    #[cfg(unix)]
     let web_sock = HostClient::web_socket_path(sock_path);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let host_ok = HostClient::try_connect(sock_path).is_some();
-        #[cfg(unix)]
-        let web_ok = std::os::unix::net::UnixStream::connect(&web_sock).is_ok();
-        #[cfg(not(unix))]
-        let web_ok = true;
+        let web_ok = crate::proxy::is_web_socket_alive_blocking(&web_sock);
         if host_ok && web_ok {
             return Ok(());
         }
@@ -263,11 +267,20 @@ pub fn install_os_service(sock_path: &Path) -> Result<ServiceInfo, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let tr = format!(
-            "\"{}\" daemon --socket \"{}\"",
-            exe.display(),
-            sock_path.display()
-        );
+        let home_dir =
+            workbench_core::platform::discover_home_dir().unwrap_or_else(|| state_dir.clone());
+        let args = vec![
+            "daemon".to_owned(),
+            "--socket".to_owned(),
+            sock_path.display().to_string(),
+            "--cwd".to_owned(),
+            home_dir.display().to_string(),
+        ];
+        let vbs_path = state_dir.join("launch-daemon.vbs");
+        let vbs = build_windows_hidden_launcher_vbs(&exe, &args, &home_dir);
+        fs::write(&vbs_path, vbs)
+            .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
+        let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs_path.display());
         run_cmd(
             "schtasks",
             &[
@@ -282,6 +295,7 @@ pub fn install_os_service(sock_path: &Path) -> Result<ServiceInfo, String> {
             ],
         )?;
         let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK]);
+        wait_for_socket_ready(sock_path, Duration::from_secs(8))?;
         Ok(service_info())
     }
 
@@ -328,6 +342,9 @@ pub fn uninstall_os_service() -> Result<bool, String> {
     {
         let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
         run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK, "/F"])?;
+        if let Some(dir) = HostClient::default_socket_path().parent() {
+            let _ = fs::remove_file(dir.join("launch-daemon.vbs"));
+        }
         Ok(true)
     }
 
@@ -755,10 +772,18 @@ pub fn spawn_detached_web(spec: &WebServiceSpec) -> Result<WebRuntimeState, Stri
         }
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
     cmd.spawn()
         .map_err(|e| format!("failed spawning background `anix-agent web`: {e}"))?;
 
-    wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))
+    wait_for_web_ready(&spec.sock_path, Duration::from_secs(8))
 }
 
 /// Start the `web` OS service if installed (otherwise spawn detached).
@@ -902,12 +927,18 @@ pub fn install_web_os_service(
 
     #[cfg(target_os = "windows")]
     {
-        let joined = cli_args
-            .iter()
-            .map(|a| format!("\"{a}\""))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let tr = format!("\"{}\" {joined}", exe.display());
+        let state_dir = spec
+            .sock_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let home_dir =
+            workbench_core::platform::discover_home_dir().unwrap_or_else(|| state_dir.clone());
+        let vbs_path = state_dir.join("launch-web.vbs");
+        let vbs = build_windows_hidden_launcher_vbs(&exe, &cli_args, &home_dir);
+        fs::write(&vbs_path, vbs)
+            .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
+        let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs_path.display());
         run_cmd(
             "schtasks",
             &[
@@ -922,7 +953,7 @@ pub fn install_web_os_service(
             ],
         )?;
         let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK]);
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))?;
+        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(8))?;
         Ok((web_service_info(), st))
     }
 
@@ -975,6 +1006,9 @@ pub fn uninstall_web_os_service(sock_path: &Path) -> Result<bool, String> {
         let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
         run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_WEB_TASK, "/F"])?;
         let _ = fs::remove_file(web_state_path(sock_path));
+        if let Some(dir) = sock_path.parent() {
+            let _ = fs::remove_file(dir.join("launch-web.vbs"));
+        }
         Ok(true)
     }
 
@@ -1163,6 +1197,30 @@ pub fn is_not_running_err(err: &io::Error) -> bool {
     )
 }
 
+fn windows_vbs_escape(s: &str) -> String {
+    s.replace('"', "\"\"")
+}
+
+/// Generate a hidden Windows Script Host launcher (`.vbs`) so Task Scheduler runs `anix-agent.exe`
+/// with window style `0` (`SW_HIDE`, no popup console window) and a sane working directory instead
+/// of `C:\WINDOWS\system32`.
+pub fn build_windows_hidden_launcher_vbs(exe: &Path, args: &[String], work_dir: &Path) -> String {
+    let mut cmdline = format!("\"{}\"", exe.display());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push('"');
+        cmdline.push_str(arg);
+        cmdline.push('"');
+    }
+    format!(
+        "Set shell = CreateObject(\"WScript.Shell\")\r\n\
+         shell.CurrentDirectory = \"{}\"\r\n\
+         shell.Run \"{}\", 0, False\r\n",
+        windows_vbs_escape(&work_dir.display().to_string()),
+        windows_vbs_escape(&cmdline),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,5 +1271,15 @@ mod tests {
         );
         assert!(web_unit.contains("After=network-online.target anix-agent.service"));
         assert!(web_unit.contains("\"--proxy-only\""));
+
+        let win_vbs = build_windows_hidden_launcher_vbs(
+            Path::new(r"C:\Users\lenovo\.local\bin\anix-agent.exe"),
+            &web_spec.cli_args(),
+            Path::new(r"C:\Users\lenovo"),
+        );
+        assert!(win_vbs.contains("CreateObject(\"WScript.Shell\")"));
+        assert!(win_vbs.contains("shell.CurrentDirectory = \"C:\\Users\\lenovo\""));
+        assert!(win_vbs.contains(", 0, False"));
+        assert!(win_vbs.contains("\"\"--proxy-only\"\""));
     }
 }

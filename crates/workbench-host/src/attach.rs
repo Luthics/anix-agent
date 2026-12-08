@@ -5,37 +5,32 @@
 //! * client -> host: [`ClientCommand`]
 //! * host -> client: [`HostFrame`] (`hello` handshake, workbench `event`s, raw `trace` lines)
 
-use std::io;
-#[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::{Mutex, mpsc};
-#[cfg(unix)]
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::Value;
-#[cfg(unix)]
 use workbench_core::hostclient::HostClient;
 use workbench_core::lockfile::HostLock;
-#[cfg(unix)]
 use workbench_proto::{ClientCommand, HOST_CAPABILITIES, HostFrame, PROTOCOL_VERSION, ServerEvent};
 
 use crate::engine::WorkbenchEngine;
+
+#[cfg(unix)]
+type AttachStream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type AttachStream = std::net::TcpStream;
 
 /// A running host socket listener. Holds the exclusive host lock for its lifetime.
 #[derive(Debug)]
 pub struct HostSocket {
     path: PathBuf,
     stop: Arc<AtomicBool>,
-    #[cfg(unix)]
-    active_streams: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    active_streams: Arc<Mutex<Vec<AttachStream>>>,
     _lock: HostLock,
 }
 
@@ -48,7 +43,6 @@ impl HostSocket {
 impl Drop for HostSocket {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        #[cfg(unix)]
         if let Ok(mut streams) = self.active_streams.lock() {
             for s in streams.drain(..) {
                 let _ = s.shutdown(Shutdown::Both);
@@ -58,11 +52,7 @@ impl Drop for HostSocket {
     }
 }
 
-#[cfg(unix)]
-fn write_frame(
-    writer: &Arc<Mutex<io::BufWriter<std::os::unix::net::UnixStream>>>,
-    frame: &HostFrame,
-) -> bool {
+fn write_frame(writer: &Arc<Mutex<io::BufWriter<AttachStream>>>, frame: &HostFrame) -> bool {
     let Ok(mut w) = writer.lock() else {
         return false;
     };
@@ -70,6 +60,10 @@ fn write_frame(
 }
 
 /// Bind `path` and serve attached frontends on background threads.
+///
+/// - On Unix: binds a `0600` Unix domain socket at `path`.
+/// - On Windows: binds a loopback TCP listener (`127.0.0.1:0`) with a per-daemon random token
+///   written atomically to `path` (`"<addr> <token>\n"`), requiring `"AUTH <token>\n"` from peers.
 #[cfg(unix)]
 pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
     use std::os::unix::net::UnixListener;
@@ -137,17 +131,111 @@ pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
 }
 
 #[cfg(not(unix))]
-pub fn serve(_engine: WorkbenchEngine, _path: &Path) -> io::Result<HostSocket> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "host attach socket is only supported on Unix",
-    ))
+fn verify_loopback_auth(stream: &mut std::net::TcpStream, expected_token: &str) -> bool {
+    use std::io::Read;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while line.len() < 128 {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+        }
+    }
+    let _ = stream.set_read_timeout(None);
+    let Ok(text) = std::str::from_utf8(&line) else {
+        return false;
+    };
+    text.trim().strip_prefix("AUTH ") == Some(expected_token)
 }
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
+    use std::net::TcpListener;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = HostLock::acquire(&HostClient::lock_path(path), "host")?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let desc = format!("{addr} {token}\n");
+    let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut f = workbench_core::platform::open_private_file(&mut opts, &tmp)?;
+    f.write_all(desc.as_bytes())?;
+    f.flush()?;
+    drop(f);
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let active_streams: Arc<Mutex<Vec<AttachStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop_accept = Arc::clone(&stop);
+    let streams_accept = Arc::clone(&active_streams);
+    let socket_path = path.to_path_buf();
+    let accept_engine = engine;
+    let accept_token = Arc::new(token);
+    thread::Builder::new()
+        .name("anix-agent-host-accept".into())
+        .spawn(move || {
+            while !stop_accept.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let engine = accept_engine.clone();
+                        let sp = socket_path.clone();
+                        let expected = Arc::clone(&accept_token);
+                        let streams_ref = Arc::clone(&streams_accept);
+                        let _ = thread::Builder::new()
+                            .name("anix-agent-host-conn".into())
+                            .spawn(move || {
+                                if !verify_loopback_auth(&mut stream, &expected) {
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    return;
+                                }
+                                if let Ok(cloned) = stream.try_clone()
+                                    && let Ok(mut list) = streams_ref.lock()
+                                {
+                                    list.push(cloned);
+                                }
+                                if let Err(err) = handle_conn(engine, stream, &sp) {
+                                    let _ = err;
+                                }
+                            });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        })?;
+
+    Ok(HostSocket {
+        path: path.to_path_buf(),
+        stop,
+        active_streams,
+        _lock: lock,
+    })
+}
+
 fn handle_conn(
     engine: WorkbenchEngine,
-    stream: std::os::unix::net::UnixStream,
+    stream: AttachStream,
     socket_path: &Path,
 ) -> io::Result<()> {
     let reader = stream.try_clone()?;
@@ -289,7 +377,6 @@ fn handle_conn(
     Ok(())
 }
 
-#[cfg(unix)]
 fn hostname() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -310,7 +397,7 @@ pub fn value_preview(v: &Value) -> String {
     v.to_string()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -319,11 +406,19 @@ mod tests {
 
     use crate::engine::EngineConfig;
 
+    fn test_temp_dir(prefix: &str) -> PathBuf {
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/{prefix}-{short}"));
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("{prefix}-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn host_socket_negotiates_hello_syncs_events_and_replays_since_seq() {
-        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
-        let tmp = PathBuf::from(format!("/tmp/ax-att-{short}"));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_temp_dir("ax-att");
         let sock = tmp.join("h.sock");
 
         let fake_anix = tmp.join("fake-anix");
@@ -435,9 +530,7 @@ mod tests {
     fn reconnect_client_auto_reconnects_after_daemon_restart() {
         use workbench_core::hostclient::{ClientEvent, ClientLinkState, ReconnectClient};
 
-        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
-        let tmp = PathBuf::from(format!("/tmp/ax-rc-{short}"));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_temp_dir("ax-rc");
         let sock = tmp.join("h.sock");
 
         let fake_anix = tmp.join("fake-anix");

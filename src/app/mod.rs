@@ -3186,8 +3186,16 @@ fn spawn_detached_host_daemon(
         }
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
     let _child = cmd.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if let Some(client) = HostClient::try_connect_with_wake(sock_path, wake.clone()) {
             return Ok(client);

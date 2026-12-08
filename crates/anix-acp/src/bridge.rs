@@ -124,7 +124,7 @@ impl TraceSink {
     fn open(fd: Option<i32>, agent: String) -> Result<Self, String> {
         let file = match fd {
             Some(raw_fd) => Some(Arc::new(Mutex::new(open_trace_fd(raw_fd)?))),
-            None => None,
+            None => open_trace_pipe_from_env()?.map(|f| Arc::new(Mutex::new(f))),
         };
         #[cfg(unix)]
         let ppid = unsafe { libc::getppid() as u32 };
@@ -186,7 +186,22 @@ fn open_trace_fd(fd: i32) -> Result<File, String> {
 
 #[cfg(not(unix))]
 fn open_trace_fd(_fd: i32) -> Result<File, String> {
-    Err("--trace-fd is only supported on Unix targets".to_owned())
+    Err("--trace-fd is only supported on Unix targets; set ANIX_TRACE_PIPE on Windows".to_owned())
+}
+
+fn open_trace_pipe_from_env() -> Result<Option<File>, String> {
+    let Ok(pipe_name) = std::env::var("ANIX_TRACE_PIPE") else {
+        return Ok(None);
+    };
+    let trimmed = pipe_name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let f = OpenOptions::new()
+        .write(true)
+        .open(trimmed)
+        .map_err(|e| format!("failed opening ANIX_TRACE_PIPE `{trimmed}`: {e}"))?;
+    Ok(Some(f))
 }
 
 pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {

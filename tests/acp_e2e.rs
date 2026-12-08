@@ -1050,7 +1050,6 @@ for raw in sys.stdin:
     proc.shutdown();
 }
 
-#[cfg(unix)]
 #[test]
 fn elicitation_end_to_end_same_turn_cancel_and_headless_gating() {
     use std::sync::Arc;
@@ -1220,11 +1219,11 @@ for raw in sys.stdin:
             elicitation: Some(ElicitationCapabilities::form_and_url()),
             ..ClientCapabilities::default()
         },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .expect("init with elicitation");
     let sess = proc
-        .new_session(&[], Duration::from_secs(5))
+        .new_session(&[], Duration::from_secs(15))
         .expect("new_session");
 
     // 1a. Verify server observed `clientCapabilities.elicitation`.
@@ -1234,7 +1233,7 @@ for raw in sys.stdin:
             &[ContentBlock::Text {
                 text: "CHECK-CAPS".into(),
             }],
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             |_| {},
         )
         .expect("cap check");
@@ -1243,7 +1242,7 @@ for raw in sys.stdin:
     // 1b. Same-turn interactive elicitation roundtrip!
     let responder = thread::spawn(move || {
         let pending = elc_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .expect("broker must receive elicitation");
         assert_eq!(pending.message, "Please clarify:");
         let mut content = serde_json::Map::new();
@@ -1259,7 +1258,7 @@ for raw in sys.stdin:
             &[ContentBlock::Text {
                 text: "ASK-ME".into(),
             }],
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             |_| {},
         )
         .expect("elicit turn");

@@ -1,42 +1,36 @@
 //! Transparent HTTP/1.1 + WebSocket reverse proxy to an already-running `anix-agent` host daemon's
-//! internal `web.sock` Unix domain socket.
+//! internal `web.sock` endpoint (Unix domain socket on Unix; token-authenticated loopback TCP on
+//! Windows).
 //!
 //! This allows starting bare `anix-agent` (which auto-spawns `anix-agent daemon`) first and
 //! starting `anix-agent web` later — both frontends share the exact same host engine and live
 //! worker sessions without lock conflicts or duplicated worker processes.
 
-#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-#[cfg(unix)]
 use axum::body::Body;
-#[cfg(unix)]
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-#[cfg(unix)]
 use axum::extract::{Path as AxumPath, Query, Request, State};
-#[cfg(not(unix))]
-use axum::http::StatusCode;
-#[cfg(unix)]
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-#[cfg(not(unix))]
-use axum::response::IntoResponse;
-#[cfg(unix)]
 use axum::response::{IntoResponse, Response};
-#[cfg(unix)]
 use axum::routing::get;
-#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
-#[cfg(unix)]
 use hyper_util::rt::TokioIo;
-#[cfg(unix)]
 use serde::Deserialize;
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+#[cfg(unix)]
+pub type InternalWebListener = tokio::net::UnixListener;
+#[cfg(not(unix))]
+pub type InternalWebListener = tokio::net::TcpListener;
+
+#[cfg(unix)]
+type UpstreamStream = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type UpstreamStream = tokio::net::TcpStream;
 
 #[derive(Clone, Debug)]
 pub struct ProxyState {
@@ -45,40 +39,92 @@ pub struct ProxyState {
     pub dev_ui_dir: Option<PathBuf>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
 }
 
-/// Bind a `0600` internal HTTP/WS Unix domain socket for attached `anix-agent web` proxies.
+/// Bind an internal HTTP/WS listener for attached `anix-agent web` proxies.
+///
+/// - On Unix: binds a `0600` Unix domain socket at `path` and returns `(listener, None)`.
+/// - On Windows: binds a loopback TCP listener (`127.0.0.1:0`), writes `"<addr> <token>\n"` to
+///   `path` atomically, and returns `(listener, Some(token))` so the internal Axum router enforces
+///   token auth on loopback requests.
 #[cfg(unix)]
-pub fn bind_internal_web_socket(path: &Path) -> io::Result<UnixListener> {
+pub fn bind_internal_web_socket(path: &Path) -> io::Result<(InternalWebListener, Option<String>)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
+    let listener = tokio::net::UnixListener::bind(path)?;
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    Ok(listener)
+    Ok((listener, None))
+}
+
+#[cfg(not(unix))]
+pub fn bind_internal_web_socket(path: &Path) -> io::Result<(InternalWebListener, Option<String>)> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = std_listener.local_addr()?;
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let desc = format!("{addr} {token}\n");
+    let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut f = workbench_core::platform::open_private_file(&mut opts, &tmp)?;
+    f.write_all(desc.as_bytes())?;
+    f.flush()?;
+    drop(f);
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)?;
+
+    Ok((listener, Some(token)))
+}
+
+#[cfg(unix)]
+async fn connect_internal_web_socket(path: &Path) -> io::Result<(UpstreamStream, Option<String>)> {
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    Ok((stream, None))
+}
+
+#[cfg(not(unix))]
+async fn connect_internal_web_socket(path: &Path) -> io::Result<(UpstreamStream, Option<String>)> {
+    let (addr, token) = workbench_core::hostclient::read_loopback_descriptor(path)?;
+    let stream = tokio::net::TcpStream::connect(&addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok((stream, Some(token)))
+}
+
+/// Synchronous liveness check for `web.sock` (used by `wait_for_socket_ready`).
+pub fn is_web_socket_alive_blocking(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok((addr, _)) = workbench_core::hostclient::read_loopback_descriptor(path) else {
+            return false;
+        };
+        std::net::TcpStream::connect(&addr).is_ok()
+    }
 }
 
 /// Probe whether an internal `web.sock` is actively listening.
-#[cfg(unix)]
 pub async fn is_web_socket_alive(path: &Path) -> bool {
-    UnixStream::connect(path).await.is_ok()
+    connect_internal_web_socket(path).await.is_ok()
 }
 
-/// Probe whether an internal `web.sock` is actively listening (Unix-only).
-#[cfg(not(unix))]
-pub async fn is_web_socket_alive(_path: &Path) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn query_token_from_uri(uri: &Uri) -> Option<&str> {
     let query = uri.query()?;
     for pair in query.split('&') {
@@ -91,7 +137,6 @@ fn query_token_from_uri(uri: &Uri) -> Option<&str> {
     None
 }
 
-#[cfg(unix)]
 fn check_proxy_auth(
     auth_token: Option<&String>,
     headers: &HeaderMap,
@@ -118,7 +163,6 @@ fn check_proxy_auth(
         .into_response())
 }
 
-#[cfg(unix)]
 fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -133,7 +177,6 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-#[cfg(unix)]
 pub fn build_proxy_router(state: ProxyState) -> Router {
     Router::new()
         .route("/", get(proxy_ui_index))
@@ -144,23 +187,10 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .with_state(state)
 }
 
-#[cfg(not(unix))]
-pub fn build_proxy_router(_state: ProxyState) -> Router {
-    Router::new().fallback(|| async {
-        (
-            StatusCode::NOT_IMPLEMENTED,
-            "Unix domain socket proxy is only supported on Unix",
-        )
-            .into_response()
-    })
-}
-
-#[cfg(unix)]
 async fn proxy_ui_index(State(state): State<ProxyState>) -> Response {
     crate::server::serve_ui_index(state.dev_ui_dir.as_deref())
 }
 
-#[cfg(unix)]
 async fn proxy_ui_asset(
     State(state): State<ProxyState>,
     AxumPath(path): AxumPath<String>,
@@ -168,7 +198,27 @@ async fn proxy_ui_asset(
     crate::server::serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
 }
 
-#[cfg(unix)]
+fn append_upstream_token_query(path_and_query: &str, upstream_token: Option<&str>) -> String {
+    let Some(tok) = upstream_token else {
+        return path_and_query.to_owned();
+    };
+    // Strip any outer proxy `token=` param so the upstream router sees the internal token.
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let mut kept: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tok_pair = format!("token={tok}");
+    kept.push(&tok_pair);
+    format!("{path}?{}", kept.join("&"))
+}
+
 async fn ws_proxy_handler(
     State(state): State<ProxyState>,
     headers: HeaderMap,
@@ -179,8 +229,9 @@ async fn ws_proxy_handler(
     if let Err(resp) = check_proxy_auth(state.auth_token.as_deref(), &headers, q.token.as_deref()) {
         return resp;
     }
-    let upstream_stream = match UnixStream::connect(&state.web_sock).await {
-        Ok(s) => s,
+    let (upstream_stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await
+    {
+        Ok(pair) => pair,
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -193,12 +244,16 @@ async fn ws_proxy_handler(
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/ws".to_owned());
-    let target_uri = format!("ws://localhost{path_and_query}");
+    let authed_pq = append_upstream_token_query(&path_and_query, upstream_token.as_deref());
+    let target_uri = format!("ws://localhost{authed_pq}");
     ws.on_upgrade(move |client_ws| bridge_websocket(client_ws, upstream_stream, target_uri))
 }
 
-#[cfg(unix)]
-async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, target_uri: String) {
+async fn bridge_websocket(
+    client_ws: WebSocket,
+    upstream_stream: UpstreamStream,
+    target_uri: String,
+) {
     let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
     else {
         return;
@@ -250,7 +305,6 @@ async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, tar
     }
 }
 
-#[cfg(unix)]
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path();
     if req.method() == axum::http::Method::GET
@@ -271,8 +325,8 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         return resp;
     }
 
-    let stream = match UnixStream::connect(&state.web_sock).await {
-        Ok(s) => s,
+    let (stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await {
+        Ok(pair) => pair,
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -303,7 +357,8 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
+    let authed_pq = append_upstream_token_query(path_and_query, upstream_token.as_deref());
+    let Ok(upstream_uri) = authed_pq.parse::<Uri>() else {
         return (StatusCode::BAD_REQUEST, "invalid request uri").into_response();
     };
 
@@ -313,9 +368,14 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
 
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in &parts.headers {
-            if !is_hop_by_hop(name) && name != header::HOST {
+            if !is_hop_by_hop(name) && name != header::HOST && name != header::AUTHORIZATION {
                 hdrs.append(name.clone(), val.clone());
             }
+        }
+        if let Some(ref tok) = upstream_token
+            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
+        {
+            hdrs.insert(header::AUTHORIZATION, val);
         }
         hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
         hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -339,4 +399,78 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
     resp_parts.headers.retain(|name, _| !is_hop_by_hop(name));
     Response::from_parts(resp_parts, Body::new(resp_body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_web_socket_binds_probes_and_proxies_http_across_platforms() {
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/ax-px-{short}"));
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("ax-px-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let web_sock = dir.join("host.web.sock");
+
+        let (listener, internal_tok) = bind_internal_web_socket(&web_sock).expect("bind internal");
+        let expected_tok = internal_tok.clone();
+        let upstream = Router::new().route(
+            "/api/ping",
+            get(move |headers: HeaderMap| {
+                let expected = expected_tok.clone();
+                async move {
+                    if let Some(tok) = expected {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        if auth != Some(&format!("Bearer {tok}")) {
+                            return (StatusCode::UNAUTHORIZED, "bad internal token")
+                                .into_response();
+                        }
+                    }
+                    (StatusCode::OK, "pong").into_response()
+                }
+            }),
+        );
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        assert!(is_web_socket_alive(&web_sock).await);
+        assert!(is_web_socket_alive_blocking(&web_sock));
+
+        let proxy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = build_proxy_router(ProxyState {
+            web_sock: web_sock.clone(),
+            auth_token: None,
+            dev_ui_dir: None,
+        });
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        // Hit the proxy over plain HTTP/1.1 and verify it forwards through internal auth cleanly.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = tokio::net::TcpStream::connect(proxy_addr)
+            .await
+            .expect("connect proxy");
+        client
+            .write_all(b"GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "unexpected resp: {resp}");
+        assert!(resp.ends_with("pong"), "unexpected body: {resp}");
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

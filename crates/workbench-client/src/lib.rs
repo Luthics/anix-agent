@@ -4,17 +4,53 @@
 //! Zero Tokio / Axum / Hyper dependencies. Implements the RFC Section 5 reconnect state machine:
 //! `Connecting -> Synced(pid, build_id) -> Reconnecting(attempt) -> Synced`.
 
-use std::io;
-#[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
 use workbench_proto::{ClientCommand, HostFrame, PROTOCOL_VERSION, ServerEvent};
+
+#[cfg(unix)]
+type AttachStream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type AttachStream = std::net::TcpStream;
+
+/// Parse a Windows loopback descriptor file (`"<ip>:<port> <token>"`).
+pub fn read_loopback_descriptor(path: &Path) -> io::Result<(String, String)> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut parts = raw.split_whitespace();
+    let addr = parts.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing address in loopback descriptor",
+        )
+    })?;
+    let token = parts.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing token in loopback descriptor",
+        )
+    })?;
+    Ok((addr.to_owned(), token.to_owned()))
+}
+
+#[cfg(unix)]
+fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
+    std::os::unix::net::UnixStream::connect(path)
+}
+
+#[cfg(not(unix))]
+fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
+    let (addr, token) = read_loopback_descriptor(path)?;
+    let mut stream = std::net::TcpStream::connect(&addr)?;
+    let _ = stream.set_nodelay(true);
+    writeln!(stream, "AUTH {token}")?;
+    stream.flush()?;
+    Ok(stream)
+}
 
 /// Environment variable overriding the default host socket path.
 pub const ENV_HOST_SOCKET: &str = "ANIX_AGENT_SOCKET";
@@ -74,11 +110,9 @@ pub enum ClientEvent {
 }
 
 struct ClientInner {
-    #[cfg(unix)]
-    writer: Mutex<std::os::unix::net::UnixStream>,
+    writer: Mutex<AttachStream>,
     subs: Mutex<Vec<mpsc::Sender<HostFrame>>>,
     hello_frame: Mutex<Option<HostFrame>>,
-    #[cfg(unix)]
     wake: Option<WakeCallback>,
     alive: AtomicBool,
     path: PathBuf,
@@ -110,7 +144,7 @@ impl ThinHostClient {
             Some(dir) => PathBuf::from(dir),
             None => std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".local/state"))
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
                 .unwrap_or_else(std::env::temp_dir),
         };
         state_root.join("anix-agent").join("host.sock")
@@ -143,11 +177,10 @@ impl ThinHostClient {
         Self::connect_with_wake(path, None)
     }
 
-    /// Connect to a running host daemon over UDS with an optional zero-latency wakeup callback.
-    #[cfg(unix)]
+    /// Connect to a running host daemon (UDS on Unix, authenticated loopback TCP on Windows)
+    /// with an optional zero-latency wakeup callback.
     pub fn connect_with_wake(path: &Path, wake: Option<WakeCallback>) -> io::Result<Self> {
-        use std::os::unix::net::UnixStream;
-        let stream = UnixStream::connect(path)?;
+        let stream = connect_attach_stream(path)?;
         let reader = stream.try_clone()?;
         let inner = Arc::new(ClientInner {
             writer: Mutex::new(stream),
@@ -194,14 +227,6 @@ impl ThinHostClient {
         Ok(Self { inner })
     }
 
-    #[cfg(not(unix))]
-    pub fn connect_with_wake(_path: &Path, _wake: Option<WakeCallback>) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Unix domain socket host client requires Unix",
-        ))
-    }
-
     pub fn try_connect(path: &Path) -> Option<Self> {
         Self::connect(path).ok()
     }
@@ -233,7 +258,6 @@ impl ThinHostClient {
         rx
     }
 
-    #[cfg(unix)]
     pub fn send(&self, cmd: &ClientCommand) -> io::Result<()> {
         let mut line = serde_json::to_string(cmd).map_err(io::Error::other)?;
         line.push('\n');
@@ -244,14 +268,6 @@ impl ThinHostClient {
             .map_err(|_| io::Error::other("workbench client writer poisoned"))?;
         writer.write_all(line.as_bytes())?;
         writer.flush()
-    }
-
-    #[cfg(not(unix))]
-    pub fn send(&self, _cmd: &ClientCommand) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Unix domain socket host client requires Unix",
-        ))
     }
 }
 

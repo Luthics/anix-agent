@@ -22,22 +22,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::Router;
-#[cfg(unix)]
-use axum::body::Body;
-use axum::body::Bytes;
-use axum::extract::ws::WebSocketUpgrade;
-#[cfg(unix)]
-use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
-#[cfg(unix)]
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
-use futures_util::stream;
-#[cfg(unix)]
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
@@ -852,7 +844,6 @@ async fn handle_reply(
     }
 }
 
-#[cfg(unix)]
 fn check_mesh_auth_with_query(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -881,7 +872,6 @@ fn check_mesh_auth_with_query(
         .into_response())
 }
 
-#[cfg(unix)]
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -897,6 +887,55 @@ fn is_hop_by_hop_header(name: &HeaderName) -> bool {
 }
 
 #[cfg(unix)]
+type WorkbenchUpstream = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type WorkbenchUpstream = tokio::net::TcpStream;
+
+#[cfg(unix)]
+async fn connect_local_workbench(
+    web_sock: &std::path::Path,
+) -> std::io::Result<(WorkbenchUpstream, Option<String>)> {
+    let stream = tokio::net::UnixStream::connect(web_sock).await?;
+    Ok((stream, None))
+}
+
+#[cfg(not(unix))]
+async fn connect_local_workbench(
+    web_sock: &std::path::Path,
+) -> std::io::Result<(WorkbenchUpstream, Option<String>)> {
+    let raw = std::fs::read_to_string(web_sock)?;
+    let mut parts = raw.split_whitespace();
+    let (Some(addr), Some(tok)) = (parts.next(), parts.next()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed local workbench descriptor",
+        ));
+    };
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok((stream, Some(tok.to_owned())))
+}
+
+fn append_internal_token_query(path_and_query: &str, token: Option<&str>) -> String {
+    let Some(tok) = token else {
+        return path_and_query.to_owned();
+    };
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let mut kept: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tok_pair = format!("token={tok}");
+    kept.push(&tok_pair);
+    format!("{path}?{}", kept.join("&"))
+}
+
 async fn handle_workbench_http(
     State(state): State<Arc<MeshSharedState>>,
     AxumPath(rest): AxumPath<String>,
@@ -913,8 +952,8 @@ async fn handle_workbench_http(
         )
             .into_response();
     };
-    let stream = match tokio::net::UnixStream::connect(&web_sock).await {
-        Ok(s) => s,
+    let (stream, upstream_token) = match connect_local_workbench(&web_sock).await {
+        Ok(pair) => pair,
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -944,7 +983,8 @@ async fn handle_workbench_http(
         Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
         _ => format!("/{clean_rest}"),
     };
-    let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
+    let authed_pq = append_internal_token_query(&path_and_query, upstream_token.as_deref());
+    let Ok(upstream_uri) = authed_pq.parse::<Uri>() else {
         return (StatusCode::BAD_REQUEST, "invalid workbench path").into_response();
     };
 
@@ -960,6 +1000,11 @@ async fn handle_workbench_http(
             {
                 hdrs.append(name.clone(), val.clone());
             }
+        }
+        if let Some(ref tok) = upstream_token
+            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
+        {
+            hdrs.insert(header::AUTHORIZATION, val);
         }
         hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
         hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -984,21 +1029,6 @@ async fn handle_workbench_http(
     Response::from_parts(resp_parts, Body::new(resp_body))
 }
 
-#[cfg(not(unix))]
-async fn handle_workbench_http(
-    State(_state): State<Arc<MeshSharedState>>,
-    AxumPath(_rest): AxumPath<String>,
-    _req: Request,
-) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        [(header::CONTENT_TYPE, "application/json")],
-        r#"{"ok":false,"error":"workbench bridge requires unix sockets"}"#,
-    )
-        .into_response()
-}
-
-#[cfg(unix)]
 async fn handle_workbench_ws(
     State(state): State<Arc<MeshSharedState>>,
     headers: HeaderMap,
@@ -1016,8 +1046,8 @@ async fn handle_workbench_ws(
         )
             .into_response();
     };
-    let upstream_stream = match tokio::net::UnixStream::connect(&web_sock).await {
-        Ok(s) => s,
+    let (upstream_stream, upstream_token) = match connect_local_workbench(&web_sock).await {
+        Ok(pair) => pair,
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -1026,32 +1056,18 @@ async fn handle_workbench_ws(
                 .into_response();
         }
     };
-    let target_uri = match uri.query() {
-        Some(q) if !q.is_empty() => format!("ws://localhost/ws?{q}"),
-        _ => "ws://localhost/ws".to_string(),
+    let raw_pq = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ws?{q}"),
+        _ => "/ws".to_string(),
     };
+    let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
+    let target_uri = format!("ws://localhost{authed_pq}");
     ws.on_upgrade(move |client_ws| bridge_workbench_ws(client_ws, upstream_stream, target_uri))
 }
 
-#[cfg(not(unix))]
-async fn handle_workbench_ws(
-    State(_state): State<Arc<MeshSharedState>>,
-    _headers: HeaderMap,
-    _uri: Uri,
-    _ws: WebSocketUpgrade,
-) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        [(header::CONTENT_TYPE, "application/json")],
-        r#"{"ok":false,"error":"workbench bridge requires unix sockets"}"#,
-    )
-        .into_response()
-}
-
-#[cfg(unix)]
 async fn bridge_workbench_ws(
     client_ws: WebSocket,
-    upstream_stream: tokio::net::UnixStream,
+    upstream_stream: WorkbenchUpstream,
     target_uri: String,
 ) {
     use tokio_tungstenite::tungstenite::Message as TungMsg;

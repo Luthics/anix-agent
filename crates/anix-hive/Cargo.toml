@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "
 tokio-tungstenite = "0.29"
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
+workbench-proto = { path = "../workbench-proto" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

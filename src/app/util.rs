@@ -560,7 +560,7 @@ pub(super) fn anix_memory_dir(cwd: &std::path::Path) -> PathBuf {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
+        .unwrap_or_else(|| home.join(".local").join("share"))
         .join("anix");
     data_dir.join("memory").join(project_memory_key(cwd))
 }

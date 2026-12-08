@@ -70,7 +70,7 @@ pub fn xdg_state_dir() -> io::Result<PathBuf> {
             let home = crate::platform::discover_home_dir().ok_or_else(|| {
                 io::Error::other("home directory environment variable is not set")
             })?;
-            home.join(".local/state")
+            home.join(".local").join("state")
         }
     };
     Ok(root.join("anix-agent"))
