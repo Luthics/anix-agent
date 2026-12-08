@@ -1183,9 +1183,19 @@ export function Composer({
               >
                 <Gauge size={13} />
                 <span>
-                  {totalTurns > 0 ? `${totalTurns} turn${totalTurns === 1 ? '' : 's'}` : ''}
-                  {totalTurns > 0 && tps != null && tps > 0 ? ' · ' : ''}
-                  {tps != null && tps > 0 ? `${tps.toFixed(0)} tok/s` : ''}
+                  {totalTurns > 0 ? (
+                    <>
+                      {totalTurns}
+                      <span className="dsh-hide-xs">{` turn${totalTurns === 1 ? '' : 's'}`}</span>
+                      <span className="dsh-show-xs">t</span>
+                    </>
+                  ) : null}
+                  {tps != null && tps > 0 ? (
+                    <span className="dsh-hide-xs">
+                      {totalTurns > 0 ? ' · ' : ''}
+                      {tps.toFixed(0)} tok/s
+                    </span>
+                  ) : null}
                 </span>
               </button>
               {openMenu === 'activity' && (
@@ -1233,8 +1243,11 @@ export function Composer({
               >
                 <Database size={13} />
                 <span>
-                  {fmtTokens(totalTok)} tokens
-                  {cacheHitPct !== null ? ` · ${cacheHitPct}% cache` : ''}
+                  {fmtTokens(totalTok)}
+                  <span className="dsh-hide-xs"> tokens</span>
+                  {cacheHitPct !== null && (
+                    <span className="dsh-hide-xs">{` · ${cacheHitPct}% cache`}</span>
+                  )}
                   {costDisplay ? ` · ${costDisplay}` : ''}
                 </span>
               </button>
