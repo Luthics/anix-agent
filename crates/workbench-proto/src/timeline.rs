@@ -158,4 +158,10 @@ pub enum TimelinePatch {
 pub struct TimelineSnapshot {
     pub seq: u64,
     pub items: Vec<TimelineItem>,
+    /// Total number of timeline items held in memory before `limit_turns` tail slicing.
+    #[serde(default)]
+    pub total_items: usize,
+    /// True when earlier items were omitted due to `limit_turns`.
+    #[serde(default)]
+    pub truncated: bool,
 }

@@ -484,95 +484,30 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
     let mut session_opts = extract_session_options(&session.raw, &opts.name);
 
-    if let Some(ref requested_model) = opts.model
-        && !requested_model.trim().is_empty()
-        && requested_model.trim() != "default"
-    {
-        let target = requested_model.trim();
-        let set_res = if let Some(ref model_cfg_id) = session_opts.model_config_id {
-            proc.set_config_option(&session.session_id, model_cfg_id, target, boot_timeout)
-                .or_else(|_| proc.set_model(&session.session_id, target, boot_timeout))
-        } else {
-            proc.set_model(&session.session_id, target, boot_timeout)
-                .or_else(|_| {
-                    proc.set_config_option(&session.session_id, "model", target, boot_timeout)
-                })
-        };
-        match set_res {
-            Ok(resp_val) => {
-                session_opts.active_model = target.to_owned();
-                // Refresh `thought_level` options if server returned updated `configOptions`.
-                if resp_val.get("configOptions").is_some() {
-                    let updated = extract_session_options(&resp_val, &opts.name);
-                    if !updated.available_thought_levels.is_empty() {
-                        session_opts.thought_config_id = updated.thought_config_id;
-                        session_opts.active_thought_level = updated.active_thought_level;
-                        session_opts.available_thought_levels = updated.available_thought_levels;
-                    }
-                }
-            }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
-                );
-            }
-        }
-    }
-
-    if let Some(ref requested_effort) = opts.effort
-        && !requested_effort.trim().is_empty()
-        && !requested_effort.trim().eq_ignore_ascii_case("default")
-    {
-        let target_effort = requested_effort.trim();
-        let cfg_id = session_opts
-            .thought_config_id
-            .as_deref()
-            .unwrap_or("thought_level");
-        match proc.set_config_option(&session.session_id, cfg_id, target_effort, boot_timeout) {
-            Ok(_) => {
-                session_opts.active_thought_level = Some(target_effort.to_owned());
-            }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
-                );
-            }
-        }
-    }
-
-    let active_model = session_opts.active_model;
-    let available_models = session_opts.available_models;
-    let active_thought_level = session_opts.active_thought_level;
-    let thought_config_id = session_opts.thought_config_id;
-    let available_thought_levels = session_opts.available_thought_levels;
-
-    if let Some(ref requested_mode) = opts.mode
-        && !requested_mode.trim().is_empty()
-    {
-        let target = requested_mode.trim();
-        if let Err(err) = proc.set_config_option(&session.session_id, "mode", target, boot_timeout)
-        {
-            trace.emit(
-                "warning",
-                json!({ "message": format!("ACP mode `{target}` not applied ({err})") }),
-            );
-        }
-    }
+    apply_session_config(
+        &mut proc,
+        &session.session_id,
+        &mut session_opts,
+        opts.model.as_deref(),
+        opts.effort.as_deref(),
+        opts.mode.as_deref(),
+        boot_timeout,
+        &trace,
+        false,
+    );
 
     let provider_label = format!("acp:{}", opts.name);
     trace.emit(
         "run_start",
         json!({
-            "model": active_model,
+            "model": session_opts.active_model,
             "provider": provider_label,
             "shell": "acp",
             "acp_session_id": session.session_id,
-            "available_models": available_models,
-            "thought_level": active_thought_level,
-            "thought_config_id": thought_config_id,
-            "available_thought_levels": available_thought_levels,
+            "available_models": session_opts.available_models,
+            "thought_level": session_opts.active_thought_level,
+            "thought_config_id": session_opts.thought_config_id,
+            "available_thought_levels": session_opts.available_thought_levels,
             "context": latest_context,
         }),
     );
@@ -592,7 +527,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "event": "bridge_started",
             "peer": opts.name,
             "session_id": session.session_id,
-            "model": active_model,
+            "model": session_opts.active_model,
             "protocol_version": init.protocol_version,
             "agent_capabilities": init.agent_capabilities,
         }),
@@ -603,7 +538,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "anix-acp bridge [{}]: ready (session={}, model={}, inbox={})",
             opts.name,
             session.session_id,
-            active_model,
+            session_opts.active_model,
             opts.inbox.display()
         );
     }
@@ -650,6 +585,19 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let batch = maildir::drain_new(&opts.inbox)
             .map_err(|e| format!("failed polling inbox `{}`: {e}", opts.inbox.display()))?;
         if batch.is_empty() {
+            if proc.is_exited() {
+                let msg = format!(
+                    "upstream ACP process `{}` exited unexpectedly while idle",
+                    opts.name
+                );
+                trace.emit("warning", json!({ "message": msg }));
+                if let Some(ref sup) = supervisor {
+                    sup.shutdown();
+                }
+                trace.emit("run_end", json!({ "exit_code": 1 }));
+                proc.shutdown();
+                return Ok(());
+            }
             if continuing_steered_cycle {
                 continuing_steered_cycle = false;
                 trace.emit(
@@ -678,8 +626,36 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let mut reply_targets: Vec<(PathBuf, Option<String>)> =
             std::mem::take(&mut carried_reply_targets);
         let mut saw_compact = false;
+        let mut applied_live_config = false;
 
         for env in &batch {
+            if env
+                .headers
+                .control
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("set_config"))
+            {
+                if let Ok(cfg) = serde_json::from_str::<Value>(env.body.trim()) {
+                    let req_model = cfg.get("model").and_then(Value::as_str);
+                    let req_effort = cfg.get("effort").and_then(Value::as_str);
+                    let req_mode = cfg.get("mode").and_then(Value::as_str);
+                    let changed = apply_session_config(
+                        &mut proc,
+                        &session.session_id,
+                        &mut session_opts,
+                        req_model,
+                        req_effort,
+                        req_mode,
+                        boot_timeout,
+                        &trace,
+                        true,
+                    );
+                    if changed {
+                        applied_live_config = true;
+                    }
+                }
+                continue;
+            }
             if let Some(ref rt) = env.headers.reply_to
                 && !rt.trim().is_empty()
             {
@@ -708,6 +684,42 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     prompt_sections.push(body.to_owned());
                 }
             }
+        }
+
+        if applied_live_config {
+            trace.emit(
+                "run_start",
+                json!({
+                    "model": session_opts.active_model,
+                    "provider": provider_label,
+                    "shell": "acp",
+                    "acp_session_id": session.session_id,
+                    "available_models": session_opts.available_models,
+                    "thought_level": session_opts.active_thought_level,
+                    "thought_config_id": session_opts.thought_config_id,
+                    "available_thought_levels": session_opts.available_thought_levels,
+                    "context": latest_context,
+                }),
+            );
+            append_log(
+                opts.log_path.as_deref(),
+                &json!({
+                    "ts": now_rfc3339(),
+                    "event": "config_updated",
+                    "peer": opts.name,
+                    "session_id": session.session_id,
+                    "model": session_opts.active_model,
+                    "thought_level": session_opts.active_thought_level,
+                    "mode": session_opts.active_mode,
+                }),
+            );
+        }
+
+        if !saw_compact && prompt_sections.is_empty() && media_attachments.is_empty() {
+            if !reply_targets.is_empty() {
+                carried_reply_targets = reply_targets;
+            }
+            continue;
         }
 
         let combined_prompt = if saw_compact && prompt_sections.is_empty() {
@@ -787,7 +799,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "llm_request_start",
             json!({
                 "provider": provider_label,
-                "model": active_model,
+                "model": session_opts.active_model,
             }),
         );
 
@@ -1081,7 +1093,10 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     }
                 }
             },
-            || in_flight_count.load(Ordering::Acquire) == 0 && maildir::has_new(&inbox_for_steer),
+            || {
+                in_flight_count.load(Ordering::Acquire) == 0
+                    && maildir::has_new_steering_prompt(&inbox_for_steer)
+            },
         );
 
         // Close non-pending tool cards started in this turn that didn't emit an explicit terminal update.
@@ -1114,7 +1129,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "llm_response",
                     json!({
                         "provider": provider_label,
-                        "model": active_model,
+                        "model": session_opts.active_model,
                         "finish_reason": turn.stop_reason,
                         "usage": cycle_usage,
                     }),
@@ -1238,6 +1253,151 @@ pub(crate) struct SessionModelOptions {
     pub(crate) thought_config_id: Option<String>,
     pub(crate) active_thought_level: Option<String>,
     pub(crate) available_thought_levels: Vec<String>,
+    pub(crate) mode_config_id: Option<String>,
+    pub(crate) active_mode: Option<String>,
+    pub(crate) available_modes: Vec<String>,
+}
+
+/// Apply live or startup model / reasoning-effort / mode updates over ACP JSON-RPC without
+/// respawning the underlying ACP process. Returns `true` if any setting changed.
+#[allow(clippy::too_many_arguments)]
+fn apply_session_config(
+    proc: &mut AcpProcess,
+    session_id: &str,
+    session_opts: &mut SessionModelOptions,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    requested_mode: Option<&str>,
+    timeout: Duration,
+    trace: &TraceSink,
+    is_live_update: bool,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(raw_model) = requested_model
+        && !raw_model.trim().is_empty()
+        && raw_model.trim() != "default"
+    {
+        let target = raw_model.trim();
+        let set_res = if let Some(ref model_cfg_id) = session_opts.model_config_id {
+            proc.set_config_option(session_id, model_cfg_id, target, timeout)
+                .or_else(|_| proc.set_model(session_id, target, timeout))
+        } else {
+            proc.set_model(session_id, target, timeout)
+                .or_else(|_| proc.set_config_option(session_id, "model", target, timeout))
+        };
+        match set_res {
+            Ok(resp_val) => {
+                session_opts.active_model = target.to_owned();
+                changed = true;
+                if resp_val.get("configOptions").is_some() {
+                    let updated = extract_session_options(&resp_val, target);
+                    if !updated.available_thought_levels.is_empty() {
+                        session_opts.thought_config_id = updated.thought_config_id;
+                        session_opts.active_thought_level = updated.active_thought_level;
+                        session_opts.available_thought_levels = updated.available_thought_levels;
+                    }
+                    if !updated.available_modes.is_empty() {
+                        session_opts.mode_config_id = updated.mode_config_id;
+                        session_opts.active_mode = updated.active_mode;
+                        session_opts.available_modes = updated.available_modes;
+                    }
+                }
+            }
+            Err(err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
+                );
+            }
+        }
+    }
+
+    if let Some(raw_effort) = requested_effort
+        && !raw_effort.trim().is_empty()
+        && !raw_effort.trim().eq_ignore_ascii_case("default")
+    {
+        let target_effort = raw_effort.trim();
+        let cfg_id = session_opts
+            .thought_config_id
+            .as_deref()
+            .unwrap_or("thought_level");
+        match proc.set_config_option(session_id, cfg_id, target_effort, timeout) {
+            Ok(_) => {
+                session_opts.active_thought_level = Some(target_effort.to_owned());
+                changed = true;
+            }
+            Err(err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
+                );
+            }
+        }
+    }
+
+    if let Some(raw_mode) = requested_mode
+        && !raw_mode.trim().is_empty()
+    {
+        let requested = raw_mode.trim();
+        // If server advertised explicit mode options, resolve logical modes (`plan`/`default`/`auto`)
+        // to the backend's exact option value. If the backend advertises no `mode` option at all
+        // during a live policy toggle (e.g. Ask <-> Auto), avoid noisy warnings and rely on the
+        // host `ApprovalQueue`.
+        let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
+        let should_try = resolved_mode.is_some()
+            || !is_live_update
+            || requested.eq_ignore_ascii_case("plan")
+            || session_opts.mode_config_id.is_some();
+        if should_try {
+            let target = resolved_mode.as_deref().unwrap_or(requested);
+            let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
+            match proc.set_config_option(session_id, cfg_id, target, timeout) {
+                Ok(_) => {
+                    session_opts.active_mode = Some(target.to_owned());
+                    changed = true;
+                }
+                Err(err) => {
+                    if !is_live_update || requested.eq_ignore_ascii_case("plan") {
+                        trace.emit(
+                            "warning",
+                            json!({ "message": format!("ACP mode `{target}` not applied ({err})") }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+fn resolve_acp_mode_value(requested: &str, available: &[String]) -> Option<String> {
+    if available.is_empty() {
+        return None;
+    }
+    if let Some(exact) = available.iter().find(|v| v.eq_ignore_ascii_case(requested)) {
+        return Some(exact.clone());
+    }
+    let candidates: &[&str] = match requested.to_ascii_lowercase().as_str() {
+        "plan" => &["plan", "architect", "readonly", "read-only"],
+        "auto" => &[
+            "auto",
+            "bypassPermissions",
+            "dontAsk",
+            "yolo",
+            "acceptEdits",
+            "default",
+        ],
+        "default" | "ask" => &["default", "ask", "code", "normal", "standard"],
+        _ => &[],
+    };
+    for cand in candidates {
+        if let Some(found) = available.iter().find(|v| v.eq_ignore_ascii_case(cand)) {
+            return Some(found.clone());
+        }
+    }
+    None
 }
 
 pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> SessionModelOptions {
@@ -1250,6 +1410,9 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
     let mut thought_config_id = None;
     let mut active_thought_level = None;
     let mut available_thought_levels: Vec<String> = Vec::new();
+    let mut mode_config_id = None;
+    let mut active_mode = None;
+    let mut available_modes: Vec<String> = Vec::new();
 
     if let Some(opts) = raw.get("configOptions").and_then(Value::as_array) {
         for opt in opts {
@@ -1294,6 +1457,25 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                             && !available_thought_levels.iter().any(|x| x == val)
                         {
                             available_thought_levels.push(val.to_owned());
+                        }
+                    }
+                }
+            } else if cat.eq_ignore_ascii_case("mode") || id.eq_ignore_ascii_case("mode") {
+                if mode_config_id.is_none() && !id.is_empty() {
+                    mode_config_id = Some(id.to_owned());
+                }
+                if active_mode.is_none() {
+                    active_mode = opt
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    for choice in choices {
+                        if let Some(val) = choice.get("value").and_then(Value::as_str)
+                            && !available_modes.iter().any(|x| x == val)
+                        {
+                            available_modes.push(val.to_owned());
                         }
                     }
                 }
@@ -1348,6 +1530,9 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
         thought_config_id,
         active_thought_level,
         available_thought_levels,
+        mode_config_id,
+        active_mode,
+        available_modes,
     }
 }
 
@@ -1834,5 +2019,27 @@ mod tests {
         assert!(is_waiting_tool_status("pending"));
         assert!(is_waiting_tool_status("waiting_input"));
         assert!(!is_waiting_tool_status("completed"));
+    }
+
+    #[test]
+    fn resolve_acp_mode_value_maps_logical_policies_to_backend_modes() {
+        let claude_modes = vec![
+            "default".to_owned(),
+            "plan".to_owned(),
+            "bypassPermissions".to_owned(),
+        ];
+        assert_eq!(
+            resolve_acp_mode_value("plan", &claude_modes).as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            resolve_acp_mode_value("auto", &claude_modes).as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            resolve_acp_mode_value("default", &claude_modes).as_deref(),
+            Some("default")
+        );
+        assert_eq!(resolve_acp_mode_value("plan", &[]), None);
     }
 }

@@ -15,10 +15,18 @@ pub use workbench_proto::timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
 };
 
-/// Crash-safe append-only journal persisting live timeline state (tool calls, reasoning,
-/// partial/interrupted turns, and messages) for sessions without a native `main.wal.jsonl`
-/// (in particular live ACP sessions).
+/// Crash-safe append-only journal persisting a bounded recent tail of live timeline state
+/// (tool calls, reasoning, partial/interrupted turns, and messages) for sessions without a
+/// native `main.wal.jsonl` (in particular live ACP sessions).
 pub const TIMELINE_JOURNAL_FILE: &str = "timeline.jsonl";
+
+/// Maximum recent user turns retained when compacting `timeline.jsonl` on disk.
+pub const MAX_JOURNAL_TURNS: usize = 80;
+/// Maximum persisted tool output size per card in `timeline.jsonl` (32 KiB).
+const MAX_JOURNAL_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+/// Auto-compact `timeline.jsonl` once it exceeds this many lines or bytes.
+const JOURNAL_COMPACT_LINES: usize = 400;
+const JOURNAL_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 
 const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1500);
 const STREAM_CHECKPOINT_BYTES: usize = 512;
@@ -73,6 +81,7 @@ impl TimelineProjection {
         let mut items: Vec<TimelineItem> = Vec::new();
         let mut idx_by_id: HashMap<String, usize> = HashMap::new();
         let mut max_seq: u64 = 0;
+        let mut line_count: usize = 0;
 
         for line in reader.lines() {
             let Ok(raw) = line else {
@@ -82,6 +91,7 @@ impl TimelineProjection {
             if trimmed.is_empty() {
                 continue;
             }
+            line_count = line_count.saturating_add(1);
             let Ok(patch) = serde_json::from_str::<TimelinePatch>(trimmed) else {
                 // Ignore a partially written trailing line after an abrupt crash/SIGKILL.
                 continue;
@@ -121,29 +131,79 @@ impl TimelineProjection {
         self.active_assistant.clear();
         self.active_tools.clear();
         self.stream_checkpoints.clear();
+
+        let file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if line_count > JOURNAL_COMPACT_LINES || file_bytes > JOURNAL_COMPACT_BYTES {
+            self.compact_journal(MAX_JOURNAL_TURNS);
+        }
         true
     }
 
-    fn persist_patch(&self, patch: &TimelinePatch) {
+    /// Atomically compact `timeline.jsonl` down to at most the last `max_turns` user turns
+    /// (with capped tool outputs) when the journal file has grown past compaction thresholds.
+    pub fn compact_journal_if_needed(&self) {
         let Some(ref path) = self.journal_path else {
             return;
         };
-        let Ok(mut line) = serde_json::to_string(patch) else {
+        let file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if file_bytes > JOURNAL_COMPACT_BYTES {
+            self.compact_journal(MAX_JOURNAL_TURNS);
+        }
+    }
+
+    /// Atomically rewrite `timeline.jsonl` to a single bounded `Reset` frame containing at most
+    /// the last `max_turns` user turns and capped tool outputs.
+    pub fn compact_journal(&self, max_turns: usize) {
+        if self.journal_path.is_none() {
+            return;
+        }
+        let bounded = bound_items_for_journal(&self.items, max_turns);
+        let reset = TimelinePatch::Reset {
+            seq: self.seq,
+            items: bounded,
+        };
+        self.write_reset_atomic(&reset);
+    }
+
+    fn write_reset_atomic(&self, reset: &TimelinePatch) {
+        let Some(ref path) = self.journal_path else {
+            return;
+        };
+        let Ok(mut line) = serde_json::to_string(reset) else {
             return;
         };
         line.push('\n');
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if matches!(patch, TimelinePatch::Reset { .. }) {
-            let tmp = path.with_extension("jsonl.tmp");
-            if let Ok(mut f) = fs::File::create(&tmp)
-                && f.write_all(line.as_bytes()).is_ok()
-                && f.flush().is_ok()
-            {
-                let _ = fs::rename(&tmp, path);
-            }
+        let tmp = path.with_extension("jsonl.tmp");
+        if let Ok(mut f) = fs::File::create(&tmp)
+            && f.write_all(line.as_bytes()).is_ok()
+            && f.flush().is_ok()
+        {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    fn persist_patch(&self, patch: &TimelinePatch) {
+        let Some(ref path) = self.journal_path else {
             return;
+        };
+        if let TimelinePatch::Reset { seq, items } = patch {
+            let bounded = TimelinePatch::Reset {
+                seq: *seq,
+                items: bound_items_for_journal(items, MAX_JOURNAL_TURNS),
+            };
+            self.write_reset_atomic(&bounded);
+            return;
+        }
+        let sanitized = sanitize_patch_for_journal(patch);
+        let Ok(mut line) = serde_json::to_string(&sanitized) else {
+            return;
+        };
+        line.push('\n');
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = f.write_all(line.as_bytes());
@@ -172,6 +232,8 @@ impl TimelineProjection {
     pub fn snapshot(&self) -> TimelineSnapshot {
         TimelineSnapshot {
             seq: self.seq,
+            total_items: self.items.len(),
+            truncated: false,
             items: self.items.clone(),
         }
     }
@@ -197,6 +259,8 @@ impl TimelineProjection {
         let cut_idx = user_positions.remove(user_positions.len() - limit);
         TimelineSnapshot {
             seq: self.seq,
+            total_items: self.items.len(),
+            truncated: cut_idx > 0,
             items: self.items[cut_idx..].to_vec(),
         }
     }
@@ -1009,6 +1073,82 @@ fn parse_item_id_suffix(id: &str) -> Option<u64> {
     id.rsplit_once('-')?.1.parse::<u64>().ok()
 }
 
+fn truncate_utf8_head_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let half = max_bytes / 2;
+    let mut head_end = half.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(half);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if head_end >= tail_start {
+        return s.to_owned();
+    }
+    let omitted = tail_start - head_end;
+    format!(
+        "{}\n… [truncated {omitted} bytes in local journal] …\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
+}
+
+fn sanitize_item_for_journal(item: &TimelineItem) -> TimelineItem {
+    let mut out = item.clone();
+    if let TimelineItemKind::ToolCall {
+        output: Some(ref mut raw),
+        ..
+    } = out.kind
+        && raw.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES
+    {
+        *raw = truncate_utf8_head_tail(raw, MAX_JOURNAL_TOOL_OUTPUT_BYTES);
+    }
+    out
+}
+
+fn sanitize_patch_for_journal(patch: &TimelinePatch) -> TimelinePatch {
+    match patch {
+        TimelinePatch::Append { item } => TimelinePatch::Append {
+            item: sanitize_item_for_journal(item),
+        },
+        TimelinePatch::UpdateToolOutput {
+            seq,
+            id,
+            raw_output,
+        } if raw_output.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES => TimelinePatch::UpdateToolOutput {
+            seq: *seq,
+            id: id.clone(),
+            raw_output: truncate_utf8_head_tail(raw_output, MAX_JOURNAL_TOOL_OUTPUT_BYTES),
+        },
+        other => other.clone(),
+    }
+}
+
+fn bound_items_for_journal(items: &[TimelineItem], max_turns: usize) -> Vec<TimelineItem> {
+    let slice = if max_turns == 0 {
+        items
+    } else {
+        let user_positions: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i)
+            })
+            .collect();
+        if user_positions.len() <= max_turns {
+            items
+        } else {
+            let cut_idx = user_positions[user_positions.len() - max_turns];
+            &items[cut_idx..]
+        }
+    };
+    slice.iter().map(sanitize_item_for_journal).collect()
+}
+
 fn apply_patch_to_vec(
     items: &mut Vec<TimelineItem>,
     idx_by_id: &mut HashMap<String, usize>,
@@ -1404,5 +1544,65 @@ mod tests {
             &tl.items()[3].kind,
             TimelineItemKind::UserMessage { text, .. } if text == "sent while loading"
         ));
+    }
+
+    #[test]
+    fn timeline_journal_bounds_turns_and_truncates_oversized_tool_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-tl-bound-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join(TIMELINE_JOURNAL_FILE);
+
+        let mut tl = TimelineProjection::new();
+        tl.attach_journal(journal.clone());
+
+        for i in 1..=5 {
+            tl.push_user_message("main", format!("turn {i}"), false);
+            if i == 5 {
+                let big = "x".repeat(60 * 1024);
+                tl.on_tool_start("main", "tc-big", "msh", "cargo build");
+                tl.on_tool_output("main", "tc-big", &big);
+                tl.on_tool_end("main", "tc-big", 0, 1, 100);
+            }
+            tl.push_text_delta("main", &format!("reply {i}"));
+            tl.finalize_assistant("main");
+        }
+
+        // Verify snapshot_limited marks truncated & total_items accurately.
+        let lim = tl.snapshot_limited(Some(2));
+        assert!(lim.truncated);
+        assert_eq!(lim.total_items, tl.items().len());
+        assert!(lim.items.len() < lim.total_items);
+
+        // Compact journal to last 2 turns and hydrate cleanly.
+        tl.compact_journal(2);
+        let mut restored = TimelineProjection::new();
+        assert!(restored.hydrate_from_journal(&journal));
+        let user_msgs: Vec<&str> = restored
+            .items()
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_msgs, vec!["turn 4", "turn 5"]);
+        let tool_out = restored
+            .items()
+            .iter()
+            .find_map(|it| match &it.kind {
+                TimelineItemKind::ToolCall { output, .. } => output.as_deref(),
+                _ => None,
+            })
+            .expect("tool output persisted");
+        assert!(tool_out.contains("truncated"));
+        assert!(tool_out.len() < MAX_JOURNAL_TOOL_OUTPUT_BYTES + 128);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

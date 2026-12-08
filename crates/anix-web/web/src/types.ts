@@ -194,6 +194,8 @@ export type ElicitationDecision =
 export interface TimelineSnapshot {
   seq: number;
   items: TimelineItem[];
+  total_items?: number;
+  truncated?: boolean;
 }
 
 export interface SessionSnapshot {

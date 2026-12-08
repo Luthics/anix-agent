@@ -76,6 +76,7 @@ export function App() {
     switchingSessionId,
     sendCommand,
     selectSession,
+    loadFullHistory,
     createNewSession,
     removeSession,
     pushToast,
@@ -720,6 +721,7 @@ export function App() {
                 <Timeline
                   snapshot={snapshot}
                   onInspectCompaction={() => setInspectorTab('tree')}
+                  onLoadEarlier={loadFullHistory}
                 />
                 <ApprovalBanner
                   approvals={snapshot.pending_approvals}
