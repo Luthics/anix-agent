@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -119,7 +118,7 @@ struct SessionsDisk {
 #[derive(Debug)]
 struct InnerState {
     sessions: Vec<WebSessionRecord>,
-    sessions_mtime: Option<SystemTime>,
+    sessions_digest: Option<[u8; 32]>,
     pairings: HashMap<String, PendingPairing>,
     one_time: Vec<PendingOneTime>,
 }
@@ -137,14 +136,13 @@ impl WebAuthManager {
     /// Load persisted browser sessions from `sessions_path` (if provided).
     pub fn open(sessions_path: Option<PathBuf>, legacy_token: Option<String>) -> Self {
         let mut sessions = Vec::new();
-        let mut sessions_mtime = None;
+        let mut sessions_digest = None;
         if let Some(ref p) = sessions_path
             && p.is_file()
+            && let Ok(raw) = fs::read(p)
         {
-            sessions_mtime = fs::metadata(p).ok().and_then(|m| m.modified().ok());
-            if let Ok(raw) = fs::read_to_string(p)
-                && let Ok(disk) = serde_json::from_str::<SessionsDisk>(&raw)
-            {
+            sessions_digest = Some(crate::crypto::sha256(&raw));
+            if let Ok(disk) = serde_json::from_slice::<SessionsDisk>(&raw) {
                 let now = now_unix_secs();
                 sessions = disk
                     .sessions
@@ -158,7 +156,7 @@ impl WebAuthManager {
             legacy_token: legacy_token.filter(|s| !s.trim().is_empty()),
             inner: Mutex::new(InnerState {
                 sessions,
-                sessions_mtime,
+                sessions_digest,
                 pairings: HashMap::new(),
                 one_time: Vec::new(),
             }),
@@ -187,23 +185,21 @@ impl WebAuthManager {
         let Some(ref p) = self.sessions_path else {
             return;
         };
-        let Ok(meta) = fs::metadata(p) else {
+        let Ok(raw) = fs::read(p) else {
             return;
         };
-        let mtime = meta.modified().ok();
-        if mtime.is_some() && mtime == state.sessions_mtime {
+        let digest = crate::crypto::sha256(&raw);
+        if state.sessions_digest == Some(digest) {
             return;
         }
-        if let Ok(raw) = fs::read_to_string(p)
-            && let Ok(disk) = serde_json::from_str::<SessionsDisk>(&raw)
-        {
+        if let Ok(disk) = serde_json::from_slice::<SessionsDisk>(&raw) {
             let now = now_unix_secs();
             state.sessions = disk
                 .sessions
                 .into_iter()
                 .filter(|s| s.expires_at > now && !s.secret_hash.is_empty())
                 .collect();
-            state.sessions_mtime = mtime;
+            state.sessions_digest = Some(digest);
         }
     }
 
@@ -482,7 +478,7 @@ impl WebAuthManager {
         let json = serde_json::to_vec_pretty(&disk)
             .map_err(|e| AuthError::Storage(format!("encode web sessions: {e}")))?;
         write_atomic(path, &json, true)?;
-        state.sessions_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        state.sessions_digest = Some(crate::crypto::sha256(&json));
         Ok(())
     }
 }

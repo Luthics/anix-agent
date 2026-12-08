@@ -19,7 +19,6 @@ use crate::crypto::{
 
 const DOMAIN_CERT: &[u8] = b"anix-node-cert-v1";
 const DOMAIN_CRL: &[u8] = b"anix-crl-v1";
-const DOMAIN_TICKET: &[u8] = b"anix-enroll-ticket-v1";
 const DOMAIN_ENROLL_PROOF: &[u8] = b"anix-enroll-proof-v1";
 
 /// Ticket string prefix (`anixjoin1_<base64url(json)>`).
@@ -230,37 +229,42 @@ impl SignedCrl {
     }
 }
 
-/// Payload of a single-use / bounded-use Enrollment Ticket.
+/// Compact, Post-Quantum MITM-pinned Enrollment Ticket payload (~230 chars encoded!).
+///
+/// Security properties (zero classical ECC / Ed25519):
+/// - `secret_b64`: 256-bit CSPRNG one-time secret (128-bit post-quantum Grover security)
+///   authenticating & encrypting the enrollment request (`HKDF-SHA256` + `ChaCha20-Poly1305`).
+/// - `cluster_fp`: 256-bit SHA-256 fingerprint of the Cluster Root `ML-DSA-65` public key,
+///   completely preventing first-join MITM.
+/// - The CA's response is additionally encapsulated to the joining node's `ML-KEM-768` public key
+///   and carries an `ML-DSA-65` CA-signed `NodeCert` + `SignedCrl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketPayload {
+    #[serde(rename = "v")]
     pub version: u8,
+    #[serde(rename = "id")]
     pub ticket_id: String,
-    pub cluster_fp: String,
-    /// Seed `host:port` (or `https://...`) where `POST /v1/enroll` is served.
+    /// Seed `host:port` where `POST /v1/enroll` is served.
+    #[serde(rename = "a")]
     pub seed_addr: String,
-    /// Pinned ML-KEM-768 public key of the enrolling seed host (prevents MITM & encrypts join).
-    pub seed_kem_pk_b64: String,
-    pub role: NodeRole,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    pub issued_at: u64,
+    /// 64-char hex SHA-256 fingerprint of Cluster Root CA `ML-DSA-65` pubkey (pinned anti-MITM).
+    #[serde(rename = "fp")]
+    pub cluster_fp: String,
+    /// 256-bit CSPRNG one-time enrollment secret (base64url).
+    #[serde(rename = "s")]
+    pub secret_b64: String,
+    #[serde(rename = "e")]
     pub expires_at: u64,
-    pub max_uses: u32,
 }
 
-/// CA-signed Enrollment Ticket encoded as `anixjoin1_<base64url(json)>`.
+/// Compact Post-Quantum Enrollment Ticket encoded as `anixjoin1_<base64url(json)>` (~250 chars).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentTicket {
+    #[serde(flatten)]
     pub payload: TicketPayload,
-    pub ca_sig_b64: String,
 }
 
 impl EnrollmentTicket {
-    pub fn canonical_payload_bytes(&self) -> Result<Vec<u8>, AuthError> {
-        serde_json::to_vec(&self.payload)
-            .map_err(|e| AuthError::InvalidEncoding(format!("ticket encode: {e}")))
-    }
-
     pub fn encode_token(&self) -> Result<String, AuthError> {
         let json = serde_json::to_vec(self)
             .map_err(|e| AuthError::InvalidEncoding(format!("ticket serialize: {e}")))?;
@@ -281,29 +285,26 @@ impl EnrollmentTicket {
         s.trim().starts_with(TICKET_PREFIX)
     }
 
-    pub fn seed_kem_pk(&self) -> Result<KemPublicKey, AuthError> {
-        KemPublicKey::from_b64(&self.payload.seed_kem_pk_b64)
+    fn secret_bytes(&self) -> Result<[u8; 32], AuthError> {
+        let raw = b64_decode(&self.payload.secret_b64)?;
+        raw.try_into()
+            .map_err(|_| AuthError::TicketRejected("invalid ticket secret length".into()))
     }
 }
 
 /// Encrypted enrollment request sent by a joining node to `POST /v1/enroll`.
-///
-/// The inner `EnrollPlaintext` is AEAD-encrypted with a fresh ML-KEM-768 shared secret
-/// encapsulated to `ticket.payload.seed_kem_pk_b64`, so even over plain HTTP on bootstrap,
-/// passive observers cannot read the ticket or node certificate!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollRequest {
     pub version: u8,
-    pub kem_ct_b64: String,
+    pub ticket_id: String,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
-    /// Client's ML-KEM-768 public key so the seed can encrypt the `EnrollResponse` back.
+    /// Client's ML-KEM-768 public key so the seed encapsulates the `EnrollResponse` back.
     pub client_kem_pk_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EnrollPlaintext {
-    ticket: EnrollmentTicket,
     node_id: String,
     sign_pk_b64: String,
     kem_pk_b64: String,
@@ -333,13 +334,13 @@ fn enroll_pop_message(ticket_id: &str, node_id: &str, kem_pk_b64: &str) -> Vec<u
     format!("{ticket_id}\n{node_id}\n{kem_pk_b64}").into_bytes()
 }
 
-/// Build an encrypted `EnrollRequest` for a joining node.
+/// Build an encrypted `EnrollRequest` for a joining node using the compact ticket's 256-bit secret.
 pub fn build_enroll_request(
     ticket: &EnrollmentTicket,
     node_id: &str,
     identity: &NodeIdentity,
 ) -> Result<EnrollRequest, AuthError> {
-    let seed_kem = ticket.seed_kem_pk()?;
+    let mut ticket_sec = ticket.secret_bytes()?;
     let kem_pk_b64 = identity.kem.public_key().to_b64();
     let pop_msg = enroll_pop_message(&ticket.payload.ticket_id, node_id, &kem_pk_b64);
     let pop_sig_b64 = identity
@@ -347,7 +348,6 @@ pub fn build_enroll_request(
         .sign_domain_b64(DOMAIN_ENROLL_PROOF, &pop_msg);
 
     let plain = EnrollPlaintext {
-        ticket: ticket.clone(),
         node_id: node_id.to_owned(),
         sign_pk_b64: identity.signing.public_key().to_b64(),
         kem_pk_b64: kem_pk_b64.clone(),
@@ -356,35 +356,45 @@ pub fn build_enroll_request(
     let plain_bytes = serde_json::to_vec(&plain)
         .map_err(|e| AuthError::InvalidEncoding(format!("enroll encode: {e}")))?;
 
-    let (kem_ct, mut ss) = seed_kem.encapsulate();
     let mut key = [0u8; 32];
-    hkdf_sha256(&ss, &kem_ct, b"anix-enroll-req-v1", &mut key)?;
-    ss.zeroize();
+    hkdf_sha256(
+        &ticket_sec,
+        ticket.payload.ticket_id.as_bytes(),
+        b"anix-enroll-req-v2",
+        &mut key,
+    )?;
+    ticket_sec.zeroize();
     let nonce = random_bytes::<12>();
-    let ct = aead_seal(&key, &nonce, b"anix-enroll-req-v1", &plain_bytes)?;
+    let ct = aead_seal(
+        &key,
+        &nonce,
+        ticket.payload.ticket_id.as_bytes(),
+        &plain_bytes,
+    )?;
     key.zeroize();
 
     Ok(EnrollRequest {
-        version: 1,
-        kem_ct_b64: b64_encode(&kem_ct),
+        version: 2,
+        ticket_id: ticket.payload.ticket_id.clone(),
         nonce_b64: b64_encode(&nonce),
         ciphertext_b64: b64_encode(&ct),
         client_kem_pk_b64: kem_pk_b64,
     })
 }
 
-/// Decrypt and verify an `EnrollResponse` using the joining node's `KemKeypair` and pinned `ticket`.
+/// Decrypt and verify an `EnrollResponse` using the joining node's `ML-KEM-768` keypair and pinned `ticket`.
 pub fn open_enroll_response(
     resp: &EnrollResponse,
     identity: &NodeIdentity,
     ticket: &EnrollmentTicket,
 ) -> Result<EnrolledBundle, AuthError> {
-    if resp.version != 1 {
+    if resp.version != 2 {
         return Err(AuthError::Handshake(format!(
             "unsupported enroll response version {}",
             resp.version
         )));
     }
+    let mut ticket_sec = ticket.secret_bytes()?;
     let kem_ct = b64_decode(&resp.kem_ct_b64)?;
     let nonce_vec = b64_decode(&resp.nonce_b64)?;
     let nonce: [u8; 12] = nonce_vec
@@ -393,10 +403,16 @@ pub fn open_enroll_response(
     let ciphertext = b64_decode(&resp.ciphertext_b64)?;
 
     let mut ss = identity.kem.decapsulate(&kem_ct)?;
-    let mut key = [0u8; 32];
-    hkdf_sha256(&ss, &kem_ct, b"anix-enroll-resp-v1", &mut key)?;
+    let mut combined = [0u8; 64];
+    combined[..32].copy_from_slice(&ss);
+    combined[32..].copy_from_slice(&ticket_sec);
     ss.zeroize();
-    let plain_bytes = aead_open(&key, &nonce, b"anix-enroll-resp-v1", &ciphertext)?;
+    ticket_sec.zeroize();
+
+    let mut key = [0u8; 32];
+    hkdf_sha256(&combined, &kem_ct, b"anix-enroll-resp-v2", &mut key)?;
+    combined.zeroize();
+    let plain_bytes = aead_open(&key, &nonce, b"anix-enroll-resp-v2", &ciphertext)?;
     key.zeroize();
 
     let bundle: EnrolledBundle = serde_json::from_slice(&plain_bytes)
@@ -444,6 +460,10 @@ pub struct IssuedCertRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TicketUsageRecord {
     ticket_id: String,
+    secret_b64: String,
+    role: NodeRole,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     max_uses: u32,
     used: u32,
     expires_at: u64,
@@ -585,42 +605,42 @@ impl ClusterCa {
         })
     }
 
-    /// Issue a bounded-use, short-lived `EnrollmentTicket` pinning `cluster_fp` & `seed_kem_pk`.
+    /// Issue a compact (~240 char) bounded-use, short-lived `EnrollmentTicket`
+    /// carrying a 256-bit PQ one-time secret and pinning `cluster_fp`.
     pub fn issue_ticket(
         &mut self,
         seed_addr: impl Into<String>,
-        seed_kem_pk: &KemPublicKey,
+        _seed_kem_pk: &KemPublicKey,
         role: NodeRole,
         tags: Vec<String>,
         ttl_secs: u64,
         max_uses: u32,
     ) -> Result<EnrollmentTicket, AuthError> {
         let now = now_unix_secs();
-        let id_bytes = random_bytes::<12>();
+        let id_bytes = random_bytes::<8>();
         let ticket_id = format!("tkt_{}", crate::crypto::hex_encode(&id_bytes));
+        let mut secret = random_bytes::<32>();
+        let secret_b64 = b64_encode(&secret);
+        secret.zeroize();
         let max_uses = max_uses.max(1);
         let expires_at = now.saturating_add(ttl_secs.max(30));
 
         let payload = TicketPayload {
-            version: 1,
+            version: 2,
             ticket_id: ticket_id.clone(),
-            cluster_fp: self.root_pub.cluster_fp.clone(),
             seed_addr: seed_addr.into(),
-            seed_kem_pk_b64: seed_kem_pk.to_b64(),
-            role,
-            tags,
-            issued_at: now,
+            cluster_fp: self.root_pub.cluster_fp.clone(),
+            secret_b64: secret_b64.clone(),
             expires_at,
-            max_uses,
         };
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|e| AuthError::InvalidEncoding(format!("ticket encode: {e}")))?;
-        let ca_sig_b64 = self.root_kp.sign_domain_b64(DOMAIN_TICKET, &bytes);
 
         self.tickets.insert(
             ticket_id.clone(),
             TicketUsageRecord {
                 ticket_id,
+                secret_b64,
+                role,
+                tags,
                 max_uses,
                 used: 0,
                 expires_at,
@@ -630,107 +650,109 @@ impl ClusterCa {
         self.tickets
             .retain(|_, rec| rec.expires_at + CLOCK_SKEW_SECS >= now);
 
-        Ok(EnrollmentTicket {
-            payload,
-            ca_sig_b64,
-        })
+        Ok(EnrollmentTicket { payload })
     }
 
     /// Process an encrypted `EnrollRequest` on the CA/seed host, burn one use of the ticket,
-    /// issue a fresh `NodeCert`, and return an encrypted `EnrollResponse`.
+    /// issue a fresh `NodeCert`, and return an ML-KEM-768 + ticket-hybrid encrypted `EnrollResponse`.
     pub fn process_enroll_request(
         &mut self,
         req: &EnrollRequest,
-        seed_kem: &KemKeypair,
+        _seed_kem: &KemKeypair,
     ) -> Result<(EnrollResponse, NodeCert), AuthError> {
-        if req.version != 1 {
+        if req.version != 2 {
             return Err(AuthError::TicketRejected(format!(
                 "unsupported enroll request version {}",
                 req.version
             )));
         }
-        let kem_ct = b64_decode(&req.kem_ct_b64)?;
+
+        // 1. Lookup ticket in CA ledger & check expiry + remaining uses.
+        let now = now_unix_secs();
+        let (mut ticket_sec, role, tags) = {
+            let rec = self.tickets.get(&req.ticket_id).ok_or_else(|| {
+                AuthError::TicketRejected("unknown or already pruned enrollment ticket".into())
+            })?;
+            if now > rec.expires_at.saturating_add(CLOCK_SKEW_SECS) {
+                return Err(AuthError::TicketRejected(
+                    "enrollment ticket expired".into(),
+                ));
+            }
+            if rec.used >= rec.max_uses {
+                return Err(AuthError::TicketRejected(
+                    "enrollment ticket already exhausted".into(),
+                ));
+            }
+            let sec_vec = b64_decode(&rec.secret_b64)?;
+            let sec: [u8; 32] = sec_vec
+                .try_into()
+                .map_err(|_| AuthError::TicketRejected("corrupt ticket secret".into()))?;
+            (sec, rec.role, rec.tags.clone())
+        };
+
+        // 2. Decrypt & authenticate EnrollRequest using the 256-bit one-time ticket secret.
         let nonce_vec = b64_decode(&req.nonce_b64)?;
         let nonce: [u8; 12] = nonce_vec
             .try_into()
             .map_err(|_| AuthError::InvalidEncoding("invalid enroll nonce".into()))?;
         let ciphertext = b64_decode(&req.ciphertext_b64)?;
 
-        let mut ss = seed_kem.decapsulate(&kem_ct)?;
-        let mut key = [0u8; 32];
-        hkdf_sha256(&ss, &kem_ct, b"anix-enroll-req-v1", &mut key)?;
-        ss.zeroize();
-        let plain_bytes = aead_open(&key, &nonce, b"anix-enroll-req-v1", &ciphertext)?;
-        key.zeroize();
-
-        let plain: EnrollPlaintext = serde_json::from_slice(&plain_bytes)
-            .map_err(|e| AuthError::TicketRejected(format!("bad enroll payload: {e}")))?;
-
-        // 1. Verify ticket CA signature & cluster_fp.
-        let ticket = &plain.ticket;
-        if !ct_eq(
-            ticket.payload.cluster_fp.as_bytes(),
-            self.root_pub.cluster_fp.as_bytes(),
-        ) {
-            return Err(AuthError::TicketRejected(
-                "ticket cluster_fp mismatch".into(),
-            ));
-        }
-        let ticket_bytes = ticket.canonical_payload_bytes()?;
-        self.root_kp
-            .public_key()
-            .verify_domain_b64(DOMAIN_TICKET, &ticket_bytes, &ticket.ca_sig_b64)
-            .map_err(|_| AuthError::TicketRejected("invalid ticket signature".into()))?;
-
-        // 2. Check expiry & single/bounded-use ledger.
-        let now = now_unix_secs();
-        if now > ticket.payload.expires_at.saturating_add(CLOCK_SKEW_SECS) {
-            return Err(AuthError::TicketRejected(
-                "enrollment ticket expired".into(),
-            ));
-        }
-        let rec = self
-            .tickets
-            .get_mut(&ticket.payload.ticket_id)
-            .ok_or_else(|| {
-                AuthError::TicketRejected("unknown or already pruned enrollment ticket".into())
+        let mut req_key = [0u8; 32];
+        hkdf_sha256(
+            &ticket_sec,
+            req.ticket_id.as_bytes(),
+            b"anix-enroll-req-v2",
+            &mut req_key,
+        )?;
+        let plain_bytes = aead_open(&req_key, &nonce, req.ticket_id.as_bytes(), &ciphertext)
+            .map_err(|_| {
+                ticket_sec.zeroize();
+                req_key.zeroize();
+                AuthError::TicketRejected("invalid enrollment ticket secret".into())
             })?;
-        if rec.used >= rec.max_uses {
-            return Err(AuthError::TicketRejected(
-                "enrollment ticket already exhausted".into(),
-            ));
-        }
+        req_key.zeroize();
 
-        // 3. Validate joining node keys & proof-of-possession signature.
+        let plain: EnrollPlaintext = serde_json::from_slice(&plain_bytes).map_err(|e| {
+            ticket_sec.zeroize();
+            AuthError::TicketRejected(format!("bad enroll payload: {e}"))
+        })?;
+
+        // 3. Validate joining node keys & ML-DSA-65 proof-of-possession signature.
         let clean_node_id = plain.node_id.trim();
         if clean_node_id.is_empty() || clean_node_id.len() > 128 {
+            ticket_sec.zeroize();
             return Err(AuthError::TicketRejected("invalid node_id".into()));
         }
         let sign_pk = SigningPublicKey::from_b64(&plain.sign_pk_b64)?;
         let kem_pk = KemPublicKey::from_b64(&plain.kem_pk_b64)?;
         if plain.kem_pk_b64 != req.client_kem_pk_b64 {
+            ticket_sec.zeroize();
             return Err(AuthError::TicketRejected(
                 "client_kem_pk mismatch between outer envelope and inner payload".into(),
             ));
         }
-        let pop_msg =
-            enroll_pop_message(&ticket.payload.ticket_id, clean_node_id, &plain.kem_pk_b64);
+        let pop_msg = enroll_pop_message(&req.ticket_id, clean_node_id, &plain.kem_pk_b64);
         sign_pk
             .verify_domain_b64(DOMAIN_ENROLL_PROOF, &pop_msg, &plain.pop_sig_b64)
-            .map_err(|_| AuthError::TicketRejected("node key proof-of-possession failed".into()))?;
+            .map_err(|_| {
+                ticket_sec.zeroize();
+                AuthError::TicketRejected("node key proof-of-possession failed".into())
+            })?;
 
         // 4. Burn one ticket use & issue NodeCert.
-        rec.used += 1;
+        if let Some(rec) = self.tickets.get_mut(&req.ticket_id) {
+            rec.used += 1;
+        }
         let cert = self.issue_node_cert(
             clean_node_id.to_owned(),
-            ticket.payload.role,
-            ticket.payload.tags.clone(),
+            role,
+            tags,
             &sign_pk,
             &kem_pk,
             DEFAULT_CERT_TTL_SECS,
         )?;
 
-        // 5. Encrypt EnrolledBundle back to the joining node's ML-KEM-768 public key.
+        // 5. Encrypt EnrolledBundle back using hybrid ML-KEM-768 + ticket secret.
         let bundle = EnrolledBundle {
             cluster_root: self.root_pub.clone(),
             node_cert: cert.clone(),
@@ -739,21 +761,27 @@ impl ClusterCa {
         let bundle_bytes = serde_json::to_vec(&bundle)
             .map_err(|e| AuthError::InvalidEncoding(format!("bundle encode: {e}")))?;
         let (resp_ct, mut resp_ss) = kem_pk.encapsulate();
-        let mut resp_key = [0u8; 32];
-        hkdf_sha256(&resp_ss, &resp_ct, b"anix-enroll-resp-v1", &mut resp_key)?;
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&resp_ss);
+        combined[32..].copy_from_slice(&ticket_sec);
         resp_ss.zeroize();
+        ticket_sec.zeroize();
+
+        let mut resp_key = [0u8; 32];
+        hkdf_sha256(&combined, &resp_ct, b"anix-enroll-resp-v2", &mut resp_key)?;
+        combined.zeroize();
         let resp_nonce = random_bytes::<12>();
         let resp_ciphertext = aead_seal(
             &resp_key,
             &resp_nonce,
-            b"anix-enroll-resp-v1",
+            b"anix-enroll-resp-v2",
             &bundle_bytes,
         )?;
         resp_key.zeroize();
 
         Ok((
             EnrollResponse {
-                version: 1,
+                version: 2,
                 kem_ct_b64: b64_encode(&resp_ct),
                 nonce_b64: b64_encode(&resp_nonce),
                 ciphertext_b64: b64_encode(&resp_ciphertext),
@@ -1258,6 +1286,11 @@ mod tests {
             .unwrap();
         let encoded = ticket.encode_token().unwrap();
         assert!(EnrollmentTicket::is_ticket_string(&encoded));
+        assert!(
+            encoded.len() < 320,
+            "ticket should stay compact for easy copy-paste, got {} chars",
+            encoded.len()
+        );
         let decoded = EnrollmentTicket::decode_token(&encoded).unwrap();
         assert_eq!(decoded, ticket);
 
@@ -1342,12 +1375,16 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&evil_bundle).unwrap();
         let (ct, ss) = worker_id.kem.public_key().encapsulate();
+        let sec = real_ticket.secret_bytes().unwrap();
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&ss);
+        combined[32..].copy_from_slice(&sec);
         let mut key = [0u8; 32];
-        hkdf_sha256(&ss, &ct, b"anix-enroll-resp-v1", &mut key).unwrap();
+        hkdf_sha256(&combined, &ct, b"anix-enroll-resp-v2", &mut key).unwrap();
         let nonce = random_bytes::<12>();
-        let enc = aead_seal(&key, &nonce, b"anix-enroll-resp-v1", &bytes).unwrap();
+        let enc = aead_seal(&key, &nonce, b"anix-enroll-resp-v2", &bytes).unwrap();
         let fake_resp = EnrollResponse {
-            version: 1,
+            version: 2,
             kem_ct_b64: b64_encode(&ct),
             nonce_b64: b64_encode(&nonce),
             ciphertext_b64: b64_encode(&enc),
