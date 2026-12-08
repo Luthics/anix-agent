@@ -894,6 +894,7 @@ impl Workbench {
             st.handle.alive = false;
             st.handle.busy = false;
             st.busy_since = None;
+            st.interrupt_sent_at = None;
             st.active_tools.clear();
             st.receiving_reasoning = false;
         }
@@ -1026,6 +1027,7 @@ impl Workbench {
                     st.busy_since = Some(Instant::now());
                 } else if !ws.busy {
                     st.busy_since = None;
+                    st.interrupt_sent_at = None;
                     st.queued_steering.clear();
                 }
             }
@@ -1244,6 +1246,17 @@ impl Workbench {
                     .as_deref()
                     .is_none_or(|sid| sid == self.session().meta.id)
                 {
+                    let focused = self.session().focused_worker.clone();
+                    if let Some(st) = self.session_mut().workers.get_mut(&focused)
+                        && st.handle.busy
+                    {
+                        st.handle.busy = false;
+                        st.busy_since = None;
+                        st.interrupt_sent_at = None;
+                        st.receiving_reasoning = false;
+                        st.queued_steering.clear();
+                        self.reset_streamer(&focused);
+                    }
                     self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
                 }
             }
@@ -2727,33 +2740,60 @@ impl Workbench {
             .workers
             .get(&wid)
             .filter(|st| st.handle.busy)
-            .map(|st| (st.handle.is_remote(), st.handle.pid));
-        let Some((is_remote, pid)) = target else {
+            .map(|st| {
+                (
+                    st.handle.is_remote(),
+                    st.handle.pid,
+                    st.interrupt_sent_at.is_some(),
+                )
+            });
+        let Some((is_remote, pid, already_interrupted)) = target else {
             return Ok(false);
         };
+        let mut send_failed = false;
         if is_remote {
             let session_id = self.session().meta.id.clone();
             if let Err(err) = self.send_host_command(&ClientCommand::Interrupt {
                 session_id,
                 worker_id: Some(wid.clone()),
             }) {
+                send_failed = true;
                 self.push_notice(
                     terminal,
                     Color::Red,
                     format!("failed interrupting remote worker `{wid}`: {err}"),
                 )?;
-                return Ok(true);
             }
         } else if pid > 0 {
             crate::platform::signal_pid(pid, crate::platform::StopSignal::Interrupt);
         }
+        if send_failed || already_interrupted {
+            if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                st.handle.busy = false;
+                st.busy_since = None;
+                st.interrupt_sent_at = None;
+                st.receiving_reasoning = false;
+                st.active_tools.clear();
+                st.queued_steering.clear();
+            }
+            self.reset_streamer(&wid);
+            if !send_failed {
+                self.push_notice(
+                    terminal,
+                    Color::Yellow,
+                    format!("⏹ force-cleared [{wid}] streaming state"),
+                )?;
+            }
+            return Ok(true);
+        }
         if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+            st.interrupt_sent_at = Some(Instant::now());
             st.queued_steering.clear();
         }
         self.push_notice(
             terminal,
             Color::Yellow,
-            format!("⏹ interrupted [{wid}] (SIGINT)"),
+            format!("⏹ interrupted [{wid}] (SIGINT · press esc again to force-clear)"),
         )?;
         Ok(true)
     }

@@ -299,6 +299,7 @@ pub struct WorkerHandle {
     pub instance_id: u64,
     pub spec: WorkerSpec,
     child: Option<Child>,
+    child_tree: Option<platform::ChildTreeGuard>,
     remote: Option<RemoteWorker>,
     _owner: Option<Arc<SessionLock>>,
     silenced: Arc<AtomicBool>,
@@ -386,6 +387,7 @@ impl WorkerHandle {
             instance_id,
             spec,
             child: None,
+            child_tree: None,
             remote: Some(RemoteWorker { client, session_id }),
             _owner: None,
             silenced,
@@ -587,11 +589,19 @@ impl WorkerHandle {
             cmd.env("ANIX_HIVE", hive_inbox);
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut prepared_trace = PreparedTrace::prepare(&mut cmd)?;
         let spawn_res = cmd.spawn();
         prepared_trace.after_spawn_close_child_end();
 
         let mut child = spawn_res?;
+        let child_tree = Some(platform::ChildTreeGuard::attach(&child));
         let pid = child.id();
         let instance_id = NEXT_WORKER_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let silenced = Arc::new(AtomicBool::new(false));
@@ -648,6 +658,7 @@ impl WorkerHandle {
             current_leaf: spec.leaf,
             spec,
             child: Some(child),
+            child_tree,
             remote: None,
             _owner: owner,
             silenced,
@@ -813,6 +824,9 @@ impl WorkerHandle {
             return;
         };
         platform::signal_pid(child.id(), sig);
+        if let Some(ref tree) = self.child_tree {
+            tree.terminate();
+        }
         let deadline = Instant::now() + Duration::from_millis(3500);
         loop {
             match child.try_wait() {
@@ -827,6 +841,7 @@ impl WorkerHandle {
                 }
             }
         }
+        self.child_tree = None;
         self.alive = false;
         self.busy = false;
     }

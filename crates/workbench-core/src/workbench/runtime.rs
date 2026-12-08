@@ -366,6 +366,7 @@ pub struct WorkerRuntime {
     pub isolation: WorkerIsolation,
     pub awaiting_user_cycle: bool,
     pub busy_since: Option<Instant>,
+    pub interrupt_sent_at: Option<Instant>,
     pub tps: TurnTpsTracker,
     pub total_turns: u64,
     /// Turns already counted live via `LlmResponse` within the active cycle (reconciled on `CycleEnd`).
@@ -418,6 +419,7 @@ impl WorkerRuntime {
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
             busy_since: is_acp_boot.then(Instant::now),
+            interrupt_sent_at: None,
             tps: TurnTpsTracker::default(),
             total_turns: 0,
             cycle_turns_seen: 0,

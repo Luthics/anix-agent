@@ -307,6 +307,9 @@ async fn bridge_websocket(
 
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path();
+    if path.starts_with("/api/internal/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if req.method() == axum::http::Method::GET
         && !path.starts_with("/api/")
         && !path.starts_with("/v1/")
@@ -468,6 +471,23 @@ mod tests {
         client.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200"), "unexpected resp: {resp}");
         assert!(resp.ends_with("pong"), "unexpected body: {resp}");
+
+        // Public proxy must block `/api/internal/*` endpoints (never forward daemon shutdown).
+        let mut client2 = tokio::net::TcpStream::connect(proxy_addr)
+            .await
+            .expect("connect proxy for internal block");
+        client2
+            .write_all(
+                b"POST /api/internal/shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp2 = String::new();
+        client2.read_to_string(&mut resp2).await.unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 404"),
+            "proxy must reject /api/internal/*, got: {resp2}"
+        );
 
         proxy_task.abort();
         upstream_task.abort();

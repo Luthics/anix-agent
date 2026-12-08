@@ -501,13 +501,17 @@ impl SessionStore {
 
     /// List all sessions for the current working directory, newest first.
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let mut list = read_sessions_in_dir(&self.project_sessions_dir(), true);
+        let mut list = read_sessions_in_dir(&self.project_sessions_dir(), true, false);
         list.sort_by(|a, b| b.meta.updated_at.cmp(&a.meta.updated_at));
         list
     }
 
     /// List all sessions across every project under `${XDG_DATA_HOME}/anix/sessions/`, newest first.
     pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
+        self.list_all_sessions_inner(false)
+    }
+
+    fn list_all_sessions_inner(&self, include_empty: bool) -> Vec<SessionSummary> {
         let Ok(project_dirs) = fs::read_dir(&self.sessions_dir) else {
             return Vec::new();
         };
@@ -521,7 +525,7 @@ impl SessionStore {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n == self.project_slug);
-            list.extend(read_sessions_in_dir(&pdir, is_cur));
+            list.extend(read_sessions_in_dir(&pdir, is_cur, include_empty));
         }
         list.sort_by(|a, b| b.meta.updated_at.cmp(&a.meta.updated_at));
         list
@@ -638,7 +642,30 @@ impl SessionStore {
         if let Some(hit) = sessions.into_iter().find(|s| matches_query(&s.meta)) {
             return Some((hit.session_dir, hit.meta));
         }
-        self.list_all_sessions()
+        if let Some(hit) = self
+            .list_all_sessions_inner(false)
+            .into_iter()
+            .find(|s| matches_query(&s.meta))
+        {
+            return Some((hit.session_dir, hit.meta));
+        }
+        // Fallback for explicit IDs (not `"latest"`): also locate newly materialized sessions
+        // whose WAL has 0 turns yet (e.g. a brand-new TUI draft session right before its first
+        // `Subscribe` / `SendPrompt` reaches the running host daemon).
+        let direct_dir = self.project_sessions_dir().join(query);
+        if let Ok(raw) = fs::read_to_string(direct_dir.join("meta.json"))
+            && let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw)
+            && matches_query(&meta)
+        {
+            return Some((direct_dir, meta));
+        }
+        if let Some(hit) = read_sessions_in_dir(&self.project_sessions_dir(), true, true)
+            .into_iter()
+            .find(|s| matches_query(&s.meta))
+        {
+            return Some((hit.session_dir, hit.meta));
+        }
+        self.list_all_sessions_inner(true)
             .into_iter()
             .find(|s| matches_query(&s.meta))
             .map(|s| (s.session_dir, s.meta))
@@ -778,7 +805,11 @@ fn parse_rfc3339_utc_secs(s: &str) -> Option<i64> {
     Some(date.with_time(t).assume_utc().unix_timestamp())
 }
 
-fn read_sessions_in_dir(project_dir: &Path, is_current_project: bool) -> Vec<SessionSummary> {
+fn read_sessions_in_dir(
+    project_dir: &Path,
+    is_current_project: bool,
+    include_empty: bool,
+) -> Vec<SessionSummary> {
     let Ok(entries) = fs::read_dir(project_dir) else {
         return Vec::new();
     };
@@ -795,7 +826,7 @@ fn read_sessions_in_dir(project_dir: &Path, is_current_project: bool) -> Vec<Ses
         let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) else {
             continue;
         };
-        if is_session_empty(&dir, &meta) {
+        if !include_empty && is_session_empty(&dir, &meta) {
             continue;
         }
         let wal_bytes = fs::metadata(&meta.active_wal).map(|m| m.len()).unwrap_or(0);
@@ -1497,6 +1528,51 @@ mod tests {
                 .id,
             m_acp.id
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_session_matches_newly_materialized_empty_session_across_projects() {
+        let tmp = env::temp_dir().join(format!("anix-empty-find-{}", Uuid::new_v4().simple()));
+        let sessions_dir = tmp.join("sessions");
+        let tui_store = SessionStore {
+            home_dir: tmp.clone(),
+            sessions_dir: sessions_dir.clone(),
+            data_dir: tmp.join("data"),
+            runtime_dir: tmp.join("run"),
+            config_agents_dir: tmp.join("agents"),
+            cwd: tmp.join("proj-tui"),
+            project_slug: "proj-tui-1111".into(),
+        };
+        let daemon_store = SessionStore {
+            home_dir: tmp.clone(),
+            sessions_dir,
+            data_dir: tmp.join("data"),
+            runtime_dir: tmp.join("run"),
+            config_agents_dir: tmp.join("agents"),
+            cwd: tmp.join("proj-daemon"),
+            project_slug: "proj-daemon-2222".into(),
+        };
+        fs::create_dir_all(&tui_store.data_dir).unwrap();
+        let agent = tui_store.ensure_default_agent().unwrap();
+
+        // TUI drafts and materializes a brand-new session with 0 WAL turns yet.
+        let (dir, meta) = tui_store.draft_session(agent, None, None, ApprovalPolicy::Ask);
+        tui_store.materialize_session(&dir, &meta).unwrap();
+
+        // Picker listings continue hiding empty abandoned sessions.
+        assert!(tui_store.list_sessions().is_empty());
+        assert!(daemon_store.list_all_sessions().is_empty());
+        assert!(daemon_store.find_session("latest").is_none());
+
+        // Explicit ID lookup MUST find the freshly materialized session even from a daemon with
+        // a different project cwd/slug!
+        let (found_dir, found_meta) = daemon_store
+            .find_session(&meta.id)
+            .expect("daemon must find newly materialized TUI session");
+        assert_eq!(found_dir, dir);
+        assert_eq!(found_meta.id, meta.id);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -12,7 +12,7 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
-    LocalIpcServer, LocalIpcStream, PreparedTrace, StopSignal, atomic_install_exec,
+    ChildTreeGuard, LocalIpcServer, LocalIpcStream, PreparedTrace, StopSignal, atomic_install_exec,
     canonicalize_display, clear_tty_flusho, copy_or_symlink, default_editor, default_runtime_dir,
     default_shell, detect_hostname, discover_home_dir, enable_builtin_hook, ensure_dir_0700,
     exec_or_run_command, init_console, is_executable, is_hook_masked, local_time_hm_hms,
@@ -23,7 +23,7 @@ pub use unix::{
 
 #[cfg(windows)]
 pub use windows::{
-    LocalIpcServer, LocalIpcStream, PreparedTrace, StopSignal, atomic_install_exec,
+    ChildTreeGuard, LocalIpcServer, LocalIpcStream, PreparedTrace, StopSignal, atomic_install_exec,
     canonicalize_display, clear_tty_flusho, copy_or_symlink, default_editor, default_runtime_dir,
     default_shell, detect_hostname, discover_home_dir, enable_builtin_hook, ensure_dir_0700,
     exec_or_run_command, init_console, is_executable, is_hook_masked, local_time_hm_hms,
