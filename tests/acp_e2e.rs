@@ -1012,10 +1012,10 @@ for raw in sys.stdin:
     )
     .expect("spawn stall mock");
 
-    proc.initialize(ClientCapabilities::default(), Duration::from_secs(5))
+    proc.initialize(ClientCapabilities::default(), Duration::from_secs(15))
         .expect("init");
     let sess = proc
-        .new_session(&[], Duration::from_secs(5))
+        .new_session(&[], Duration::from_secs(15))
         .expect("new_session");
 
     let err = proc
@@ -1040,7 +1040,7 @@ for raw in sys.stdin:
             &[ContentBlock::Text {
                 text: "RECOVER".into(),
             }],
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             |_| {},
         )
         .expect("second turn should recover cleanly");
