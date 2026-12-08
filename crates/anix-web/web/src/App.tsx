@@ -10,6 +10,7 @@ import { HiveInspector } from './components/HiveInspector';
 import { InspectorPanel } from './components/InspectorPanel';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
+import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { Sidebar } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
@@ -59,6 +60,8 @@ export function App() {
   } | null>(null);
   const [spawnModalOpen, setSpawnModalOpen] = useState(false);
   const [inboxModalOpen, setInboxModalOpen] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [securityInitialTab, setSecurityInitialTab] = useState<SecurityTab>('nodes');
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
@@ -598,9 +601,16 @@ export function App() {
               onSelectNode={setSelectedHiveNodeId}
               highlightedEdge={highlightedHiveEdge}
               pulses={hiveMesh.pulses}
-              invite={hiveMesh.invite}
-              onLoadInvite={hiveMesh.loadInvite}
               onOpenSpawnModal={() => setSpawnModalOpen(true)}
+              onOpenSecurity={(initial = 'nodes') => {
+                setSecurityInitialTab(initial);
+                setSecurityModalOpen(true);
+              }}
+              unreadNotifications={unreadNotifications}
+              onOpenNotifications={() => {
+                setInboxModalOpen(true);
+                void refreshNotifications();
+              }}
               onChatOnNode={handleChatOnNode}
             />
           </main>
@@ -652,6 +662,10 @@ export function App() {
               onOpenNotifications={() => {
                 setInboxModalOpen(true);
                 void refreshNotifications();
+              }}
+              onOpenSecurity={() => {
+                setSecurityInitialTab('nodes');
+                setSecurityModalOpen(true);
               }}
             />
 
@@ -789,6 +803,13 @@ export function App() {
         host={host}
         onClose={() => setNewModalOpen(false)}
         onCreate={createNewSession}
+      />
+
+      <SecurityModal
+        open={securityModalOpen}
+        initialTab={securityInitialTab}
+        onClose={() => setSecurityModalOpen(false)}
+        onToast={pushToast}
       />
 
       <NotificationInboxModal

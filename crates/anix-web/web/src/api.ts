@@ -270,3 +270,153 @@ export function deleteHiveNotification(id: string): Promise<{ ok: boolean; unrea
     { method: 'DELETE' },
   );
 }
+
+// Cluster Security: Certs, PQ Invite Tickets, Revocation, Signed ACL Policy, Browser Sessions, Remote Exec
+
+export interface IssuedCertDto {
+  serial: number;
+  node_id: string;
+  role: string;
+  tags: string[];
+  key_fp: string;
+  issued_at: number;
+  revoked: boolean;
+}
+
+export interface HiveCertsResponseDto {
+  ok: boolean;
+  enrolled: boolean;
+  is_ca?: boolean;
+  cluster_id?: string;
+  cluster_fp?: string;
+  crl_rev?: number;
+  revoked_nodes?: string[];
+  local_cert?: {
+    node_id: string;
+    role: string;
+    serial: number;
+    tags: string[];
+    key_fp: string;
+  };
+  issued?: IssuedCertDto[];
+}
+
+export interface CreateInviteResponseDto {
+  ok: boolean;
+  ticket?: string;
+  join_cmd?: string;
+  role?: string;
+  tags?: string[];
+  uses?: number;
+  expires_at?: number;
+  seed_addr?: string;
+  error?: string;
+}
+
+export interface AclRuleDto {
+  src: string[];
+  dst?: string[];
+  allow: string[];
+  deny?: string[];
+}
+
+export interface HivePolicyResponseDto {
+  ok: boolean;
+  is_ca?: boolean;
+  cluster_fp?: string | null;
+  policy_rev: number;
+  rules: AclRuleDto[];
+  pushed_peers?: string[];
+  failed_peers?: string[];
+  error?: string;
+}
+
+export interface WebSessionRecordDto {
+  session_id: string;
+  label: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface AuthSessionsResponseDto {
+  ok: boolean;
+  sessions: WebSessionRecordDto[];
+}
+
+export interface HiveExecResponseDto {
+  ok: boolean;
+  node_id?: string;
+  exit_code?: number;
+  stdout?: string;
+  stderr?: string;
+  timed_out?: boolean;
+  duration_ms?: number;
+  error?: string;
+}
+
+export function fetchHiveCerts(): Promise<HiveCertsResponseDto> {
+  return requestJson<HiveCertsResponseDto>('/api/hive/certs');
+}
+
+export function createHiveInvite(req: {
+  role: 'admin' | 'worker' | 'readonly';
+  tags: string[];
+  ttl_secs?: number;
+  uses?: number;
+}): Promise<CreateInviteResponseDto> {
+  return requestJson<CreateInviteResponseDto>('/api/hive/invite', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export function revokeHiveNode(nodeId: string): Promise<{
+  ok: boolean;
+  node_id?: string;
+  crl_rev?: number;
+  pushed_peers?: string[];
+  error?: string;
+}> {
+  return requestJson('/api/hive/revoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node_id: nodeId }),
+  });
+}
+
+export function fetchHivePolicy(): Promise<HivePolicyResponseDto> {
+  return requestJson<HivePolicyResponseDto>('/api/hive/policy');
+}
+
+export function applyHivePolicy(rules: AclRuleDto[]): Promise<HivePolicyResponseDto> {
+  return requestJson<HivePolicyResponseDto>('/api/hive/policy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rules }),
+  });
+}
+
+export function fetchAuthSessions(): Promise<AuthSessionsResponseDto> {
+  return requestJson<AuthSessionsResponseDto>('/api/auth/sessions');
+}
+
+export function revokeAuthSession(id: string): Promise<{ ok: boolean; revoked: number }> {
+  return requestJson<{ ok: boolean; revoked: number }>(
+    `/api/auth/sessions/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function execHiveCommand(req: {
+  target: string;
+  cmd: string;
+  cwd?: string;
+  timeout_sec?: number;
+}): Promise<HiveExecResponseDto> {
+  return requestJson<HiveExecResponseDto>('/api/hive/exec', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}

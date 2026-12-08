@@ -7,6 +7,7 @@ import {
   Menu,
   Network,
   PanelRight,
+  ShieldCheck,
   WifiOff,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
@@ -26,6 +27,7 @@ interface HeaderProps {
   onRenameSession: (title: string) => void;
   unreadNotifications: number;
   onOpenNotifications: () => void;
+  onOpenSecurity: () => void;
 }
 
 function folderBaseName(path: string | undefined): string {
@@ -46,6 +48,7 @@ export function Header({
   onRenameSession,
   unreadNotifications,
   onOpenNotifications,
+  onOpenSecurity,
 }: HeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
@@ -152,6 +155,14 @@ export function Header({
       </div>
 
       <div className="dsh-header-utils">
+        <button
+          type="button"
+          className="dsh-icon-btn"
+          onClick={onOpenSecurity}
+          title="Cluster Security, Certs, ACL & Browser Sessions"
+        >
+          <ShieldCheck size={15} />
+        </button>
         <button
           type="button"
           className="dsh-icon-btn"

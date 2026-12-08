@@ -162,7 +162,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
-        .route("/api/hive/invite", get(api_hive_invite))
+        .route(
+            "/api/hive/invite",
+            get(api_hive_invite).post(api_hive_create_invite),
+        )
+        .route("/api/hive/certs", get(api_hive_certs))
+        .route("/api/hive/revoke", post(api_hive_revoke))
+        .route("/api/hive/exec", post(api_hive_exec))
         .route("/api/hive/send", post(api_hive_send))
         .route("/api/hive/reconcile", post(api_hive_reconcile))
         .route("/api/hive/reload", post(api_hive_reconcile))
@@ -177,7 +183,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hive/notifications/{id}",
             delete(api_hive_notification_delete),
         )
-        .route("/api/hive/policy", get(api_hive_policy))
+        .route(
+            "/api/hive/policy",
+            get(api_hive_policy).post(api_hive_apply_policy),
+        )
         .route("/api/nodes/{node_id}/{*rest}", any(api_node_http_proxy))
         .route("/ws/nodes/{node_id}", get(ws_node_proxy_handler))
         .route("/api/external-sessions", get(api_external_sessions))
@@ -964,13 +973,540 @@ async fn api_hive_policy(
         .pq_config()
         .map(|p| p.verifier.policy_rev())
         .unwrap_or(0);
-    let rules = hive.mesh_shared.acl_engine().rules().to_vec();
+    let is_ca = hive.mesh_shared.cluster_ca().is_some();
+    let cluster_fp = hive
+        .mesh_shared
+        .pq_config()
+        .map(|p| hive_auth::short_fp(&p.verifier.root_pub().cluster_fp));
+    let signed_rules = hive
+        .mesh_shared
+        .pq_config()
+        .and_then(|p| p.verifier.current_policy())
+        .map(|pol| pol.payload.rules);
+    let rules = signed_rules.unwrap_or_else(|| hive.mesh_shared.acl_engine().rules().to_vec());
     Json(serde_json::json!({
         "ok": true,
+        "is_ca": is_ca,
+        "cluster_fp": cluster_fp,
         "policy_rev": policy_rev,
         "rules": rules,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInviteRequest {
+    #[serde(default = "default_invite_role")]
+    role: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_invite_ttl")]
+    ttl_secs: u64,
+    #[serde(default = "default_invite_uses")]
+    uses: u32,
+}
+
+fn default_invite_role() -> String {
+    "worker".to_owned()
+}
+fn default_invite_ttl() -> u64 {
+    600
+}
+fn default_invite_uses() -> u32 {
+    1
+}
+
+async fn api_hive_create_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<CreateInviteRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Hive Mesh is not active" })),
+        )
+            .into_response();
+    };
+    let role = match hive_auth::NodeRole::parse(&req.role) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "This host is not the Cluster CA (run on the primary host)"
+            })),
+        )
+            .into_response();
+    };
+    let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "PQ identity not initialized" })),
+        )
+            .into_response();
+    };
+    let topo = hive.mesh_shared.topology_snapshot();
+    let seed_addr = topo
+        .advertise
+        .strip_prefix("anixh://")
+        .or_else(|| topo.advertise.strip_prefix("hive://"))
+        .unwrap_or(&topo.advertise)
+        .to_owned();
+    let tags: Vec<String> = req
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let ttl_secs = req.ttl_secs.clamp(60, 7 * 24 * 3600);
+    let uses = req.uses.clamp(1, 100);
+    let store = hive
+        .mesh_shared
+        .identity_store()
+        .unwrap_or_else(hive_auth::IdentityStore::default_store);
+
+    let result = {
+        let Ok(mut ca) = ca_arc.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        ca.issue_ticket(
+            seed_addr.clone(),
+            pq_cfg.identity.kem.public_key(),
+            role,
+            tags.clone(),
+            ttl_secs,
+            uses,
+        )
+        .and_then(|t| {
+            store.save_cluster_ca(&ca)?;
+            let encoded = t.encode_token()?;
+            Ok((t, encoded))
+        })
+    };
+
+    match result {
+        Ok((ticket, encoded)) => Json(serde_json::json!({
+            "ok": true,
+            "ticket": encoded,
+            "join_cmd": format!("anix-agent hive join {encoded}"),
+            "role": role.as_str(),
+            "tags": tags,
+            "uses": uses,
+            "expires_at": ticket.payload.expires_at,
+            "seed_addr": seed_addr,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_hive_certs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return Json(serde_json::json!({ "ok": true, "enrolled": false })).into_response();
+    };
+    let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
+        return Json(serde_json::json!({ "ok": true, "enrolled": false })).into_response();
+    };
+    let root = pq_cfg.verifier.root_pub();
+    let crl = pq_cfg.verifier.current_crl();
+    let local_cert = &pq_cfg.cert.payload;
+    let local_fp = pq_cfg
+        .cert
+        .key_fingerprint()
+        .map(|fp| hive_auth::short_fp(&fp))
+        .unwrap_or_default();
+
+    let mut is_ca = false;
+    let mut issued = Vec::new();
+    if let Some(ca_arc) = hive.mesh_shared.cluster_ca()
+        && let Ok(ca) = ca_arc.lock()
+    {
+        is_ca = true;
+        for rec in ca.issued_certs() {
+            let revoked = crl.payload.revoked_serials.contains(&rec.serial)
+                || crl
+                    .payload
+                    .revoked_nodes
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&rec.node_id));
+            issued.push(serde_json::json!({
+                "serial": rec.serial,
+                "node_id": rec.node_id,
+                "role": rec.role.as_str(),
+                "tags": rec.tags,
+                "key_fp": hive_auth::short_fp(&rec.key_fp),
+                "issued_at": rec.issued_at,
+                "revoked": revoked,
+            }));
+        }
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "enrolled": true,
+        "is_ca": is_ca,
+        "cluster_id": root.cluster_id,
+        "cluster_fp": hive_auth::short_fp(&root.cluster_fp),
+        "crl_rev": crl.payload.rev,
+        "revoked_nodes": crl.payload.revoked_nodes,
+        "local_cert": {
+            "node_id": local_cert.node_id,
+            "role": local_cert.role.as_str(),
+            "serial": local_cert.serial,
+            "tags": local_cert.tags,
+            "key_fp": local_fp,
+        },
+        "issued": issued,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeNodeRequest {
+    node_id: String,
+}
+
+async fn api_hive_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<RevokeNodeRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Hive Mesh is not active" })),
+        )
+            .into_response();
+    };
+    let node_id = req.node_id.trim().to_owned();
+    if node_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "node_id is required" })),
+        )
+            .into_response();
+    }
+    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "This host is not the Cluster CA"
+            })),
+        )
+            .into_response();
+    };
+    let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "PQ identity not initialized" })),
+        )
+            .into_response();
+    };
+    if pq_cfg.cert.payload.node_id.eq_ignore_ascii_case(&node_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "refusing to revoke the local primary CA node itself"
+            })),
+        )
+            .into_response();
+    }
+    let store = hive
+        .mesh_shared
+        .identity_store()
+        .unwrap_or_else(hive_auth::IdentityStore::default_store);
+    let crl = {
+        let Ok(mut ca) = ca_arc.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match ca.revoke_node(&node_id).and_then(|c| {
+            store.save_cluster_ca(&ca)?;
+            Ok(c)
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let _ = pq_cfg.verifier.update_crl(crl.clone());
+    let peers = hive.mesh_shared.topology_snapshot().peers;
+    let pq_pool = hive.mesh_shared.pq_pool();
+    let crl_push = crl.clone();
+    let target_revoked = node_id.clone();
+    let pushed = tokio::task::spawn_blocking(move || {
+        let mut ok_peers = Vec::new();
+        for peer in &peers {
+            if !peer.id.eq_ignore_ascii_case(&target_revoked)
+                && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
+                && anix_hive::mesh_http::push_crl_to_peer(
+                    &peer.endpoint,
+                    &pq_cfg,
+                    Some(&pq_pool),
+                    &crl_push,
+                )
+                .is_ok()
+            {
+                ok_peers.push(peer.id.clone());
+            }
+        }
+        ok_peers
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "node_id": node_id,
+        "crl_rev": crl.payload.rev,
+        "pushed_peers": pushed,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyPolicyRequest {
+    rules: Vec<hive_auth::AclRule>,
+}
+
+async fn api_hive_apply_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ApplyPolicyRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Hive Mesh is not active" })),
+        )
+            .into_response();
+    };
+    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "This host is not the Cluster CA (run on the primary host)"
+            })),
+        )
+            .into_response();
+    };
+    let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "PQ identity not initialized" })),
+        )
+            .into_response();
+    };
+    let store = hive
+        .mesh_shared
+        .identity_store()
+        .unwrap_or_else(hive_auth::IdentityStore::default_store);
+
+    let policy = {
+        let Ok(mut ca) = ca_arc.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match ca.sign_policy(req.rules.clone()).and_then(|p| {
+            store.save_cluster_ca(&ca)?;
+            Ok(p)
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let _ = pq_cfg.verifier.update_policy(policy.clone());
+    // Clear any stale duplicate local rules so SignedPolicy is the single source of truth.
+    hive.mesh_shared.set_acl_rules(Vec::new());
+    hive.mesh_shared.refresh_effective_acl();
+
+    // Persist updated `[[acl]]` to local `hive.toml` if present so CLI & WebUI stay in sync.
+    let cfg_path = anix_hive::resolve_default_config_path();
+    if cfg_path.is_file()
+        && let Ok(mut cfg) = anix_hive::HiveStackConfig::load(&cfg_path)
+    {
+        cfg.acl = req.rules;
+        let _ = cfg.save(&cfg_path);
+    }
+
+    let peers = hive.mesh_shared.topology_snapshot().peers;
+    let pq_pool = hive.mesh_shared.pq_pool();
+    let pol_push = policy.clone();
+    let (pushed, failed) = tokio::task::spawn_blocking(move || {
+        let mut ok_peers = Vec::new();
+        let mut err_peers = Vec::new();
+        for peer in &peers {
+            if peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://") {
+                match anix_hive::mesh_http::push_policy_to_peer(
+                    &peer.endpoint,
+                    &pq_cfg,
+                    Some(&pq_pool),
+                    &pol_push,
+                ) {
+                    Ok(()) => ok_peers.push(peer.id.clone()),
+                    Err(e) => err_peers.push(format!("{}: {e}", peer.id)),
+                }
+            }
+        }
+        (ok_peers, err_peers)
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "policy_rev": policy.payload.rev,
+        "rules": policy.payload.rules,
+        "pushed_peers": pushed,
+        "failed_peers": failed,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HiveExecRequest {
+    target: String,
+    cmd: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default = "default_exec_timeout")]
+    timeout_sec: u64,
+    #[serde(default)]
+    shell: Option<String>,
+}
+
+fn default_exec_timeout() -> u64 {
+    60
+}
+
+async fn api_hive_exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveExecRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Hive Mesh is not active" })),
+        )
+            .into_response();
+    };
+    let peer_id = req
+        .target
+        .trim()
+        .strip_prefix("peer://")
+        .or_else(|| req.target.trim().strip_prefix("cap://exec."))
+        .unwrap_or(req.target.trim())
+        .to_ascii_lowercase();
+    if peer_id.is_empty() || req.cmd.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "target and cmd are required" })),
+        )
+            .into_response();
+    }
+    let timeout_sec = req.timeout_sec.clamp(1, 300);
+    let payload = serde_json::json!({
+        "cmd": req.cmd,
+        "cwd": req.cwd,
+        "timeout_sec": timeout_sec,
+        "shell": req.shell,
+    })
+    .to_string();
+    let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
+    let cap_uri = format!("cap://exec.{peer_id}");
+    let wait_sec = timeout_sec.saturating_add(15);
+
+    match tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway_with_wakeup(
+            &gateway,
+            &cap_uri,
+            &payload,
+            true,
+            wait_sec,
+            Some("anix-web"),
+            Some(wakeup.as_ref()),
+        )
+    })
+    .await
+    {
+        Ok(Ok((code, body))) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                Json(parsed).into_response()
+            } else {
+                Json(serde_json::json!({
+                    "ok": code == 0,
+                    "node_id": peer_id,
+                    "exit_code": code,
+                    "stdout": if code == 0 { body.clone() } else { String::new() },
+                    "stderr": if code != 0 { body } else { String::new() },
+                    "timed_out": false,
+                    "duration_ms": 0,
+                }))
+                .into_response()
+            }
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 struct DropCancelGuard(Arc<AtomicBool>);

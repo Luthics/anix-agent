@@ -265,6 +265,17 @@ impl HiveStackConfig {
         Ok(cfg)
     }
 
+    /// Serialize and persist this `hive.toml` configuration file.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating `{}`: {e}", parent.display()))?;
+        }
+        let rendered = toml::to_string_pretty(self)
+            .map_err(|e| format!("failed serializing `{}`: {e}", path.display()))?;
+        fs::write(path, rendered).map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+    }
+
     pub fn resolved_state_dir(&self) -> PathBuf {
         expand_tilde(&self.state_dir)
     }
