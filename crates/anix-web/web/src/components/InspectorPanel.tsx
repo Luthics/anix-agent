@@ -736,7 +736,10 @@ export function InspectorPanel({
                   <div style={{ fontWeight: 500, marginBottom: 6, color: 'var(--dsw-alias-label-primary)' }}>
                     Hive Mesh Not Enabled
                   </div>
-                  <div>{hiveStatus?.hint || 'Restart with `anix-agent web --hive` to expose Mesh routing and peers on this server.'}</div>
+                  <div>
+                    {hiveStatus?.hint ||
+                      'Run `anix-agent hive invite` (or `anix-agent daemon restart`) to expose Mesh routing and peers on this host.'}
+                  </div>
                 </div>
               ) : (
                 <>

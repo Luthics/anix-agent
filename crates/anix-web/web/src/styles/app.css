@@ -427,6 +427,11 @@ a:hover {
   background: var(--dsw-alias-state-warn-primary);
 }
 
+.dsh-state-dot.elicitation {
+  background: var(--dsw-alias-state-warn-primary);
+  animation: dsh-pulse 1.4s ease-in-out infinite;
+}
+
 .dsh-session-title {
   flex: 1;
   min-width: 0;

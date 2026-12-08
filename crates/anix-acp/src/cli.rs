@@ -240,7 +240,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 buf
             };
             if task_text.trim().is_empty() {
-                eprintln!("anix-acp run: task prompt is required (pass as args or stdin)");
+                eprintln!("anix-agent acp run: task prompt is required (pass as args or stdin)");
                 return ExitCode::from(2);
             }
             let cwd = cwd
@@ -268,7 +268,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("anix-acp run: {err}");
+                    eprintln!("anix-agent acp run: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -276,7 +276,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
         AcpCommand::Mcp { ctl } => match run_mcp_stdio(ctl) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("anix-acp mcp: {err}");
+                eprintln!("anix-agent acp mcp: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -323,7 +323,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             } = match resolve_command(profile.as_deref(), &cmd) {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("anix-acp probe: {err}");
+                    eprintln!("anix-agent acp probe: {err}");
                     return ExitCode::from(2);
                 }
             };
@@ -335,7 +335,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             let perm = match PermissionPolicy::parse_str(&perm_str) {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("anix-acp probe: {err}");
+                    eprintln!("anix-agent acp probe: {err}");
                     return ExitCode::from(2);
                 }
             };
@@ -359,7 +359,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("anix-acp probe: {err}");
+                    eprintln!("anix-agent acp probe: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -399,7 +399,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             } = match resolve_command(profile.as_deref(), &cmd) {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("anix-acp bridge: {err}");
+                    eprintln!("anix-agent acp bridge: {err}");
                     return ExitCode::from(2);
                 }
             };
@@ -409,7 +409,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             let perm = match PermissionPolicy::parse_str(&perm_raw) {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("anix-acp bridge: {err}");
+                    eprintln!("anix-agent acp bridge: {err}");
                     return ExitCode::from(2);
                 }
             };
@@ -444,7 +444,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("anix-acp bridge: {err}");
+                    eprintln!("anix-agent acp bridge: {err}");
                     ExitCode::FAILURE
                 }
             }

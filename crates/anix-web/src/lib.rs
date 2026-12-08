@@ -111,7 +111,7 @@ pub struct WebCliArgs {
     #[arg(long = "hive-advertise")]
     pub hive_advertise: Option<String>,
 
-    /// Seed gateway URI (`hive://host:port`, repeatable) for bidirectional Gossip.
+    /// Seed gateway URI (`anixh://host:port`, repeatable) for bidirectional Gossip.
     #[arg(long = "hive-seed")]
     pub hive_seeds: Vec<String>,
 

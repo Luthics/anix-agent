@@ -29,7 +29,7 @@ pub fn run_update(opts: &UpdateOptions) -> ExitCode {
     match run_update_inner(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("anix-tui update: {err}");
+            eprintln!("anix-agent update: {err}");
             ExitCode::FAILURE
         }
     }
@@ -114,13 +114,13 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
             } else {
                 format!("ahead of latest {target_tag}")
             };
-            println!("anix-tui:   {current_label} ({note})");
+            println!("anix-agent: {current_label} ({note})");
         } else if opts.check {
-            println!("anix-tui:   {current_label} -> {target_tag} (update available)");
+            println!("anix-agent: {current_label} -> {target_tag} (update available)");
         } else {
-            println!("==> Updating anix-tui: {current_label} -> {target_tag}");
+            println!("==> Updating anix-agent: {current_label} -> {target_tag}");
             update_tui_release(&tui_repo, &target_tag, target, &prefix)?;
-            println!("✓ anix-tui updated to {target_tag}");
+            println!("✓ anix-agent updated to {target_tag}");
             any_updated = true;
         }
     }

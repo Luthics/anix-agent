@@ -105,7 +105,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         if (idx !== undefined) {
           const item = next[idx];
           if (item.kind === 'tool_call') {
-            next[idx] = { ...item, seq: p.seq };
+            next[idx] = { ...item, seq: p.seq, waiting: p.waiting };
           }
         }
         break;
@@ -122,6 +122,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
               turn_id: p.turn_id,
               duration_ms: p.duration_ms,
               running: false,
+              waiting: false,
             };
           }
         }
@@ -142,6 +143,7 @@ export function useWorkbench() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const lastSeqRef = useRef<number>(0);
   const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
   const rafRef = useRef<number | null>(null);
   const toastSeqRef = useRef(1);
@@ -235,6 +237,7 @@ export function useWorkbench() {
         return;
       }
       activeSessionIdRef.current = sessionId;
+      lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(sessionId);
       sendCommand({ type: 'subscribe', session_id: sessionId });
@@ -246,6 +249,7 @@ export function useWorkbench() {
     async (req: CreateSessionRequest) => {
       const created = await apiCreateSession(req);
       activeSessionIdRef.current = created.session_id;
+      lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(null);
       setSnapshot(created);
@@ -294,7 +298,8 @@ export function useWorkbench() {
         setWsStatus('connected');
         const wanted = activeSessionIdRef.current;
         if (wanted) {
-          ws.send(JSON.stringify({ type: 'subscribe', session_id: wanted }));
+          const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
+          ws.send(JSON.stringify({ type: 'subscribe', session_id: wanted, since_seq: since }));
         }
         void fetchHost()
           .then((info) => setHost(info))
@@ -308,6 +313,17 @@ export function useWorkbench() {
           msg = JSON.parse(ev.data as string) as ServerEvent;
         } catch {
           return;
+        }
+        if (typeof msg._seq === 'number' && msg._seq > lastSeqRef.current) {
+          const sid =
+            msg.type === 'snapshot'
+              ? msg.snapshot.session_id
+              : 'session_id' in msg
+                ? msg.session_id
+                : null;
+          if (!sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null) {
+            lastSeqRef.current = msg._seq;
+          }
         }
         switch (msg.type) {
           case 'snapshot': {

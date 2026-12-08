@@ -463,7 +463,7 @@ impl AgentConfig {
                 None
             } else {
                 Some(format!(
-                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-tui/models.toml",
+                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-agent/models.toml",
                     legacy_keys.join("`, `")
                 ))
             };
@@ -478,7 +478,7 @@ impl AgentConfig {
     pub fn load_or_init() -> (PathBuf, Self, Option<String>) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.config/anix-tui/config.json"),
+                PathBuf::from("~/.config/anix-agent/config.json"),
                 Self::default(),
                 None,
             );
@@ -656,7 +656,7 @@ impl AgentState {
     pub fn load_default() -> (PathBuf, Self) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.local/state/anix-tui/state.json"),
+                PathBuf::from("~/.local/state/anix-agent/state.json"),
                 Self::default(),
             );
         };

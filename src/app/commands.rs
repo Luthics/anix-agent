@@ -1535,7 +1535,7 @@ impl Workbench {
                             terminal,
                             Color::Gray,
                             format!(
-                                "current: {active_canon} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-tui/models.toml)",
+                                "current: {active_canon} (effort: {cur} · wire: {wire} · {})\nusage: /model effort <{}> (customize per-model mapping in ~/.config/anix-agent/models.toml)",
                                 profile.source_label,
                                 levels.join("|")
                             ),
@@ -1929,67 +1929,89 @@ impl Workbench {
             None => (trimmed.to_ascii_lowercase(), ""),
         };
 
-        let default_gateway = std::env::var("ANIX_HIVE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
+        let sock = self.reconnect_client.socket_path().to_path_buf();
+        let live_info = anix_hive::cli::fetch_live_daemon_info(Some(sock)).ok();
+        let default_gateway = live_info
+            .as_ref()
+            .map(|i| i.gateway_inbox.clone())
+            .or_else(|| {
+                std::env::var("ANIX_HIVE")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| PathBuf::from("/tmp/anix-hive/gateway"));
-        let default_peers_dir = default_gateway
-            .parent()
-            .unwrap_or(default_gateway.as_path())
-            .join("peers");
 
         match sub.as_str() {
             "" | "peers" | "status" => {
-                let dir = if !tail.is_empty() {
-                    PathBuf::from(tail)
-                } else {
-                    default_peers_dir.clone()
-                };
-                let cards = anix_hive::registry::load_peers(None, Some(&dir)).unwrap_or_default();
-                let mut lines = vec![Line::from(vec![
-                    Span::styled(
-                        "◈ Hive Mesh ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(
-                            "gateway={} · peers_dir={}",
-                            default_gateway.display(),
-                            dir.display()
+                let mut lines = Vec::new();
+                if let Some(ref info) = live_info {
+                    let topo = &info.topology;
+                    let adv = if topo.advertise.trim().is_empty() {
+                        "local-only".to_owned()
+                    } else {
+                        format!("anixh://{}", topo.advertise)
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "◈ Hive Mesh ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
                         ),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])];
-                if cards.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "  (no local peer cards found; run `anix-agent hive up` or `anix-agent web --hive`)",
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                } else {
-                    for c in &cards {
-                        let caps = if c.capabilities.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            c.capabilities.join(", ")
-                        };
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                format!("  • {} ", c.id),
-                                Style::default().fg(Color::Green),
+                        Span::styled(
+                            format!(
+                                "node={} · {} · uptime={}s · peers={}",
+                                topo.node_id,
+                                adv,
+                                topo.uptime_ms / 1000,
+                                topo.peers.len()
                             ),
-                            Span::styled(
-                                format!("[{}] ", c.endpoint.as_str()),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                            Span::styled(caps, Style::default().fg(Color::White)),
-                        ]));
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
+                    if topo.peers.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            "  (no peers connected yet; run `anix-agent hive invite` or `anix-agent hive join <anixh://...>`)",
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    } else {
+                        for p in &topo.peers {
+                            let caps = if p.capabilities.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                p.capabilities.join(", ")
+                            };
+                            let kind_tag = if p.dynamic { "dyn" } else { "static" };
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  • {} ", p.id),
+                                    Style::default().fg(Color::Green),
+                                ),
+                                Span::styled(
+                                    format!("[{} · {kind_tag}] ", p.endpoint),
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                                Span::styled(caps, Style::default().fg(Color::White)),
+                            ]));
+                        }
                     }
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "◈ Hive Mesh ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "host daemon Hive unavailable (run `anix-agent daemon status` or `anix-agent hive doctor`)",
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
                 }
                 lines.push(Line::from(Span::styled(
-                    "  usage: /hive peers | /hive resolve <uri> | /hive send <peer://...|cap://...> <msg>",
+                    "  usage: /hive status | /hive peers | /hive resolve <uri> | /hive send <peer://...|cap://...> <msg>",
                     Style::default().fg(Color::DarkGray),
                 )));
                 self.push_lines(terminal, lines)
@@ -2012,10 +2034,19 @@ impl Workbench {
                         );
                     }
                 };
-                let cards = anix_hive::registry::load_peers(None, Some(&default_peers_dir))
-                    .unwrap_or_default();
+                let (node_id, cards) = match live_info {
+                    Some(ref info) => (
+                        info.topology.node_id.clone(),
+                        info.topology
+                            .peers
+                            .iter()
+                            .map(anix_hive::cli::peer_card_from_topology_view)
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => ("local-hive".to_owned(), Vec::new()),
+                };
                 let mut router =
-                    anix_hive::HiveRouter::new("local-hive", anix_hive::RouterConfig::default());
+                    anix_hive::HiveRouter::new(node_id, anix_hive::RouterConfig::default());
                 for c in cards {
                     router.register_peer(c);
                 }
@@ -2218,7 +2249,7 @@ impl Workbench {
         self.push_notice(
             terminal,
             Color::Cyan,
-            format!("◈ switched backend -> ACP `{profile}` (via anix-acp bridge)"),
+            format!("◈ switched backend -> ACP `{profile}` (via ACP bridge)"),
         )
     }
 

@@ -1836,37 +1836,18 @@ type: project
                             };
                         } else {
                             let wid = self.session().focused_worker.clone();
-                            let (_, cur_leaf) = self.focused_wal_and_leaf();
                             let lid = row.id;
-                            if self.live_host_client().is_some() && self.session().persisted {
-                                let session_id = self.session().meta.id.clone();
-                                if let Err(err) =
-                                    self.send_host_command(&ClientCommand::RewindLeaf {
-                                        session_id,
-                                        leaf_id: lid,
-                                    })
-                                {
-                                    self.push_notice(
-                                        terminal,
-                                        Color::Red,
-                                        format!("failed rewinding leaf on host: {err}"),
-                                    )?;
-                                    return Ok(());
-                                }
-                            } else {
-                                self.respawn_worker(
+                            let session_id = self.session().meta.id.clone();
+                            if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
+                                session_id,
+                                leaf_id: lid,
+                            }) {
+                                self.push_notice(
                                     terminal,
-                                    &wid,
-                                    None,
-                                    Some(Some(lid)),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
+                                    Color::Red,
+                                    format!("failed rewinding leaf on host: {err}"),
                                 )?;
-                                if cur_leaf != Some(lid) {
-                                    self.record_rewind_notice(cur_leaf, lid, false);
-                                }
+                                return Ok(());
                             }
                             self.push_notice(
                                 terminal,
@@ -2385,37 +2366,22 @@ type: project
         pt: &RewindPoint,
         action_idx: usize,
     ) -> io::Result<()> {
-        let wid = self.session().focused_worker.clone();
         let (_, cur_leaf) = self.focused_wal_and_leaf();
         let target = pt.before_leaf.unwrap_or(pt.after_leaf);
 
         match action_idx {
             0 => {
                 // Rewind conversation (Tree WAL only; keep workspace files untouched) & pre-fill prompt.
-                if self.live_host_client().is_some() && self.session().persisted {
-                    let session_id = self.session().meta.id.clone();
-                    if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
-                        session_id,
-                        leaf_id: target,
-                    }) {
-                        return self.push_notice(
-                            terminal,
-                            Color::Red,
-                            format!("failed rewinding conversation on host: {err}"),
-                        );
-                    }
-                } else {
-                    self.respawn_worker(
+                let session_id = self.session().meta.id.clone();
+                if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
+                    session_id,
+                    leaf_id: target,
+                }) {
+                    return self.push_notice(
                         terminal,
-                        &wid,
-                        None,
-                        Some(Some(target)),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )?;
-                    self.record_rewind_notice(cur_leaf, target, false);
+                        Color::Red,
+                        format!("failed rewinding conversation on host: {err}"),
+                    );
                 }
                 self.input.set_text(pt.prompt_text.clone());
                 self.push_notice(

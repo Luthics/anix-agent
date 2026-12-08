@@ -230,7 +230,7 @@ impl WorkbenchEngine {
             cfg.config_file,
             cfg.base_shell,
             cfg.sandbox,
-            approval_server,
+            Some(approval_server),
             agent_config_path,
             agent_config,
             agent_state_path,
@@ -825,12 +825,13 @@ impl WorkbenchEngine {
     pub fn list_sessions(&self) -> Vec<SessionListItem> {
         let (store, open_meta, drafts) = {
             let guard = self.inner.lock().unwrap();
-            let mut open_meta: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+            let mut open_meta: HashMap<String, (String, String, bool, bool, bool)> = HashMap::new();
             let mut drafts: Vec<SessionListItem> = Vec::new();
             for sid in guard.host.open_session_ids() {
                 if let Some(sess) = guard.host.session(sid) {
                     let is_busy = sess.any_worker_busy();
                     let has_apr = !sess.approvals.is_empty();
+                    let has_elc = !sess.elicitations.is_empty();
                     open_meta.insert(
                         sess.meta.id.clone(),
                         (
@@ -838,6 +839,7 @@ impl WorkbenchEngine {
                             sess.meta.updated_at.clone(),
                             is_busy,
                             has_apr,
+                            has_elc,
                         ),
                     );
                     if !sess.persisted {
@@ -864,6 +866,7 @@ impl WorkbenchEngine {
                             is_open: true,
                             is_busy,
                             has_pending_approval: has_apr,
+                            has_pending_elicitation: has_elc,
                         });
                     }
                 }
@@ -882,12 +885,12 @@ impl WorkbenchEngine {
             out.push(SessionListItem {
                 id: item.meta.id,
                 title: open
-                    .map(|(t, _, _, _)| t.clone())
+                    .map(|(t, _, _, _, _)| t.clone())
                     .unwrap_or(item.meta.title),
                 cwd: item.meta.cwd.display().to_string(),
                 is_current_project: item.is_current_project,
                 updated_at: open
-                    .map(|(_, u, _, _)| u.clone())
+                    .map(|(_, u, _, _, _)| u.clone())
                     .unwrap_or(item.meta.updated_at),
                 model: item.meta.model,
                 provider: item.meta.provider,
@@ -896,8 +899,9 @@ impl WorkbenchEngine {
                 import_source,
                 turn_count: item.turn_count,
                 is_open: open.is_some(),
-                is_busy: open.is_some_and(|(_, _, b, _)| *b),
-                has_pending_approval: open.is_some_and(|(_, _, _, a)| *a),
+                is_busy: open.is_some_and(|(_, _, b, _, _)| *b),
+                has_pending_approval: open.is_some_and(|(_, _, _, a, _)| *a),
+                has_pending_elicitation: open.is_some_and(|(_, _, _, _, e)| *e),
             });
         }
         out
@@ -1122,7 +1126,10 @@ impl WorkbenchEngine {
     pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSnapshot, String> {
         let mut guard = self.inner.lock().unwrap();
         if req.acp_profile.is_some() && guard.host.acp_bin.is_none() {
-            return Err("anix-acp binary not found (install anix-acp to ~/.local/bin/anix-acp or pass --acp-bin)".into());
+            return Err(
+                "ACP bridge executable unavailable (pass --acp-bin or use unified `anix-agent`)"
+                    .into(),
+            );
         }
         let agent_path = guard
             .host

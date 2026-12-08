@@ -132,6 +132,7 @@ export type TimelineItem =
       turn_id?: number | null;
       duration_ms?: number | null;
       running?: boolean;
+      waiting?: boolean;
     })
   | (TimelineItemBase & {
       kind: 'notice';
@@ -229,6 +230,7 @@ export interface SessionListItem {
   is_open: boolean;
   is_busy: boolean;
   has_pending_approval: boolean;
+  has_pending_elicitation?: boolean;
 }
 
 export interface CustomSlashCommandDto {
@@ -342,7 +344,7 @@ export interface UploadedMediaDto {
 }
 
 export type ClientCommand =
-  | { type: 'subscribe'; session_id: string }
+  | { type: 'subscribe'; session_id: string; since_seq?: number; limit_turns?: number }
   | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
   | { type: 'interrupt'; session_id: string; worker_id?: string }
   | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
@@ -361,7 +363,7 @@ export type ClientCommand =
   | { type: 'spawn_worker'; session_id: string; prompt?: string; worktree?: boolean; fork?: boolean }
   | { type: 'rename_session'; session_id: string; title: string };
 
-export type ServerEvent =
+export type ServerEvent = (
   | { type: 'snapshot'; snapshot: SessionSnapshot }
   | { type: 'timeline_patches'; session_id: string; patches: TimelinePatch[] }
   | {
@@ -388,7 +390,8 @@ export type ServerEvent =
       remaining_count: number;
     }
   | { type: 'sessions_changed' }
-  | { type: 'error'; session_id?: string | null; message: string };
+  | { type: 'error'; session_id?: string | null; message: string }
+) & { _seq?: number };
 
 export interface HivePeerView {
   id: string;

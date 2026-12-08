@@ -50,7 +50,7 @@ pub struct WorkbenchHost {
     pub config_file: Option<PathBuf>,
     pub base_shell: Option<String>,
     pub sandbox: Option<String>,
-    pub approval_server: ApprovalServer,
+    pub approval_server: Option<ApprovalServer>,
 
     pub agent_config_path: PathBuf,
     pub agent_config: AgentConfig,
@@ -79,7 +79,7 @@ impl WorkbenchHost {
         config_file: Option<PathBuf>,
         base_shell: Option<String>,
         sandbox: Option<String>,
-        approval_server: ApprovalServer,
+        approval_server: Option<ApprovalServer>,
         agent_config_path: PathBuf,
         agent_config: AgentConfig,
         agent_state_path: PathBuf,
@@ -319,7 +319,11 @@ impl WorkbenchHost {
             reasoning_effort,
             effort_params,
             base_shell: self.base_shell.clone(),
-            approve_sock: self.approval_server.socket_path().to_path_buf(),
+            approve_sock: self
+                .approval_server
+                .as_ref()
+                .map(|s| s.socket_path().to_path_buf())
+                .unwrap_or_default(),
             sandbox: self.sandbox.clone(),
             notify_dir,
             idle_timeout_secs,

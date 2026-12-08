@@ -24,7 +24,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval, extract_argv0};
+use crate::approve::extract_argv0;
 use crate::cli::{ApprovalPolicy, Cli};
 use crate::config::{
     AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
@@ -68,8 +68,8 @@ use crate::wal_view::{
     load_wal_detail_entries, resolve_resumable_leaf,
 };
 use crate::workbench::{
-    ApprovalDecision, EnqueueApprovalOutcome, NoticeSeverity, QueuedApproval, RuntimeEffect,
-    SessionRuntime, ToolRunState, WorkbenchHost, WorkerRuntime,
+    ApprovalDecision, NoticeSeverity, QueuedApproval, SessionRuntime, ToolRunState, WorkbenchHost,
+    WorkerRuntime,
 };
 #[cfg(test)]
 use crate::workbench::{TurnTpsTracker, apply_live_llm_response_stats, reconcile_cycle_end_turns};
@@ -116,8 +116,6 @@ enum AppEvent {
     Paste(String),
     Resize,
     Tick,
-    Worker(WorkerMessage),
-    Approval(PendingApproval),
     BangDone(BangResult),
     ModelsSynced(ModelSyncResult),
     HostWake,
@@ -329,17 +327,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
-    let (worker_tx, worker_rx) = mpsc::channel::<WorkerMessage>();
-
-    // Forward all worker trace/stderr events into the unified event loop.
-    let tx_w = app_tx.clone();
-    thread::spawn(move || {
-        while let Ok(ev) = worker_rx.recv() {
-            if tx_w.send(AppEvent::Worker(ev)).is_err() {
-                break;
-            }
-        }
-    });
+    let (worker_tx, _worker_rx) = mpsc::channel::<WorkerMessage>();
 
     let daemon_opts = DaemonLaunchOpts {
         cwd: cwd.clone(),
@@ -387,12 +375,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         ReconnectClient::from_connected(client, true, Some(wake_cb))
     };
 
-    // Start session-scoped 0600 UDS approval server.
-    let tx_a = app_tx.clone();
-    let approval_server = ApprovalServer::start(&store.runtime_dir, move |pending| {
-        let _ = tx_a.send(AppEvent::Approval(pending));
-    })?;
-
+    // Thin-client TUI relies on the host daemon's `ApprovalServer` (no local UDS socket needed).
     // Enter raw mode & initialize dynamic-height inline viewport (NO alternate screen hijack!).
     let _guard = TerminalGuard::enter()?;
     let mut terminal = DynamicInlineTerminal::enter()?;
@@ -500,7 +483,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         cli.config,
         cli.shell,
         cli.sandbox,
-        approval_server,
+        None,
         agent_config_path,
         agent_config,
         agent_state_path,
@@ -593,12 +576,6 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             AppEvent::Tick => {
                 app.on_tick(&mut terminal)?;
             }
-            AppEvent::Worker(wev) => {
-                app.handle_worker_event(&mut terminal, wev)?;
-            }
-            AppEvent::Approval(pending) => {
-                app.handle_incoming_approval(&mut terminal, pending)?;
-            }
             AppEvent::BangDone(res) => {
                 app.handle_bang_done(&mut terminal, res)?;
             }
@@ -616,8 +593,6 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(AppEvent::Paste(raw)) => app.handle_paste(&mut terminal, raw),
                 Ok(AppEvent::Resize) => terminal.on_resize(),
                 Ok(AppEvent::Tick) => app.on_tick(&mut terminal)?,
-                Ok(AppEvent::Worker(w)) => app.handle_worker_event(&mut terminal, w)?,
-                Ok(AppEvent::Approval(a)) => app.handle_incoming_approval(&mut terminal, a)?,
                 Ok(AppEvent::BangDone(r)) => app.handle_bang_done(&mut terminal, r)?,
                 Ok(AppEvent::ModelsSynced(r)) => app.handle_models_synced(r),
                 Ok(AppEvent::HostWake) => app.poll_host_client(&mut terminal)?,
@@ -1201,7 +1176,7 @@ impl Workbench {
                     if self.host.agent_config.notify_after_secs > 0 {
                         let cmd_preview = truncate_single_line(&approval.cmd, 48);
                         terminal
-                            .notify_user(&format!("anix-tui: approval required — {cmd_preview}"));
+                            .notify_user(&format!("anix-agent: approval required — {cmd_preview}"));
                     }
                 }
             }
@@ -1237,7 +1212,7 @@ impl Workbench {
                 self.sync_elicitation_form();
                 if became_front && self.host.agent_config.notify_after_secs > 0 {
                     let preview = truncate_single_line(&elicitation.message, 48);
-                    terminal.notify_user(&format!("anix-tui: agent question — {preview}"));
+                    terminal.notify_user(&format!("anix-agent: agent question — {preview}"));
                 }
             }
             ServerEvent::ElicitationResolved {
@@ -1763,13 +1738,13 @@ impl Workbench {
         let is_busy = self.running_bang_cmd.is_some()
             || self.session().focused().is_some_and(|w| w.handle.busy);
         let title = if self.has_active_approval() {
-            format!("⚠ anix-tui [approve] — {dir}")
+            format!("⚠ anix-agent [approve] — {dir}")
         } else if self.has_active_elicitation() {
-            format!("❓ anix-tui [question] — {dir}")
+            format!("❓ anix-agent [question] — {dir}")
         } else if is_busy {
-            format!("▶ anix-tui — {dir}")
+            format!("▶ anix-agent — {dir}")
         } else {
-            format!("anix-tui — {dir}")
+            format!("anix-agent — {dir}")
         };
         terminal.set_window_title(&title);
     }
@@ -1833,7 +1808,7 @@ impl Workbench {
         };
         let header = Line::from(vec![
             Span::styled(
-                "◈ anix-tui ",
+                "◈ anix-agent ",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -2315,177 +2290,6 @@ impl Workbench {
         Ok(())
     }
 
-    fn handle_incoming_approval(
-        &mut self,
-        terminal: &mut UiTerminal,
-        pending: PendingApproval,
-    ) -> io::Result<()> {
-        let session_id = self.session().id().to_owned();
-        match self.session_mut().approvals.enqueue(session_id, pending) {
-            EnqueueApprovalOutcome::AutoDecided {
-                worker_id,
-                cmd,
-                response: ApprovalResponseWire::Deny { .. },
-            } => {
-                self.push_notice(
-                    terminal,
-                    Color::Yellow,
-                    format!("⊘ [{worker_id}] plan-mode blocked: $ {cmd}"),
-                )?;
-            }
-            EnqueueApprovalOutcome::AutoDecided { .. } => {}
-            EnqueueApprovalOutcome::Queued {
-                summary,
-                became_front,
-            } => {
-                if became_front {
-                    self.approval_submode = ApprovalSubMode::Choose;
-                    if self.host.agent_config.notify_after_secs > 0 {
-                        let cmd_preview = truncate_single_line(&summary.cmd, 48);
-                        terminal
-                            .notify_user(&format!("anix-tui: approval required — {cmd_preview}"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_worker_event(
-        &mut self,
-        terminal: &mut UiTerminal,
-        msg: WorkerMessage,
-    ) -> io::Result<()> {
-        let outcome = self.session_mut().apply_worker_event(msg, Instant::now());
-        if !outcome.accepted {
-            return Ok(());
-        }
-        let width = self.term_width(terminal);
-        for effect in outcome.effects {
-            match effect {
-                RuntimeEffect::ResetTextStream { worker_id } => {
-                    self.reset_streamer(&worker_id);
-                }
-                RuntimeEffect::TextDelta { worker_id, text } => {
-                    self.streamer_mut(&worker_id).push_delta(&text);
-                }
-                RuntimeEffect::FlushTextStream {
-                    worker_id,
-                    reasoning,
-                    add_trailing_blank,
-                } => {
-                    let (tail_lines, emitted_text) = self.streamer_mut(&worker_id).finish(width);
-                    let mut lines = self.format_reasoning_lines(&reasoning, width);
-                    lines.extend(tail_lines);
-                    if add_trailing_blank && emitted_text {
-                        lines.push(Line::default());
-                    }
-                    self.push_lines(terminal, lines)?;
-                }
-                RuntimeEffect::BackgroundCycleDone {
-                    worker_id,
-                    reason,
-                    turns,
-                    reply_preview,
-                } => {
-                    let preview = truncate_single_line(&reply_preview, 64);
-                    self.push_notice(
-                        terminal,
-                        Color::Cyan,
-                        format!(
-                            "✓ [worker:{worker_id}] cycle done ({reason}, {turns}t): {preview}"
-                        ),
-                    )?;
-                }
-                RuntimeEffect::ToolCompleted { worker_id, tool } => {
-                    if worker_id == self.session().focused_worker {
-                        self.print_tool_card(terminal, &tool, width)?;
-                    }
-                }
-                RuntimeEffect::RecordRecentModel { canonical } => {
-                    if self
-                        .host
-                        .agent_state
-                        .recent_models
-                        .first()
-                        .map(String::as_str)
-                        != Some(canonical.as_str())
-                    {
-                        let path = self.host.agent_state_path.clone();
-                        let _ = self.host.agent_state.update_and_save(&path, |st| {
-                            st.record_recent_model(&canonical);
-                        });
-                    }
-                }
-                RuntimeEffect::PersistMeta => {
-                    self.persist_meta_if_materialized();
-                }
-                RuntimeEffect::Notice { severity, text } => {
-                    self.push_notice(terminal, severity_to_color(severity), text)?;
-                }
-                RuntimeEffect::NotifyCycleDone { worker_id, elapsed } => {
-                    if self.host.agent_config.notify_after_secs > 0
-                        && elapsed >= Duration::from_secs(self.host.agent_config.notify_after_secs)
-                    {
-                        terminal.notify_user(&format!(
-                            "anix-tui: [{worker_id}] finished ({})",
-                            fmt_duration(elapsed)
-                        ));
-                    }
-                }
-                RuntimeEffect::AcpSessionReplayed { messages } => {
-                    let keep = self.host.agent_config.replay_turns.saturating_mul(2).max(2);
-                    let total_user_turns = messages.iter().filter(|(r, _)| r == "user").count();
-                    let slice = if messages.len() > keep {
-                        &messages[messages.len() - keep..]
-                    } else {
-                        &messages[..]
-                    };
-                    let user_turns = slice.iter().filter(|(r, _)| r == "user").count();
-                    let header = if slice.len() < messages.len() && total_user_turns > user_turns {
-                        format!(
-                            "─── resumed ACP session (last {user_turns} of {total_user_turns} turns · /config replay_turns) ───"
-                        )
-                    } else if user_turns > 0 {
-                        format!("─── resumed ACP session ({user_turns} turn(s)) ───")
-                    } else {
-                        format!("─── resumed ACP session ({} msg(s)) ───", slice.len())
-                    };
-                    let mut lines = vec![Line::from(Span::styled(
-                        header,
-                        Style::default().fg(Color::DarkGray),
-                    ))];
-                    for (role, text) in slice {
-                        if role == "user" {
-                            lines.extend(wrap_prefixed_lines(
-                                text,
-                                "❯ ",
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                                Style::default().fg(Color::White),
-                                width,
-                            ));
-                            lines.push(Line::default());
-                        } else {
-                            lines.extend(render_markdown(text, width));
-                            lines.push(Line::default());
-                        }
-                    }
-                    self.push_lines(terminal, lines)?;
-                }
-                RuntimeEffect::WorkerExited {
-                    worker_id,
-                    isolation,
-                    ..
-                } => {
-                    self.report_and_finalize_isolation(terminal, &worker_id, &isolation)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn format_reasoning_lines(&self, reasoning: &str, width: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let trimmed_reason = reasoning.trim();
@@ -2565,23 +2369,6 @@ impl Workbench {
             self.push_lines(terminal, lines)?;
         }
         Ok(())
-    }
-
-    fn print_tool_card(
-        &self,
-        terminal: &mut UiTerminal,
-        tool: &ToolRunState,
-        width: usize,
-    ) -> io::Result<()> {
-        let lines = self.format_tool_card_lines(
-            &tool.name,
-            &tool.cmd,
-            tool.exit_code.unwrap_or(0),
-            tool.duration,
-            tool.output.as_deref(),
-            width,
-        );
-        self.push_lines(terminal, lines)
     }
 
     fn format_tool_card_lines(

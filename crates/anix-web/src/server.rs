@@ -238,7 +238,7 @@ pub(crate) fn hive_status_response(hive: Option<&HiveWebState>) -> Response {
     let Some(hive) = hive else {
         return Json(serde_json::json!({
             "enabled": false,
-            "hint": "Start with `anix-agent web --hive` to enable embedded Hive Mesh routing."
+            "hint": "Run `anix-agent hive invite` (or `anix-agent daemon restart`) to enable embedded Hive Mesh routing."
         }))
         .into_response();
     };
@@ -263,7 +263,7 @@ pub(crate) async fn hive_send_response(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "Hive Mesh is not enabled on this server (restart with `anix-agent web --hive`)."
+                "error": "Hive Mesh is not enabled on this server (run `anix-agent hive invite` or `anix-agent daemon restart`)."
             })),
         )
             .into_response();
@@ -689,6 +689,14 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, initial_session))
 }
 
+fn serialize_ws_event(ev: &ServerEvent, seq: u64) -> Option<String> {
+    let mut val = serde_json::to_value(ev).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("_seq".to_owned(), serde_json::json!(seq));
+    }
+    serde_json::to_string(&val).ok()
+}
+
 async fn handle_ws_client(
     socket: WebSocket,
     engine: WorkbenchEngine,
@@ -710,7 +718,7 @@ async fn handle_ws_client(
         let ev = ServerEvent::Snapshot {
             snapshot: Box::new(snap),
         };
-        if let Ok(json) = serde_json::to_string(&ev) {
+        if let Some(json) = serialize_ws_event(&ev, engine.current_seq()) {
             let _ = ws_tx.send(Message::Text(json.into())).await;
         }
     }
@@ -736,7 +744,7 @@ async fn handle_ws_client(
                             }
                         };
                         if should_send
-                            && let Ok(json) = serde_json::to_string(&ev)
+                            && let Some(json) = serialize_ws_event(&ev, engine.current_seq())
                             && ws_tx.send(Message::Text(json.into())).await.is_err()
                         {
                             break;
@@ -746,9 +754,12 @@ async fn handle_ws_client(
                         // Resync cleanly via full snapshot if this slow client lagged.
                         if let Some(ref sid) = subscribed_session
                             && let Ok(snap) = engine.open_or_get_session(sid)
-                            && let Ok(json) = serde_json::to_string(&ServerEvent::Snapshot {
-                                snapshot: Box::new(snap),
-                            })
+                            && let Some(json) = serialize_ws_event(
+                                &ServerEvent::Snapshot {
+                                    snapshot: Box::new(snap),
+                                },
+                                engine.current_seq(),
+                            )
                         {
                             let _ = ws_tx.send(Message::Text(json.into())).await;
                         }
@@ -760,10 +771,53 @@ async fn handle_ws_client(
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         match serde_json::from_str::<ClientCommand>(&txt) {
-                            Ok(cmd) => {
-                                if let ClientCommand::Subscribe { ref session_id, .. } = cmd {
-                                    subscribed_session = Some(session_id.clone());
+                            Ok(ClientCommand::Subscribe {
+                                session_id,
+                                since_seq,
+                                limit_turns,
+                            }) => {
+                                subscribed_session = Some(session_id.clone());
+                                let eng_cmd = engine.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    eng_cmd.subscribe_session(&session_id, since_seq, limit_turns)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(frames)) => {
+                                        let mut failed = false;
+                                        for (seq, ev) in frames {
+                                            if let Some(json) = serialize_ws_event(&ev, seq)
+                                                && ws_tx.send(Message::Text(json.into())).await.is_err()
+                                            {
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                        if failed {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Err(message)) => {
+                                        let err_ev = ServerEvent::Error {
+                                            session_id: subscribed_session.clone(),
+                                            message,
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&err_ev) {
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let err_ev = ServerEvent::Error {
+                                            session_id: subscribed_session.clone(),
+                                            message: err.to_string(),
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&err_ev) {
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
                                 }
+                            }
+                            Ok(cmd) => {
                                 let eng_cmd = engine.clone();
                                 let res = tokio::task::spawn_blocking(move || {
                                     eng_cmd.execute_command(cmd)
@@ -771,7 +825,7 @@ async fn handle_ws_client(
                                 .await;
                                 match res {
                                     Ok(Ok(Some(direct_ev))) => {
-                                        if let Ok(json) = serde_json::to_string(&direct_ev)
+                                        if let Some(json) = serialize_ws_event(&direct_ev, engine.current_seq())
                                             && ws_tx.send(Message::Text(json.into())).await.is_err()
                                         {
                                             break;

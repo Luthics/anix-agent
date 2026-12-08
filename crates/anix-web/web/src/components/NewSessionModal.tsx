@@ -162,7 +162,7 @@ export function NewSessionModal({
             onClick={() => setTab('external')}
             disabled={host ? !host.acp_available : false}
             title={
-              host && !host.acp_available ? 'Install anix-acp to load external sessions' : undefined
+              host && !host.acp_available ? 'ACP bridge unavailable on host' : undefined
             }
           >
             Load External (ACP)

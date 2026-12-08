@@ -196,6 +196,11 @@ const ToolCallRow = memo(function ToolCallRow({
         )}
 
         <span className="dsh-disclosure-meta">
+          {item.waiting && (
+            <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>
+              waiting for input
+            </span>
+          )}
           {item.duration_ms != null && <span>{fmtDuration(item.duration_ms)}</span>}
           {failed && (
             <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>

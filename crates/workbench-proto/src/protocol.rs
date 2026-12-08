@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Wire protocol version negotiated during `HostFrame::Hello`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Capability flags advertised by this host daemon in `HostFrame::Hello`.
 pub const HOST_CAPABILITIES: &[&str] = &[
@@ -111,6 +111,8 @@ pub struct SessionListItem {
     pub is_open: bool,
     pub is_busy: bool,
     pub has_pending_approval: bool,
+    #[serde(default)]
+    pub has_pending_elicitation: bool,
 }
 
 /// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.

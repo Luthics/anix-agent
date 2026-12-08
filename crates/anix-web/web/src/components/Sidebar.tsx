@@ -271,12 +271,23 @@ export function Sidebar({
                         onClick={() => onSelectSession(s.id)}
                         title={tooltipLines.join('\n')}
                       >
-                        {(s.has_pending_approval || s.is_busy) && (
+                        {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy) && (
                           <span className="dsh-session-slot">
                             <span
                               className={`dsh-state-dot ${
-                                s.has_pending_approval ? 'approval' : 'busy'
+                                s.has_pending_approval
+                                  ? 'approval'
+                                  : s.has_pending_elicitation
+                                    ? 'elicitation'
+                                    : 'busy'
                               }`}
+                              title={
+                                s.has_pending_approval
+                                  ? 'Pending approval'
+                                  : s.has_pending_elicitation
+                                    ? 'Waiting for input'
+                                    : 'Running'
+                              }
                             />
                           </span>
                         )}

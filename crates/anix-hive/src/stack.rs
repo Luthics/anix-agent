@@ -376,17 +376,17 @@ pub fn user_config_path() -> PathBuf {
     PathBuf::from("hive.toml")
 }
 
-/// Generate a minimal, commented starter `hive.toml` for `anix-hive init`.
+/// Generate a minimal, commented starter `hive.toml` for `anix-agent hive init`.
 pub fn starter_config_toml(node_id: &str) -> String {
     format!(
-        r#"# anix-hive unified stack configuration (`anix-hive up`)
+        r#"# anix-agent Hive configuration (`anix-agent daemon` / `anix-agent hive up`)
 node_id = "{node_id}"
 state_dir = "/tmp/anix-hive"
 listen = "0.0.0.0:19001"
 # advertise = "100.64.0.1:19001"
 # lan_hint = "192.168.1.10:19001"
 # token = "replace-with-shared-secret" # or set ANIX_HIVE_TOKEN
-# seeds = ["hive://100.64.0.5:19001"]
+# seeds = ["anixh://100.64.0.5:19001"]
 verbose = false
 
 [spawner]

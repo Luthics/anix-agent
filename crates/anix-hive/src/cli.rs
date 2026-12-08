@@ -18,7 +18,7 @@ use crate::{
     resolve_default_config_path, run_relay_server, run_stack, starter_config_toml,
     user_config_path,
 };
-use hive_router::{KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind};
+use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCard};
 
 #[derive(Debug, Subcommand)]
 pub enum HiveCommand {
@@ -43,7 +43,7 @@ pub enum HiveCommand {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Generate a starter `hive.toml` configuration file for `anix-hive up`.
+    /// Generate a starter `hive.toml` configuration file for `anix-agent hive up`.
     Init {
         /// Destination file path (defaults to `~/.config/anix-hive/hive.toml`).
         #[arg(short, long)]
@@ -84,7 +84,7 @@ pub enum HiveCommand {
         /// Optional shared Mesh auth token (`ANIX_HIVE_TOKEN`).
         #[arg(long, env = "ANIX_HIVE_TOKEN")]
         token: Option<String>,
-        /// Seed gateway URI (`hive://host:port`, repeatable) for automatic bidirectional gossip.
+        /// Seed gateway URI (`anixh://host:port`, repeatable) for automatic bidirectional gossip.
         #[arg(long = "seed")]
         seeds: Vec<String>,
         /// Optional custom Markdown file served at `GET /join.md`.
@@ -370,7 +370,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!(
-                        "anix-hive up: {err}\n  tip: run `anix-hive init` to generate a starter `{}`",
+                        "anix-agent hive up: {err}\n  tip: run `anix-agent hive init` to generate a starter `{}`",
                         user_config_path().display()
                     );
                     return ExitCode::FAILURE;
@@ -393,7 +393,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
             match run_stack(cfg, shutdown) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("anix-hive up: {err}");
+                    eprintln!("anix-agent hive up: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -406,7 +406,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
             let path = output.unwrap_or_else(user_config_path);
             if path.exists() && !force {
                 eprintln!(
-                    "anix-hive init: `{}` already exists (pass `--force` to overwrite)",
+                    "anix-agent hive init: `{}` already exists (pass `--force` to overwrite)",
                     path.display()
                 );
                 return ExitCode::FAILURE;
@@ -416,13 +416,16 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 && let Err(err) = fs::create_dir_all(parent)
             {
                 eprintln!(
-                    "anix-hive init: failed creating `{}`: {err}",
+                    "anix-agent hive init: failed creating `{}`: {err}",
                     parent.display()
                 );
                 return ExitCode::FAILURE;
             }
             if let Err(err) = fs::write(&path, starter_config_toml(&node_id)) {
-                eprintln!("anix-hive init: failed writing `{}`: {err}", path.display());
+                eprintln!(
+                    "anix-agent hive init: failed writing `{}`: {err}",
+                    path.display()
+                );
                 return ExitCode::FAILURE;
             }
             println!("wrote starter config to {}", path.display());
@@ -473,7 +476,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 Ok(mut gw) => {
                     if let Some(addr) = gw.mesh_local_addr() {
                         eprintln!(
-                            "anix-hive daemon ready (node={}, peers={}, listen={}, advertise={})",
+                            "anix-agent hive daemon ready (node={}, peers={}, listen={}, advertise={})",
                             gw.router().node_id(),
                             gw.router().peer_states().len(),
                             addr,
@@ -481,7 +484,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
                         );
                     } else {
                         eprintln!(
-                            "anix-hive daemon ready (node={}, peers={})",
+                            "anix-agent hive daemon ready (node={}, peers={})",
                             gw.router().node_id(),
                             gw.router().peer_states().len()
                         );
@@ -491,7 +494,7 @@ pub fn run(command: HiveCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("anix-hive daemon: {err}");
+                    eprintln!("anix-agent hive daemon: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -653,7 +656,7 @@ fn run_send(
         None => match fetch_live_daemon_info(None) {
             Ok(info) => info.gateway_inbox,
             Err(err) => {
-                eprintln!("anix-hive send: --gateway omitted and daemon unreachable: {err}");
+                eprintln!("anix-agent hive send: --gateway omitted and daemon unreachable: {err}");
                 return ExitCode::from(2);
             }
         },
@@ -661,7 +664,7 @@ fn run_send(
     let parsed_target = match LogicalTarget::parse(&target) {
         Ok(t) => t,
         Err(err) => {
-            eprintln!("anix-hive send: {err}");
+            eprintln!("anix-agent hive send: {err}");
             return ExitCode::from(2);
         }
     };
@@ -671,7 +674,7 @@ fn run_send(
     } else {
         let mut buf = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut buf) {
-            eprintln!("anix-hive send: failed reading stdin: {err}");
+            eprintln!("anix-agent hive send: failed reading stdin: {err}");
             return ExitCode::FAILURE;
         }
         buf
@@ -681,7 +684,7 @@ fn run_send(
         match maildir::create_temp_reply_maildir() {
             Ok(d) => Some(d),
             Err(err) => {
-                eprintln!("anix-hive send: failed creating temp reply maildir: {err}");
+                eprintln!("anix-agent hive send: failed creating temp reply maildir: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -722,7 +725,7 @@ fn run_send(
             let _ = fs::remove_dir_all(d);
         }
         eprintln!(
-            "anix-hive send: failed delivering to gateway `{}`: {err}",
+            "anix-agent hive send: failed delivering to gateway `{}`: {err}",
             gateway.display()
         );
         return ExitCode::FAILURE;
@@ -739,7 +742,7 @@ fn run_send(
     let exit_code = loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             send_cancel_envelope(&gateway, &msg_id);
-            eprintln!("anix-hive send: canceled (sent cancel to gateway)");
+            eprintln!("anix-agent hive send: canceled (sent cancel to gateway)");
             break ExitCode::from(130);
         }
         if let Ok(msgs) = maildir::claim_new(rdir)
@@ -770,7 +773,7 @@ fn run_send(
             && Instant::now() >= dl
         {
             send_cancel_envelope(&gateway, &msg_id);
-            eprintln!("anix-hive send: timed out waiting for reply");
+            eprintln!("anix-agent hive send: timed out waiting for reply");
             break ExitCode::from(124);
         }
         let wait_dur = match deadline {
@@ -907,6 +910,23 @@ pub fn send_via_gateway(
     res
 }
 
+/// Convert a live [`crate::mesh_http::TopologyPeerView`] snapshot row into a [`PeerCard`]
+/// suitable for local dry-run routing (`hive resolve` / TUI `/hive resolve`).
+pub fn peer_card_from_topology_view(view: &crate::mesh_http::TopologyPeerView) -> PeerCard {
+    PeerCard {
+        id: view.id.clone(),
+        endpoint: Endpoint::from(view.endpoint.as_str()),
+        capabilities: view.capabilities.clone(),
+        labels: view.labels.clone(),
+        taints: view.taints.clone(),
+        is_relay: view.is_relay,
+        cost_tier: view.cost_tier,
+        max_concurrency: view.max_concurrency,
+        timeout_ms: 30_000,
+        enabled: view.enabled,
+    }
+}
+
 fn run_resolve(
     peers: Option<PathBuf>,
     peers_dir: Option<PathBuf>,
@@ -917,18 +937,37 @@ fn run_resolve(
     let parsed_target = match LogicalTarget::parse(&target) {
         Ok(t) => t,
         Err(err) => {
-            eprintln!("anix-hive resolve: {err}");
+            eprintln!("anix-agent hive resolve: {err}");
             return ExitCode::from(2);
         }
     };
-    let cards = match registry::load_peers(peers.as_deref(), peers_dir.as_deref()) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("anix-hive resolve: {err}");
-            return ExitCode::FAILURE;
+    let (resolved_node_id, cards) = if peers.is_none() && peers_dir.is_none() {
+        match fetch_live_topology(None) {
+            Ok(topo) => (
+                topo.node_id,
+                topo.peers
+                    .iter()
+                    .map(peer_card_from_topology_view)
+                    .collect(),
+            ),
+            Err(_) => match registry::load_peers(None, None) {
+                Ok(c) => (node_id, c),
+                Err(err) => {
+                    eprintln!("anix-agent hive resolve: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        }
+    } else {
+        match registry::load_peers(peers.as_deref(), peers_dir.as_deref()) {
+            Ok(c) => (node_id, c),
+            Err(err) => {
+                eprintln!("anix-agent hive resolve: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let mut router = HiveRouter::new(node_id, RouterConfig::default());
+    let mut router = HiveRouter::new(resolved_node_id, RouterConfig::default());
     for card in cards {
         router.register_peer(card);
     }
@@ -957,13 +996,27 @@ fn run_resolve(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("anix-hive resolve: failed formatting JSON: {err}");
+            eprintln!("anix-agent hive resolve: failed formatting JSON: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn run_peers(peers: Option<PathBuf>, peers_dir: Option<PathBuf>) -> ExitCode {
+    if peers.is_none() && peers_dir.is_none() {
+        if let Ok(topo) = fetch_live_topology(None) {
+            return match serde_json::to_string_pretty(&topo.peers) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent hive peers: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     match registry::load_peers(peers.as_deref(), peers_dir.as_deref()) {
         Ok(cards) => match serde_json::to_string_pretty(&cards) {
             Ok(json) => {
@@ -971,12 +1024,12 @@ fn run_peers(peers: Option<PathBuf>, peers_dir: Option<PathBuf>) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("anix-hive peers: {err}");
+                eprintln!("anix-agent hive peers: {err}");
                 ExitCode::FAILURE
             }
         },
         Err(err) => {
-            eprintln!("anix-hive peers: {err}");
+            eprintln!("anix-agent hive peers: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1064,13 +1117,15 @@ fn uds_http_json(
     Err("local daemon UDS control requires Unix".into())
 }
 
-struct LiveDaemonInfo {
-    gateway_inbox: PathBuf,
-    dlq_dir: PathBuf,
-    topology: TopologySnapshot,
+/// Live Hive topology & paths retrieved from the running `anix-agent daemon`.
+#[derive(Debug, Clone)]
+pub struct LiveDaemonInfo {
+    pub gateway_inbox: PathBuf,
+    pub dlq_dir: PathBuf,
+    pub topology: TopologySnapshot,
 }
 
-fn fetch_live_daemon_info(socket_override: Option<PathBuf>) -> Result<LiveDaemonInfo, String> {
+pub fn fetch_live_daemon_info(socket_override: Option<PathBuf>) -> Result<LiveDaemonInfo, String> {
     let wsock = default_host_web_socket(socket_override);
     let (status, body) = uds_http_json(&wsock, "GET", "/api/hive/status", None)?;
     if status != 200 {

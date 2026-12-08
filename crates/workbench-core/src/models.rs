@@ -139,11 +139,11 @@ impl ModelsFile {
         Ok(xdg_config_dir()?.join("models.toml"))
     }
 
-    /// Load `~/.config/anix-tui/models.toml` read-only, returning `(path, catalog, optional_warning)`.
+    /// Load `~/.config/anix-agent/models.toml` read-only, returning `(path, catalog, optional_warning)`.
     pub fn load_default() -> (PathBuf, Self, Option<String>) {
         let Ok(path) = Self::default_path() else {
             return (
-                PathBuf::from("~/.config/anix-tui/models.toml"),
+                PathBuf::from("~/.config/anix-agent/models.toml"),
                 Self::default(),
                 None,
             );
