@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  Bell,
   FileDiff,
   GitBranch,
   Menu,
@@ -23,6 +24,8 @@ interface HeaderProps {
   onToggleInspector: (tab: InspectorTab) => void;
   onFocusWorker: (workerId: string) => void;
   onRenameSession: (title: string) => void;
+  unreadNotifications: number;
+  onOpenNotifications: () => void;
 }
 
 function folderBaseName(path: string | undefined): string {
@@ -41,6 +44,8 @@ export function Header({
   onToggleInspector,
   onFocusWorker,
   onRenameSession,
+  unreadNotifications,
+  onOpenNotifications,
 }: HeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
@@ -147,6 +152,40 @@ export function Header({
       </div>
 
       <div className="dsh-header-utils">
+        <button
+          type="button"
+          className="dsh-icon-btn"
+          onClick={onOpenNotifications}
+          title={
+            unreadNotifications > 0
+              ? `Hive Reports (${unreadNotifications} unread)`
+              : 'Hive Reports & Notifications'
+          }
+          style={{ position: 'relative' }}
+        >
+          <Bell size={15} />
+          {unreadNotifications > 0 && (
+            <span
+              style={{
+                position: 'absolute',
+                top: 2,
+                right: 2,
+                minWidth: 14,
+                height: 14,
+                padding: '0 3px',
+                borderRadius: 999,
+                background: 'var(--dsw-alias-state-error-primary)',
+                color: '#fff',
+                fontSize: 9.5,
+                fontWeight: 700,
+                lineHeight: '14px',
+                textAlign: 'center',
+              }}
+            >
+              {unreadNotifications > 9 ? '9+' : unreadNotifications}
+            </span>
+          )}
+        </button>
         {!isMobile && snapshot?.capabilities.supports_wal_tree && (
           <button
             type="button"

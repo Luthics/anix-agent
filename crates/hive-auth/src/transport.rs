@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroize;
 
 use crate::acl::VerifiedCaller;
-use crate::cert::{CertVerifier, NodeCert, NodeIdentity, SignedCrl, now_unix_secs};
+use crate::cert::{CertVerifier, NodeCert, NodeIdentity, SignedCrl, SignedPolicy, now_unix_secs};
 use crate::crypto::{
     AuthError, KemKeypair, KemPublicKey, aead_open, aead_seal, ct_eq, hkdf_sha256, random_bytes,
     sha256,
@@ -41,6 +41,8 @@ const INFO_APP_KEYS: &[u8] = b"anix-apqt-v1-app-keys";
 
 /// Callback invoked when a peer handshake delivers a newer valid [`SignedCrl`].
 pub type CrlUpdateCallback = Arc<dyn Fn(&SignedCrl) + Send + Sync>;
+/// Callback invoked when a peer handshake delivers a newer valid [`SignedPolicy`].
+pub type PolicyUpdateCallback = Arc<dyn Fn(&SignedPolicy) + Send + Sync>;
 
 /// Shared node credentials & verifier required by both `APQT/1` servers and clients.
 #[derive(Clone)]
@@ -50,6 +52,8 @@ pub struct PqServerConfig {
     pub verifier: Arc<CertVerifier>,
     /// Optional callback invoked when a peer handshake delivers a newer valid `SignedCrl`.
     pub on_crl_updated: Option<CrlUpdateCallback>,
+    /// Optional callback invoked when a peer handshake delivers a newer valid `SignedPolicy`.
+    pub on_policy_updated: Option<PolicyUpdateCallback>,
 }
 
 impl std::fmt::Debug for PqServerConfig {
@@ -58,6 +62,7 @@ impl std::fmt::Debug for PqServerConfig {
             .field("node_id", &self.cert.payload.node_id)
             .field("role", &self.cert.payload.role)
             .field("crl_rev", &self.verifier.crl_rev())
+            .field("policy_rev", &self.verifier.policy_rev())
             .finish()
     }
 }
@@ -73,6 +78,7 @@ impl PqServerConfig {
             cert,
             verifier,
             on_crl_updated: None,
+            on_policy_updated: None,
         }
     }
 
@@ -84,12 +90,30 @@ impl PqServerConfig {
         self
     }
 
+    pub fn with_policy_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&SignedPolicy) + Send + Sync + 'static,
+    {
+        self.on_policy_updated = Some(Arc::new(f));
+        self
+    }
+
     fn apply_crl_update(&self, candidate: Option<SignedCrl>) -> Result<(), AuthError> {
         if let Some(crl) = candidate
             && self.verifier.update_crl(crl.clone())?
             && let Some(ref cb) = self.on_crl_updated
         {
             cb(&crl);
+        }
+        Ok(())
+    }
+
+    fn apply_policy_update(&self, candidate: Option<SignedPolicy>) -> Result<(), AuthError> {
+        if let Some(pol) = candidate
+            && self.verifier.update_policy(pol.clone())?
+            && let Some(ref cb) = self.on_policy_updated
+        {
+            cb(&pol);
         }
         Ok(())
     }
@@ -108,6 +132,8 @@ struct ClientHello {
     ephem_kem_ek: Vec<u8>,
     cluster_fp: String,
     crl_rev: u64,
+    #[serde(default)]
+    policy_rev: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -121,6 +147,8 @@ struct AuthFlight {
     cert: NodeCert,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crl_update: Option<SignedCrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_update: Option<SignedPolicy>,
     sig_b64: String,
 }
 
@@ -415,6 +443,7 @@ pub fn connect_pq_sync<S: Read + Write>(
         ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
         cluster_fp: cfg.verifier.root_pub().cluster_fp.clone(),
         crl_rev: cfg.verifier.crl_rev(),
+        policy_rev: cfg.verifier.policy_rev(),
     };
     let f1_bytes = serde_json::to_vec(&client_hello)
         .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
@@ -445,6 +474,7 @@ pub fn connect_pq_sync<S: Read + Write>(
     let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
         .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
     cfg.apply_crl_update(server_auth.crl_update.clone())?;
+    cfg.apply_policy_update(server_auth.policy_update.clone())?;
 
     let verified_server = cfg
         .verifier
@@ -482,9 +512,21 @@ pub fn connect_pq_sync<S: Read + Write>(
         .identity
         .signing
         .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
+    let client_policy_update = if server_auth
+        .policy_update
+        .as_ref()
+        .map(|p| p.payload.rev)
+        .unwrap_or(0)
+        < cfg.verifier.policy_rev()
+    {
+        cfg.verifier.current_policy()
+    } else {
+        None
+    };
     let client_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
         crl_update: client_crl_update,
+        policy_update: client_policy_update,
         sig_b64: client_sig,
     };
     let f3_plain = serde_json::to_vec(&client_auth)
@@ -563,6 +605,11 @@ pub fn accept_pq_sync<S: Read + Write>(
     } else {
         None
     };
+    let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
+        cfg.verifier.current_policy()
+    } else {
+        None
+    };
     let server_digest = build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
     let server_sig = cfg
         .identity
@@ -571,6 +618,7 @@ pub fn accept_pq_sync<S: Read + Write>(
     let server_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
         crl_update,
+        policy_update,
         sig_b64: server_sig,
     };
     let f2b_plain = serde_json::to_vec(&server_auth)
@@ -596,6 +644,7 @@ pub fn accept_pq_sync<S: Read + Write>(
     let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
         .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
     cfg.apply_crl_update(client_auth.crl_update.clone())?;
+    cfg.apply_policy_update(client_auth.policy_update.clone())?;
 
     let verified_client = cfg
         .verifier
@@ -873,6 +922,7 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
         ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
         cluster_fp: cfg.verifier.root_pub().cluster_fp.clone(),
         crl_rev: cfg.verifier.crl_rev(),
+        policy_rev: cfg.verifier.policy_rev(),
     };
     let f1_bytes = serde_json::to_vec(&client_hello)
         .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
@@ -901,6 +951,7 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
         .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
     cfg.apply_crl_update(server_auth.crl_update.clone())?;
+    cfg.apply_policy_update(server_auth.policy_update.clone())?;
 
     let verified_server = cfg
         .verifier
@@ -937,9 +988,21 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
         .identity
         .signing
         .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
+    let client_policy_update = if server_auth
+        .policy_update
+        .as_ref()
+        .map(|p| p.payload.rev)
+        .unwrap_or(0)
+        < cfg.verifier.policy_rev()
+    {
+        cfg.verifier.current_policy()
+    } else {
+        None
+    };
     let client_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
         crl_update: client_crl_update,
+        policy_update: client_policy_update,
         sig_b64: client_sig,
     };
     let f3_plain = serde_json::to_vec(&client_auth)
@@ -1022,6 +1085,11 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         None
     };
+    let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
+        cfg.verifier.current_policy()
+    } else {
+        None
+    };
     let server_digest = build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
     let server_sig = cfg
         .identity
@@ -1030,6 +1098,7 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let server_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
         crl_update,
+        policy_update,
         sig_b64: server_sig,
     };
     let f2b_plain = serde_json::to_vec(&server_auth)
@@ -1054,6 +1123,7 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
         .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
     cfg.apply_crl_update(client_auth.crl_update.clone())?;
+    cfg.apply_policy_update(client_auth.policy_update.clone())?;
 
     let verified_client = cfg
         .verifier

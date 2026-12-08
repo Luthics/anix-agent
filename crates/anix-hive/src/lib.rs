@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod maildir;
 pub mod mesh_http;
 pub mod net;
+pub mod notifications;
 pub mod reconciler;
 pub mod registry;
 pub mod relay;
@@ -28,6 +29,7 @@ pub use mesh_http::{
     PeerAnnouncement, RegisterPeerPayload, RouteEventRecord, TopologyPeerView, TopologySnapshot,
     WakeSignal, build_mesh_router,
 };
+pub use notifications::{NotificationRecord, NotificationStore, NotifyPayload};
 pub use reconciler::{
     DeploymentPlanAction, DeploymentSpec, HiveReconciler, PlanChangeKind, RestartPolicy,
     compute_deployment_plan,

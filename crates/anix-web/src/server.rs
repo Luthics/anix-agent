@@ -168,6 +168,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/reload", post(api_hive_reconcile))
         .route("/api/hive/register", post(api_hive_register))
         .route("/api/hive/register/{id}", delete(api_hive_unregister))
+        .route("/api/hive/notifications", get(api_hive_notifications))
+        .route(
+            "/api/hive/notifications/{id}/ack",
+            post(api_hive_notification_ack),
+        )
+        .route(
+            "/api/hive/notifications/{id}",
+            delete(api_hive_notification_delete),
+        )
+        .route("/api/hive/policy", get(api_hive_policy))
         .route("/api/nodes/{node_id}/{*rest}", any(api_node_http_proxy))
         .route("/ws/nodes/{node_id}", get(ws_node_proxy_handler))
         .route("/api/external-sessions", get(api_external_sessions))
@@ -854,6 +864,111 @@ async fn api_hive_invite(
         "relay_connected": topo.relay_connected,
         "pq_enabled": hive.mesh_shared.pq_config().is_some(),
         "join_cmd": join_cmd,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct NotificationsQuery {
+    unread: Option<bool>,
+    token: Option<String>,
+}
+
+async fn api_hive_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NotificationsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return Json(serde_json::json!({
+            "ok": true,
+            "unread_count": 0,
+            "notifications": [],
+        }))
+        .into_response();
+    };
+    let store = hive.mesh_shared.notifications();
+    let list = store.list(q.unread.unwrap_or(false));
+    let unread_count = store.unread_count();
+    Json(serde_json::json!({
+        "ok": true,
+        "unread_count": unread_count,
+        "notifications": list,
+    }))
+    .into_response()
+}
+
+async fn api_hive_notification_ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let updated = hive.mesh_shared.notifications().ack(&id);
+    Json(serde_json::json!({
+        "ok": true,
+        "acknowledged": updated,
+        "unread_count": hive.mesh_shared.notifications().unread_count(),
+    }))
+    .into_response()
+}
+
+async fn api_hive_notification_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let deleted = hive.mesh_shared.notifications().delete(&id);
+    Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+        "unread_count": hive.mesh_shared.notifications().unread_count(),
+    }))
+    .into_response()
+}
+
+async fn api_hive_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return Json(serde_json::json!({
+            "ok": true,
+            "policy_rev": 0,
+            "rules": [],
+        }))
+        .into_response();
+    };
+    let policy_rev = hive
+        .mesh_shared
+        .pq_config()
+        .map(|p| p.verifier.policy_rev())
+        .unwrap_or(0);
+    let rules = hive.mesh_shared.acl_engine().rules().to_vec();
+    Json(serde_json::json!({
+        "ok": true,
+        "policy_rev": policy_rev,
+        "rules": rules,
     }))
     .into_response()
 }

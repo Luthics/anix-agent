@@ -31,14 +31,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{
-    APQT_PREFACE, AclEngine, AclRule, Action, ClusterCa, EnrollRequest, IdentityStore,
-    PqClientPool, PqServerConfig, SignedCrl, VerifiedCaller, accept_pq_async,
+    APQT_PREFACE, AclEngine, AclRule, Action, ClusterCa, EnrollRequest, IdentityStore, NodeTarget,
+    PqClientPool, PqServerConfig, SignedCrl, SignedPolicy, VerifiedCaller, accept_pq_async,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::maildir;
+use crate::notifications::NotificationStore;
 
 /// Transport security classification attached to every HTTP request by the listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,9 +200,15 @@ impl PeerAnnouncement {
             format!("anixh://{}", self.advertise)
         };
         let mut caps = self.capabilities;
-        let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
-        if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
-            caps.push(ping_cap);
+        let node_lower = self.node_id.to_ascii_lowercase();
+        for builtin in [
+            format!("ping.{node_lower}"),
+            format!("exec.{node_lower}"),
+            format!("notify.{node_lower}"),
+        ] {
+            if !caps.iter().any(|c| c.eq_ignore_ascii_case(&builtin)) {
+                caps.push(builtin);
+            }
         }
         let mut labels = self.labels;
         if !self.os.is_empty() {
@@ -317,8 +324,12 @@ pub struct MeshSharedState {
     cluster_ca: RwLock<Option<Arc<Mutex<ClusterCa>>>>,
     /// Identity store used to persist CA ticket burns & CRL updates.
     identity_store: RwLock<Option<IdentityStore>>,
-    /// P1 #4b Default-Deny Capability ACL engine.
+    /// P1 #4b Default-Deny Capability ACL engine (cluster `SignedPolicy` + local `hive.toml` rules).
     acl: RwLock<AclEngine>,
+    /// Local host `hive.toml` `[[acl]]` rules merged with cluster `SignedPolicy` rules.
+    local_acl_rules: RwLock<Vec<AclRule>>,
+    /// Passive human-controlled notification inbox (`cap://notify`).
+    notifications: Arc<NotificationStore>,
     /// Keep-alive `APQT/1` HTTP/1.1 connection pool for outbound P2P requests.
     pq_pool: Arc<PqClientPool>,
     /// Dedicated channel carrying network-received envelopes with cryptographically verified `VerifiedCaller`.
@@ -338,11 +349,16 @@ impl MeshSharedState {
         local_peer_tx: mpsc::Sender<LocalPeerCmd>,
         wakeup: Arc<WakeSignal>,
     ) -> Arc<Self> {
+        let node_lower = node_id.to_ascii_lowercase();
         let initial_ann = PeerAnnouncement {
             node_id: node_id.clone(),
             advertise: advertise.clone(),
             revision: 1,
-            capabilities: vec![format!("ping.{}", node_id.to_ascii_lowercase())],
+            capabilities: vec![
+                format!("ping.{node_lower}"),
+                format!("exec.{node_lower}"),
+                format!("notify.{node_lower}"),
+            ],
             labels: BTreeMap::new(),
             taints: Vec::new(),
             os: std::env::consts::OS.to_string(),
@@ -371,6 +387,10 @@ impl MeshSharedState {
             recent_events: Vec::new(),
         };
 
+        let notif_path = inbox_dir
+            .parent()
+            .unwrap_or(inbox_dir.as_path())
+            .join("notifications.json");
         let (sse_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             node_id,
@@ -391,6 +411,8 @@ impl MeshSharedState {
             cluster_ca: RwLock::new(None),
             identity_store: RwLock::new(None),
             acl: RwLock::new(AclEngine::default()),
+            local_acl_rules: RwLock::new(Vec::new()),
+            notifications: Arc::new(NotificationStore::open(Some(notif_path))),
             pq_pool: Arc::new(PqClientPool::new()),
             remote_envelope_tx: RwLock::new(None),
         })
@@ -412,6 +434,7 @@ impl MeshSharedState {
             *g = identity_store;
         }
         self.pq_pool.clear();
+        self.refresh_effective_acl();
     }
 
     pub fn pq_config(&self) -> Option<Arc<PqServerConfig>> {
@@ -431,13 +454,48 @@ impl MeshSharedState {
     }
 
     pub fn set_acl_rules(&self, rules: Vec<AclRule>) {
+        if let Ok(mut g) = self.local_acl_rules.write() {
+            *g = rules;
+        }
+        self.refresh_effective_acl();
+    }
+
+    /// Recompute effective ACL rules by merging Cluster CA `SignedPolicy` rules with local `hive.toml` rules.
+    pub fn refresh_effective_acl(&self) {
+        let mut combined = Vec::new();
+        if let Some(pq) = self.pq_config()
+            && let Some(pol) = pq.verifier.current_policy()
+        {
+            combined.extend(pol.payload.rules);
+        }
+        if let Ok(local) = self.local_acl_rules.read() {
+            combined.extend(local.iter().cloned());
+        }
         if let Ok(mut g) = self.acl.write() {
-            *g = AclEngine::new(rules);
+            *g = AclEngine::new(combined);
         }
     }
 
     pub fn acl_engine(&self) -> AclEngine {
         self.acl.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Descriptor of THIS host node derived from its enrolled `NodeCert` (used for `[[acl]]` `dst` matching).
+    pub fn local_node_target(&self) -> Option<NodeTarget> {
+        let pq = self.pq_config()?;
+        Some(NodeTarget {
+            node_id: pq.cert.payload.node_id.clone(),
+            role: pq.cert.payload.role,
+            tags: pq.cert.payload.tags.clone(),
+        })
+    }
+
+    pub fn notifications(&self) -> Arc<NotificationStore> {
+        Arc::clone(&self.notifications)
+    }
+
+    pub fn broadcast_sse_json(&self, json: String) {
+        let _ = self.sse_tx.send(json);
     }
 
     pub fn set_remote_envelope_tx(&self, tx: mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>) {
@@ -616,6 +674,10 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .route("/v1/health", get(handle_health))
         .route("/v1/enroll", post(handle_enroll))
         .route("/v1/crl", get(handle_get_crl).post(handle_post_crl))
+        .route(
+            "/v1/policy",
+            get(handle_get_policy).post(handle_post_policy),
+        )
         .route("/v1/events", get(handle_events))
         .route("/v1/topology", get(handle_topology))
         .route("/v1/peers", get(handle_peers))
@@ -666,7 +728,10 @@ fn authenticate_and_authorize(
     };
 
     // 2. Evaluate P1 #4b ACL engine (includes hard lockouts for `MeshRegisterLocal` & `InternalAdmin`).
-    let decision = state.acl_engine().check(&caller, action);
+    let target = state.local_node_target();
+    let decision = state
+        .acl_engine()
+        .check_for_target(&caller, target.as_ref(), action);
     if !decision.allowed {
         return Err(json_err(StatusCode::FORBIDDEN, &decision.reason));
     }
@@ -784,6 +849,95 @@ async fn handle_post_crl(
                 "ok": true,
                 "advanced": advanced,
                 "crl_rev": pq_cfg.verifier.crl_rev(),
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            )
+                .into_response()
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+async fn handle_get_policy(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let policy = pq_cfg.verifier.current_policy();
+    let payload = serde_json::json!({
+        "ok": true,
+        "policy_rev": pq_cfg.verifier.policy_rev(),
+        "policy": policy,
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_post_policy(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let pol: SignedPolicy = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!("bad SignedPolicy JSON: {err}"),
+            );
+        }
+    };
+    match pq_cfg.verifier.update_policy(pol.clone()) {
+        Ok(advanced) => {
+            if advanced {
+                if let Some(store) = state.identity_store() {
+                    let _ = store.save_policy(&pol);
+                }
+                if let Some(ref cb) = pq_cfg.on_policy_updated {
+                    cb(&pol);
+                }
+                state.refresh_effective_acl();
+            }
+            let payload = serde_json::json!({
+                "ok": true,
+                "advanced": advanced,
+                "policy_rev": pq_cfg.verifier.policy_rev(),
             });
             (
                 StatusCode::OK,
@@ -1089,7 +1243,11 @@ async fn handle_envelope(
             if !verified_caller.is_local()
                 && let Some(action) = action_for_envelope(&env, &state.node_id)
             {
-                let dec = state.acl_engine().check(&verified_caller, &action);
+                let target = state.local_node_target();
+                let dec =
+                    state
+                        .acl_engine()
+                        .check_for_target(&verified_caller, target.as_ref(), &action);
                 if !dec.allowed {
                     return json_err(StatusCode::FORBIDDEN, &dec.reason);
                 }
@@ -1417,8 +1575,16 @@ async fn handle_workbench_ws(
     let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
     let acl = state.acl_engine();
+    let target = state.local_node_target();
     ws.on_upgrade(move |client_ws| {
-        bridge_workbench_ws(client_ws, upstream_stream, target_uri, verified_caller, acl)
+        bridge_workbench_ws(
+            client_ws,
+            upstream_stream,
+            target_uri,
+            verified_caller,
+            target,
+            acl,
+        )
     })
 }
 
@@ -1427,6 +1593,7 @@ async fn bridge_workbench_ws(
     upstream_stream: WorkbenchUpstream,
     target_uri: String,
     caller: VerifiedCaller,
+    target: Option<NodeTarget>,
     acl: AclEngine,
 ) {
     use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -1458,7 +1625,7 @@ async fn bridge_workbench_ws(
                         && let Some(cmd_type) = val.get("type").and_then(|v| v.as_str())
                     {
                         let act = Action::for_workbench_ws_command(cmd_type);
-                        let dec = acl.check(&caller, &act);
+                        let dec = acl.check_for_target(&caller, target.as_ref(), &act);
                         if !dec.allowed {
                             let notice = serde_json::json!({
                                 "type": "error",
@@ -1980,6 +2147,34 @@ pub fn push_crl_to_peer(
     } else {
         Err(format!(
             "CRL push to `{peer_endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
+}
+
+/// Push a CA-signed cluster `SignedPolicy` update to a peer (`POST /v1/policy`) over `APQT/1`.
+pub fn push_policy_to_peer(
+    peer_endpoint: &str,
+    pq_cfg: &PqServerConfig,
+    pq_pool: Option<&PqClientPool>,
+    policy: &SignedPolicy,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(policy)
+        .map_err(|e| format!("failed encoding SignedPolicy JSON: {e}"))?;
+    let (status, resp_body) = post_json_with_pq(
+        peer_endpoint,
+        "/v1/policy",
+        None,
+        Some(pq_cfg),
+        pq_pool,
+        &payload,
+        5_000,
+    )?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "policy push to `{peer_endpoint}` failed (HTTP {status}): {}",
             String::from_utf8_lossy(&resp_body).trim()
         ))
     }
