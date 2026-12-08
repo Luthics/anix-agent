@@ -94,7 +94,7 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
     }
 
     if update_tui {
-        let current_tui = env!("CARGO_PKG_VERSION");
+        let current_tui = workbench_proto::APP_VERSION;
         let target_tag = match opts.version.as_deref() {
             Some(v) => normalize_tag(v),
             None => resolve_latest_tag(&tui_repo)?,
@@ -225,7 +225,16 @@ pub fn is_current_at_least(current: &str, target: &str) -> bool {
         return true;
     }
     match (parse_semver_triple(current), parse_semver_triple(target)) {
-        (Some(c), Some(t)) => c >= t,
+        (Some(c), Some(t)) => {
+            if c != t {
+                c > t
+            } else {
+                // Under SemVer, `0.0.6-dev.abc` is LESS than stable `0.0.6`.
+                let c_pre = current.trim().trim_start_matches('v').contains('-');
+                let t_pre = target.trim().trim_start_matches('v').contains('-');
+                !c_pre || t_pre
+            }
+        }
         _ => false,
     }
 }

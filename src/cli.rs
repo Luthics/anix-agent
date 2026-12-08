@@ -11,7 +11,7 @@ pub use workbench_proto::ApprovalPolicy;
 #[derive(Debug, Parser)]
 #[command(
     name = "anix-agent",
-    version,
+    version = workbench_proto::APP_VERSION,
     about = "Unified POSIX-native Agent Workbench & Mesh platform (TUI + WebUI + Hive + ACP) for Anix",
     args_conflicts_with_subcommands = true
 )]

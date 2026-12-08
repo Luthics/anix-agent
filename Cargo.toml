@@ -14,9 +14,12 @@ members = [
 ]
 default-members = ["."]
 
+[workspace.package]
+version = "0.0.6-dev"
+
 [package]
 name = "anix-agent"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Unified POSIX-native Agent Workbench & Mesh platform (TUI + WebUI + Hive Mesh + ACP Bridge) for Anix"

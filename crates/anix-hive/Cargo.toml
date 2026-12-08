@@ -1,6 +1,6 @@
 [package]
 name = "anix-hive"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Layer 4 pluggable Hive / Auto-Pathfinding Agent Mesh Router for Anix"

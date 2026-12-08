@@ -781,7 +781,7 @@ impl WorkbenchEngine {
             })
             .collect();
         HostInfo {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: workbench_proto::APP_VERSION.to_owned(),
             cwd: cwd.display().to_string(),
             hostname: detect_hostname(),
             git_branch,

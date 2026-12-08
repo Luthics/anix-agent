@@ -1,6 +1,6 @@
 [package]
 name = "anix-acp"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Layer 4 Agent Client Protocol (ACP) Maildir Peer Bridge, capability probe, and profiles for Anix"

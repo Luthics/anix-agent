@@ -1,6 +1,6 @@
 [package]
 name = "workbench-host"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Single-source-of-truth headless workbench host daemon engine and UDS attach server for Anix"

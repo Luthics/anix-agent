@@ -1814,7 +1814,7 @@ impl Workbench {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("v{} ", env!("CARGO_PKG_VERSION")),
+                format!("v{} ", workbench_proto::APP_VERSION),
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled(

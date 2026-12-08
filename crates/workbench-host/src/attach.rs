@@ -135,9 +135,9 @@ fn handle_conn(
         &writer,
         &HostFrame::Hello {
             pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: workbench_proto::APP_VERSION.to_owned(),
             protocol_version: PROTOCOL_VERSION,
-            build_id: format!("v{}-p{}", env!("CARGO_PKG_VERSION"), PROTOCOL_VERSION),
+            build_id: format!("v{}-p{}", workbench_proto::APP_VERSION, PROTOCOL_VERSION),
             capabilities: HOST_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
             socket: socket_path.display().to_string(),
             hostname: hostname(),

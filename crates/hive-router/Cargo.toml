@@ -1,6 +1,6 @@
 [package]
 name = "hive-router"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Pure no_std Sans-I/O routing, capability matching, loop prevention, and pheromone failover engine for anix-hive"

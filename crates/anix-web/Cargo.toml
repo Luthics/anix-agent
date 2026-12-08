@@ -1,6 +1,6 @@
 [package]
 name = "anix-web"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Unified WebUI + Hive Mesh Axum server crate for anix-agent"

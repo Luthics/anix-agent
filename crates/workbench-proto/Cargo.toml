@@ -1,6 +1,6 @@
 [package]
 name = "workbench-proto"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "UI-agnostic Layer 3 wire protocol and serializable DTOs for Anix Workbench (TUI, WebUI, Desktop)"

@@ -1,6 +1,6 @@
 [package]
 name = "acp-codec"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Pure no_std Sans-I/O JSON-RPC 2.0 and Agent Client Protocol (ACP) client state machine"

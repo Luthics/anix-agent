@@ -19,6 +19,13 @@ pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
 };
 
+/// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.
+///
+/// - Development builds (`Cargo.toml` version contains `-dev`): `<pkg_version>.<7-char-git-hash>`
+///   (e.g. `0.0.6-dev.ba1d07b`).
+/// - Release builds (`Cargo.toml` version has no `-dev`): exact `<pkg_version>` (e.g. `0.0.6`).
+pub const APP_VERSION: &str = env!("ANIX_APP_VERSION");
+
 /// Live approval policy enforced by Layer 3 `approve-wrap` + IPC server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]

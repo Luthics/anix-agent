@@ -777,7 +777,7 @@ fn print_web_banner(
         None => format!("http://{display_host}:{}/", local_addr.port()),
     };
 
-    eprintln!("◈ anix-agent web v{}", env!("CARGO_PKG_VERSION"));
+    eprintln!("◈ anix-agent web v{}", workbench_proto::APP_VERSION);
     eprintln!("  url:  {url}");
     eprintln!("  cwd:  {}", cwd.display());
     if let Some(hs) = hive_state {
@@ -922,7 +922,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             }
         };
 
-        eprintln!("◈ anix-agent daemon v{}", env!("CARGO_PKG_VERSION"));
+        eprintln!("◈ anix-agent daemon v{}", workbench_proto::APP_VERSION);
         eprintln!("  socket: {}", host_sock_display.display());
         if uds_listener.is_some() {
             eprintln!("  web:    {}", web_sock_run.display());

@@ -43,6 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify release version (no -dev)
+        if: github.event_name == 'push'
+        shell: bash
+        run: bash scripts/check-release-version.sh "${GITHUB_REF_NAME}"
+
       - name: Install musl-tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools

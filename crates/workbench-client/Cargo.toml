@@ -1,6 +1,6 @@
 [package]
 name = "workbench-client"
-version = "0.0.5"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
 description = "Thin-client SDK and auto-reconnecting state machine for connecting TUI/Desktop frontends to workbench-host"
