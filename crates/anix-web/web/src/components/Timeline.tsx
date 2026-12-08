@@ -18,6 +18,7 @@ import type { SessionSnapshot, TimelineItem } from '../types';
 interface TimelineProps {
   snapshot: SessionSnapshot;
   onInspectCompaction?: () => void;
+  onLoadEarlier?: () => void;
 }
 
 function CopyIconButton({ text, title = 'Copy' }: { text: string; title?: string }) {
@@ -318,7 +319,7 @@ const TimelineRow = memo(function TimelineRow({
   }
 });
 
-export function Timeline({ snapshot, onInspectCompaction }: TimelineProps) {
+export function Timeline({ snapshot, onInspectCompaction, onLoadEarlier }: TimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -413,6 +414,27 @@ export function Timeline({ snapshot, onInspectCompaction }: TimelineProps) {
         onClick={handleContainerClick}
       >
         <div className="dsh-chat-column">
+          {snapshot.timeline.truncated && onLoadEarlier && (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'center',
+                marginBottom: 14,
+              }}
+            >
+              <button
+                type="button"
+                className="dsh-starter-pill"
+                onClick={onLoadEarlier}
+                title="Load full retained session history"
+              >
+                Show earlier history
+                {snapshot.timeline.total_items && snapshot.timeline.total_items > items.length
+                  ? ` (+${snapshot.timeline.total_items - items.length} items)`
+                  : ''}
+              </button>
+            </div>
+          )}
           {snapshot.acp_replay_pending && (
             <div
               className="dsh-running-footer"

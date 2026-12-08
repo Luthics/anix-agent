@@ -36,6 +36,15 @@ pub use timeline::{
 };
 pub use workbench_proto::capabilities::{BackendCapabilities, BackendKind, EffortControlSpec};
 
+/// Map a host [`workbench_proto::ApprovalPolicy`] to the logical ACP `mode` config value.
+pub fn acp_mode_for_policy(policy: workbench_proto::ApprovalPolicy) -> &'static str {
+    match policy {
+        workbench_proto::ApprovalPolicy::Plan => "plan",
+        workbench_proto::ApprovalPolicy::Ask => "default",
+        workbench_proto::ApprovalPolicy::Auto => "auto",
+    }
+}
+
 /// Process-wide Layer 3 workbench host owning global configuration, model catalogs, the
 /// `ApprovalServer`, and one or more live [`SessionRuntime`] instances.
 ///
@@ -341,6 +350,11 @@ impl WorkbenchHost {
             },
             acp_log_path: if is_main && sess.meta.acp_profile.is_some() {
                 Some(sess.session_dir.join("acp-bridge.jsonl"))
+            } else {
+                None
+            },
+            acp_mode: if is_main && sess.meta.acp_profile.is_some() {
+                Some(acp_mode_for_policy(sess.approvals.policy).to_owned())
             } else {
                 None
             },

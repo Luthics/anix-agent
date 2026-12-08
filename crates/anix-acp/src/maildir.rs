@@ -44,6 +44,41 @@ pub fn has_new(dir: &Path) -> bool {
     })
 }
 
+/// Non-consuming check for whether `<dir>/new/` holds a pending prompt/steering message
+/// (ignoring pure `Anix-Control: set_config` hot-switch envelopes so changing model/effort
+/// mid-turn does not unexpectedly cancel an in-flight turn).
+pub fn has_new_steering_prompt(dir: &Path) -> bool {
+    let new_dir = dir.join("new");
+    let Ok(entries) = fs::read_dir(&new_dir) else {
+        return false;
+    };
+    for de in entries.filter_map(|e| e.ok()) {
+        let p = de.path();
+        if !p.is_file()
+            || !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return true;
+        };
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
+        let env = MaildirEnvelope::parse(&raw, fname);
+        let is_config_only = env
+            .headers
+            .control
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("set_config"));
+        if !is_config_only {
+            return true;
+        }
+    }
+    false
+}
+
 /// Claim and parse all currently pending files in `<dir>/new/` (sorted lexicographically),
 /// moving each file atomically into `<dir>/cur/`.
 pub fn drain_new(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
@@ -109,6 +144,37 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].body.trim(), "steer now");
         assert!(!has_new(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_new_steering_prompt_ignores_set_config_envelopes() {
+        let dir =
+            std::env::temp_dir().join(format!("anix-maildir-cfg-{}", Uuid::new_v4().simple()));
+        ensure_maildir(&dir).unwrap();
+
+        let cfg = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("anix-agent".into()),
+                control: Some("set_config".into()),
+                ..Default::default()
+            },
+            body: r#"{"model":"gemini-3"}"#.into(),
+        };
+        deliver(&dir, &cfg).unwrap();
+        assert!(has_new(&dir));
+        assert!(!has_new_steering_prompt(&dir));
+
+        let prompt = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("user".into()),
+                ..Default::default()
+            },
+            body: "steer now".into(),
+        };
+        deliver(&dir, &prompt).unwrap();
+        assert!(has_new_steering_prompt(&dir));
 
         let _ = fs::remove_dir_all(&dir);
     }

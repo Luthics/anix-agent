@@ -67,6 +67,8 @@ pub struct WorkerSpec {
     pub acp_resume_session: Option<String>,
     /// Optional JSONL observation log path for the ACP bridge.
     pub acp_log_path: Option<PathBuf>,
+    /// Optional initial ACP mode (`plan`, `default`, `auto`) forwarded via `--mode`.
+    pub acp_mode: Option<String>,
     /// Optional local Hive gateway inbox injected as `ANIX_HIVE` into every spawned worker.
     pub hive_inbox: Option<PathBuf>,
 }
@@ -485,6 +487,11 @@ impl WorkerHandle {
             if let Some(ref log_path) = spec.acp_log_path {
                 c.args(["--log", &log_path.display().to_string()]);
             }
+            if let Some(ref mode) = spec.acp_mode
+                && !mode.trim().is_empty()
+            {
+                c.args(["--mode", mode.trim()]);
+            }
             if let Some(ref notify) = spec.notify_dir {
                 c.args(["--notify", &notify.display().to_string()]);
             }
@@ -807,6 +814,25 @@ impl WorkerHandle {
         Ok(())
     }
 
+    /// Deliver an out-of-band control envelope (`Anix-Control: <control>`) to a live worker
+    /// without marking it busy (used e.g. for ACP live `set_config` hot-switching).
+    pub fn send_control(&self, control: &str, body: &str) -> io::Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some(format!("ctl_{}", Uuid::new_v4().simple())),
+                from: Some("anix-agent".into()),
+                control: Some(control.to_owned()),
+                ..Default::default()
+            },
+            body: body.to_owned(),
+        };
+        deliver_maildir_atomic(&self.spec.inbox_dir, &env)?;
+        Ok(())
+    }
+
     /// Gracefully stop the worker (`Interrupt` or `Terminate` -> up to 3.5s grace -> kill).
     pub fn stop(&mut self, sig: StopSignal) {
         // Silence trace/stderr forwarding BEFORE signaling so intentional restarts never leak a
@@ -883,6 +909,7 @@ impl WorkerHandle {
                 acp_bin: None,
                 acp_resume_session: None,
                 acp_log_path: None,
+                acp_mode: None,
                 hive_inbox: None,
             },
             child: None,
@@ -1392,6 +1419,7 @@ mod tests {
             acp_bin: None,
             acp_resume_session: None,
             acp_log_path: None,
+            acp_mode: None,
             hive_inbox: None,
         };
         let main_spec = base_spec(

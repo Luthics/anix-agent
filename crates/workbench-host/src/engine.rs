@@ -31,7 +31,7 @@ use workbench_core::wal_view::{
 };
 use workbench_core::workbench::{
     ApprovalDecision, EnqueueApprovalOutcome, NoticeSeverity, RuntimeEffect, SessionRuntime,
-    WorkbenchHost, WorkerRuntime,
+    WorkbenchHost, WorkerRuntime, acp_mode_for_policy,
 };
 use workbench_core::worker::{
     WorkerHandle, WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
@@ -74,6 +74,16 @@ enum PumpEvent {
     Approval(PendingApproval),
     Elicitation(PendingElicitation),
     Tick,
+}
+
+/// Default idle timeout before sleeping an unused ACP child process (15 minutes).
+/// Overridable via `ANIX_ACP_IDLE_SLEEP_SECS` (`0` disables idle sleep).
+fn acp_idle_sleep_duration() -> Option<Duration> {
+    let secs = std::env::var("ANIX_ACP_IDLE_SLEEP_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(900);
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 #[derive(Debug)]
@@ -694,9 +704,11 @@ impl WorkbenchEngine {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+            let idle_sleep = acp_idle_sleep_duration();
             for sid in sids {
                 if let Some(sess) = guard.host.session_mut(&sid) {
                     let exited = sess.poll_tick(now);
+                    let mut workers_changed = !exited.is_empty();
                     if !exited.is_empty() {
                         let mut patches = Vec::new();
                         for (wid, code, iso) in exited {
@@ -718,6 +730,30 @@ impl WorkbenchEngine {
                                 patches,
                             });
                         }
+                    }
+
+                    // Sleep idle ACP workers so opening historical sessions does not leak heavy
+                    // external CLI process trees indefinitely; the next prompt respawns cleanly.
+                    if let Some(max_idle) = idle_sleep
+                        && sess.meta.acp_profile.is_some()
+                        && sess.approvals.is_empty()
+                        && sess.elicitations.is_empty()
+                        && let Some(st) = sess.workers.get("main")
+                        && st.handle.alive
+                        && !st.handle.busy
+                        && st.active_tools.is_empty()
+                        && st.queued_steering.is_empty()
+                        && now.duration_since(st.last_activity_at) >= max_idle
+                    {
+                        if let Some(mut idle_worker) = sess.workers.remove("main") {
+                            idle_worker
+                                .handle
+                                .stop(workbench_core::platform::StopSignal::Terminate);
+                            workers_changed = true;
+                        }
+                    }
+
+                    if workers_changed {
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id: sid,
                             focused_worker: sess.focused_worker.clone(),
@@ -954,7 +990,11 @@ impl WorkbenchEngine {
         let now = Instant::now();
         if guard.host.session(session_id).is_some() {
             guard.host.focus_session(session_id);
+            // Lazy ACP spawn: only eagerly boot `anix-acp` when history has NOT yet been
+            // hydrated locally from `timeline.jsonl` (`acp_replay_pending == true`). Otherwise
+            // viewing history is instant and zero-process; sending a prompt boots on demand.
             let needs_acp_spawn = guard.host.active_session().meta.acp_profile.is_some()
+                && guard.host.active_session().acp_replay_pending
                 && guard
                     .host
                     .active_session()
@@ -1078,11 +1118,13 @@ impl WorkbenchEngine {
             }
         }
         let id = guard.host.open_session(sess, true);
-        // If ACP session, spawn immediately so `session/load` replays turns live.
+        // Lazy ACP spawn: if `timeline.jsonl` already hydrated history locally, skip spawning the
+        // heavy external ACP CLI until the user actually sends a prompt. Only eagerly spawn when
+        // `acp_replay_pending` is still true (legacy/imported ACP session needing `session/load`).
         if guard
             .host
             .session(&id)
-            .is_some_and(|s| s.meta.acp_profile.is_some())
+            .is_some_and(|s| s.meta.acp_profile.is_some() && s.acp_replay_pending)
         {
             match spawn_main_worker_locked(&mut guard, &id) {
                 Ok(()) => {
@@ -1909,6 +1951,17 @@ impl WorkbenchEngine {
                     let drained = sess.approvals.drain_auto_decidable_front_ids();
                     let remaining = sess.approvals.len();
                     sess.persist_meta_if_materialized();
+                    // Sync policy mode (`plan` / `default` / `auto`) live to any running ACP worker.
+                    if sess.meta.acp_profile.is_some()
+                        && let Some(w) = sess.workers.get("main")
+                        && w.handle.alive
+                    {
+                        let body = serde_json::json!({
+                            "mode": acp_mode_for_policy(policy),
+                        })
+                        .to_string();
+                        let _ = w.handle.send_control("set_config", &body);
+                    }
                     for approval_id in drained {
                         to_emit.push(ServerEvent::ApprovalResolved {
                             session_id: session_id.clone(),
@@ -2026,7 +2079,56 @@ impl WorkbenchEngine {
                             }
                         });
                     }
-                    if has_worker {
+                    let is_alive_acp = acp_profile.is_some()
+                        && guard
+                            .host
+                            .session(&session_id)
+                            .and_then(|s| s.workers.get(&wid))
+                            .is_some_and(|w| w.handle.alive);
+                    if is_alive_acp {
+                        // Online hot-switch via `Anix-Control: set_config` — avoids killing and
+                        // reloading the ACP server process when switching models or effort tiers.
+                        let sess = guard.host.session_mut(&session_id).unwrap();
+                        let clean_effort = effort
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                            .map(str::to_owned);
+                        sess.meta.provider = target_prov.clone();
+                        sess.meta.model = Some(target_model.clone());
+                        if effort.is_some() {
+                            sess.meta.reasoning_effort = clean_effort.clone();
+                        }
+                        sess.draft_provider = target_prov
+                            .clone()
+                            .unwrap_or_else(|| sess.draft_provider.clone());
+                        sess.draft_model = target_model.clone();
+                        sess.meta.updated_at = now_rfc3339();
+                        sess.persist_meta_if_materialized();
+                        if let Some(w) = sess.workers.get_mut(&wid) {
+                            w.handle.current_model = target_model.clone();
+                            w.handle.spec.model = Some(target_model.clone());
+                            if effort.is_some() {
+                                w.handle.spec.reasoning_effort = clean_effort.clone();
+                            }
+                            let mut payload = serde_json::Map::new();
+                            payload.insert(
+                                "model".to_owned(),
+                                serde_json::Value::String(target_model.clone()),
+                            );
+                            if let Some(ref eff) = clean_effort {
+                                payload.insert(
+                                    "effort".to_owned(),
+                                    serde_json::Value::String(eff.clone()),
+                                );
+                            }
+                            let _ = w.handle.send_control(
+                                "set_config",
+                                &serde_json::Value::Object(payload).to_string(),
+                            );
+                        }
+                        guard.host.refresh_active_draft_defaults();
+                    } else if has_worker {
                         respawn_worker_locked(
                             &mut guard,
                             &session_id,
@@ -2772,6 +2874,11 @@ fn respawn_worker_locked(
             .acp_profile
             .as_ref()
             .map(|_| sess.session_dir.join("acp-bridge.jsonl"));
+        spec.acp_mode = sess
+            .meta
+            .acp_profile
+            .as_ref()
+            .map(|_| acp_mode_for_policy(sess.approvals.policy).to_owned());
         if sess.meta.cwd.is_dir() {
             spec.cwd = sess.meta.cwd.clone();
         }

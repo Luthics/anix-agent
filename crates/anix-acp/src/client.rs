@@ -1141,6 +1141,11 @@ impl AcpProcess {
         }
     }
 
+    /// Non-blocking check for whether the underlying ACP child process has already exited.
+    pub fn is_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     /// Send a one-way `session/cancel` notification.
     pub fn cancel(&mut self, session_id: &str) -> Result<(), String> {
         let line = self

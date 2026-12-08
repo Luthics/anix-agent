@@ -135,6 +135,8 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
   return next;
 }
 
+const DEFAULT_TURN_WINDOW = 30;
+
 export function useWorkbench(activeNodeId: string | null = null) {
   const [host, setHost] = useState<HostInfo | null>(null);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
@@ -260,10 +262,18 @@ export function useWorkbench(activeNodeId: string | null = null) {
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(sessionId);
-      sendCommand({ type: 'subscribe', session_id: sessionId });
+      sendCommand({ type: 'subscribe', session_id: sessionId, limit_turns: DEFAULT_TURN_WINDOW });
     },
     [sendCommand, snapshot?.session_id],
   );
+
+  const loadFullHistory = useCallback(() => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    lastSeqRef.current = 0;
+    pendingPatchesRef.current.clear();
+    sendCommand({ type: 'subscribe', session_id: sid });
+  }, [sendCommand]);
 
   const createNewSession = useCallback(
     async (req: CreateSessionRequest) => {
@@ -354,7 +364,14 @@ export function useWorkbench(activeNodeId: string | null = null) {
         const wanted = activeSessionIdRef.current;
         if (wanted) {
           const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
-          ws.send(JSON.stringify({ type: 'subscribe', session_id: wanted, since_seq: since }));
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              session_id: wanted,
+              since_seq: since,
+              limit_turns: DEFAULT_TURN_WINDOW,
+            }),
+          );
         }
         void fetchHost(activeNodeId)
           .then((info) => {
@@ -391,7 +408,13 @@ export function useWorkbench(activeNodeId: string | null = null) {
               // Daemon restarted and sequence counter rolled back; request a full snapshot.
               lastSeqRef.current = 0;
               if (activeSessionIdRef.current && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'subscribe', session_id: activeSessionIdRef.current }));
+                ws.send(
+                  JSON.stringify({
+                    type: 'subscribe',
+                    session_id: activeSessionIdRef.current,
+                    limit_turns: DEFAULT_TURN_WINDOW,
+                  }),
+                );
               }
             }
           }
@@ -532,6 +555,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
     switchingSessionId,
     sendCommand,
     selectSession,
+    loadFullHistory,
     createNewSession,
     removeSession,
     refreshSessions,

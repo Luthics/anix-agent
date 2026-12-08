@@ -366,6 +366,8 @@ pub struct WorkerRuntime {
     pub isolation: WorkerIsolation,
     pub awaiting_user_cycle: bool,
     pub busy_since: Option<Instant>,
+    /// Timestamp of the last observed worker activity (used for idle ACP worker sleep).
+    pub last_activity_at: Instant,
     pub interrupt_sent_at: Option<Instant>,
     pub tps: TurnTpsTracker,
     pub total_turns: u64,
@@ -419,6 +421,7 @@ impl WorkerRuntime {
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
             busy_since: is_acp_boot.then(Instant::now),
+            last_activity_at: Instant::now(),
             interrupt_sent_at: None,
             tps: TurnTpsTracker::default(),
             total_turns: 0,
@@ -738,6 +741,9 @@ impl SessionRuntime {
             _ => return WorkerEventOutcome::default(),
         }
 
+        if let Some(st) = self.workers.get_mut(wid) {
+            st.last_activity_at = now;
+        }
         let mut out = WorkerEventOutcome {
             accepted: true,
             patches: Vec::new(),
@@ -1427,6 +1433,7 @@ impl SessionRuntime {
                     }
                     self.meta.updated_at = now_rfc3339();
                     let _ = save_session_meta(&self.session_dir, &self.meta);
+                    self.timeline.compact_journal_if_needed();
                 }
 
                 if is_focused {

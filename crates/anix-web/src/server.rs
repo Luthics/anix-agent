@@ -2296,8 +2296,10 @@ async fn handle_ws_client(
         .clone()
         .unwrap_or_else(|| engine.active_session_id());
     let eng_init = engine.clone();
-    if let Ok(Ok(snap)) =
-        tokio::task::spawn_blocking(move || eng_init.open_or_get_session(&init_sid)).await
+    if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
+        eng_init.open_or_get_session_limited(&init_sid, Some(30))
+    })
+    .await
     {
         subscribed_session = Some(snap.session_id.clone());
         let ev = ServerEvent::Snapshot {
