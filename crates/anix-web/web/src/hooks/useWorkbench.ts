@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ApiError,
   buildWsUrl,
   createSession as apiCreateSession,
   deleteSession as apiDeleteSession,
   fetchHost,
   fetchSessions,
   setActiveApiNode,
+  setAuthToken,
+  verifyAuthToken,
 } from '../api';
 import type {
   ClientCommand,
@@ -139,6 +142,8 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authEpoch, setAuthEpoch] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
 
@@ -165,6 +170,15 @@ export function useWorkbench(activeNodeId: string | null = null) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const unlockWithToken = useCallback(async (token: string): Promise<boolean> => {
+    const ok = await verifyAuthToken(token);
+    if (!ok) return false;
+    setAuthToken(token);
+    setAuthRequired(false);
+    setAuthEpoch((n) => n + 1);
+    return true;
+  }, []);
+
   const refreshSessions = useCallback(async () => {
     try {
       const [list, info] = await Promise.all([
@@ -173,8 +187,11 @@ export function useWorkbench(activeNodeId: string | null = null) {
       ]);
       setSessions(list);
       setHost(info);
-    } catch {
-      // Ignore transient refresh errors during reconnect
+      setAuthRequired(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true);
+      }
     }
   }, [activeNodeId]);
 
@@ -229,13 +246,15 @@ export function useWorkbench(activeNodeId: string | null = null) {
     (cmd: ClientCommand): boolean => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        pushToast('Not connected to server — retrying…', 'error');
+        if (!authRequired) {
+          pushToast('Not connected to server — retrying…', 'error');
+        }
         return false;
       }
       ws.send(JSON.stringify(cmd));
       return true;
     },
-    [pushToast],
+    [authRequired, pushToast],
   );
 
   const selectSession = useCallback(
@@ -294,21 +313,37 @@ export function useWorkbench(activeNodeId: string | null = null) {
     let cancelled = false;
     void fetchHost(activeNodeId)
       .then((info) => {
-        if (!cancelled) setHost(info);
+        if (!cancelled) {
+          setHost(info);
+          setAuthRequired(false);
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled && err instanceof ApiError && err.status === 401) {
+          setAuthRequired(true);
+        }
+      });
     void fetchSessions(activeNodeId)
       .then((list) => {
         if (!cancelled) setSessions(list);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled && err instanceof ApiError && err.status === 401) {
+          setAuthRequired(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [activeNodeId]);
+  }, [activeNodeId, authEpoch]);
 
-  // Persistent auto-reconnecting WebSocket (re-opens whenever activeNodeId changes)
+  // Persistent auto-reconnecting WebSocket (re-opens whenever activeNodeId or authEpoch changes)
   useEffect(() => {
+    if (authRequired) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      return;
+    }
     let closed = false;
     let attempt = 0;
     let reconnectTimer: number | null = null;
@@ -468,13 +503,23 @@ export function useWorkbench(activeNodeId: string | null = null) {
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
       wsRef.current?.close();
     };
-  }, [activeNodeId, pushToast, queuePatches, refreshSessions, scheduleRefreshSessions]);
+  }, [
+    activeNodeId,
+    authEpoch,
+    authRequired,
+    pushToast,
+    queuePatches,
+    refreshSessions,
+    scheduleRefreshSessions,
+  ]);
 
   return {
     host,
     sessions,
     snapshot,
     wsStatus,
+    authRequired,
+    unlockWithToken,
     toasts,
     switchingSessionId,
     sendCommand,

@@ -28,7 +28,16 @@ function nodePrefix(nodeId: string | null = activeApiNodeId): string {
   return nodeId ? `/api/nodes/${encodeURIComponent(nodeId)}` : '';
 }
 
-function getAuthToken(): string | null {
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function getAuthToken(): string | null {
   const params = new URLSearchParams(window.location.search);
   const queryToken = params.get('token');
   if (queryToken) {
@@ -36,6 +45,28 @@ function getAuthToken(): string | null {
     return queryToken;
   }
   return localStorage.getItem('anix.token');
+}
+
+export function setAuthToken(token: string): void {
+  const trimmed = token.trim();
+  if (trimmed) {
+    localStorage.setItem('anix.token', trimmed);
+  } else {
+    localStorage.removeItem('anix.token');
+  }
+}
+
+export async function verifyAuthToken(token: string): Promise<boolean> {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  try {
+    const res = await fetch('/api/host', {
+      headers: { Authorization: `Bearer ${trimmed}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -61,7 +92,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       const text = await res.text().catch(() => '');
       if (text) msg = text;
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
