@@ -173,94 +173,56 @@ fn stack_up_runs_daemon_spawner_and_sidecar_and_shuts_down_cleanly() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_anix_hive_up_handles_real_sigterm_and_reaps_child() {
-    use std::process::{Command, Stdio};
-
-    let root = temp_dir("anix-hive-cli-up");
-    let marker = root.join("child.pid");
-    let cfg_path = root.join("hive.toml");
-    let toml_cfg = format!(
-        r#"
-node_id = "cli-sigterm-node"
-state_dir = "{state}"
-listen = "127.0.0.1:0"
-
-[spawner]
-enabled = true
-max_agents = 1
-
-[[service]]
-name = "sleeper"
-command = "/bin/sh"
-args = ["-c", "printf '%s' \"$$\" > '{marker}'; trap 'exit 0' TERM INT; while :; do sleep 1; done"]
-"#,
-        state = root.display(),
-        marker = marker.display()
-    );
-    fs::write(&cfg_path, toml_cfg).expect("write hive.toml");
+fn cli_tree_exposes_grouped_hive_and_hides_internal_plumbing() {
+    use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_anix-agent");
-    let mut proc = Command::new(bin)
-        .args(["hive", "up", "-c"])
-        .arg(&cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn anix-hive up");
 
-    let spawner_card = root.join("peers/spawner-cli-sigterm-node.toml");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if spawner_card.is_file()
-            && marker.is_file()
-            && fs::metadata(&marker).is_ok_and(|m| m.len() > 0)
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
+    let top = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("top --help");
+    assert!(top.status.success());
+    let top_out = String::from_utf8_lossy(&top.stdout);
+    assert!(top_out.contains("session"));
+    assert!(top_out.contains("hive"));
+    assert!(top_out.contains("acp"));
     assert!(
-        spawner_card.is_file(),
-        "spawner card must exist while running"
+        !top_out.contains("  approve-wrap"),
+        "internal approve-wrap subcommand should be hidden from top-level help"
     );
-    let child_pid: i32 = fs::read_to_string(&marker)
-        .expect("read child pid")
-        .trim()
-        .parse()
-        .expect("parse child pid");
 
-    // Send real SIGTERM to `anix-hive up`.
-    unsafe {
-        libc::kill(proc.id() as libc::pid_t, libc::SIGTERM);
-    }
-
-    let exit_deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(st) = proc.try_wait().expect("try_wait") {
-            break st;
-        }
+    let hive = Command::new(bin)
+        .args(["hive", "--help"])
+        .output()
+        .expect("hive --help");
+    assert!(hive.status.success());
+    let hive_out = String::from_utf8_lossy(&hive.stdout);
+    for expected in [
+        "status", "join", "exec", "notify", "inbox", "ping", "auth", "deploy", "debug",
+    ] {
         assert!(
-            Instant::now() < exit_deadline,
-            "anix-hive up did not exit cleanly after SIGTERM"
+            hive_out.contains(expected),
+            "missing hive subcommand `{expected}`"
         );
-        thread::sleep(Duration::from_millis(25));
-    };
-    assert!(
-        status.success(),
-        "expected exit 0 after SIGTERM, got {status}"
-    );
-    assert!(
-        !spawner_card.exists(),
-        "spawner card must be removed on SIGTERM"
-    );
-    let child_alive = unsafe { libc::kill(child_pid, 0) } == 0;
-    assert!(
-        !child_alive,
-        "sidecar child {child_pid} must be reaped on SIGTERM"
-    );
+    }
 
-    let _ = fs::remove_dir_all(&root);
+    let acp = Command::new(bin)
+        .args(["acp", "--help"])
+        .output()
+        .expect("acp --help");
+    assert!(acp.status.success());
+    let acp_out = String::from_utf8_lossy(&acp.stdout);
+    assert!(acp_out.contains("list"));
+    assert!(acp_out.contains("run"));
+    assert!(acp_out.contains("probe"));
+    assert!(
+        !acp_out.contains("bridge"),
+        "internal acp bridge should be hidden"
+    );
+    assert!(
+        !acp_out.contains("mcp"),
+        "internal acp mcp should be hidden"
+    );
 }

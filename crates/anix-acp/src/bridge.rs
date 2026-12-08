@@ -506,6 +506,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     );
 
     let provider_label = format!("acp:{}", opts.name);
+    let mut last_announced_commands = proc.metrics.available_commands.clone();
     trace.emit(
         "run_start",
         json!({
@@ -517,6 +518,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_level": session_opts.active_thought_level,
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
+            "supports_load_session": supports_load,
+            "available_commands": last_announced_commands,
             "context": latest_context,
         }),
     );
@@ -609,6 +612,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             }
             if continuing_steered_cycle {
                 continuing_steered_cycle = false;
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({
@@ -648,7 +671,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     let req_model = cfg.get("model").and_then(Value::as_str);
                     let req_effort = cfg.get("effort").and_then(Value::as_str);
                     let req_mode = cfg.get("mode").and_then(Value::as_str);
-                    let changed = apply_session_config(
+                    let _changed = apply_session_config(
                         &mut proc,
                         &session.session_id,
                         &mut session_opts,
@@ -659,9 +682,10 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         &trace,
                         true,
                     );
-                    if changed {
-                        applied_live_config = true;
-                    }
+                    // Always emit reconciled `run_start` after handling `set_config` (even on
+                    // rejection) so Host/UI immediately syncs back to the backend's actual model
+                    // and effort instead of displaying a rejected target as active.
+                    applied_live_config = true;
                 }
                 continue;
             }
@@ -695,7 +719,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             }
         }
 
-        if applied_live_config {
+        if applied_live_config || proc.metrics.available_commands != last_announced_commands {
+            last_announced_commands = proc.metrics.available_commands.clone();
             trace.emit(
                 "run_start",
                 json!({
@@ -707,6 +732,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "thought_level": session_opts.active_thought_level,
                     "thought_config_id": session_opts.thought_config_id,
                     "available_thought_levels": session_opts.available_thought_levels,
+                    "supports_load_session": supports_load,
+                    "available_commands": last_announced_commands,
                     "context": latest_context,
                 }),
             );
@@ -1172,6 +1199,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     continue;
                 }
 
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({
@@ -1205,6 +1252,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "message": err,
                     }),
                 );
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({
@@ -1322,25 +1389,48 @@ fn apply_session_config(
         }
     }
 
-    if let Some(raw_effort) = requested_effort
-        && !raw_effort.trim().is_empty()
-        && !raw_effort.trim().eq_ignore_ascii_case("default")
-    {
-        let target_effort = raw_effort.trim();
+    if let Some(raw_effort) = requested_effort {
+        let trimmed = raw_effort.trim();
         let cfg_id = session_opts
             .thought_config_id
             .as_deref()
             .unwrap_or("thought_level");
-        match proc.set_config_option(session_id, cfg_id, target_effort, timeout) {
-            Ok(_) => {
-                session_opts.active_thought_level = Some(target_effort.to_owned());
-                changed = true;
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            if is_live_update {
+                let fallback = ["default", "auto", "medium"].iter().find_map(|cand| {
+                    session_opts
+                        .available_thought_levels
+                        .iter()
+                        .find(|v| v.eq_ignore_ascii_case(cand))
+                        .cloned()
+                });
+                if let Some(target_effort) = fallback {
+                    match proc.set_config_option(session_id, cfg_id, &target_effort, timeout) {
+                        Ok(_) => {
+                            session_opts.active_thought_level = Some(target_effort);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            trace.emit(
+                                "warning",
+                                json!({ "message": format!("ACP {cfg_id} reset `{target_effort}` rejected ({err})") }),
+                            );
+                        }
+                    }
+                }
             }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
-                );
+        } else {
+            match proc.set_config_option(session_id, cfg_id, trimmed, timeout) {
+                Ok(_) => {
+                    session_opts.active_thought_level = Some(trimmed.to_owned());
+                    changed = true;
+                }
+                Err(err) => {
+                    trace.emit(
+                        "warning",
+                        json!({ "message": format!("ACP {cfg_id} `{trimmed}` rejected ({err})") }),
+                    );
+                }
             }
         }
     }
@@ -1349,25 +1439,25 @@ fn apply_session_config(
         && !raw_mode.trim().is_empty()
     {
         let requested = raw_mode.trim();
-        // If server advertised explicit mode options, resolve logical modes (`plan`/`default`/`auto`)
-        // to the backend's exact option value. If the backend advertises no `mode` option at all
-        // during a live policy toggle (e.g. Ask <-> Auto), avoid noisy warnings and rely on the
-        // host `ApprovalQueue`.
-        let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
-        let should_try = resolved_mode.is_some()
-            || !is_live_update
-            || requested.eq_ignore_ascii_case("plan")
-            || session_opts.mode_config_id.is_some();
-        if should_try {
-            let target = resolved_mode.as_deref().unwrap_or(requested);
-            let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
-            match proc.set_config_option(session_id, cfg_id, target, timeout) {
-                Ok(_) => {
-                    session_opts.active_mode = Some(target.to_owned());
-                    changed = true;
-                }
-                Err(err) => {
-                    if !is_live_update || requested.eq_ignore_ascii_case("plan") {
+        // Only send `session/set_config_option` for mode when the ACP server actually advertises
+        // a `mode` config option (`mode_config_id` or `available_modes`). Backends without a mode
+        // config option (such as `agy`) enforce Ask/Auto/Plan via Host's `ApprovalQueue` instead.
+        if session_opts.mode_config_id.is_some() || !session_opts.available_modes.is_empty() {
+            let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
+            if let Some(target) = resolved_mode.or_else(|| {
+                session_opts
+                    .available_modes
+                    .is_empty()
+                    .then(|| requested.to_owned())
+            }) && session_opts.active_mode.as_deref() != Some(target.as_str())
+            {
+                let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
+                match proc.set_config_option(session_id, cfg_id, &target, timeout) {
+                    Ok(_) => {
+                        session_opts.active_mode = Some(target);
+                        changed = true;
+                    }
+                    Err(err) => {
                         trace.emit(
                             "warning",
                             json!({ "message": format!("ACP mode `{target}` not applied ({err})") }),

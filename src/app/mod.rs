@@ -809,10 +809,11 @@ impl Workbench {
                     }
                     if self.session().persisted {
                         let sid = self.session().meta.id.clone();
-                        let use_since_seq = reconnected && !pid_changed;
-                        let _ = self
-                            .reconnect_client
-                            .send_subscribe(sid, use_since_seq, Some(30));
+                        // Always request an authoritative snapshot on reconnect (`use_since_seq = false`)
+                        // because `handle_host_disconnected` cleared local pending approvals,
+                        // elicitations, and worker busy state; empty incremental replay would
+                        // leave pending interactive cards hidden.
+                        let _ = self.reconnect_client.send_subscribe(sid, false, Some(30));
                         // Re-bind remote worker handles to the new live socket connection.
                         if reconnected && let Some(client) = self.live_host_client() {
                             let specs: Vec<(String, WorkerSpec)> = self
@@ -1354,6 +1355,7 @@ impl Workbench {
                         worker_id,
                         text,
                         steering,
+                        media,
                     } => {
                         if let Some(pos) = self
                             .local_submitted_prompts
@@ -1373,8 +1375,13 @@ impl Workbench {
                         } else {
                             format!("❯ [{worker_id}] ")
                         };
+                        let shown_text = if !media.is_empty() && !text.contains('[') {
+                            format!("[{} image(s)] {text}", media.len())
+                        } else {
+                            text.clone()
+                        };
                         let mut lines = wrap_prefixed_lines(
-                            &text,
+                            &shown_text,
                             &prefix,
                             Style::default()
                                 .fg(Color::Cyan)

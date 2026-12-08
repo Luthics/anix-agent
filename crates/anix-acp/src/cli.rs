@@ -7,7 +7,7 @@ use crate::bridge::{BridgeOptions, run_bridge};
 use crate::client::PermissionPolicy;
 use crate::mcp::run_mcp_stdio;
 use crate::probe::{ProbeOptions, run_probe};
-use crate::profiles::{load_profile, resolve_command_on_path};
+use crate::profiles::load_profile;
 use crate::supervisor::{DelegateRequest, discover_agents, run_once};
 
 #[derive(Debug, Subcommand)]
@@ -47,16 +47,12 @@ pub enum AcpCommand {
         /// Task prompt words (reads stdin if omitted).
         task: Vec<String>,
     },
-    /// Run the stateless stdio MCP orchestrator proxy (normally auto-injected by `anix-acp bridge`).
+    /// Run the stateless stdio MCP orchestrator proxy (internal plumbing auto-injected by `acp bridge`).
+    #[command(hide = true)]
     Mcp {
         /// Override `ANIX_ACP_CTL` Unix domain socket path.
         #[arg(long = "ctl")]
         ctl: Option<PathBuf>,
-    },
-    /// Check whether an ACP profile's server executable is installed on `$PATH`.
-    Check {
-        /// Profile name (`agy`, `gemini`, `codex`, `claude`, or path to `.toml`).
-        profile: String,
     },
     /// Probe an ACP server's negotiated capabilities, commands, and mediation behavior.
     Probe {
@@ -85,7 +81,8 @@ pub enum AcpCommand {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
-    /// Run a resident Maildir Peer Bridge backed by an ACP server.
+    /// Run a resident Maildir Peer Bridge backed by an ACP server (internal plumbing).
+    #[command(hide = true)]
     Bridge(Box<BridgeCliArgs>),
 }
 
@@ -278,31 +275,6 @@ pub fn run(command: AcpCommand) -> ExitCode {
             Err(err) => {
                 eprintln!("anix-agent acp mcp: {err}");
                 ExitCode::FAILURE
-            }
-        },
-        AcpCommand::Check { profile } => match load_profile(&profile) {
-            Ok(p) => {
-                if let Some(found) = resolve_command_on_path(&p.command) {
-                    println!("{} ({})", p.name, found.display());
-                    ExitCode::SUCCESS
-                } else {
-                    if let Some(hint) = p.install_hint {
-                        eprintln!(
-                            "ACP server `{}` for profile `{}` not found on $PATH. Install: {hint}",
-                            p.command, p.name
-                        );
-                    } else {
-                        eprintln!(
-                            "ACP server `{}` for profile `{}` not found on $PATH.",
-                            p.command, p.name
-                        );
-                    }
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::from(2)
             }
         },
         AcpCommand::Probe {

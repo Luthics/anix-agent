@@ -37,6 +37,8 @@ export interface BackendCapabilities {
   available_models: string[];
   effort?: EffortControlSpec | null;
   external_session_id?: string | null;
+  supports_load_session?: boolean;
+  available_commands?: string[];
 }
 
 export interface PlanStep {
@@ -98,12 +100,20 @@ export interface TimelineItemBase {
   ts: string;
 }
 
+export interface TimelineMedia {
+  id: string;
+  url: string;
+  mime: string;
+  filename: string;
+}
+
 export type TimelineItem =
   | (TimelineItemBase & {
       kind: 'user_message';
       worker_id: string;
       text: string;
       steering?: boolean;
+      media?: TimelineMedia[];
     })
   | (TimelineItemBase & {
       kind: 'reasoning';

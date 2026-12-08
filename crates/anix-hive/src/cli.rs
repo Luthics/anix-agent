@@ -12,247 +12,52 @@ use uuid::Uuid;
 
 use crate::maildir::MultiDirWatcher;
 use crate::{
-    AgentSpawner, DaemonConfig, HiveGateway, HiveRouter, HiveStackConfig, LogicalTarget,
-    MaildirEnvelope, MaildirHeaders, RouterConfig, RoutingMeta, SpawnerConfig, TopologySnapshot,
-    compute_deployment_plan, install_shutdown_handler, maildir, mesh_http, net, registry,
-    resolve_default_config_path, run_relay_server, run_stack, starter_config_toml,
+    HiveRouter, HiveStackConfig, LogicalTarget, MaildirEnvelope, MaildirHeaders, RouterConfig,
+    RoutingMeta, TopologySnapshot, compute_deployment_plan, install_shutdown_handler, maildir,
+    mesh_http, net, registry, resolve_default_config_path, run_relay_server, starter_config_toml,
     user_config_path,
 };
 use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCard};
 
 #[derive(Debug, Subcommand)]
 pub enum HiveCommand {
-    /// [Legacy] Start the standalone Hive stack from `hive.toml` (superseded by `anix-agent daemon`).
-    #[command(hide = true)]
-    Up {
-        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-agent/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
-        /// Force-enable the in-process Agent Spawner (overrides `[spawner].enabled`).
-        #[arg(long, conflicts_with = "no_spawner")]
-        spawner: bool,
-        /// Force-disable the in-process Agent Spawner (overrides `[spawner].enabled`).
+    /// Show live Hive cluster topology, online peers, and capabilities.
+    Status {
+        /// Emit machine-readable JSON topology (includes all peers & capabilities).
         #[arg(long)]
-        no_spawner: bool,
-        /// Force-enable external webui (deprecated: use `anix-agent web`).
-        #[arg(long, conflicts_with = "no_webui", hide = true)]
-        webui: bool,
-        /// Force-disable external webui.
-        #[arg(long, hide = true)]
-        no_webui: bool,
-        /// Enable verbose routing/spawner logs (overrides `verbose` in config).
-        #[arg(short, long)]
-        verbose: bool,
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
     },
-    /// Generate a starter `hive.toml` configuration file for `anix-agent daemon`.
-    Init {
-        /// Destination file path (defaults to `~/.config/anix-agent/hive.toml`).
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Node ID written into the starter config.
-        #[arg(long, default_value = "local-hive")]
-        node_id: String,
-        /// Overwrite an existing file if present.
+    /// Join this machine to a Hive cluster via a Post-Quantum enrollment ticket (`anixjoin1_...`) or Relay hub (`https://vps:3777`).
+    Join {
+        /// PQ enrollment ticket (`anixjoin1_...`) or Relay hub URL (`https://vps:3777`).
+        target: Option<String>,
+        /// Logical node ID for this machine (defaults to hostname).
         #[arg(long)]
-        force: bool,
-    },
-    /// [Legacy] Run a standalone Hive gateway Maildir daemon (superseded by `anix-agent daemon`).
-    #[command(hide = true)]
-    Daemon {
-        /// Unique logical node ID of this gateway (recorded in Anix-X-Route-Path).
-        #[arg(long, default_value = "local-hive")]
-        node_id: String,
-        /// Gateway Maildir path monitored for inbound routed envelopes.
-        #[arg(long, env = "ANIX_HIVE")]
-        inbox: PathBuf,
-        /// Static peers TOML registry (`[[peer]]`).
-        #[arg(long)]
-        peers: Option<PathBuf>,
-        /// Optional directory of `*.toml` peer capability cards (hot-reloaded).
-        #[arg(long)]
-        peers_dir: Option<PathBuf>,
-        /// Optional directory containing `anix-hive-transport-<scheme>` executable plugins.
-        #[arg(long)]
-        plugins_dir: Option<PathBuf>,
-        /// Optional TCP bind address for cross-machine Mesh HTTP server (e.g. `0.0.0.0:19001`).
+        node_id: Option<String>,
+        /// Local TCP bind address for inbound P2P connections.
         #[arg(long)]
         listen: Option<String>,
-        /// Advertised `host:port` reachable by remote gateways (e.g. `100.64.0.1:19001`).
+        /// Reachable `host:port` (Tailscale/LAN IP:port) that other machines use to dial this node directly.
         #[arg(long)]
         advertise: Option<String>,
-        /// Optional LAN `host:port` fallback hint displayed in `/join.md`.
+        /// Disable opening a local TCP listener (outbound-only mode).
         #[arg(long)]
-        lan_hint: Option<String>,
-        /// Optional shared Mesh auth token (`ANIX_HIVE_TOKEN`).
-        #[arg(long, env = "ANIX_HIVE_TOKEN")]
-        token: Option<String>,
-        /// Seed gateway URI (`anixh://host:port`, repeatable) for automatic bidirectional gossip.
-        #[arg(long = "seed")]
-        seeds: Vec<String>,
-        /// Optional custom Markdown file served at `GET /join.md`.
-        #[arg(long)]
-        join_md: Option<PathBuf>,
-        /// Maildir poll interval in milliseconds.
-        #[arg(long, default_value_t = 50)]
-        poll_ms: u64,
-        /// Maximum failover attempts per inbound request.
-        #[arg(long, default_value_t = 3)]
-        max_attempts: u8,
-        /// Default per-hop reply timeout in milliseconds.
-        #[arg(long, default_value_t = 60_000)]
-        default_timeout_ms: u64,
-        /// Print live routing, gossip, and failover logs to stderr.
-        #[arg(short, long)]
-        verbose: bool,
-    },
-    /// [Legacy] Run a standalone Agent Spawner Peer (superseded by builtin spawner in `anix-agent daemon`).
-    #[command(hide = true)]
-    Spawner {
-        /// Host gateway node ID (advertises `spawn.<node_id>` and `spawn.agent`).
-        #[arg(long, default_value = "local-hive")]
-        node_id: String,
-        /// State directory holding spawner inbox and spawned agent WAL/inboxes.
-        #[arg(long, default_value = "/tmp/anix-hive/spawner")]
-        state_dir: PathBuf,
-        /// Local `anix-hive` `--peers-dir` where peer cards are hot-registered.
-        #[arg(long, default_value = "/tmp/anix-hive/peers")]
-        peers_dir: PathBuf,
-        /// Directory containing `*.agent` files (defaults to `~/.config/anix/agents`).
-        #[arg(long)]
-        agents_dir: Option<PathBuf>,
-        /// Maximum concurrent resident agents allowed on this host.
-        #[arg(long, default_value_t = 8)]
-        max_agents: usize,
-        /// Maildir poll interval in milliseconds.
-        #[arg(long, default_value_t = 50)]
-        poll_ms: u64,
-        /// Verbose lifecycle logs to stderr.
-        #[arg(short, long)]
-        verbose: bool,
-    },
-    /// Send a logically addressed message through a Hive gateway Maildir (`Anix-X-To`).
-    Send {
-        /// Gateway Maildir path (defaults to `$ANIX_HIVE` or auto-detected from running daemon).
-        #[arg(long, env = "ANIX_HIVE")]
-        gateway: Option<PathBuf>,
-        /// Logical target URI (`peer://...`, `cap://...`, or `swarm://...`).
-        target: String,
-        /// Wait synchronously for the routed reply (streams progress to stderr, cancels on timeout/Ctrl-C).
-        #[arg(long)]
-        wait: bool,
-        /// Max seconds to wait when `--wait` is enabled (exit 124 on timeout).
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Remaining max hops (`Anix-X-Hop-Limit`).
-        #[arg(long, default_value_t = 4)]
-        hop_limit: u8,
-        /// Optional budget propagated in `Anix-X-Budget`.
-        #[arg(long)]
-        budget: Option<u64>,
-        /// Optional sender label (`Anix-From`).
-        #[arg(long)]
-        from: Option<String>,
-        /// Optional comma-separated peer IDs to exclude (`Anix-X-Exclude`).
-        #[arg(long)]
-        exclude: Option<String>,
-        /// Optional idempotency key (`Anix-X-Idempotency-Key`) preventing duplicate execution on retry.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        /// Optional explicit distributed trace ID (`Anix-X-Trace-Id`).
-        #[arg(long)]
-        trace_id: Option<String>,
-        /// Message body (reads stdin if omitted).
-        message: Vec<String>,
-    },
-    /// Dry-run candidate ranking for a logical target URI.
-    Resolve {
-        /// Static peers TOML registry (`[[peer]]`).
-        #[arg(long)]
-        peers: Option<PathBuf>,
-        /// Optional directory of `*.toml` peer capability cards.
-        #[arg(long)]
-        peers_dir: Option<PathBuf>,
-        /// Local gateway node ID (excluded from candidates to prevent self-loops).
-        #[arg(long, default_value = "local-hive")]
-        node_id: String,
-        /// Optional comma-separated peer IDs to exclude.
-        #[arg(long)]
-        exclude: Option<String>,
-        /// Logical target URI (`peer://...`, `cap://...`, or `swarm://...`).
-        target: String,
-    },
-    /// List registered peers and their advertised capabilities.
-    Peers {
-        /// Static peers TOML registry (`[[peer]]`).
-        #[arg(long)]
-        peers: Option<PathBuf>,
-        /// Optional directory of `*.toml` peer capability cards.
-        #[arg(long)]
-        peers_dir: Option<PathBuf>,
-    },
-    /// Run a lightweight public Hive Relay / DERP hub (directory + outbound WebSocket forwarding).
-    Relay {
-        /// TCP listen address (e.g. `0.0.0.0:3777`).
-        #[arg(long, default_value = "0.0.0.0:3777")]
-        bind: SocketAddr,
-        /// Public base URL advertised in `/join.md` (e.g. `https://hive.example.com`).
-        #[arg(long)]
-        advertise: Option<String>,
-        /// Optional shared Mesh token (`ANIX_HIVE_TOKEN`).
-        #[arg(long, env = "ANIX_HIVE_TOKEN")]
-        token: Option<String>,
-    },
-    /// Issue a Post-Quantum single-use enrollment ticket (`anixjoin1_...`).
-    Invite {
-        /// Mesh listen port (defaults to configured port or `19001`).
-        #[arg(long)]
-        port: Option<u16>,
-        /// Role granted to the joining node (`admin`, `worker`, or `readonly`).
-        #[arg(long, default_value = "worker")]
-        role: String,
-        /// Ticket validity duration (e.g. `10m`, `1h`, `600`; default `10m`).
-        #[arg(long, default_value = "10m")]
-        ttl: String,
-        /// Maximum number of devices that may enroll with this ticket (default `1`).
-        #[arg(long, default_value_t = 1)]
-        uses: u32,
-        /// Node ACL tag stamped into the issued NodeCert (repeatable, e.g. `--tag gpu`).
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// Print only raw `anix-agent hive join ...` command (no headers or comments).
-        #[arg(long)]
-        plain: bool,
-        /// Print invite command without modifying `hive.toml` or hot-reloading the daemon.
-        #[arg(long)]
-        no_save: bool,
+        no_listen: bool,
+        /// Node scheduling label (`key=value`, repeatable).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Node scheduling taint (e.g. `prod:NoSchedule`, repeatable).
+        #[arg(long = "taint")]
+        taints: Vec<String>,
         /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
-    },
-    /// Revoke a single compromised or lost node's certificate (publishes a signed CRL update across the mesh).
-    Revoke {
-        /// Logical node ID to revoke (e.g. `win-laptop`).
-        node_id: String,
-        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
-        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
-        #[arg(long, env = "ANIX_AGENT_SOCKET")]
-        socket: Option<PathBuf>,
-    },
-    /// Inspect this node's Post-Quantum certificate, Cluster CA status, and issued/revoked devices.
-    Certs {
-        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
-    },
-    /// Manage Cluster CA-signed global ACL policy (`SignedPolicy`) distributed across all nodes.
-    Policy {
-        #[command(subcommand)]
-        action: PolicyAction,
     },
     /// Execute a build/test shell command on a remote Hive node over `APQT/1` (`cap://exec.<node>`).
     Exec {
@@ -318,41 +123,6 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Join this machine to a Hive cluster via a Post-Quantum enrollment ticket (`anixjoin1_...`) or Relay hub (`https://vps:3777`).
-    Join {
-        /// PQ enrollment ticket (`anixjoin1_...`) or Relay hub URL (`https://vps:3777`).
-        target: Option<String>,
-        /// Logical node ID for this machine (defaults to hostname).
-        #[arg(long)]
-        node_id: Option<String>,
-        /// Local TCP bind address for inbound P2P connections (auto-derived as `0.0.0.0:<port>` when `--advertise` or `anixh://` is set).
-        #[arg(long)]
-        listen: Option<String>,
-        /// Reachable `host:port` (Tailscale/LAN IP:port) that other machines use to dial this node directly (auto-detected via kernel route when omitted on `anixh://`).
-        #[arg(long)]
-        advertise: Option<String>,
-        /// Disable opening a local TCP listener (outbound-only mode).
-        #[arg(long)]
-        no_listen: bool,
-        /// Node scheduling label (`key=value`, repeatable).
-        #[arg(long = "label")]
-        labels: Vec<String>,
-        /// Node scheduling taint (e.g. `prod:NoSchedule`, repeatable).
-        #[arg(long = "taint")]
-        taints: Vec<String>,
-        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
-        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
-        #[arg(long, env = "ANIX_AGENT_SOCKET")]
-        socket: Option<PathBuf>,
-    },
-    /// Show live Hive cluster topology from the running `anix-agent daemon`.
-    Status {
-        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
-        #[arg(long, env = "ANIX_AGENT_SOCKET")]
-        socket: Option<PathBuf>,
-    },
     /// Ping a Hive peer to verify live reachability, active path (Direct vs Relay), and RTT latency.
     Ping {
         /// Target peer node ID (e.g. `win-pc` or `peer://win-pc`).
@@ -367,8 +137,95 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Run a comprehensive local & cluster connectivity health check.
-    Doctor {
+    /// Cluster PQ certificates, enrollment tickets, revocation, and CA-signed ACL policies.
+    Auth {
+        #[command(subcommand)]
+        action: HiveAuthAction,
+    },
+    /// Declarative Hive config, deployment reconciliation, dynamic service registration, and Relay hub.
+    Deploy {
+        #[command(subcommand)]
+        action: HiveDeployAction,
+    },
+    /// Operational diagnostics, routing dry-run, raw Maildir envelope send, and Dead-Letter Queue.
+    Debug {
+        #[command(subcommand)]
+        action: HiveDebugAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HiveAuthAction {
+    /// Issue a Post-Quantum single-use enrollment ticket (`anixjoin1_...`).
+    Invite {
+        /// Mesh listen port (defaults to configured port or `19001`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Role granted to the joining node (`admin`, `worker`, or `readonly`).
+        #[arg(long, default_value = "worker")]
+        role: String,
+        /// Ticket validity duration (e.g. `10m`, `1h`, `600`; default `10m`).
+        #[arg(long, default_value = "10m")]
+        ttl: String,
+        /// Maximum number of devices that may enroll with this ticket (default `1`).
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Node ACL tag stamped into the issued NodeCert (repeatable, e.g. `--tag gpu`).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Print only raw `anix-agent hive join ...` command (no headers or comments).
+        #[arg(long)]
+        plain: bool,
+        /// Print invite command without modifying `hive.toml` or hot-reloading the daemon.
+        #[arg(long)]
+        no_save: bool,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Revoke a single compromised or lost node's certificate (publishes a signed CRL update across the mesh).
+    Revoke {
+        /// Logical node ID to revoke (e.g. `win-laptop`).
+        node_id: String,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Inspect this node's Post-Quantum certificate, Cluster CA status, and issued/revoked devices.
+    Certs {
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Manage Cluster CA-signed global ACL policy (`SignedPolicy`) distributed across all nodes.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HiveDeployAction {
+    /// Generate a starter `hive.toml` configuration file for `anix-agent daemon`.
+    Init {
+        /// Destination file path (defaults to `~/.config/anix-agent/hive.toml`).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Node ID written into the starter config.
+        #[arg(long, default_value = "local-hive")]
+        node_id: String,
+        /// Overwrite an existing file if present.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Terraform-style dry-run diff comparing `hive.toml` `[[deployment]]` specs against live peers.
+    Plan {
         /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
@@ -376,10 +233,11 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Inspect, replay, or purge failed envelopes archived in the Dead-Letter Queue (DLQ).
-    Dlq {
-        #[command(subcommand)]
-        action: DlqAction,
+    /// Apply `hive.toml` immediately to the running `anix-agent daemon` (reconciles deployments).
+    Apply {
+        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
@@ -411,8 +269,24 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Terraform-style dry-run diff comparing `hive.toml` `[[deployment]]` specs against live peers.
-    Plan {
+    /// Run a lightweight public Hive Relay / DERP hub (blind E2E WebSocket forwarding).
+    Relay {
+        /// TCP listen address (e.g. `0.0.0.0:3777`).
+        #[arg(long, default_value = "0.0.0.0:3777")]
+        bind: SocketAddr,
+        /// Public base URL advertised in `/join.md` (e.g. `https://hive.example.com`).
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Optional shared Mesh token (`ANIX_HIVE_TOKEN`).
+        #[arg(long, env = "ANIX_HIVE_TOKEN")]
+        token: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HiveDebugAction {
+    /// Run a comprehensive local & cluster connectivity health check.
+    Doctor {
         /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
@@ -420,11 +294,61 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Apply `hive.toml` immediately to the running `anix-agent daemon` (reconciles deployments).
-    Apply {
-        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
-        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
-        config: Option<PathBuf>,
+    /// Dry-run candidate ranking for a logical target URI.
+    Resolve {
+        /// Static peers TOML registry (`[[peer]]`).
+        #[arg(long)]
+        peers: Option<PathBuf>,
+        /// Optional directory of `*.toml` peer capability cards.
+        #[arg(long)]
+        peers_dir: Option<PathBuf>,
+        /// Local gateway node ID (excluded from candidates to prevent self-loops).
+        #[arg(long, default_value = "local-hive")]
+        node_id: String,
+        /// Optional comma-separated peer IDs to exclude.
+        #[arg(long)]
+        exclude: Option<String>,
+        /// Logical target URI (`peer://...`, `cap://...`, or `swarm://...`).
+        target: String,
+    },
+    /// Send a raw logically addressed envelope through a Hive gateway Maildir (`Anix-X-To`).
+    Send {
+        /// Gateway Maildir path (defaults to `$ANIX_HIVE` or auto-detected from running daemon).
+        #[arg(long, env = "ANIX_HIVE")]
+        gateway: Option<PathBuf>,
+        /// Logical target URI (`peer://...`, `cap://...`, or `swarm://...`).
+        target: String,
+        /// Wait synchronously for the routed reply (streams progress to stderr, cancels on timeout/Ctrl-C).
+        #[arg(long)]
+        wait: bool,
+        /// Max seconds to wait when `--wait` is enabled (exit 124 on timeout).
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Remaining max hops (`Anix-X-Hop-Limit`).
+        #[arg(long, default_value_t = 4)]
+        hop_limit: u8,
+        /// Optional budget propagated in `Anix-X-Budget`.
+        #[arg(long)]
+        budget: Option<u64>,
+        /// Optional sender label (`Anix-From`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional comma-separated peer IDs to exclude (`Anix-X-Exclude`).
+        #[arg(long)]
+        exclude: Option<String>,
+        /// Optional idempotency key (`Anix-X-Idempotency-Key`) preventing duplicate execution on retry.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Optional explicit distributed trace ID (`Anix-X-Trace-Id`).
+        #[arg(long)]
+        trace_id: Option<String>,
+        /// Message body (reads stdin if omitted).
+        message: Vec<String>,
+    },
+    /// Inspect, replay, or purge failed envelopes archived in the Dead-Letter Queue (DLQ).
+    Dlq {
+        #[command(subcommand)]
+        action: DlqAction,
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
@@ -474,259 +398,20 @@ pub enum DlqAction {
 
 pub fn run(command: HiveCommand) -> ExitCode {
     match command {
-        HiveCommand::Up {
-            config,
-            spawner,
-            no_spawner,
-            webui,
-            no_webui,
-            verbose,
-        } => {
-            let cfg_path = config.unwrap_or_else(resolve_default_config_path);
-            let mut cfg = match HiveStackConfig::load(&cfg_path) {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!(
-                        "anix-agent hive up: {err}\n  tip: run `anix-agent hive init` to generate a starter `{}`",
-                        user_config_path().display()
-                    );
-                    return ExitCode::FAILURE;
-                }
-            };
-            if spawner {
-                cfg.spawner.enabled = true;
-            } else if no_spawner {
-                cfg.spawner.enabled = false;
-            }
-            if webui {
-                cfg.webui.enabled = true;
-            } else if no_webui {
-                cfg.webui.enabled = false;
-            }
-            if verbose {
-                cfg.verbose = true;
-            }
-            let shutdown = install_shutdown_handler();
-            match run_stack(cfg, shutdown) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("anix-agent hive up: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        HiveCommand::Init {
-            output,
+        HiveCommand::Status { json, socket } => run_status(json, socket),
+        HiveCommand::Join {
+            target,
             node_id,
-            force,
-        } => {
-            let path = output.unwrap_or_else(user_config_path);
-            if path.exists() && !force {
-                eprintln!(
-                    "anix-agent hive init: `{}` already exists (pass `--force` to overwrite)",
-                    path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-                && let Err(err) = fs::create_dir_all(parent)
-            {
-                eprintln!(
-                    "anix-agent hive init: failed creating `{}`: {err}",
-                    parent.display()
-                );
-                return ExitCode::FAILURE;
-            }
-            if let Err(err) = fs::write(&path, starter_config_toml(&node_id)) {
-                eprintln!(
-                    "anix-agent hive init: failed writing `{}`: {err}",
-                    path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-            println!("wrote starter config to {}", path.display());
-            ExitCode::SUCCESS
-        }
-        HiveCommand::Daemon {
-            node_id,
-            inbox,
-            peers,
-            peers_dir,
-            plugins_dir,
             listen,
             advertise,
-            lan_hint,
-            token,
-            seeds,
-            join_md,
-            poll_ms,
-            max_attempts,
-            default_timeout_ms,
-            verbose,
-        } => {
-            let cfg = DaemonConfig {
-                node_id,
-                inbox_dir: inbox,
-                peers_file: peers,
-                peers_dir,
-                plugins_dir,
-                listen_addr: listen,
-                advertise_addr: advertise.clone(),
-                lan_hint,
-                token,
-                identity_dir: None,
-                acl_rules: Vec::new(),
-                seeds,
-                relay_url: None,
-                direct_reachable: advertise.is_some(),
-                labels: BTreeMap::new(),
-                taints: Vec::new(),
-                join_md_path: join_md,
-                poll_interval_ms: poll_ms,
-                reload_interval_ms: 2_000,
-                gossip_interval_ms: 30_000,
-                peer_lease_timeout_ms: 90_000,
-                max_attempts,
-                default_timeout_ms,
-                verbose,
-            };
-            match HiveGateway::open(cfg) {
-                Ok(mut gw) => {
-                    if let Some(addr) = gw.mesh_local_addr() {
-                        eprintln!(
-                            "anix-agent hive daemon ready (node={}, peers={}, listen={}, advertise={})",
-                            gw.router().node_id(),
-                            gw.router().peer_states().len(),
-                            addr,
-                            gw.mesh_advertise().unwrap_or_default()
-                        );
-                    } else {
-                        eprintln!(
-                            "anix-agent hive daemon ready (node={}, peers={})",
-                            gw.router().node_id(),
-                            gw.router().peer_states().len()
-                        );
-                    }
-                    let shutdown = install_shutdown_handler();
-                    gw.run_until(shutdown);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("anix-agent hive daemon: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        HiveCommand::Spawner {
-            node_id,
-            state_dir,
-            peers_dir,
-            agents_dir,
-            max_agents,
-            poll_ms,
-            verbose,
-        } => {
-            let mut cfg = SpawnerConfig {
-                node_id,
-                state_dir,
-                peers_dir,
-                max_agents,
-                poll_interval_ms: poll_ms,
-                verbose,
-                ..Default::default()
-            };
-            if agents_dir.is_some() {
-                cfg.agents_dir = agents_dir;
-            }
-            match AgentSpawner::open(cfg) {
-                Ok(mut sp) => {
-                    eprintln!(
-                        "anix-agent hive spawner ready (inbox={}, peer_card={})",
-                        sp.inbox_dir().display(),
-                        sp.peer_card_path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "in-memory".into())
-                    );
-                    let shutdown = install_shutdown_handler();
-                    sp.run_until(shutdown);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("anix-hive spawner: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        HiveCommand::Send {
-            gateway,
-            target,
-            wait,
-            timeout,
-            hop_limit,
-            budget,
-            from,
-            exclude,
-            idempotency_key,
-            trace_id,
-            message,
-        } => run_send(
-            gateway,
-            target,
-            wait,
-            timeout,
-            hop_limit,
-            budget,
-            from,
-            exclude,
-            idempotency_key,
-            trace_id,
-            message,
+            no_listen,
+            labels,
+            taints,
+            config,
+            socket,
+        } => run_join(
+            target, node_id, listen, advertise, no_listen, labels, taints, config, socket,
         ),
-        HiveCommand::Resolve {
-            peers,
-            peers_dir,
-            node_id,
-            exclude,
-            target,
-        } => run_resolve(peers, peers_dir, node_id, exclude, target),
-        HiveCommand::Peers { peers, peers_dir } => run_peers(peers, peers_dir),
-        HiveCommand::Relay {
-            bind,
-            advertise,
-            token,
-        } => match run_relay_server(bind, advertise, token) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("anix-agent hive relay: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        HiveCommand::Invite {
-            port,
-            role,
-            ttl,
-            uses,
-            tags,
-            plain,
-            no_save,
-            config,
-            socket,
-        } => run_invite(port, role, ttl, uses, tags, plain, no_save, config, socket),
-        HiveCommand::Revoke {
-            node_id,
-            config,
-            socket,
-        } => run_revoke(node_id, config, socket),
-        HiveCommand::Certs { config } => run_certs(config),
-        HiveCommand::Policy { action } => match action {
-            PolicyAction::Show { json, config } => run_policy_show(json, config),
-            PolicyAction::Apply {
-                json,
-                config,
-                socket,
-            } => run_policy_apply(json, config, socket),
-        },
         HiveCommand::Exec {
             target,
             cwd,
@@ -752,49 +437,142 @@ pub fn run(command: HiveCommand) -> ExitCode {
             json,
             socket,
         } => run_inbox(unread, ack, delete, json, socket),
-        HiveCommand::Join {
-            target,
-            node_id,
-            listen,
-            advertise,
-            no_listen,
-            labels,
-            taints,
-            config,
-            socket,
-        } => run_join(
-            target, node_id, listen, advertise, no_listen, labels, taints, config, socket,
-        ),
-        HiveCommand::Status { socket } => run_status(socket),
         HiveCommand::Ping {
             target,
             count,
             timeout,
             socket,
         } => run_ping(target, count, timeout, socket),
-        HiveCommand::Doctor { config, socket } => run_doctor(config, socket),
-        HiveCommand::Dlq { action, socket } => run_dlq(action, socket),
-        HiveCommand::Register {
-            id,
-            endpoint,
-            capabilities,
-            labels,
-            taints,
-            ttl,
-            once,
-            socket,
-        } => run_register(
-            id,
-            endpoint,
-            capabilities,
-            labels,
-            taints,
-            ttl,
-            once,
-            socket,
-        ),
-        HiveCommand::Plan { config, socket } => run_plan(config, socket),
-        HiveCommand::Apply { config, socket } => run_apply(config, socket),
+        HiveCommand::Auth { action } => match action {
+            HiveAuthAction::Invite {
+                port,
+                role,
+                ttl,
+                uses,
+                tags,
+                plain,
+                no_save,
+                config,
+                socket,
+            } => run_invite(port, role, ttl, uses, tags, plain, no_save, config, socket),
+            HiveAuthAction::Revoke {
+                node_id,
+                config,
+                socket,
+            } => run_revoke(node_id, config, socket),
+            HiveAuthAction::Certs { config } => run_certs(config),
+            HiveAuthAction::Policy { action } => match action {
+                PolicyAction::Show { json, config } => run_policy_show(json, config),
+                PolicyAction::Apply {
+                    json,
+                    config,
+                    socket,
+                } => run_policy_apply(json, config, socket),
+            },
+        },
+        HiveCommand::Deploy { action } => match action {
+            HiveDeployAction::Init {
+                output,
+                node_id,
+                force,
+            } => {
+                let path = output.unwrap_or_else(user_config_path);
+                if path.exists() && !force {
+                    eprintln!(
+                        "anix-agent hive deploy init: `{}` already exists (pass `--force` to overwrite)",
+                        path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(err) = fs::create_dir_all(parent)
+                {
+                    eprintln!(
+                        "anix-agent hive deploy init: failed creating `{}`: {err}",
+                        parent.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if let Err(err) = fs::write(&path, starter_config_toml(&node_id)) {
+                    eprintln!(
+                        "anix-agent hive deploy init: failed writing `{}`: {err}",
+                        path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                println!("wrote starter config to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            HiveDeployAction::Plan { config, socket } => run_plan(config, socket),
+            HiveDeployAction::Apply { config, socket } => run_apply(config, socket),
+            HiveDeployAction::Register {
+                id,
+                endpoint,
+                capabilities,
+                labels,
+                taints,
+                ttl,
+                once,
+                socket,
+            } => run_register(
+                id,
+                endpoint,
+                capabilities,
+                labels,
+                taints,
+                ttl,
+                once,
+                socket,
+            ),
+            HiveDeployAction::Relay {
+                bind,
+                advertise,
+                token,
+            } => match run_relay_server(bind, advertise, token) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("anix-agent hive deploy relay: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        HiveCommand::Debug { action } => match action {
+            HiveDebugAction::Doctor { config, socket } => run_doctor(config, socket),
+            HiveDebugAction::Resolve {
+                peers,
+                peers_dir,
+                node_id,
+                exclude,
+                target,
+            } => run_resolve(peers, peers_dir, node_id, exclude, target),
+            HiveDebugAction::Send {
+                gateway,
+                target,
+                wait,
+                timeout,
+                hop_limit,
+                budget,
+                from,
+                exclude,
+                idempotency_key,
+                trace_id,
+                message,
+            } => run_send(
+                gateway,
+                target,
+                wait,
+                timeout,
+                hop_limit,
+                budget,
+                from,
+                exclude,
+                idempotency_key,
+                trace_id,
+                message,
+            ),
+            HiveDebugAction::Dlq { action, socket } => run_dlq(action, socket),
+        },
     }
 }
 
@@ -1175,39 +953,6 @@ fn run_resolve(
         }
         Err(err) => {
             eprintln!("anix-agent hive resolve: failed formatting JSON: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_peers(peers: Option<PathBuf>, peers_dir: Option<PathBuf>) -> ExitCode {
-    if peers.is_none() && peers_dir.is_none() {
-        if let Ok(topo) = fetch_live_topology(None) {
-            return match serde_json::to_string_pretty(&topo.peers) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("anix-agent hive peers: {err}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-    }
-    match registry::load_peers(peers.as_deref(), peers_dir.as_deref()) {
-        Ok(cards) => match serde_json::to_string_pretty(&cards) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("anix-agent hive peers: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Err(err) => {
-            eprintln!("anix-agent hive peers: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1689,7 +1434,9 @@ fn run_invite(
     println!("  # Paste on the joining Mac / Windows / Linux host (single-use, MITM-pinned):");
     println!("  {cmd}");
     println!();
-    println!("  tip: revoke any device individually later via `anix-agent hive revoke <node_id>`.");
+    println!(
+        "  tip: revoke any device individually later via `anix-agent hive auth revoke <node_id>`."
+    );
     ExitCode::SUCCESS
 }
 
@@ -1707,7 +1454,7 @@ fn run_join(
 ) -> ExitCode {
     if target.is_none() && advertise.is_none() && listen.is_none() {
         eprintln!(
-            "anix-agent hive join: provide a PQ enrollment ticket (`anixjoin1_...`) generated via `anix-agent hive invite`, or a relay (`https://vps:3777`)"
+            "anix-agent hive join: provide a PQ enrollment ticket (`anixjoin1_...`) generated via `anix-agent hive auth invite`, or a relay (`https://vps:3777`)"
         );
         return ExitCode::from(2);
     }
@@ -1804,7 +1551,7 @@ fn run_join(
             ));
         } else if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
             eprintln!(
-                "anix-agent hive join: legacy plaintext/token `anixh://` join has been removed; generate a Post-Quantum enrollment ticket via `anix-agent hive invite` on the primary host and run `anix-agent hive join <anixjoin1_...>`"
+                "anix-agent hive join: legacy plaintext/token `anixh://` join has been removed; generate a Post-Quantum enrollment ticket via `anix-agent hive auth invite` on the primary host and run `anix-agent hive join <anixjoin1_...>`"
             );
             return ExitCode::from(2);
         } else {
@@ -2051,7 +1798,7 @@ fn run_certs(config: Option<PathBuf>) -> ExitCode {
     println!("◈ anix-agent hive certs  ({})", store.dir().display());
     if !store.has_enrolled_identity() {
         println!(
-            "  status: not enrolled (run `anix-agent hive invite` on primary host or `anix-agent hive join <ticket>`)"
+            "  status: not enrolled (run `anix-agent hive auth invite` on primary host or `anix-agent hive join <ticket>`)"
         );
         return ExitCode::SUCCESS;
     }
@@ -2116,9 +1863,21 @@ fn run_certs(config: Option<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_status(socket: Option<PathBuf>) -> ExitCode {
+fn run_status(as_json: bool, socket: Option<PathBuf>) -> ExitCode {
     match fetch_live_topology(socket) {
         Ok(topo) => {
+            if as_json {
+                match serde_json::to_string_pretty(&topo) {
+                    Ok(out) => {
+                        println!("{out}");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("anix-agent hive status: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             println!("◈ anix-agent hive status");
             println!("  node:    {} ({}/{})", topo.node_id, topo.os, topo.arch);
             if let Some(ref listen) = topo.listen {
@@ -2145,7 +1904,7 @@ fn run_status(socket: Option<PathBuf>) -> ExitCode {
                 );
             } else if topo.listen.is_none() && topo.peers.is_empty() {
                 println!(
-                    "  relay:   local-only (run `anix-agent hive invite` or `anix-agent hive join <url>`)"
+                    "  relay:   local-only (run `anix-agent hive auth invite` or `anix-agent hive join <ticket>`)"
                 );
             } else {
                 println!("  relay:   none (P2P mode)");
@@ -2164,7 +1923,7 @@ fn run_status(socket: Option<PathBuf>) -> ExitCode {
             println!("  caps:    {}", topo.capabilities.join(", "));
             if topo.dlq_count > 0 {
                 println!(
-                    "  dlq:     {} failed message(s) (run `anix-agent hive dlq list`)",
+                    "  dlq:     {} failed message(s) (run `anix-agent hive debug dlq list`)",
                     topo.dlq_count
                 );
             }
@@ -2290,7 +2049,7 @@ fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
                 if cfg.listen.is_some() && cfg.token.is_none() {
                     warnings += 1;
                     println!(
-                        "  [warn] security: TCP listener `{}` has no token set (run `anix-agent hive invite` to generate one)",
+                        "  [warn] security: TCP listener `{}` has no token set (run `anix-agent hive auth invite` to generate one)",
                         cfg.listen.as_deref().unwrap_or("")
                     );
                 }
@@ -2305,7 +2064,7 @@ fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
         }
     } else {
         println!(
-            "  [info] config: {} not yet created (local-only mode; run `anix-agent hive invite` or `hive join`)",
+            "  [info] config: {} not yet created (local-only mode; run `anix-agent hive auth invite` or `hive join`)",
             cfg_path.display()
         );
     }
@@ -2376,7 +2135,7 @@ fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
             if t.dlq_count > 0 {
                 warnings += 1;
                 println!(
-                    "  [warn] dlq: {} failed message(s) in `{}` (run `anix-agent hive dlq list`)",
+                    "  [warn] dlq: {} failed message(s) in `{}` (run `anix-agent hive debug dlq list`)",
                     t.dlq_count,
                     info.dlq_dir.display()
                 );
@@ -2830,6 +2589,31 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
     ExitCode::SUCCESS
 }
 
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'_'
+                    | b'-'
+                    | b'.'
+                    | b'/'
+                    | b':'
+                    | b'='
+                    | b'@'
+                    | b'+'
+                    | b','
+            )
+        })
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exec(
     target: String,
@@ -2854,7 +2638,18 @@ fn run_exec(
         .unwrap_or(target.trim())
         .to_ascii_lowercase();
     let cap_uri = format!("cap://exec.{peer_id}");
-    let command_str = cmd.join(" ");
+    // If the user passed a single command string (e.g. `hive exec node -- "cargo test && ls"`),
+    // forward it verbatim to the remote shell; if multiple argv tokens were passed
+    // (e.g. `hive exec node -- wc -c 'a b.txt'`), POSIX-quote each token containing whitespace or
+    // shell metacharacters so remote `sh -c` preserves exact argument boundaries.
+    let command_str = if cmd.len() == 1 {
+        cmd[0].clone()
+    } else {
+        cmd.iter()
+            .map(|arg| shell_quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let req_json = serde_json::json!({
         "cmd": command_str,
         "cwd": cwd,

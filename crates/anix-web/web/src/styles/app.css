@@ -1622,6 +1622,36 @@ a:hover {
   object-fit: cover;
 }
 
+.dsh-user-media-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.dsh-user-media-link {
+  display: inline-block;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  line-height: 0;
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.dsh-user-media-link:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.dsh-user-media-img {
+  display: block;
+  max-width: 260px;
+  max-height: 220px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
 .dsh-composer-textarea {
   width: 100%;
   min-height: 36px;

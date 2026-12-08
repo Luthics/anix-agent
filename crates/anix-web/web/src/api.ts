@@ -28,6 +28,12 @@ function nodePrefix(nodeId: string | null = activeApiNodeId): string {
   return nodeId ? `/api/nodes/${encodeURIComponent(nodeId)}` : '';
 }
 
+export function resolveMediaUrl(url: string, nodeId: string | null = activeApiNodeId): string {
+  if (!url || !url.startsWith('/api/media/')) return url;
+  const prefix = nodePrefix(nodeId);
+  return prefix ? `${prefix}${url}` : url;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -193,10 +199,11 @@ export async function uploadMedia(
 ): Promise<UploadedMediaDto> {
   const form = new FormData();
   form.append('file', file, file.name || 'image.png');
-  return requestJson<UploadedMediaDto>(`${nodePrefix(nodeId)}/api/media`, {
+  const dto = await requestJson<UploadedMediaDto>(`${nodePrefix(nodeId)}/api/media`, {
     method: 'POST',
     body: form,
   });
+  return { ...dto, url: resolveMediaUrl(dto.url, nodeId) };
 }
 
 // Local gateway Hive endpoints (always routed to the local daemon)

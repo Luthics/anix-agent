@@ -149,6 +149,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const expandedSessionsRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef<number>(0);
   const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
   const rafRef = useRef<number | null>(null);
@@ -212,12 +213,20 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
     setSnapshot((prev) => {
       if (!prev || prev.session_id !== sid) return prev;
+      const hadReset = batch.some((p) => p.op === 'reset');
       const items = applyTimelinePatches(prev.timeline.items, batch);
       const lastSeq = batch[batch.length - 1];
       const seq = 'seq' in lastSeq ? lastSeq.seq : lastSeq.item.seq;
+      const deltaLen = items.length - prev.timeline.items.length;
+      const prevTotal = prev.timeline.total_items ?? prev.timeline.items.length;
       return {
         ...prev,
-        timeline: { seq, items },
+        timeline: {
+          seq,
+          items,
+          truncated: hadReset ? false : prev.timeline.truncated,
+          total_items: hadReset ? items.length : Math.max(items.length, prevTotal + deltaLen),
+        },
       };
     });
   }, []);
@@ -262,7 +271,8 @@ export function useWorkbench(activeNodeId: string | null = null) {
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(sessionId);
-      sendCommand({ type: 'subscribe', session_id: sessionId, limit_turns: DEFAULT_TURN_WINDOW });
+      const limit = expandedSessionsRef.current.has(sessionId) ? undefined : DEFAULT_TURN_WINDOW;
+      sendCommand({ type: 'subscribe', session_id: sessionId, limit_turns: limit });
     },
     [sendCommand, snapshot?.session_id],
   );
@@ -270,6 +280,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const loadFullHistory = useCallback(() => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
+    expandedSessionsRef.current.add(sid);
     lastSeqRef.current = 0;
     pendingPatchesRef.current.clear();
     sendCommand({ type: 'subscribe', session_id: sid });
@@ -355,33 +366,44 @@ export function useWorkbench(activeNodeId: string | null = null) {
     const connect = () => {
       if (closed) return;
       setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+      const prevWs = wsRef.current;
+      if (prevWs) {
+        prevWs.onopen = null;
+        prevWs.onmessage = null;
+        prevWs.onclose = null;
+        prevWs.onerror = null;
+        prevWs.close();
+      }
       const ws = new WebSocket(buildWsUrl(activeNodeId));
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed || wsRef.current !== ws) return;
         attempt = 0;
         setWsStatus('connected');
         const wanted = activeSessionIdRef.current;
         if (wanted) {
           const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
+          const limit = expandedSessionsRef.current.has(wanted) ? undefined : DEFAULT_TURN_WINDOW;
           ws.send(
             JSON.stringify({
               type: 'subscribe',
               session_id: wanted,
               since_seq: since,
-              limit_turns: DEFAULT_TURN_WINDOW,
+              limit_turns: limit,
             }),
           );
         }
         void fetchHost(activeNodeId)
           .then((info) => {
-            if (!closed) setHost(info);
+            if (!closed && wsRef.current === ws) setHost(info);
           })
           .catch(() => {});
         void refreshSessions();
       };
 
       ws.onmessage = (ev) => {
+        if (closed || wsRef.current !== ws) return;
         let msg: ServerEvent;
         try {
           msg = JSON.parse(ev.data as string) as ServerEvent;
@@ -396,7 +418,9 @@ export function useWorkbench(activeNodeId: string | null = null) {
                 ? msg.session_id
                 : null;
           const matchesActive =
-            !sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null;
+            msg.type === 'snapshot'
+              ? activeSessionIdRef.current === null || sid === activeSessionIdRef.current
+              : !sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null;
           if (matchesActive) {
             if (msg.type === 'snapshot') {
               // Always adopt the authoritative snapshot cursor (including after a daemon restart
@@ -407,12 +431,16 @@ export function useWorkbench(activeNodeId: string | null = null) {
             } else if (msg._seq > 0 && msg._seq < lastSeqRef.current) {
               // Daemon restarted and sequence counter rolled back; request a full snapshot.
               lastSeqRef.current = 0;
-              if (activeSessionIdRef.current && ws.readyState === WebSocket.OPEN) {
+              const curSid = activeSessionIdRef.current;
+              if (curSid && ws.readyState === WebSocket.OPEN) {
+                const limit = expandedSessionsRef.current.has(curSid)
+                  ? undefined
+                  : DEFAULT_TURN_WINDOW;
                 ws.send(
                   JSON.stringify({
                     type: 'subscribe',
-                    session_id: activeSessionIdRef.current,
-                    limit_turns: DEFAULT_TURN_WINDOW,
+                    session_id: curSid,
+                    limit_turns: limit,
                   }),
                 );
               }
@@ -513,6 +541,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
         wsRef.current = null;
         if (closed) return;
         attempt += 1;
@@ -532,7 +561,15 @@ export function useWorkbench(activeNodeId: string | null = null) {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
-      wsRef.current?.close();
+      const cur = wsRef.current;
+      if (cur) {
+        cur.onopen = null;
+        cur.onmessage = null;
+        cur.onclose = null;
+        cur.onerror = null;
+        cur.close();
+        wsRef.current = null;
+      }
     };
   }, [
     activeNodeId,

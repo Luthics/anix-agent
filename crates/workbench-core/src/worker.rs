@@ -1047,11 +1047,26 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let supports_load_session = f
+                    .get("supports_load_session")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let available_commands: Vec<String> = f
+                    .get("available_commands")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if session_id.is_some()
                     || !available_models.is_empty()
                     || thought_level.is_some()
                     || thought_config_id.is_some()
                     || !available_thought_levels.is_empty()
+                    || supports_load_session
+                    || !available_commands.is_empty()
                 {
                     Some(Box::new(AcpRunStartMeta {
                         session_id,
@@ -1059,6 +1074,8 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                         thought_level,
                         thought_config_id,
                         available_thought_levels,
+                        supports_load_session,
+                        available_commands,
                     }))
                 } else {
                     None

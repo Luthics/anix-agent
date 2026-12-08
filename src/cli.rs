@@ -99,18 +99,18 @@ pub enum SubCommand {
     #[command(name = "web")]
     Web(Box<WebCliArgs>),
 
-    /// Inspect or message sibling workbench sessions (`list`, `read`, `send`).
+    /// Inspect or message local or remote workbench sessions (`list`, `read`, `send`).
     #[command(name = "session")]
     Session(Box<SessionCliArgs>),
 
-    /// Hive Agent Mesh management, invitations, routing, and declarative deployments.
+    /// Hive Agent Mesh (status, join, exec, notify, inbox, ping, auth, deploy, debug).
     #[command(name = "hive")]
     Hive {
         #[command(subcommand)]
         command: Box<HiveCommand>,
     },
 
-    /// Agent Client Protocol (ACP) peer bridge, capability probe, orchestrator MCP, and one-shot runner.
+    /// Heterogeneous local ACP agents (`list`, `run`, `probe`).
     #[command(name = "acp")]
     Acp {
         #[command(subcommand)]
@@ -144,7 +144,7 @@ pub enum SubCommand {
     },
 
     /// Internal shell approval wrapper invoked by `anix` via `--shell "anix-agent approve-wrap --ipc <SOCK> -- <SHELL>"`.
-    #[command(name = "approve-wrap")]
+    #[command(name = "approve-wrap", hide = true)]
     ApproveWrap {
         /// Path to the parent `anix-agent` Unix domain socket.
         #[arg(long = "ipc", value_name = "SOCK")]

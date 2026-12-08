@@ -117,8 +117,8 @@ fn build_mcp_instructions() -> String {
     format!(
         "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
          - Local heterogeneous subagents: use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `cancel`).\n\
-         - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> --body <b>`, `anix-agent hive inbox`.\n\
-         - Local sibling sessions (CLI): `anix-agent session list`, `anix-agent session read <id> --tail 10`, `anix-agent session send <id> \"<msg>\"` (use `--notify` to report passively without interrupting)."
+         - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
+         - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send <id> \"<msg>\"` (use `--notify` to report passively without interrupting)."
     )
 }
 
@@ -355,8 +355,8 @@ mod tests {
         let instr = build_mcp_instructions();
         assert!(instr.contains("anix-agent hive exec"));
         assert!(instr.contains("anix-agent hive notify"));
-        assert!(instr.contains("anix-agent session list"));
-        assert!(instr.contains("anix-agent session read"));
-        assert!(instr.contains("anix-agent session send"));
+        assert!(!instr.contains("--body"));
+        assert!(instr.contains("anix-agent session"));
+        assert!(instr.contains("--node <peer>"));
     }
 }

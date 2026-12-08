@@ -224,9 +224,9 @@ export function App() {
   }, [activeView, handleChangeView, newModalOpen, spawnModalOpen, snapshot?.capabilities.supports_wal_tree]);
 
   const handleSend = useCallback(
-    (text: string, mediaIds: string[] = []) => {
-      if (!snapshot) return;
-      sendCommand({
+    (text: string, mediaIds: string[] = []): boolean => {
+      if (!snapshot) return false;
+      return sendCommand({
         type: 'send_prompt',
         session_id: snapshot.session_id,
         worker_id: snapshot.focused_worker,

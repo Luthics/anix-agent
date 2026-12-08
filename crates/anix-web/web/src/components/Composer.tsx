@@ -44,7 +44,7 @@ interface ComposerProps {
   onSelectDirectory: (dir: string) => void;
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
-  onSend: (text: string, mediaIds: string[]) => void;
+  onSend: (text: string, mediaIds: string[]) => boolean;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
@@ -148,23 +148,40 @@ export function Composer({
 
   const sessionId = snapshot?.session_id;
   const isBusy = Boolean(focusedWorker?.busy);
-  const timelineLen = snapshot?.timeline.items.length ?? 0;
+  const workerTotalTurns = focusedWorker?.total_turns ?? 0;
   const workerCtxTokens = focusedWorker?.context?.tokens ?? null;
   const workerModel = focusedWorker?.model ?? '';
+  const loadedCtxSidRef = useRef<string | null>(null);
 
-  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & telemetry updates
+  // Immediately clear stale bottom-dock stats when switching sessions so previous session's
+  // turns/tokens/context never flash onto the newly selected session.
+  useEffect(() => {
+    setCtxBreakdown(null);
+    loadedCtxSidRef.current = null;
+  }, [sessionId]);
+
+  // Populate DSH bottom dock (Activity / Usage / ContextMeter) on session open and turn/telemetry
+  // milestones — intentionally NOT on every timeline item/tool delta — with debouncing after initial load.
   useEffect(() => {
     if (!sessionId || variant !== 'docked') return;
     let cancelled = false;
-    fetchContext(sessionId)
-      .then((res) => {
-        if (!cancelled) setCtxBreakdown(res);
-      })
-      .catch(() => {});
+    const isInitialForSession = loadedCtxSidRef.current !== sessionId;
+    const delayMs = isInitialForSession ? 0 : 300;
+    const timer = window.setTimeout(() => {
+      fetchContext(sessionId)
+        .then((res) => {
+          if (!cancelled) {
+            loadedCtxSidRef.current = sessionId;
+            setCtxBreakdown(res);
+          }
+        })
+        .catch(() => {});
+    }, delayMs);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [sessionId, variant, isBusy, timelineLen, workerCtxTokens, workerModel]);
+  }, [sessionId, variant, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -420,10 +437,11 @@ export function Composer({
       }
     }
 
-    onSend(
+    const sent = onSend(
       trimmed,
       attachments.map((a) => a.id),
     );
+    if (!sent) return;
     setText('');
     setCursor(0);
     setAttachments([]);
@@ -842,10 +860,19 @@ export function Composer({
             setCursor(el.selectionStart ?? el.value.length);
           }}
           onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files || []);
-            if (files.some((f) => f.type.startsWith('image/'))) {
+            const directFiles = Array.from(e.clipboardData.files || []).filter((f) =>
+              f.type.startsWith('image/'),
+            );
+            const itemFiles =
+              directFiles.length > 0
+                ? directFiles
+                : Array.from(e.clipboardData.items || [])
+                    .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                    .map((it) => it.getAsFile())
+                    .filter((f): f is File => f !== null);
+            if (itemFiles.length > 0) {
               e.preventDefault();
-              void handleFiles(files);
+              void handleFiles(itemFiles);
             }
           }}
           onKeyDown={(e) => {

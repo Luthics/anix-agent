@@ -22,6 +22,15 @@ pub enum DeltaField {
     AssistantText,
 }
 
+/// Media attachment reference rendered on a user timeline bubble.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineMedia {
+    pub id: String,
+    pub url: String,
+    pub mime: String,
+    pub filename: String,
+}
+
 /// Structured conversation / execution item stored in a session timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -31,6 +40,8 @@ pub enum TimelineItemKind {
         text: String,
         #[serde(default)]
         steering: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<TimelineMedia>,
     },
     Reasoning {
         worker_id: String,
