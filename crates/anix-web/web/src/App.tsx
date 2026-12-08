@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, Folder, Loader2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
+import { HiveCanvas } from './components/HiveCanvas';
+import { HiveInspector } from './components/HiveInspector';
 import { InspectorPanel } from './components/InspectorPanel';
 import { NewSessionModal } from './components/NewSessionModal';
 import { Sidebar } from './components/Sidebar';
+import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
+import { useHiveMesh } from './hooks/useHiveMesh';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
-import { shortPath } from './lib/format';
 
 const STARTERS = [
   'Summarize this repository architecture',
@@ -33,6 +36,19 @@ function HeroBrandMark() {
 
 export function App() {
   const { pref: themePref, setPref: setThemePref } = useTheme();
+  const [activeView, setActiveView] = useState<'chat' | 'hive'>(() =>
+    window.location.hash === '#/hive' ? 'hive' : 'chat',
+  );
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [selectedHiveNodeId, setSelectedHiveNodeId] = useState<string | null>(null);
+  const [highlightedHiveEdge, setHighlightedHiveEdge] = useState<{
+    from: string;
+    to: string;
+  } | null>(null);
+  const [spawnModalOpen, setSpawnModalOpen] = useState(false);
+
+  const hiveMesh = useHiveMesh(true);
+
   const {
     host,
     sessions,
@@ -46,7 +62,60 @@ export function App() {
     removeSession,
     pushToast,
     dismissToast,
-  } = useWorkbench();
+  } = useWorkbench(activeNodeId);
+
+  const handleChangeView = useCallback((view: 'chat' | 'hive') => {
+    setActiveView(view);
+    const desiredHash = view === 'hive' ? '#/hive' : '';
+    if (window.location.hash !== desiredHash) {
+      window.history.replaceState(null, '', desiredHash || window.location.pathname + window.location.search);
+    }
+  }, []);
+
+  const handleSwitchNode = useCallback(
+    (nodeId: string | null) => {
+      if (nodeId === activeNodeId) return;
+      setActiveNodeId(nodeId);
+      pushToast(
+        nodeId ? `Switched device → ${nodeId}` : 'Switched back to this computer',
+        'info',
+      );
+    },
+    [activeNodeId, pushToast],
+  );
+
+  const handleChatOnNode = useCallback(
+    (nodeId: string | null) => {
+      handleSwitchNode(nodeId);
+      handleChangeView('chat');
+    },
+    [handleSwitchNode, handleChangeView],
+  );
+
+  const recentDirs = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    if (snapshot?.cwd) {
+      seen.add(snapshot.cwd);
+      list.push(snapshot.cwd);
+    }
+    if (host?.cwd && !seen.has(host.cwd)) {
+      seen.add(host.cwd);
+      list.push(host.cwd);
+    }
+    for (const s of sessions) {
+      if (s.cwd && !seen.has(s.cwd)) {
+        seen.add(s.cwd);
+        list.push(s.cwd);
+      }
+    }
+    return list;
+  }, [snapshot?.cwd, host?.cwd, sessions]);
+
+  const hiveOnlineCount = useMemo(
+    () => (hiveMesh.mesh?.nodes ?? []).filter((n) => n.online).length,
+    [hiveMesh.mesh],
+  );
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(260);
@@ -88,21 +157,30 @@ export function App() {
       if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
+      } else if (mod && e.key === '1') {
+        e.preventDefault();
+        handleChangeView('chat');
+      } else if (mod && e.key === '2') {
+        e.preventDefault();
+        handleChangeView('hive');
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
-        setInspectorTab((prev) =>
-          prev ? null : snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff',
-        );
+        if (activeView === 'chat') {
+          setInspectorTab((prev) =>
+            prev ? null : snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff',
+          );
+        }
       } else if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setNewModalOpen((v) => !v);
-      } else if (e.key === 'Escape' && newModalOpen) {
+      } else if (e.key === 'Escape' && (newModalOpen || spawnModalOpen)) {
         setNewModalOpen(false);
+        setSpawnModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [newModalOpen, snapshot?.capabilities.supports_wal_tree]);
+  }, [activeView, handleChangeView, newModalOpen, spawnModalOpen, snapshot?.capabilities.supports_wal_tree]);
 
   const handleSend = useCallback(
     (text: string, mediaIds: string[] = []) => {
@@ -367,6 +445,26 @@ export function App() {
       host={host}
       snapshot={snapshot}
       fallbackModel={activeSessionMeta?.model}
+      activeNodeId={activeNodeId}
+      gateways={hiveMesh.gateways}
+      recentDirs={recentDirs}
+      onSelectNode={handleSwitchNode}
+      onSelectDirectory={(dir) => {
+        const acpProf =
+          snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : undefined;
+        void createNewSession({
+          acp_profile: acpProf,
+          cwd: dir,
+          policy: snapshot?.policy,
+        })
+          .then(() => pushToast(`Opened workspace: ${dir}`, 'info'))
+          .catch((e: Error) => pushToast(e.message, 'error'));
+      }}
+      onOpenHiveView={() => handleChangeView('hive')}
+      onOpenNewModal={() => {
+        setNewModalTab('new');
+        setNewModalOpen(true);
+      }}
       onSend={handleSend}
       onSlashCommand={handleSlashCommand}
       onInterrupt={() => {
@@ -413,6 +511,11 @@ export function App() {
         dragging={sidebarDragging}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        activeView={activeView}
+        onChangeView={handleChangeView}
+        hiveOnlineCount={hiveOnlineCount}
+        activeNodeId={activeNodeId}
+        onSwitchLocalNode={() => handleSwitchNode(null)}
         host={host}
         sessions={sessions}
         activeSessionId={snapshot?.session_id ?? null}
@@ -436,150 +539,193 @@ export function App() {
         />
       )}
 
-      <main className="dsh-center">
-        <Header
-          isHero={isHero}
-          snapshot={snapshot}
-          wsStatus={wsStatus}
-          inspectorTab={inspectorTab}
-          onToggleInspector={toggleInspector}
-          onFocusWorker={(wid) => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'focus_worker',
-              session_id: snapshot.session_id,
-              worker_id: wid,
-            });
-          }}
-          onRenameSession={(title) => {
-            if (!snapshot) return;
-            sendCommand({
-              type: 'rename_session',
-              session_id: snapshot.session_id,
-              title,
-            });
-          }}
-        />
+      {activeView === 'hive' ? (
+        <>
+          <main className="dsh-center">
+            <HiveCanvas
+              mesh={hiveMesh.mesh}
+              gateways={hiveMesh.gateways}
+              spawnerHosts={hiveMesh.spawnerHosts}
+              entry={hiveMesh.entry}
+              onChangeEntry={hiveMesh.setEntry}
+              sseStatus={hiveMesh.sseStatus}
+              refreshing={hiveMesh.refreshing}
+              onRefresh={() => void hiveMesh.refresh()}
+              selectedNodeId={selectedHiveNodeId}
+              onSelectNode={setSelectedHiveNodeId}
+              highlightedEdge={highlightedHiveEdge}
+              pulses={hiveMesh.pulses}
+              invite={hiveMesh.invite}
+              onLoadInvite={hiveMesh.loadInvite}
+              onOpenSpawnModal={() => setSpawnModalOpen(true)}
+              onChatOnNode={handleChatOnNode}
+            />
+          </main>
 
-        {!snapshot ? (
-          <div className="dsh-hero-root">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
-              <Loader2 size={16} className="dsh-spin" />
-              <span>Connecting to Anix Workbench…</span>
-            </div>
-          </div>
-        ) : isHero ? (
-          <div className="dsh-hero-root">
-            <div className="dsh-hero-stack">
-              <div className="dsh-hero-headline">
-                <span className="dsh-hero-mark">
-                  <HeroBrandMark />
-                </span>
-                <span>Anix Workbench</span>
-                <span className="dsh-hero-sup">
-                  {acpProfile ? `acp:${acpProfile}` : host ? `v${host.version}` : 'local'}
-                </span>
-              </div>
-
-              <div className="dsh-hero-ws-row">
-                <button
-                  type="button"
-                  className="dsh-hero-ws-btn"
-                  title={snapshot.cwd}
-                  onClick={() => {
-                    setNewModalTab('new');
-                    setNewModalOpen(true);
-                  }}
-                >
-                  <Folder size={14} />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {shortPath(snapshot.cwd)}
-                  </span>
-                  <ChevronDown size={13} style={{ color: 'var(--dsw-alias-label-caption)' }} />
-                </button>
-              </div>
-
-              {composerElement('hero')}
-
-              <div className="dsh-hero-starters">
-                {STARTERS.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    className="dsh-starter-pill"
-                    onClick={() => handleSend(s, [])}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <>
-            <Timeline
+          <HiveInspector
+            width={inspectorWidth}
+            onResize={setInspectorWidth}
+            mesh={hiveMesh.mesh}
+            selectedNodeId={selectedHiveNodeId}
+            onSelectNode={setSelectedHiveNodeId}
+            onHighlightEdge={setHighlightedHiveEdge}
+            onTriggerPulse={hiveMesh.triggerPulse}
+            onRefreshMesh={() => void hiveMesh.refresh()}
+            onChatOnNode={handleChatOnNode}
+            onToast={pushToast}
+          />
+        </>
+      ) : (
+        <>
+          <main className="dsh-center">
+            <Header
+              isHero={isHero}
               snapshot={snapshot}
-              onInspectCompaction={() => setInspectorTab('tree')}
-            />
-            <ApprovalBanner
-              approvals={snapshot.pending_approvals}
-              onResolve={(approval_id, decision) =>
+              wsStatus={wsStatus}
+              inspectorTab={inspectorTab}
+              onToggleInspector={toggleInspector}
+              onFocusWorker={(wid) => {
+                if (!snapshot) return;
                 sendCommand({
-                  type: 'resolve_approval',
+                  type: 'focus_worker',
                   session_id: snapshot.session_id,
-                  approval_id,
-                  decision,
-                })
-              }
-            />
-            <ElicitationBanner
-              elicitations={snapshot.pending_elicitations ?? []}
-              onResolve={(elicitation_id, decision) =>
+                  worker_id: wid,
+                });
+              }}
+              onRenameSession={(title) => {
+                if (!snapshot) return;
                 sendCommand({
-                  type: 'resolve_elicitation',
+                  type: 'rename_session',
                   session_id: snapshot.session_id,
-                  elicitation_id,
-                  decision,
-                })
-              }
+                  title,
+                });
+              }}
             />
-            {composerElement('docked')}
-          </>
-        )}
-      </main>
 
-      <InspectorPanel
-        tab={inspectorTab}
-        width={inspectorWidth}
-        onResize={setInspectorWidth}
-        onChangeTab={setInspectorTab}
-        onClose={() => setInspectorTab(null)}
-        snapshot={snapshot}
-        onRewindLeaf={(leaf_id) => {
-          if (!snapshot) return;
-          sendCommand({
-            type: 'rewind_leaf',
-            session_id: snapshot.session_id,
-            leaf_id,
-          });
-        }}
-        onForkLeaf={(leaf_id) => {
-          if (!snapshot) return;
-          sendCommand({
-            type: 'fork_leaf',
-            session_id: snapshot.session_id,
-            leaf_id,
-          });
-        }}
-        onSpawnWorker={(prompt, worktree, fork) => {
-          if (!snapshot) return;
-          sendCommand({
-            type: 'spawn_worker',
-            session_id: snapshot.session_id,
-            prompt: prompt || undefined,
-            worktree,
-            fork,
-          });
+            {!snapshot ? (
+              <div className="dsh-hero-root">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
+                  <Loader2 size={16} className="dsh-spin" />
+                  <span>
+                    {activeNodeId
+                      ? `Connecting to ${activeNodeId}…`
+                      : 'Connecting to Anix Workbench…'}
+                  </span>
+                </div>
+              </div>
+            ) : isHero ? (
+              <div className="dsh-hero-root">
+                <div className="dsh-hero-stack">
+                  <div className="dsh-hero-headline">
+                    <span className="dsh-hero-mark">
+                      <HeroBrandMark />
+                    </span>
+                    <span>Anix Workbench</span>
+                    <span className="dsh-hero-sup">
+                      {activeNodeId
+                        ? activeNodeId
+                        : acpProfile
+                          ? `acp:${acpProfile}`
+                          : host
+                            ? `v${host.version}`
+                            : 'local'}
+                    </span>
+                  </div>
+
+                  {composerElement('hero')}
+
+                  <div className="dsh-hero-starters">
+                    {STARTERS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className="dsh-starter-pill"
+                        onClick={() => handleSend(s, [])}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <Timeline
+                  snapshot={snapshot}
+                  onInspectCompaction={() => setInspectorTab('tree')}
+                />
+                <ApprovalBanner
+                  approvals={snapshot.pending_approvals}
+                  onResolve={(approval_id, decision) =>
+                    sendCommand({
+                      type: 'resolve_approval',
+                      session_id: snapshot.session_id,
+                      approval_id,
+                      decision,
+                    })
+                  }
+                />
+                <ElicitationBanner
+                  elicitations={snapshot.pending_elicitations ?? []}
+                  onResolve={(elicitation_id, decision) =>
+                    sendCommand({
+                      type: 'resolve_elicitation',
+                      session_id: snapshot.session_id,
+                      elicitation_id,
+                      decision,
+                    })
+                  }
+                />
+                {composerElement('docked')}
+              </>
+            )}
+          </main>
+
+          <InspectorPanel
+            tab={inspectorTab}
+            width={inspectorWidth}
+            onResize={setInspectorWidth}
+            onChangeTab={setInspectorTab}
+            onClose={() => setInspectorTab(null)}
+            snapshot={snapshot}
+            onOpenFullHive={() => handleChangeView('hive')}
+            onRewindLeaf={(leaf_id) => {
+              if (!snapshot) return;
+              sendCommand({
+                type: 'rewind_leaf',
+                session_id: snapshot.session_id,
+                leaf_id,
+              });
+            }}
+            onForkLeaf={(leaf_id) => {
+              if (!snapshot) return;
+              sendCommand({
+                type: 'fork_leaf',
+                session_id: snapshot.session_id,
+                leaf_id,
+              });
+            }}
+            onSpawnWorker={(prompt, worktree, fork) => {
+              if (!snapshot) return;
+              sendCommand({
+                type: 'spawn_worker',
+                session_id: snapshot.session_id,
+                prompt: prompt || undefined,
+                worktree,
+                fork,
+              });
+            }}
+          />
+        </>
+      )}
+
+      <SpawnAgentModal
+        open={spawnModalOpen}
+        spawnerHosts={hiveMesh.spawnerHosts}
+        onClose={() => setSpawnModalOpen(false)}
+        onSpawned={(agentId) => {
+          pushToast(`Spawned agent ${agentId}`, 'success');
+          void hiveMesh.refresh();
         }}
       />
 

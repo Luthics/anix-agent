@@ -4,8 +4,12 @@ import {
   ChevronDown,
   Database,
   FileText,
+  Folder,
   Gauge,
+  Laptop,
   Loader2,
+  MoreHorizontal,
+  Network,
   Plus,
   Shield,
   Terminal,
@@ -22,6 +26,7 @@ import {
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
+  GlobalMeshNode,
   HostInfo,
   SessionSnapshot,
   UploadedMediaDto,
@@ -32,6 +37,13 @@ interface ComposerProps {
   host: HostInfo | null;
   snapshot: SessionSnapshot | null;
   fallbackModel?: string | null;
+  activeNodeId: string | null;
+  gateways: GlobalMeshNode[];
+  recentDirs: string[];
+  onSelectNode: (nodeId: string | null) => void;
+  onSelectDirectory: (dir: string) => void;
+  onOpenHiveView: () => void;
+  onOpenNewModal: () => void;
   onSend: (text: string, mediaIds: string[]) => void;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
@@ -89,6 +101,13 @@ export function Composer({
   host,
   snapshot,
   fallbackModel,
+  activeNodeId,
+  gateways,
+  recentDirs,
+  onSelectNode,
+  onSelectDirectory,
+  onOpenHiveView,
+  onOpenNewModal,
   onSend,
   onSlashCommand,
   onInterrupt,
@@ -102,8 +121,9 @@ export function Composer({
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
   const [openMenu, setOpenMenu] = useState<
-    'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | null
+    'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
   >(null);
+  const [customDir, setCustomDir] = useState('');
   const [modelSearch, setModelSearch] = useState('');
   const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
 
@@ -446,6 +466,16 @@ export function Composer({
   const activeStep = planSteps.find((s) => s.status === 'in_progress');
   const doneSteps = planSteps.filter((s) => s.status === 'done').length;
 
+  const activeCwd = snapshot?.cwd || host?.cwd || '';
+  const folderName = useMemo(() => {
+    if (!activeCwd) return 'Workspace';
+    const parts = activeCwd.replace(/\/+$/, '').split('/').filter(Boolean);
+    return parts[parts.length - 1] || activeCwd;
+  }, [activeCwd]);
+
+  const localGw = gateways.find((g) => g.is_local);
+  const activeDeviceLabel = activeNodeId ? activeNodeId : '此计算机';
+
   return (
     <div ref={rootRef} className={`dsh-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
       {planSteps.length > 0 && (
@@ -456,6 +486,251 @@ export function Composer({
           {activeStep && <span>· {activeStep.title}</span>}
         </div>
       )}
+
+      {/* ChatGPT Desktop-inspired tucked context tray: Device · Folder · More */}
+      <div className="dsh-composer-tray">
+        {/* Device selector */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className={`dsh-tray-btn${activeNodeId ? ' remote' : ''}`}
+            aria-expanded={openMenu === 'device'}
+            onClick={() => setOpenMenu((v) => (v === 'device' ? null : 'device'))}
+            title={
+              activeNodeId
+                ? `Running on remote Hive node: ${activeNodeId}`
+                : `Running on this computer (${localGw?.id || host?.hostname || 'local'})`
+            }
+          >
+            <Laptop size={13.5} />
+            <span>{activeDeviceLabel}</span>
+            {activeNodeId && <span className="dsh-tray-dot" />}
+          </button>
+
+          {openMenu === 'device' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 252 }}>
+              <div className="dsh-menu-section-label">Run On Device (Hive Mesh)</div>
+              <button
+                type="button"
+                className={`dsh-menu-item${activeNodeId === null ? ' active' : ''}`}
+                onClick={() => {
+                  onSelectNode(null);
+                  setOpenMenu(null);
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <span className="dsh-hive-dot ok" />
+                  <span>此计算机</span>
+                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                    {localGw?.id || host?.hostname || 'local'}
+                  </span>
+                </span>
+                {activeNodeId === null && <Check size={14} />}
+              </button>
+
+              {gateways
+                .filter((g) => !g.is_local)
+                .map((gw) => {
+                  const selected = activeNodeId === gw.id;
+                  const disabled = !gw.online;
+                  return (
+                    <button
+                      key={gw.id}
+                      type="button"
+                      disabled={disabled}
+                      className={`dsh-menu-item${selected ? ' active' : ''}`}
+                      style={{ opacity: disabled ? 0.45 : 1 }}
+                      title={
+                        disabled
+                          ? `${gw.id} is offline`
+                          : `${gw.id} (${gw.os || 'remote'} · ${gw.advertise || ''})`
+                      }
+                      onClick={() => {
+                        onSelectNode(gw.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <span className={`dsh-hive-dot ${gw.online ? 'ok' : 'err'}`} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {gw.id}
+                        </span>
+                        {gw.ewma_latency_ms != null && gw.online && (
+                          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                            {Math.round(gw.ewma_latency_ms)}ms
+                          </span>
+                        )}
+                      </span>
+                      {selected && <Check size={14} />}
+                    </button>
+                  );
+                })}
+
+              {gateways.filter((g) => !g.is_local).length === 0 && (
+                <div
+                  style={{
+                    padding: '6px 10px',
+                    fontSize: 11.5,
+                    color: 'var(--dsw-alias-label-caption)',
+                  }}
+                >
+                  暂无其他已连接设备
+                </div>
+              )}
+
+              <div className="dsh-stat-dialog-rule" style={{ margin: '4px 0' }} />
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenHiveView();
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Network size={13} />
+                  <span>打开 Hive 蜂巢拓扑图</span>
+                </span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Folder selector */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className="dsh-tray-btn"
+            aria-expanded={openMenu === 'folder'}
+            onClick={() => {
+              setCustomDir(activeCwd);
+              setOpenMenu((v) => (v === 'folder' ? null : 'folder'));
+            }}
+            title={activeCwd || 'Workspace folder'}
+          >
+            <Folder size={13.5} />
+            <span className="dsh-tray-folder-name">{folderName}</span>
+          </button>
+
+          {openMenu === 'folder' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 290 }}>
+              <div className="dsh-menu-section-label">
+                Workspace Folder ({activeDeviceLabel})
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = customDir.trim();
+                  if (!next || next === activeCwd) {
+                    setOpenMenu(null);
+                    return;
+                  }
+                  onSelectDirectory(next);
+                  setOpenMenu(null);
+                }}
+                style={{ padding: '4px 6px 6px', display: 'flex', gap: 6 }}
+              >
+                <input
+                  type="text"
+                  className="dsh-search-input"
+                  style={{ paddingLeft: 9, fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}
+                  placeholder="/path/to/workspace"
+                  autoFocus
+                  value={customDir}
+                  onChange={(e) => setCustomDir(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="dsh-hive-btn primary"
+                  style={{ height: 28, padding: '0 9px', flexShrink: 0 }}
+                >
+                  Open
+                </button>
+              </form>
+
+              {recentDirs.length > 0 && (
+                <div className="dsh-menu-list" style={{ maxHeight: 190 }}>
+                  {recentDirs.map((dir) => {
+                    const active = dir === activeCwd;
+                    const parts = dir.replace(/\/+$/, '').split('/').filter(Boolean);
+                    const base = parts[parts.length - 1] || dir;
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        className={`dsh-menu-item${active ? ' active' : ''}`}
+                        title={dir}
+                        onClick={() => {
+                          if (!active) onSelectDirectory(dir);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, textAlign: 'left' }}>
+                          <span style={{ fontSize: 12.5 }}>{base}</span>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: 'var(--dsw-alias-label-caption)',
+                              fontFamily: 'var(--ds-font-family-code)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {dir}
+                          </span>
+                        </span>
+                        {active && <Check size={14} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* More actions (...) */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className="dsh-tray-btn icon-only"
+            aria-expanded={openMenu === 'more'}
+            onClick={() => setOpenMenu((v) => (v === 'more' ? null : 'more'))}
+            title="Session & Engine options"
+          >
+            <MoreHorizontal size={14} />
+          </button>
+
+          {openMenu === 'more' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 220 }}>
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenNewModal();
+                }}
+              >
+                <span>Switch Engine / New Session…</span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘K</span>
+              </button>
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenHiveView();
+                }}
+              >
+                <span>Hive Mesh Topology</span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
 
       <div
         className="dsh-composer-card"

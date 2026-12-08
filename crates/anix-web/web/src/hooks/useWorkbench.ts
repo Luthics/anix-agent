@@ -5,6 +5,7 @@ import {
   deleteSession as apiDeleteSession,
   fetchHost,
   fetchSessions,
+  setActiveApiNode,
 } from '../api';
 import type {
   ClientCommand,
@@ -133,7 +134,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
   return next;
 }
 
-export function useWorkbench() {
+export function useWorkbench(activeNodeId: string | null = null) {
   const [host, setHost] = useState<HostInfo | null>(null);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
@@ -149,6 +150,9 @@ export function useWorkbench() {
   const toastSeqRef = useRef(1);
   const refreshTimerRef = useRef<number | null>(null);
 
+  // Keep global api.ts prefix synchronized before any requests fire
+  setActiveApiNode(activeNodeId);
+
   const pushToast = useCallback((text: string, kind: ToastMessage['kind'] = 'info') => {
     const id = toastSeqRef.current++;
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
@@ -163,13 +167,16 @@ export function useWorkbench() {
 
   const refreshSessions = useCallback(async () => {
     try {
-      const [list, info] = await Promise.all([fetchSessions(), fetchHost()]);
+      const [list, info] = await Promise.all([
+        fetchSessions(activeNodeId),
+        fetchHost(activeNodeId),
+      ]);
       setSessions(list);
       setHost(info);
     } catch {
       // Ignore transient refresh errors during reconnect
     }
-  }, []);
+  }, [activeNodeId]);
 
   const scheduleRefreshSessions = useCallback(() => {
     if (refreshTimerRef.current !== null) return;
@@ -273,15 +280,34 @@ export function useWorkbench() {
     [pushToast],
   );
 
-  // Initial metadata load
+  // Reset state & reload metadata when target device changes
   useEffect(() => {
-    void fetchHost()
-      .then((info) => setHost(info))
-      .catch(() => {});
-    void refreshSessions();
-  }, [refreshSessions]);
+    setActiveApiNode(activeNodeId);
+    activeSessionIdRef.current = null;
+    lastSeqRef.current = 0;
+    pendingPatchesRef.current.clear();
+    setSwitchingSessionId(null);
+    setSnapshot(null);
+    setSessions([]);
+    setHost(null);
 
-  // Persistent auto-reconnecting WebSocket
+    let cancelled = false;
+    void fetchHost(activeNodeId)
+      .then((info) => {
+        if (!cancelled) setHost(info);
+      })
+      .catch(() => {});
+    void fetchSessions(activeNodeId)
+      .then((list) => {
+        if (!cancelled) setSessions(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNodeId]);
+
+  // Persistent auto-reconnecting WebSocket (re-opens whenever activeNodeId changes)
   useEffect(() => {
     let closed = false;
     let attempt = 0;
@@ -290,7 +316,7 @@ export function useWorkbench() {
     const connect = () => {
       if (closed) return;
       setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
-      const ws = new WebSocket(buildWsUrl());
+      const ws = new WebSocket(buildWsUrl(activeNodeId));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -301,8 +327,10 @@ export function useWorkbench() {
           const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
           ws.send(JSON.stringify({ type: 'subscribe', session_id: wanted, since_seq: since }));
         }
-        void fetchHost()
-          .then((info) => setHost(info))
+        void fetchHost(activeNodeId)
+          .then((info) => {
+            if (!closed) setHost(info);
+          })
           .catch(() => {});
         void refreshSessions();
       };
@@ -440,7 +468,7 @@ export function useWorkbench() {
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
       wsRef.current?.close();
     };
-  }, [pushToast, queuePatches, refreshSessions, scheduleRefreshSessions]);
+  }, [activeNodeId, pushToast, queuePatches, refreshSessions, scheduleRefreshSessions]);
 
   return {
     host,

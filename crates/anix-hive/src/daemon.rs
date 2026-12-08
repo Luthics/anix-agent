@@ -944,6 +944,7 @@ impl HiveGateway {
                 .relay_client
                 .as_ref()
                 .is_some_and(RelayClientHandle::is_connected),
+            workbench_available: shared.has_workbench_web_sock(),
             dlq_count: self.dlq_count(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),

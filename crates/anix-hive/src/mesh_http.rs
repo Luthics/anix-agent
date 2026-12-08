@@ -21,13 +21,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use futures_util::stream;
+use axum::routing::{any, delete, get, post};
+use futures_util::{SinkExt, StreamExt, stream};
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
@@ -257,6 +258,8 @@ pub struct TopologySnapshot {
     #[serde(default)]
     pub relay_connected: bool,
     #[serde(default)]
+    pub workbench_available: bool,
+    #[serde(default)]
     pub dlq_count: usize,
     pub os: String,
     pub arch: String,
@@ -286,6 +289,7 @@ pub struct MeshSharedState {
     pub gossip_tx: mpsc::Sender<PeerAnnouncement>,
     pub local_peer_tx: mpsc::Sender<LocalPeerCmd>,
     pub wakeup: Arc<WakeSignal>,
+    workbench_web_sock: RwLock<Option<PathBuf>>,
     started_at: std::time::Instant,
 }
 
@@ -322,6 +326,7 @@ impl MeshSharedState {
             seeds: Vec::new(),
             relay_url: None,
             relay_connected: false,
+            workbench_available: false,
             dlq_count: 0,
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -348,8 +353,29 @@ impl MeshSharedState {
             gossip_tx,
             local_peer_tx,
             wakeup,
+            workbench_web_sock: RwLock::new(None),
             started_at: std::time::Instant::now(),
         })
+    }
+
+    pub fn set_workbench_web_sock(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.workbench_web_sock.write() {
+            *slot = Some(path);
+        }
+        if let Ok(mut topo) = self.topology.write() {
+            topo.workbench_available = true;
+        }
+    }
+
+    pub fn workbench_web_sock(&self) -> Option<PathBuf> {
+        self.workbench_web_sock.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn has_workbench_web_sock(&self) -> bool {
+        self.workbench_web_sock
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some())
     }
 
     pub fn advertise(&self) -> String {
@@ -429,7 +455,8 @@ impl MeshSharedState {
         }
     }
 
-    pub fn update_topology(&self, snapshot: TopologySnapshot) {
+    pub fn update_topology(&self, mut snapshot: TopologySnapshot) {
+        snapshot.workbench_available = self.has_workbench_web_sock();
         let json = serde_json::to_string(&snapshot).ok();
         if let Ok(mut slot) = self.topology.write() {
             *slot = snapshot;
@@ -459,6 +486,7 @@ impl MeshSharedState {
                     seeds: Vec::new(),
                     relay_url: None,
                     relay_connected: false,
+                    workbench_available: self.has_workbench_web_sock(),
                     dlq_count: 0,
                     os: std::env::consts::OS.to_string(),
                     arch: std::env::consts::ARCH.to_string(),
@@ -471,6 +499,7 @@ impl MeshSharedState {
                     recent_events: Vec::new(),
                 });
         snap.uptime_ms = uptime_ms;
+        snap.workbench_available = self.has_workbench_web_sock();
         snap
     }
 }
@@ -490,6 +519,8 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .route("/v1/register/{id}", delete(handle_unregister_peer))
         .route("/v1/envelope", post(handle_envelope))
         .route("/v1/reply", post(handle_reply))
+        .route("/v1/workbench/ws", get(handle_workbench_ws))
+        .route("/v1/workbench/{*rest}", any(handle_workbench_http))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
@@ -807,6 +838,258 @@ async fn handle_reply(
             )
                 .into_response()
         }
+    }
+}
+
+fn check_mesh_auth_with_query(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    state: &MeshSharedState,
+) -> Result<(), Response> {
+    if check_mesh_auth(headers, state).is_ok() {
+        return Ok(());
+    }
+    if let Some(expected) = state.token()
+        && let Some(q) = query
+    {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "token"
+                && v == expected.as_str()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"ok":false,"error":"invalid or missing hive token"}"#,
+    )
+        .into_response())
+}
+
+fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+#[cfg(unix)]
+async fn handle_workbench_http(
+    State(state): State<Arc<MeshSharedState>>,
+    AxumPath(rest): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = check_mesh_auth_with_query(req.headers(), req.uri().query(), &state) {
+        return resp;
+    }
+    let Some(web_sock) = state.workbench_web_sock() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":false,"error":"workbench bridge not enabled on this node"}"#,
+        )
+            .into_response();
+    };
+    let stream = match tokio::net::UnixStream::connect(&web_sock).await {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench socket unavailable: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench handshake failed: {err}"),
+            )
+                .into_response();
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let (parts, body) = req.into_parts();
+    let clean_rest = rest.trim_start_matches('/');
+    let path_and_query = match parts.uri.query() {
+        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
+        _ => format!("/{clean_rest}"),
+    };
+    let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
+        return (StatusCode::BAD_REQUEST, "invalid workbench path").into_response();
+    };
+
+    let mut out_req = hyper::Request::builder()
+        .method(parts.method)
+        .uri(upstream_uri);
+    if let Some(hdrs) = out_req.headers_mut() {
+        for (name, val) in &parts.headers {
+            if !is_hop_by_hop_header(name)
+                && name != header::HOST
+                && name != header::AUTHORIZATION
+                && name.as_str() != "x-hive-token"
+            {
+                hdrs.append(name.clone(), val.clone());
+            }
+        }
+        hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    let Ok(out_req) = out_req.body(body) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed").into_response();
+    };
+    let upstream_resp = match sender.send_request(out_req).await {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench request failed: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+    resp_parts
+        .headers
+        .retain(|name, _| !is_hop_by_hop_header(name));
+    Response::from_parts(resp_parts, Body::new(resp_body))
+}
+
+#[cfg(not(unix))]
+async fn handle_workbench_http(
+    State(_state): State<Arc<MeshSharedState>>,
+    AxumPath(_rest): AxumPath<String>,
+    _req: Request,
+) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"ok":false,"error":"workbench bridge requires unix sockets"}"#,
+    )
+        .into_response()
+}
+
+#[cfg(unix)]
+async fn handle_workbench_ws(
+    State(state): State<Arc<MeshSharedState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = check_mesh_auth_with_query(&headers, uri.query(), &state) {
+        return resp;
+    }
+    let Some(web_sock) = state.workbench_web_sock() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":false,"error":"workbench bridge not enabled on this node"}"#,
+        )
+            .into_response();
+    };
+    let upstream_stream = match tokio::net::UnixStream::connect(&web_sock).await {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench socket unavailable: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let target_uri = match uri.query() {
+        Some(q) if !q.is_empty() => format!("ws://localhost/ws?{q}"),
+        _ => "ws://localhost/ws".to_string(),
+    };
+    ws.on_upgrade(move |client_ws| bridge_workbench_ws(client_ws, upstream_stream, target_uri))
+}
+
+#[cfg(not(unix))]
+async fn handle_workbench_ws(
+    State(_state): State<Arc<MeshSharedState>>,
+    _headers: HeaderMap,
+    _uri: Uri,
+    _ws: WebSocketUpgrade,
+) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"ok":false,"error":"workbench bridge requires unix sockets"}"#,
+    )
+        .into_response()
+}
+
+#[cfg(unix)]
+async fn bridge_workbench_ws(
+    client_ws: WebSocket,
+    upstream_stream: tokio::net::UnixStream,
+    target_uri: String,
+) {
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
+    else {
+        return;
+    };
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+
+    let c2u = async {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            let mapped = match msg {
+                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
+                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
+                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = up_tx.send(TungMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if up_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let u2c = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let mapped = match msg {
+                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
+                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungMsg::Close(_) => {
+                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                    break;
+                }
+                TungMsg::Frame(_) => continue,
+            };
+            if client_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = c2u => {}
+        _ = u2c => {}
     }
 }
 

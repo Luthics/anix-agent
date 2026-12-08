@@ -2,8 +2,11 @@ import { useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Folder,
+  Laptop,
+  MessageSquare,
   Monitor,
   Moon,
+  Network,
   PanelLeft,
   Plus,
   Search,
@@ -20,6 +23,11 @@ interface SidebarProps {
   dragging: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  activeView: 'chat' | 'hive';
+  onChangeView: (view: 'chat' | 'hive') => void;
+  hiveOnlineCount: number;
+  activeNodeId: string | null;
+  onSwitchLocalNode: () => void;
   host: HostInfo | null;
   sessions: SessionListItem[];
   activeSessionId: string | null;
@@ -53,6 +61,11 @@ export function Sidebar({
   dragging,
   collapsed,
   onToggleCollapse,
+  activeView,
+  onChangeView,
+  hiveOnlineCount,
+  activeNodeId,
+  onSwitchLocalNode,
   host,
   sessions,
   activeSessionId,
@@ -129,9 +142,32 @@ export function Sidebar({
 
         <button
           type="button"
+          className={`dsh-rail-btn${activeView === 'chat' ? ' active' : ''}`}
+          title="Chat Workbench (⌘1)"
+          onClick={() => onChangeView('chat')}
+        >
+          <MessageSquare size={17} />
+        </button>
+
+        <button
+          type="button"
+          className={`dsh-rail-btn${activeView === 'hive' ? ' active' : ''}`}
+          title={`Hive Mesh Topology (⌘2 · ${hiveOnlineCount} online)`}
+          style={{ marginTop: 4 }}
+          onClick={() => onChangeView('hive')}
+        >
+          <Network size={17} />
+        </button>
+
+        <button
+          type="button"
           className="dsh-rail-btn"
           title="New Session (⌘K)"
-          onClick={onOpenNewModal}
+          style={{ marginTop: 8 }}
+          onClick={() => {
+            onChangeView('chat');
+            onOpenNewModal();
+          }}
         >
           <SquarePen size={17} />
         </button>
@@ -190,11 +226,59 @@ export function Sidebar({
         </button>
       </div>
 
+      <div className="dsh-mode-switch" role="tablist" aria-label="Workspace View">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeView === 'chat'}
+          className={`dsh-mode-tab${activeView === 'chat' ? ' active' : ''}`}
+          onClick={() => onChangeView('chat')}
+          title="Chat Workbench (⌘1)"
+        >
+          <MessageSquare size={13} />
+          <span>Chat</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeView === 'hive'}
+          className={`dsh-mode-tab${activeView === 'hive' ? ' active' : ''}`}
+          onClick={() => onChangeView('hive')}
+          title="Hive Mesh Topology (⌘2)"
+        >
+          <Network size={13} />
+          <span>Hive</span>
+          {hiveOnlineCount > 0 && (
+            <span className="dsh-mode-badge">{hiveOnlineCount}</span>
+          )}
+        </button>
+      </div>
+
+      {activeNodeId && (
+        <div className="dsh-remote-node-banner">
+          <span className="dsh-remote-node-label" title={`Connected to remote node ${activeNodeId}`}>
+            <Laptop size={12} />
+            <span>{activeNodeId}</span>
+          </span>
+          <button
+            type="button"
+            className="dsh-remote-node-back"
+            onClick={onSwitchLocalNode}
+            title="Switch back to this computer"
+          >
+            Local
+          </button>
+        </div>
+      )}
+
       <div className="dsh-new-session-wrap">
         <button
           type="button"
           className="dsh-new-session-btn"
-          onClick={onOpenNewModal}
+          onClick={() => {
+            onChangeView('chat');
+            onOpenNewModal();
+          }}
         >
           <Plus size={16} strokeWidth={2} />
           <span>New Session</span>
@@ -268,7 +352,10 @@ export function Sidebar({
                       <div
                         key={s.id}
                         className={`dsh-session-row${isSelected ? ' selected' : ''}`}
-                        onClick={() => onSelectSession(s.id)}
+                        onClick={() => {
+                          onChangeView('chat');
+                          onSelectSession(s.id);
+                        }}
                         title={tooltipLines.join('\n')}
                       >
                         {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy) && (

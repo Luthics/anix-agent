@@ -448,3 +448,78 @@ export interface HiveSendResponse {
   reply?: string;
   error?: string;
 }
+
+export interface GlobalMeshNode {
+  id: string;
+  kind: 'gateway' | 'channel' | 'spawner' | 'agent' | string;
+  online: boolean;
+  is_local?: boolean;
+  workbench_available?: boolean;
+  relay_connected?: boolean;
+  legacy_health_only: boolean;
+  host_gateway?: string | null;
+  advertise?: string | null;
+  endpoint?: string | null;
+  os?: string | null;
+  arch?: string | null;
+  uptime_ms?: number | null;
+  inflight: number;
+  capabilities: string[];
+  labels?: Record<string, string>;
+  taints?: string[];
+  cost_tier?: number | null;
+  successes: number;
+  failures: number;
+  ewma_latency_ms?: number | null;
+  pheromones: Record<string, number>;
+}
+
+export interface GlobalMeshEdge {
+  from: string;
+  to: string;
+  kind: 'mesh' | 'local' | string;
+  scheme: string;
+  is_relay?: boolean;
+  dynamic: boolean;
+  enabled: boolean;
+  inflight: number;
+  ewma_latency_ms: number;
+  successes: number;
+  failures: number;
+  pheromone_avg: number;
+}
+
+export interface GlobalMeshEvent {
+  seq: number;
+  ts_ms: number;
+  kind: string;
+  node_id: string;
+  target: string;
+  peer_id?: string | null;
+  exit_code?: number | null;
+  detail: string;
+}
+
+export interface GlobalMeshView {
+  ok: boolean;
+  entry: string;
+  local_node_id?: string | null;
+  crawled_at_ms: number;
+  gateways_crawled: number;
+  errors: string[];
+  nodes: GlobalMeshNode[];
+  edges: GlobalMeshEdge[];
+  events: GlobalMeshEvent[];
+}
+
+export interface HiveInviteResponse {
+  ok: boolean;
+  node_id?: string;
+  advertise?: string;
+  direct_uri?: string;
+  relay_url?: string | null;
+  relay_connected?: boolean;
+  token_configured?: boolean;
+  join_cmd?: string;
+  error?: string;
+}

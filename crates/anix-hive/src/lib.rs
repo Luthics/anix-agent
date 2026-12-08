@@ -1,6 +1,7 @@
 //! Layer 4 pluggable Hive / Any-Connect / Auto-Pathfinding Agent Mesh Router for Anix.
 
 pub mod cli;
+pub mod crawler;
 pub mod daemon;
 pub mod maildir;
 pub mod mesh_http;
@@ -12,6 +13,10 @@ pub mod spawner;
 pub mod stack;
 pub mod transport;
 
+pub use crawler::{
+    GlobalMeshView, MeshEdge, MeshEvent, MeshNode, crawl_mesh, crawl_mesh_from_shared,
+    normalize_host_port, resolve_node_http_addr, subscribe_upstream_sse,
+};
 pub use daemon::{DaemonConfig, HiveGateway};
 pub use hive_router::{
     Endpoint, HiveRouter, LogicalTarget, MaildirEnvelope, MaildirHeaders, MatchKind, PeerCard,

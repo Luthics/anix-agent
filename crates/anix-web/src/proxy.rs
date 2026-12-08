@@ -116,7 +116,9 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .as_ref()
         .map(|h| build_mesh_router(Arc::clone(&h.mesh_shared)));
 
-    let mut base = Router::new().route("/ws", get(ws_proxy_handler));
+    let mut base = Router::new()
+        .route("/ws", get(ws_proxy_handler))
+        .route("/ws/nodes/{node_id}", get(ws_proxy_handler));
     if state.hive.is_some() {
         base = base
             .route("/api/hive/status", get(proxy_hive_status))
@@ -196,6 +198,7 @@ async fn proxy_dev_asset(
 async fn ws_proxy_handler(
     State(state): State<ProxyState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(q): Query<TokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -212,12 +215,16 @@ async fn ws_proxy_handler(
                 .into_response();
         }
     };
-    ws.on_upgrade(move |client_ws| bridge_websocket(client_ws, upstream_stream))
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/ws".to_owned());
+    let target_uri = format!("ws://localhost{path_and_query}");
+    ws.on_upgrade(move |client_ws| bridge_websocket(client_ws, upstream_stream, target_uri))
 }
 
-async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream) {
-    let Ok((upstream_ws, _)) =
-        tokio_tungstenite::client_async("ws://localhost/ws", upstream_stream).await
+async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, target_uri: String) {
+    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
     else {
         return;
     };

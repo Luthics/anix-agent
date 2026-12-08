@@ -69,6 +69,8 @@ dependencies = [
  "clap",
  "futures-util",
  "hive-router",
+ "hyper",
+ "hyper-util",
  "libc",
  "serde",
  "serde_json",

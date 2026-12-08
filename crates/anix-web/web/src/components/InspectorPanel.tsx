@@ -37,6 +37,7 @@ interface InspectorPanelProps {
   onRewindLeaf: (leafId: number) => void;
   onForkLeaf: (leafId?: number) => void;
   onSpawnWorker: (prompt: string, worktree: boolean, fork: boolean) => void;
+  onOpenFullHive?: () => void;
 }
 
 const LANE_COLORS = [
@@ -58,6 +59,7 @@ export function InspectorPanel({
   onRewindLeaf,
   onForkLeaf,
   onSpawnWorker,
+  onOpenFullHive,
 }: InspectorPanelProps) {
   const [dragging, setDragging] = useState(false);
 
@@ -755,7 +757,19 @@ export function InspectorPanel({
                       fontSize: 12,
                     }}
                   >
-                    <div style={{ fontSize: 13, fontWeight: 500 }}>{hiveStatus.node_id}</div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 500 }}>{hiveStatus.node_id}</span>
+                      {onOpenFullHive && (
+                        <button
+                          type="button"
+                          className="dsh-btn-ghost"
+                          style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                          onClick={onOpenFullHive}
+                        >
+                          Open Topology ↗
+                        </button>
+                      )}
+                    </div>
                     <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)' }}>
                       anixh://{hiveStatus.advertise}
                     </div>

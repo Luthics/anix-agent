@@ -507,6 +507,9 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
             Ok(sock) => {
                 let web_sock = HostClient::web_socket_path(path);
                 if let Ok(uds_listener) = bind_internal_web_socket(&web_sock) {
+                    if let Some(ref hs) = hive_state {
+                        hs.mesh_shared.set_workbench_web_sock(web_sock.clone());
+                    }
                     let internal_app = build_router(AppState {
                         engine: engine.clone(),
                         auth_token: None,
@@ -1075,6 +1078,9 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         eprintln!("  press Ctrl+C to stop");
 
         if let Some(listener) = uds_listener {
+            if let Some(ref hs) = daemon_hive_for_web {
+                hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
+            }
             let internal_app = build_router(AppState {
                 engine: web_engine,
                 auth_token: None,
