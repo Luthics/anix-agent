@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,39 @@ use anix_hive::{
     AgentSpawner, DaemonConfig, Endpoint, HiveGateway, MaildirEnvelope, MaildirHeaders, PeerCard,
     SpawnerConfig, maildir,
 };
+use hive_auth::{ClusterCa, IdentityStore, NodeRole, cert::EnrolledBundle};
 use uuid::Uuid;
+
+/// Provision a test Post-Quantum Cluster CA (`ML-DSA-65` + `ML-KEM-768`) and return per-node
+/// `identity_dir` paths enrolled in the same cluster.
+fn provision_pq_identities(root: &Path, nodes: &[(&str, NodeRole)]) -> Vec<PathBuf> {
+    let mut ca = ClusterCa::generate("test-cluster").unwrap();
+    let mut dirs = Vec::with_capacity(nodes.len());
+    for (node_id, role) in nodes {
+        let dir = root.join(format!("id-{node_id}"));
+        let store = IdentityStore::new(&dir);
+        let id = store.load_or_create_node_identity().unwrap();
+        let node_cert = ca
+            .issue_node_cert(
+                *node_id,
+                *role,
+                Vec::new(),
+                id.signing.public_key(),
+                id.kem.public_key(),
+                365 * 24 * 3600,
+            )
+            .unwrap();
+        store
+            .save_enrolled_bundle(&EnrolledBundle {
+                cluster_root: ca.root_pub().clone(),
+                node_cert,
+                crl: ca.crl().clone(),
+            })
+            .unwrap();
+        dirs.push(dir);
+    }
+    dirs
+}
 
 fn temp_workspace(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -272,14 +304,17 @@ fn e2e_cross_machine_http_mesh_gossip_ping_and_join_md() {
     maildir::ensure_maildir(&mac_caller_reply).unwrap();
     maildir::ensure_maildir(&pc_caller_reply).unwrap();
 
-    let token = Some("secret-mesh-token".to_string());
+    let id_dirs = provision_pq_identities(
+        &root,
+        &[("mac-host", NodeRole::Admin), ("win-pc", NodeRole::Admin)],
+    );
 
     // Start Mac seed gateway on an ephemeral local port.
     let mut mac_gw = HiveGateway::open(DaemonConfig {
         node_id: "mac-host".into(),
         inbox_dir: mac_inbox.clone(),
         listen_addr: Some("127.0.0.1:0".into()),
-        token: token.clone(),
+        identity_dir: Some(id_dirs[0].clone()),
         ..Default::default()
     })
     .unwrap();
@@ -296,33 +331,31 @@ fn e2e_cross_machine_http_mesh_gossip_ping_and_join_md() {
     assert!(join_resp.contains("https://git.i.yii.asia/luthics/anix-hive"));
     assert!(join_resp.contains("mac-host"));
 
-    // Regression test: split HTTP headers and body across delayed TCP segments (must NOT 400 truncated body).
+    // Plaintext HTTP POST /v1/gossip MUST be rejected with 426 Upgrade Required (strict PQ-only).
     {
-        let body = r#"{"node_id":"split-probe","advertise":"127.0.0.1:19999","capabilities":[],"os":"test","arch":"x86_64"}"#;
+        let body = r#"{"node_id":"plain-probe","advertise":"127.0.0.1:19999","capabilities":[],"os":"test","arch":"x86_64"}"#;
         let head = format!(
-            "POST /v1/gossip HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Hive-Token: secret-mesh-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /v1/gossip HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let mut s = TcpStream::connect(mac_addr).unwrap();
         s.write_all(head.as_bytes()).unwrap();
-        s.flush().unwrap();
-        thread::sleep(Duration::from_millis(30));
         s.write_all(body.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(
-            resp.starts_with("HTTP/1.1 200 OK"),
-            "split TCP body should succeed, got: {resp}"
+            resp.starts_with("HTTP/1.1 426"),
+            "plaintext /v1/gossip must be rejected with 426, got: {resp}"
         );
     }
 
-    // Start Windows-style PC gateway pointing --seed at Mac gateway.
+    // Start Windows-style PC gateway pointing --seed at Mac gateway over APQT/1.
     let mut pc_gw = HiveGateway::open(DaemonConfig {
         node_id: "win-pc".into(),
         inbox_dir: pc_inbox.clone(),
         listen_addr: Some("127.0.0.1:0".into()),
-        token: token.clone(),
+        identity_dir: Some(id_dirs[1].clone()),
         seeds: vec![format!("hive://{mac_addr}")],
         ..Default::default()
     })
@@ -383,16 +416,27 @@ fn e2e_cross_machine_http_mesh_gossip_ping_and_join_md() {
     assert!(pc_replies[0].envelope.body.contains("pong from mac-host"));
     assert!(pc_replies[0].envelope.body.contains("hello mac"));
 
-    // 3. Verify GET /v1/topology exposes peers, pheromones, and recent routing events.
-    let mut topo_stream = TcpStream::connect(mac_addr).unwrap();
-    topo_stream
-        .write_all(
-            b"GET /v1/topology HTTP/1.1\r\nHost: localhost\r\nX-Hive-Token: secret-mesh-token\r\nConnection: close\r\n\r\n",
+    // 3. Verify GET /v1/topology over APQT/1 exposes peers, pheromones, and recent routing events.
+    let pc_pq = pc_gw
+        .mesh_shared()
+        .unwrap()
+        .pq_config()
+        .expect("win-pc PQ config");
+    let (topo_status, topo_body) = pc_gw
+        .mesh_shared()
+        .unwrap()
+        .pq_pool()
+        .request_json(
+            &mac_addr.to_string(),
+            "GET",
+            "/v1/topology",
+            b"",
+            &pc_pq,
+            Duration::from_secs(5),
         )
         .unwrap();
-    let mut topo_resp = String::new();
-    topo_stream.read_to_string(&mut topo_resp).unwrap();
-    assert!(topo_resp.starts_with("HTTP/1.1 200 OK"), "got: {topo_resp}");
+    let topo_resp = String::from_utf8_lossy(&topo_body);
+    assert_eq!(topo_status, 200, "got: {topo_resp}");
     assert!(topo_resp.contains("\"node_id\":\"mac-host\""));
     assert!(topo_resp.contains("\"id\":\"win-pc\""));
     assert!(topo_resp.contains("\"recent_events\":["));
@@ -587,12 +631,17 @@ fn e2e_relay_derp_cross_nat_routing_and_reply() {
     let relay_addr = addr_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let relay_url = format!("http://{relay_addr}");
 
-    // 2. Start TWO one-way NAT HiveGateways (listen_addr: None, direct_reachable: false).
-    //    Neither opens a TCP port; both connect outbound WS to the Relay hub.
+    // 2. Start TWO one-way NAT HiveGateways with enrolled PQ identities (ML-DSA-65 + ML-KEM-768).
+    //    Neither opens a TCP port; both connect outbound WS with RegisterAuth & blind E2E envelopes.
+    let id_dirs = provision_pq_identities(
+        &root,
+        &[("mac-nat", NodeRole::Admin), ("linux-nat", NodeRole::Admin)],
+    );
     let mut gw_a = HiveGateway::open(DaemonConfig {
         node_id: "mac-nat".into(),
         inbox_dir: gw_a_inbox.clone(),
         token: Some("relay-secret".into()),
+        identity_dir: Some(id_dirs[0].clone()),
         relay_url: Some(relay_url.clone()),
         direct_reachable: false,
         ..Default::default()
@@ -603,6 +652,7 @@ fn e2e_relay_derp_cross_nat_routing_and_reply() {
         node_id: "linux-nat".into(),
         inbox_dir: gw_b_inbox.clone(),
         token: Some("relay-secret".into()),
+        identity_dir: Some(id_dirs[1].clone()),
         relay_url: Some(relay_url),
         direct_reachable: false,
         ..Default::default()
@@ -696,11 +746,19 @@ fn e2e_relay_derp_cross_nat_routing_and_reply() {
 #[test]
 fn e2e_three_node_p2p_transitive_gossip_forms_full_mesh() {
     let root = temp_workspace("p2p-transitive-3node");
+    let id_dirs = provision_pq_identities(
+        &root,
+        &[
+            ("node-b", NodeRole::Admin),
+            ("node-a", NodeRole::Admin),
+            ("node-c", NodeRole::Admin),
+        ],
+    );
     let mut gw_b = HiveGateway::open(DaemonConfig {
         node_id: "node-b".into(),
         inbox_dir: root.join("gw-b"),
         listen_addr: Some("127.0.0.1:0".into()),
-        token: Some("mesh-tok".into()),
+        identity_dir: Some(id_dirs[0].clone()),
         ..Default::default()
     })
     .unwrap();
@@ -712,7 +770,7 @@ fn e2e_three_node_p2p_transitive_gossip_forms_full_mesh() {
         node_id: "node-a".into(),
         inbox_dir: root.join("gw-a"),
         listen_addr: Some("127.0.0.1:0".into()),
-        token: Some("mesh-tok".into()),
+        identity_dir: Some(id_dirs[1].clone()),
         seeds: vec![b_seed.clone()],
         ..Default::default()
     })
@@ -723,7 +781,7 @@ fn e2e_three_node_p2p_transitive_gossip_forms_full_mesh() {
         node_id: "node-c".into(),
         inbox_dir: root.join("gw-c"),
         listen_addr: Some("127.0.0.1:0".into()),
-        token: Some("mesh-tok".into()),
+        identity_dir: Some(id_dirs[2].clone()),
         seeds: vec![b_seed],
         ..Default::default()
     })

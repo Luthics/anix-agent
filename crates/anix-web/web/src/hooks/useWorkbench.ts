@@ -7,8 +7,6 @@ import {
   fetchHost,
   fetchSessions,
   setActiveApiNode,
-  setAuthToken,
-  verifyAuthToken,
 } from '../api';
 import type {
   ClientCommand,
@@ -168,15 +166,6 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const unlockWithToken = useCallback(async (token: string): Promise<boolean> => {
-    const ok = await verifyAuthToken(token);
-    if (!ok) return false;
-    setAuthToken(token);
-    setAuthRequired(false);
-    setAuthEpoch((n) => n + 1);
-    return true;
   }, []);
 
   const markPaired = useCallback(() => {
@@ -525,7 +514,6 @@ export function useWorkbench(activeNodeId: string | null = null) {
     wsStatus,
     authRequired,
     markPaired,
-    unlockWithToken,
     toasts,
     switchingSessionId,
     sendCommand,

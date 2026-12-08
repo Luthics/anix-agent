@@ -208,14 +208,7 @@ pub struct RelayHub {
 
 impl RelayHub {
     pub fn new(token: Option<String>, advertise_url: String) -> Arc<Self> {
-        Arc::new(Self {
-            token,
-            advertise_url,
-            verifier: None,
-            require_pq_auth: false,
-            next_conn_id: AtomicU64::new(1),
-            nodes: RwLock::new(HashMap::new()),
-        })
+        Self::new_pq(token, advertise_url, None)
     }
 
     /// Create a strict Post-Quantum RelayHub requiring ML-DSA-65 challenge-response & E2E sealed frames.
@@ -461,40 +454,11 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     break;
                 }
             },
-            RelayFrame::Register {
-                node_id,
-                advertise_addr,
-                direct_reachable,
-                capabilities,
-                labels,
-                taints,
-                os,
-                arch,
-            } => {
-                if hub.require_pq_auth {
-                    let _ = out_tx.send(RelayFrame::Error {
-                        message: "relay requires RegisterAuth (ML-DSA-65 challenge-response)"
-                            .into(),
-                    });
-                    continue;
-                }
-                if node_id.trim().is_empty() {
-                    continue;
-                }
-                registered_node = Some(node_id.clone());
-                let info = RelayPeerInfo {
-                    node_id,
-                    advertise_addr,
-                    direct_reachable,
-                    capabilities,
-                    labels,
-                    taints,
-                    os,
-                    arch,
-                    last_seen_sec: now_unix_sec(),
-                    cert: None,
-                };
-                hub.register_node(conn_id, info, out_tx.clone());
+            RelayFrame::Register { .. } => {
+                let _ = out_tx.send(RelayFrame::Error {
+                    message: "relay requires RegisterAuth (ML-DSA-65 challenge-response)".into(),
+                });
+                continue;
             }
             RelayFrame::SealedDeliver {
                 from_node,
@@ -543,51 +507,17 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     let _ = out_tx.send(RelayFrame::Error { message: err });
                 }
             }
-            RelayFrame::Deliver {
-                from_node,
-                to_node,
-                envelope,
-            } => {
-                if hub.require_pq_auth {
-                    let _ = out_tx.send(RelayFrame::Error {
-                        message: "relay requires E2E SealedDeliver frames".into(),
-                    });
-                    continue;
-                }
-                let effective_from = registered_node.clone().unwrap_or(from_node);
-                if let Err(err) = hub.forward_to(
-                    &to_node,
-                    RelayFrame::Deliver {
-                        from_node: effective_from,
-                        to_node: to_node.clone(),
-                        envelope,
-                    },
-                ) {
-                    let _ = out_tx.send(RelayFrame::Error { message: err });
-                }
+            RelayFrame::Deliver { .. } => {
+                let _ = out_tx.send(RelayFrame::Error {
+                    message: "relay requires E2E SealedDeliver frames".into(),
+                });
+                continue;
             }
-            RelayFrame::Reply {
-                from_node,
-                to_node,
-                envelope,
-            } => {
-                if hub.require_pq_auth {
-                    let _ = out_tx.send(RelayFrame::Error {
-                        message: "relay requires E2E SealedReply frames".into(),
-                    });
-                    continue;
-                }
-                let effective_from = registered_node.clone().unwrap_or(from_node);
-                if let Err(err) = hub.forward_to(
-                    &to_node,
-                    RelayFrame::Reply {
-                        from_node: effective_from,
-                        to_node: to_node.clone(),
-                        envelope,
-                    },
-                ) {
-                    let _ = out_tx.send(RelayFrame::Error { message: err });
-                }
+            RelayFrame::Reply { .. } => {
+                let _ = out_tx.send(RelayFrame::Error {
+                    message: "relay requires E2E SealedReply frames".into(),
+                });
+                continue;
             }
             RelayFrame::Challenge { .. }
             | RelayFrame::Directory { .. }

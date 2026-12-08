@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, KeyRound, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Check, Copy, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import {
   fetchAuthStatus,
   pollDevicePairing,
@@ -10,20 +10,13 @@ import {
 interface AuthTokenModalProps {
   open: boolean;
   onPaired: () => void;
-  onUnlock: (token: string) => Promise<boolean>;
 }
 
-export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps) {
+export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
   const [challenge, setChallenge] = useState<PairingChallengeDto | null>(null);
   const [pairError, setPairError] = useState<string | null>(null);
-  const [legacyEnabled, setLegacyEnabled] = useState(false);
-  const [showLegacy, setShowLegacy] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const [token, setToken] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [tokenError, setTokenError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
 
@@ -32,7 +25,6 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
     setChallenge(null);
     try {
       const [st, ch] = await Promise.all([fetchAuthStatus(), startDevicePairing()]);
-      setLegacyEnabled(st.legacy_token_enabled);
       if (st.authenticated) {
         onPairedRef.current();
         return;
@@ -45,9 +37,6 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
 
   useEffect(() => {
     if (!open) return;
-    setTokenError(null);
-    setSubmitting(false);
-    setShowLegacy(false);
     void beginPairing();
   }, [open, beginPairing]);
 
@@ -72,13 +61,6 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
     };
   }, [open, challenge]);
 
-  useEffect(() => {
-    if (showLegacy) {
-      const t = window.setTimeout(() => inputRef.current?.focus(), 40);
-      return () => window.clearTimeout(t);
-    }
-  }, [showLegacy]);
-
   if (!open) return null;
 
   const approveCmd = challenge ? `anix-agent web approve ${challenge.code}` : '';
@@ -88,21 +70,6 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
     void navigator.clipboard?.writeText(approveCmd);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
-  };
-
-  const handleLegacySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = token.trim();
-    if (!trimmed || submitting) return;
-    setSubmitting(true);
-    setTokenError(null);
-    const ok = await onUnlock(trimmed);
-    setSubmitting(false);
-    if (!ok) {
-      setTokenError('Invalid token.');
-    } else {
-      setToken('');
-    }
   };
 
   return (
@@ -229,50 +196,6 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
           {pairError && (
             <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary)' }}>
               {pairError}
-            </div>
-          )}
-
-          {legacyEnabled && (
-            <div style={{ borderTop: '1px solid var(--dsw-alias-border-primary)', paddingTop: 10 }}>
-              {!showLegacy ? (
-                <button
-                  type="button"
-                  className="dsh-btn"
-                  onClick={() => setShowLegacy(true)}
-                  style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                >
-                  <KeyRound size={12} />
-                  Use legacy access token instead
-                </button>
-              ) : (
-                <form onSubmit={handleLegacySubmit} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <input
-                    ref={inputRef}
-                    type="password"
-                    autoComplete="current-password"
-                    className="dsh-modal-input"
-                    style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 13 }}
-                    value={token}
-                    onChange={(e) => setToken(e.target.value)}
-                    placeholder="Legacy token…"
-                    disabled={submitting}
-                  />
-                  {tokenError && (
-                    <div style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}>
-                      {tokenError}
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
-                      type="submit"
-                      className="dsh-btn primary"
-                      disabled={submitting || !token.trim()}
-                    >
-                      {submitting ? 'Verifying…' : 'Unlock'}
-                    </button>
-                  </div>
-                </form>
-              )}
             </div>
           )}
         </div>

@@ -54,8 +54,6 @@ pub struct DaemonConfig {
     pub token: Option<String>,
     /// Optional custom directory for Post-Quantum identity & Cluster CA files (`~/.config/anix-agent/identity`).
     pub identity_dir: Option<PathBuf>,
-    /// Require `APQT/1` encrypted transport on `:19001` whenever a PQ identity is enrolled (default `true`).
-    pub require_pq_transport: bool,
     /// Declarative P1 #4b capability ACL rules (`[[acl]]`).
     pub acl_rules: Vec<AclRule>,
     /// Seed gateway URIs (e.g. `hive://100.64.0.1:19001`) to gossip with periodically.
@@ -95,7 +93,6 @@ impl Default for DaemonConfig {
             lan_hint: None,
             token: None,
             identity_dir: None,
-            require_pq_transport: true,
             acl_rules: Vec::new(),
             seeds: Vec::new(),
             relay_url: None,
@@ -296,12 +293,7 @@ impl HiveGateway {
         if let Some(ref shared) = mesh_shared {
             shared.set_acl_rules(cfg.acl_rules.clone());
             shared.set_remote_envelope_tx(remote_envelope_tx.clone());
-            shared.set_pq_auth(
-                pq_config.clone(),
-                cluster_ca,
-                identity_store,
-                cfg.require_pq_transport,
-            );
+            shared.set_pq_auth(pq_config.clone(), cluster_ca, identity_store);
         }
 
         let relay_client = cfg.relay_url.clone().map(|url| {
@@ -888,7 +880,6 @@ impl HiveGateway {
         self.cfg.relay_url = reload.relay_url;
         self.cfg.direct_reachable = reload.direct_reachable;
         self.cfg.identity_dir = reload.identity_dir;
-        self.cfg.require_pq_transport = reload.require_pq_transport;
         self.cfg.acl_rules = reload.acl_rules;
         self.acl = AclEngine::new(self.cfg.acl_rules.clone());
         let (pq_config, cluster_ca, identity_store) =
@@ -908,12 +899,7 @@ impl HiveGateway {
         if let Some(ref shared) = self.mesh_shared {
             shared.set_token(self.cfg.token.clone());
             shared.set_acl_rules(self.cfg.acl_rules.clone());
-            shared.set_pq_auth(
-                pq_config.clone(),
-                cluster_ca,
-                identity_store,
-                self.cfg.require_pq_transport,
-            );
+            shared.set_pq_auth(pq_config.clone(), cluster_ca, identity_store);
             let new_adv = self
                 .cfg
                 .advertise_addr
