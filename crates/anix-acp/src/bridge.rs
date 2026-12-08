@@ -520,6 +520,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut ended_tools: HashSet<String> = HashSet::new();
     let mut pending_tools: HashSet<String> = HashSet::new();
     let mut tool_seq = 0u64;
+    #[cfg(unix)]
     let initial_ppid = trace.ppid;
 
     loop {

@@ -227,6 +227,7 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
         reasoning_effort: None,
         effort_params: None,
         max_tokens: None,
+        max_turns: None,
         sandbox: None,
         leaf: None,
         notify_dir: None,

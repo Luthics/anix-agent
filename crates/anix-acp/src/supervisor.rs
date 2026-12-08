@@ -13,7 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -425,6 +427,7 @@ impl Supervisor {
         }
     }
 
+    #[cfg(unix)]
     fn dispatch_ctl_request(self: &Arc<Self>, req: &Value) -> Value {
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));

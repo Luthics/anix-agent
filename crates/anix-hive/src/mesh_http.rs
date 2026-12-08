@@ -15,20 +15,29 @@ use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+#[cfg(unix)]
+use axum::body::Body;
+use axum::body::Bytes;
+use axum::extract::ws::WebSocketUpgrade;
+#[cfg(unix)]
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+#[cfg(unix)]
+use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
-use futures_util::{SinkExt, StreamExt, stream};
+use futures_util::stream;
+#[cfg(unix)]
+use futures_util::{SinkExt, StreamExt};
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
@@ -43,6 +52,7 @@ const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub struct WakeSignal {
     notified: Mutex<bool>,
     cv: Condvar,
+    #[cfg(unix)]
     wake_fd: AtomicI32,
 }
 
@@ -57,6 +67,7 @@ impl WakeSignal {
         Self {
             notified: Mutex::new(false),
             cv: Condvar::new(),
+            #[cfg(unix)]
             wake_fd: AtomicI32::new(-1),
         }
     }
@@ -841,6 +852,7 @@ async fn handle_reply(
     }
 }
 
+#[cfg(unix)]
 fn check_mesh_auth_with_query(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -869,6 +881,7 @@ fn check_mesh_auth_with_query(
         .into_response())
 }
 
+#[cfg(unix)]
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),

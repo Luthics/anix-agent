@@ -307,6 +307,7 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn format_permission_cmd(req: &PermissionRequest) -> String {
     let tc = &req.tool_call;
     let kind = tc

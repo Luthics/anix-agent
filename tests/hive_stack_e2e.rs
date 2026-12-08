@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use anix_hive::ServiceSection;
 use anix_hive::{
-    HiveStackConfig, MaildirEnvelope, MaildirHeaders, ServiceSection, SpawnerSection, maildir,
-    run_stack,
+    HiveStackConfig, MaildirEnvelope, MaildirHeaders, SpawnerSection, maildir, run_stack,
 };
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 #[test]
 fn stack_up_runs_daemon_spawner_and_sidecar_and_shuts_down_cleanly() {
     let root = temp_dir("anix-hive-stack");
+    #[cfg(unix)]
     let marker = root.join("sidecar.txt");
     let reply_dir = root.join("reply");
     maildir::ensure_maildir(&reply_dir).unwrap();

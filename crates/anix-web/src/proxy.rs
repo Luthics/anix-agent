@@ -5,21 +5,37 @@
 //! starting `anix-agent web` later — both frontends share the exact same host engine and live
 //! worker sessions without lock conflicts or duplicated worker processes.
 
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+#[cfg(unix)]
 use axum::body::Body;
+#[cfg(unix)]
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+#[cfg(unix)]
 use axum::extract::{Path as AxumPath, Query, Request, State};
+#[cfg(not(unix))]
+use axum::http::StatusCode;
+#[cfg(unix)]
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+#[cfg(not(unix))]
+use axum::response::IntoResponse;
+#[cfg(unix)]
 use axum::response::{IntoResponse, Response};
+#[cfg(unix)]
 use axum::routing::get;
+#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(unix)]
 use hyper_util::rt::TokioIo;
+#[cfg(unix)]
 use serde::Deserialize;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 #[derive(Clone, Debug)]
@@ -29,19 +45,20 @@ pub struct ProxyState {
     pub dev_ui_dir: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
 }
 
 /// Bind a `0600` internal HTTP/WS Unix domain socket for attached `anix-agent web` proxies.
+#[cfg(unix)]
 pub fn bind_internal_web_socket(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -50,10 +67,18 @@ pub fn bind_internal_web_socket(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Probe whether an internal `web.sock` is actively listening.
+#[cfg(unix)]
 pub async fn is_web_socket_alive(path: &Path) -> bool {
     UnixStream::connect(path).await.is_ok()
 }
 
+/// Probe whether an internal `web.sock` is actively listening (Unix-only).
+#[cfg(not(unix))]
+pub async fn is_web_socket_alive(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn query_token_from_uri(uri: &Uri) -> Option<&str> {
     let query = uri.query()?;
     for pair in query.split('&') {
@@ -66,6 +91,7 @@ fn query_token_from_uri(uri: &Uri) -> Option<&str> {
     None
 }
 
+#[cfg(unix)]
 fn check_proxy_auth(
     auth_token: Option<&String>,
     headers: &HeaderMap,
@@ -92,6 +118,7 @@ fn check_proxy_auth(
         .into_response())
 }
 
+#[cfg(unix)]
 fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -106,6 +133,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
+#[cfg(unix)]
 pub fn build_proxy_router(state: ProxyState) -> Router {
     Router::new()
         .route("/", get(proxy_ui_index))
@@ -116,10 +144,23 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .with_state(state)
 }
 
+#[cfg(not(unix))]
+pub fn build_proxy_router(_state: ProxyState) -> Router {
+    Router::new().fallback(|| async {
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "Unix domain socket proxy is only supported on Unix",
+        )
+            .into_response()
+    })
+}
+
+#[cfg(unix)]
 async fn proxy_ui_index(State(state): State<ProxyState>) -> Response {
     crate::server::serve_ui_index(state.dev_ui_dir.as_deref())
 }
 
+#[cfg(unix)]
 async fn proxy_ui_asset(
     State(state): State<ProxyState>,
     AxumPath(path): AxumPath<String>,
@@ -127,6 +168,7 @@ async fn proxy_ui_asset(
     crate::server::serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
 }
 
+#[cfg(unix)]
 async fn ws_proxy_handler(
     State(state): State<ProxyState>,
     headers: HeaderMap,
@@ -155,6 +197,7 @@ async fn ws_proxy_handler(
     ws.on_upgrade(move |client_ws| bridge_websocket(client_ws, upstream_stream, target_uri))
 }
 
+#[cfg(unix)]
 async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, target_uri: String) {
     let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
     else {
@@ -207,6 +250,7 @@ async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, tar
     }
 }
 
+#[cfg(unix)]
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path();
     if req.method() == axum::http::Method::GET

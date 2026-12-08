@@ -4,10 +4,13 @@
 //! Zero Tokio / Axum / Hyper dependencies. Implements the RFC Section 5 reconnect state machine:
 //! `Connecting -> Synced(pid, build_id) -> Reconnecting(attempt) -> Synced`.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,6 +78,7 @@ struct ClientInner {
     writer: Mutex<std::os::unix::net::UnixStream>,
     subs: Mutex<Vec<mpsc::Sender<HostFrame>>>,
     hello_frame: Mutex<Option<HostFrame>>,
+    #[cfg(unix)]
     wake: Option<WakeCallback>,
     alive: AtomicBool,
     path: PathBuf,

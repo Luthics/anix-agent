@@ -21,10 +21,14 @@ use clap::{Args, Subcommand};
 use uuid::Uuid;
 use workbench_core::hostclient::HostClient;
 use workbench_core::platform::{StopSignal, signal_pid};
-use workbench_proto::{ApprovalPolicy, HostFrame};
+use workbench_proto::ApprovalPolicy;
+#[cfg(unix)]
+use workbench_proto::HostFrame;
 
 use crate::engine::{EngineConfig, WorkbenchEngine};
-use crate::proxy::{ProxyState, bind_internal_web_socket, build_proxy_router, is_web_socket_alive};
+#[cfg(unix)]
+use crate::proxy::bind_internal_web_socket;
+use crate::proxy::{ProxyState, build_proxy_router, is_web_socket_alive};
 use crate::server::{AppState, HiveWebState, build_router};
 
 #[derive(Debug, Args)]
@@ -456,26 +460,30 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
             None => (None, Vec::new()),
         };
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut internal_web_sock_path: Option<PathBuf> = None;
     let host_socket = if let Some(ref path) = host_sock_path {
         match attach::serve(engine.clone(), path) {
             Ok(sock) => {
-                let web_sock = HostClient::web_socket_path(path);
-                if let Ok(uds_listener) = bind_internal_web_socket(&web_sock) {
-                    if let Some(ref hs) = hive_state {
-                        hs.mesh_shared.set_workbench_web_sock(web_sock.clone());
+                #[cfg(unix)]
+                {
+                    let web_sock = HostClient::web_socket_path(path);
+                    if let Ok(uds_listener) = bind_internal_web_socket(&web_sock) {
+                        if let Some(ref hs) = hive_state {
+                            hs.mesh_shared.set_workbench_web_sock(web_sock.clone());
+                        }
+                        let internal_app = build_router(AppState {
+                            engine: engine.clone(),
+                            auth_token: None,
+                            dev_ui_dir: None,
+                            hive: hive_state.clone(),
+                            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+                        });
+                        tokio::spawn(async move {
+                            let _ = axum::serve(uds_listener, internal_app).await;
+                        });
+                        internal_web_sock_path = Some(web_sock);
                     }
-                    let internal_app = build_router(AppState {
-                        engine: engine.clone(),
-                        auth_token: None,
-                        dev_ui_dir: None,
-                        hive: hive_state.clone(),
-                        host_cache: Arc::new(tokio::sync::RwLock::new(None)),
-                    });
-                    tokio::spawn(async move {
-                        let _ = axum::serve(uds_listener, internal_app).await;
-                    });
-                    internal_web_sock_path = Some(web_sock);
                 }
                 Some(sock)
             }
@@ -911,6 +919,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
     let host_sock_display = sock.path().to_path_buf();
     let daemon_hive_for_web = daemon_hive_state.clone();
     rt.block_on(async move {
+        #[cfg(unix)]
         let uds_listener = match bind_internal_web_socket(&web_sock_run) {
             Ok(l) => Some(l),
             Err(err) => {
@@ -924,6 +933,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
 
         eprintln!("◈ anix-agent daemon v{}", workbench_proto::APP_VERSION);
         eprintln!("  socket: {}", host_sock_display.display());
+        #[cfg(unix)]
         if uds_listener.is_some() {
             eprintln!("  web:    {}", web_sock_run.display());
         }
@@ -943,6 +953,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         eprintln!("  attach: anix-agent  (or: anix-agent web)");
         eprintln!("  press Ctrl+C to stop");
 
+        #[cfg(unix)]
         if let Some(listener) = uds_listener {
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
@@ -960,6 +971,12 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         } else {
             shutdown_signal().await;
         }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (web_engine, web_sock_run, daemon_hive_for_web);
+            shutdown_signal().await;
+        }
     });
 
     eprintln!("\n◈ anix-agent daemon shutting down...");
@@ -974,24 +991,32 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
 }
 
 fn probe_host_hello(path: &Path) -> Option<(u32, String, String)> {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
 
-    let stream = UnixStream::connect(path).ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
-        return None;
+        let stream = UnixStream::connect(path).ok()?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
+            return None;
+        }
+        match serde_json::from_str::<HostFrame>(line.trim()).ok()? {
+            HostFrame::Hello {
+                pid,
+                version,
+                hostname,
+                ..
+            } => Some((pid, version, hostname)),
+            _ => None,
+        }
     }
-    match serde_json::from_str::<HostFrame>(line.trim()).ok()? {
-        HostFrame::Hello {
-            pid,
-            version,
-            hostname,
-            ..
-        } => Some((pid, version, hostname)),
-        _ => None,
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 

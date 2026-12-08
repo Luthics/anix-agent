@@ -140,6 +140,7 @@ pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
 }
 
 pub fn wait_for_socket_ready(sock_path: &Path, timeout: Duration) -> Result<(), String> {
+    #[cfg(unix)]
     let web_sock = HostClient::web_socket_path(sock_path);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

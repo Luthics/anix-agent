@@ -5,17 +5,26 @@
 //! * client -> host: [`ClientCommand`]
 //! * host -> client: [`HostFrame`] (`hello` handshake, workbench `event`s, raw `trace` lines)
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
+use std::sync::{Mutex, mpsc};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::Value;
+#[cfg(unix)]
 use workbench_core::hostclient::HostClient;
 use workbench_core::lockfile::HostLock;
+#[cfg(unix)]
 use workbench_proto::{ClientCommand, HOST_CAPABILITIES, HostFrame, PROTOCOL_VERSION, ServerEvent};
 
 use crate::engine::WorkbenchEngine;
@@ -25,6 +34,7 @@ use crate::engine::WorkbenchEngine;
 pub struct HostSocket {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
     active_streams: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
     _lock: HostLock,
 }
@@ -38,6 +48,7 @@ impl HostSocket {
 impl Drop for HostSocket {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
         if let Ok(mut streams) = self.active_streams.lock() {
             for s in streams.drain(..) {
                 let _ = s.shutdown(Shutdown::Both);
@@ -47,6 +58,7 @@ impl Drop for HostSocket {
     }
 }
 
+#[cfg(unix)]
 fn write_frame(
     writer: &Arc<Mutex<io::BufWriter<std::os::unix::net::UnixStream>>>,
     frame: &HostFrame,
@@ -58,6 +70,7 @@ fn write_frame(
 }
 
 /// Bind `path` and serve attached frontends on background threads.
+#[cfg(unix)]
 pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
     use std::os::unix::net::UnixListener;
 
@@ -123,6 +136,15 @@ pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
     })
 }
 
+#[cfg(not(unix))]
+pub fn serve(_engine: WorkbenchEngine, _path: &Path) -> io::Result<HostSocket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "host attach socket is only supported on Unix",
+    ))
+}
+
+#[cfg(unix)]
 fn handle_conn(
     engine: WorkbenchEngine,
     stream: std::os::unix::net::UnixStream,
@@ -267,6 +289,7 @@ fn handle_conn(
     Ok(())
 }
 
+#[cfg(unix)]
 fn hostname() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -287,7 +310,7 @@ pub fn value_preview(v: &Value) -> String {
     v.to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;
