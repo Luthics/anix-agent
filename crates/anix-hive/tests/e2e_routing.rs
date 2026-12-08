@@ -36,6 +36,7 @@ fn provision_pq_identities(root: &Path, nodes: &[(&str, NodeRole)]) -> Vec<PathB
                 cluster_root: ca.root_pub().clone(),
                 node_cert,
                 crl: ca.crl().clone(),
+                policy: None,
             })
             .unwrap();
         dirs.push(dir);

@@ -25,6 +25,7 @@ use crate::mesh_http::{
     KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
     PeerAnnouncement, RouteEventRecord, TopologyPeerView, TopologySnapshot, WakeSignal,
 };
+use crate::notifications::{NotificationRecord, NotifyPayload};
 use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client_pq};
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
@@ -202,8 +203,6 @@ impl HiveGateway {
         let (relay_dir_tx, relay_dir_rx) = mpsc::channel();
         let wakeup = Arc::new(WakeSignal::new());
         let acl = AclEngine::new(cfg.acl_rules.clone());
-        let (pq_config, cluster_ca, identity_store) =
-            load_pq_auth_for_node(&cfg.node_id, cfg.identity_dir.as_deref());
 
         // Auto-populate standard `os` and `arch` labels if not explicitly set.
         cfg.labels
@@ -289,6 +288,11 @@ impl HiveGateway {
             (None, Some(shared))
         };
 
+        let (pq_config, cluster_ca, identity_store) = load_pq_auth_for_node(
+            &cfg.node_id,
+            cfg.identity_dir.as_deref(),
+            mesh_shared.clone(),
+        );
         let pq_pool = mesh_shared.as_ref().map(|s| s.pq_pool());
         if let Some(ref shared) = mesh_shared {
             shared.set_acl_rules(cfg.acl_rules.clone());
@@ -692,7 +696,16 @@ impl HiveGateway {
         if !caller.is_local() {
             envelope.headers.from = Some(caller.display_id().to_owned());
             if let Some(action) = mesh_http::action_for_envelope(&envelope, &self.cfg.node_id) {
-                let dec = self.acl.check(&caller, &action);
+                let effective_acl = self
+                    .mesh_shared
+                    .as_ref()
+                    .map(|s| s.acl_engine())
+                    .unwrap_or_else(|| self.acl.clone());
+                let self_target = self
+                    .mesh_shared
+                    .as_ref()
+                    .and_then(|s| s.local_node_target());
+                let dec = effective_acl.check_for_target(&caller, self_target.as_ref(), &action);
                 if !dec.allowed {
                     let orig_id = envelope.message_id().to_string();
                     let target_uri = envelope
@@ -775,19 +788,123 @@ impl HiveGateway {
                 .insert(envelope.message_id().to_string(), idem_key);
         }
 
-        // Handle builtin spawner capability (`cap://spawn.<self>` or `cap://spawn.agent`)
-        // directly in memory without routing through a virtual `spawner-*` Maildir peer.
-        if self.spawner.is_some()
-            && let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
+        // Handle builtin capabilities (`cap://notify.*`, `cap://exec.*`, `cap://spawn.*`)
+        // directly in memory when targeting this node (all already ACL-verified above!).
+        if let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
             && let LogicalTarget::Capability(ref cap) = meta.target
         {
             let cap_lower = cap.to_ascii_lowercase();
-            let self_spawn = format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase());
+            let node_lower = self.cfg.node_id.to_ascii_lowercase();
             let is_self_excluded = meta
                 .exclude
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(&self.cfg.node_id));
-            if !is_self_excluded && (cap_lower == self_spawn || cap_lower == "spawn.agent") {
+
+            // 1. Builtin passive notification inbox (`cap://notify.<self>` or `cap://notify`).
+            //    Cryptographically stamps `VerifiedCaller` and NEVER auto-executes!
+            let self_notify = format!("notify.{node_lower}");
+            if !is_self_excluded && (cap_lower == self_notify || cap_lower == "notify") {
+                let orig_id = envelope.message_id().to_string();
+                let reply_to = envelope.headers.reply_to.clone();
+                let payload = NotifyPayload::parse_body(&envelope.body);
+                let rec = NotificationRecord::from_caller(&caller, payload);
+                let stored = if let Some(ref shared) = self.mesh_shared {
+                    let s = shared.notifications().push(rec);
+                    if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+                        "event": "notification",
+                        "notification": s,
+                    })) {
+                        shared.broadcast_sse_json(ev);
+                    }
+                    s
+                } else {
+                    rec
+                };
+                let reply_body = serde_json::json!({
+                    "ok": true,
+                    "id": stored.id,
+                    "node_id": self.cfg.node_id,
+                    "from_node": stored.from_node,
+                    "trust": stored.trust,
+                    "status": "queued_for_human_review",
+                })
+                .to_string();
+                self.record_event(
+                    "notify_inbox",
+                    meta.target.to_uri(),
+                    Some(stored.from_node.clone()),
+                    Some(0),
+                    format!("id={} trust={} trace={trace_id}", stored.id, stored.trust),
+                );
+                if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
+                    self.idempotency_cache
+                        .insert(idem_key, (Instant::now(), 0, reply_body.clone()));
+                }
+                if let Some(ref rt) = reply_to {
+                    self.deliver_reply_to(
+                        rt,
+                        &orig_id,
+                        &self.cfg.node_id,
+                        0,
+                        &reply_body,
+                        Some(&trace_id),
+                        MessageKind::Reply,
+                    );
+                }
+                *topology_changed = true;
+                return;
+            }
+
+            // 2. Builtin lightweight remote command/build executor (`cap://exec.<self>` or `cap://exec`).
+            //    Runs asynchronously on a worker thread so the gateway loop never blocks.
+            let self_exec = format!("exec.{node_lower}");
+            if !is_self_excluded && (cap_lower == self_exec || cap_lower == "exec") {
+                let orig_id = envelope.message_id().to_string();
+                let reply_to = envelope.headers.reply_to.clone();
+                let exec_req = ExecRequest::parse_body(&envelope.body);
+                self.record_event(
+                    "local_exec",
+                    meta.target.to_uri(),
+                    Some(caller.display_id().to_owned()),
+                    None,
+                    format!("msg={orig_id} trace={trace_id}"),
+                );
+                let node_id = self.cfg.node_id.clone();
+                let pq_cfg = self.pq_config.clone();
+                let pq_pool = self.pq_pool.clone();
+                let relay_client = self.relay_client.clone();
+                let trace_clone = trace_id.clone();
+                let verbose = self.cfg.verbose;
+                let _ = std::thread::Builder::new()
+                    .name(format!("hive-exec-{node_lower}"))
+                    .spawn(move || {
+                        let (exit_code, reply_body) = execute_builtin_command(&node_id, &exec_req);
+                        if let Some(ref rt) = reply_to {
+                            deliver_reply_envelope(
+                                rt,
+                                &orig_id,
+                                &node_id,
+                                exit_code,
+                                &reply_body,
+                                Some(&trace_clone),
+                                MessageKind::Reply,
+                                pq_cfg.as_deref(),
+                                pq_pool.as_deref(),
+                                relay_client.as_ref(),
+                                verbose,
+                            );
+                        }
+                    });
+                *topology_changed = true;
+                return;
+            }
+
+            // 3. Builtin spawner capability (`cap://spawn.<self>` or `cap://spawn.agent`).
+            let self_spawn = format!("spawn.{node_lower}");
+            if self.spawner.is_some()
+                && !is_self_excluded
+                && (cap_lower == self_spawn || cap_lower == "spawn.agent")
+            {
                 let orig_id = envelope.message_id().to_string();
                 let reply_to = envelope.headers.reply_to.clone();
                 let (exit_code, reply_body) = self
@@ -882,8 +999,11 @@ impl HiveGateway {
         self.cfg.identity_dir = reload.identity_dir;
         self.cfg.acl_rules = reload.acl_rules;
         self.acl = AclEngine::new(self.cfg.acl_rules.clone());
-        let (pq_config, cluster_ca, identity_store) =
-            load_pq_auth_for_node(&self.cfg.node_id, self.cfg.identity_dir.as_deref());
+        let (pq_config, cluster_ca, identity_store) = load_pq_auth_for_node(
+            &self.cfg.node_id,
+            self.cfg.identity_dir.as_deref(),
+            self.mesh_shared.clone(),
+        );
         self.pq_config = pq_config.clone();
         self.cfg.labels = reload.labels;
         self.cfg
@@ -1029,10 +1149,13 @@ impl HiveGateway {
 
     fn current_announcement(&self) -> PeerAnnouncement {
         let mut caps: BTreeSet<String> = BTreeSet::new();
-        caps.insert(format!("ping.{}", self.cfg.node_id.to_ascii_lowercase()));
+        let node_lower = self.cfg.node_id.to_ascii_lowercase();
+        caps.insert(format!("ping.{node_lower}"));
+        caps.insert(format!("exec.{node_lower}"));
+        caps.insert(format!("notify.{node_lower}"));
         if self.spawner.is_some() {
             caps.insert("spawn.agent".into());
-            caps.insert(format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase()));
+            caps.insert(format!("spawn.{node_lower}"));
         }
         let mut known_peers: Vec<KnownPeerHint> = Vec::new();
         for st in self.router.peer_states() {
@@ -1436,65 +1559,19 @@ impl HiveGateway {
         trace_id: Option<&str>,
         kind: MessageKind,
     ) {
-        let mut extra = BTreeMap::new();
-        if kind != MessageKind::Reply {
-            extra.insert(KEY_MSG_KIND.into(), kind.as_str().into());
-        }
-        if let Some(tid) = trace_id {
-            extra.insert(KEY_TRACE_ID.into(), tid.to_owned());
-        }
-        let env = MaildirEnvelope {
-            headers: MaildirHeaders {
-                message_id: Some(format!("reply_{}", Uuid::new_v4().simple())),
-                reply_to: None,
-                in_reply_to: Some(in_reply_to.to_owned()),
-                from: Some(from.to_owned()),
-                control: None,
-                exit_code: if kind == MessageKind::Progress {
-                    None
-                } else {
-                    Some(exit_code)
-                },
-                media: Vec::new(),
-                extra,
-            },
-            body: body.to_owned(),
-        };
-
-        if let Some(target_node) = reply_to.strip_prefix("relay-reply://") {
-            if let Some(ref relay) = self.relay_client
-                && let Err(err) = relay.reply(target_node, env)
-                && self.cfg.verbose
-            {
-                eprintln!(
-                    "[anix-hive:{}] failed delivering relay reply to `{target_node}`: {err}",
-                    self.cfg.node_id
-                );
-            }
-        } else if reply_to.starts_with("anixh://")
-            || reply_to.starts_with("hive://")
-            || reply_to.starts_with("http://")
-        {
-            if let Err(err) = mesh_http::send_remote_reply_pq(
-                reply_to,
-                self.cfg.token.as_deref(),
-                self.pq_config.as_deref(),
-                self.pq_pool.as_deref(),
-                &env,
-                10_000,
-            ) && self.cfg.verbose
-            {
-                eprintln!(
-                    "[anix-hive:{}] failed delivering remote reply to `{reply_to}`: {err}",
-                    self.cfg.node_id
-                );
-            }
-        } else {
-            let dir = Path::new(reply_to);
-            if dir.is_dir() {
-                let _ = maildir::deliver_maildir(dir, &env);
-            }
-        }
+        deliver_reply_envelope(
+            reply_to,
+            in_reply_to,
+            from,
+            exit_code,
+            body,
+            trace_id,
+            kind,
+            self.pq_config.as_deref(),
+            self.pq_pool.as_deref(),
+            self.relay_client.as_ref(),
+            self.cfg.verbose,
+        );
     }
 
     fn execute_route_action(&mut self, action: RouteAction, trace_id: Option<&str>) {
@@ -1804,7 +1881,11 @@ type LoadedPqAuth = (
 /// When `explicit_dir` is `None`, loads from `~/.config/anix-agent/identity` ONLY if an enrolled
 /// certificate exists whose `node_id` matches `node_id` (preventing host keys from leaking into
 /// isolated unit tests).
-fn load_pq_auth_for_node(node_id: &str, explicit_dir: Option<&Path>) -> LoadedPqAuth {
+fn load_pq_auth_for_node(
+    node_id: &str,
+    explicit_dir: Option<&Path>,
+    mesh_shared: Option<Arc<MeshSharedState>>,
+) -> LoadedPqAuth {
     let store = match explicit_dir {
         Some(dir) => IdentityStore::new(dir),
         None => IdentityStore::default_store(),
@@ -1824,11 +1905,19 @@ fn load_pq_auth_for_node(node_id: &str, explicit_dir: Option<&Path>) -> LoadedPq
     let Ok(verifier) = store.load_verifier() else {
         return (None, None, None);
     };
-    let persist_store = store.clone();
+    let persist_crl_store = store.clone();
+    let persist_policy_store = store.clone();
+    let shared_for_policy = mesh_shared;
     let pq_cfg = Arc::new(
         PqServerConfig::new(Arc::new(identity), Arc::new(cert), Arc::new(verifier))
             .with_crl_callback(move |crl| {
-                let _ = persist_store.save_crl(crl);
+                let _ = persist_crl_store.save_crl(crl);
+            })
+            .with_policy_callback(move |pol| {
+                let _ = persist_policy_store.save_policy(pol);
+                if let Some(ref shared) = shared_for_policy {
+                    shared.refresh_effective_acl();
+                }
             }),
     );
     let cluster_ca = if store.has_cluster_ca() {
@@ -1840,4 +1929,248 @@ fn load_pq_auth_for_node(node_id: &str, explicit_dir: Option<&Path>) -> LoadedPq
         None
     };
     (Some(pq_cfg), cluster_ca, Some(store))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_reply_envelope(
+    reply_to: &str,
+    in_reply_to: &str,
+    from: &str,
+    exit_code: i32,
+    body: &str,
+    trace_id: Option<&str>,
+    kind: MessageKind,
+    pq_config: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    relay_client: Option<&RelayClientHandle>,
+    verbose: bool,
+) {
+    let mut extra = BTreeMap::new();
+    if kind != MessageKind::Reply {
+        extra.insert(KEY_MSG_KIND.into(), kind.as_str().into());
+    }
+    if let Some(tid) = trace_id {
+        extra.insert(KEY_TRACE_ID.into(), tid.to_owned());
+    }
+    let env = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some(format!("reply_{}", Uuid::new_v4().simple())),
+            reply_to: None,
+            in_reply_to: Some(in_reply_to.to_owned()),
+            from: Some(from.to_owned()),
+            control: None,
+            exit_code: if kind == MessageKind::Progress {
+                None
+            } else {
+                Some(exit_code)
+            },
+            media: Vec::new(),
+            extra,
+        },
+        body: body.to_owned(),
+    };
+
+    if let Some(target_node) = reply_to.strip_prefix("relay-reply://") {
+        if let Some(relay) = relay_client
+            && let Err(err) = relay.reply(target_node, env)
+            && verbose
+        {
+            eprintln!("[anix-hive:{from}] failed delivering relay reply to `{target_node}`: {err}");
+        }
+    } else if reply_to.starts_with("anixh://")
+        || reply_to.starts_with("hive://")
+        || reply_to.starts_with("http://")
+    {
+        if let Err(err) =
+            mesh_http::send_remote_reply_pq(reply_to, None, pq_config, pq_pool, &env, 10_000)
+            && verbose
+        {
+            eprintln!("[anix-hive:{from}] failed delivering remote reply to `{reply_to}`: {err}");
+        }
+    } else {
+        let dir = Path::new(reply_to);
+        if dir.is_dir() {
+            let _ = maildir::deliver_maildir(dir, &env);
+        }
+    }
+}
+
+/// Request payload for builtin `cap://exec.<node>` remote build/test execution.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct ExecRequest {
+    #[serde(default)]
+    cmd: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_sec: Option<u64>,
+    #[serde(default)]
+    shell: Option<String>,
+}
+
+impl ExecRequest {
+    fn parse_body(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Self>(trimmed)
+        {
+            return parsed;
+        }
+        Self {
+            cmd: trimmed.to_owned(),
+            cwd: None,
+            timeout_sec: None,
+            shell: None,
+        }
+    }
+}
+
+fn read_bounded_stream<R: std::io::Read>(mut r: R, limit: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
+    use std::process::{Command, Stdio};
+
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    let cmd_str = req.cmd.trim();
+    if cmd_str.is_empty() {
+        return (
+            2,
+            serde_json::json!({
+                "ok": false,
+                "node_id": node_id,
+                "exit_code": 2,
+                "timed_out": false,
+                "duration_ms": 0,
+                "stdout": "",
+                "stderr": "empty command",
+            })
+            .to_string(),
+        );
+    }
+
+    let timeout = Duration::from_secs(req.timeout_sec.unwrap_or(300).clamp(1, 1800));
+    let started = Instant::now();
+
+    let mut cmd = if cfg!(windows) {
+        match req.shell.as_deref() {
+            Some("cmd") => {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(cmd_str);
+                c
+            }
+            _ => {
+                let mut c = Command::new("powershell");
+                c.arg("-NoProfile").arg("-Command").arg(cmd_str);
+                c
+            }
+        }
+    } else {
+        let shell = req.shell.as_deref().unwrap_or("sh");
+        let mut c = Command::new(shell);
+        c.arg("-c").arg(cmd_str);
+        c
+    };
+
+    if let Some(ref dir) = req.cwd {
+        let trimmed_dir = dir.trim();
+        if !trimmed_dir.is_empty() {
+            cmd.current_dir(trimmed_dir);
+        }
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                127,
+                serde_json::json!({
+                    "ok": false,
+                    "node_id": node_id,
+                    "exit_code": 127,
+                    "timed_out": false,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "stdout": "",
+                    "stderr": format!("failed spawning command: {err}"),
+                })
+                .to_string(),
+            );
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_bounded_stream(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_else(|| (String::new(), false))
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_bounded_stream(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_else(|| (String::new(), false))
+    });
+
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break 1,
+        }
+    };
+
+    let (mut stdout, out_trunc) = out_handle.join().unwrap_or_default();
+    let (mut stderr, err_trunc) = err_handle.join().unwrap_or_default();
+    if out_trunc {
+        stdout.push_str("\n...[stdout truncated at 256 KiB]");
+    }
+    if err_trunc {
+        stderr.push_str("\n...[stderr truncated at 256 KiB]");
+    }
+
+    let body = serde_json::json!({
+        "ok": exit_code == 0 && !timed_out,
+        "node_id": node_id,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "stdout": stdout,
+        "stderr": stderr,
+    })
+    .to_string();
+    (exit_code, body)
 }

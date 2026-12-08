@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::acl::VerifiedCaller;
+use crate::acl::{AclRule, VerifiedCaller};
 use crate::crypto::{
     AuthError, KemKeypair, KemPublicKey, KeyAlg, SigningKeypair, SigningPublicKey, aead_open,
     aead_seal, b64_decode, b64_encode, ct_eq, hkdf_sha256, random_bytes, sha256,
@@ -19,6 +19,7 @@ use crate::crypto::{
 
 const DOMAIN_CERT: &[u8] = b"anix-node-cert-v1";
 const DOMAIN_CRL: &[u8] = b"anix-crl-v1";
+const DOMAIN_POLICY: &[u8] = b"anix-policy-v1";
 const DOMAIN_ENROLL_PROOF: &[u8] = b"anix-enroll-proof-v1";
 
 /// Ticket string prefix (`anixjoin1_<base64url(json)>`).
@@ -229,6 +230,51 @@ impl SignedCrl {
     }
 }
 
+/// Signed payload of a monotonic cluster-wide ACL policy (`policy.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyPayload {
+    pub version: u8,
+    pub cluster_fp: String,
+    pub rev: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<AclRule>,
+}
+
+/// Monotonic, CA-signed cluster ACL policy gossiped across `APQT/1` handshakes and `POST /v1/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPolicy {
+    pub payload: PolicyPayload,
+    pub ca_sig_b64: String,
+}
+
+impl SignedPolicy {
+    pub fn canonical_payload_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        serde_json::to_vec(&self.payload)
+            .map_err(|e| AuthError::InvalidEncoding(format!("policy encode: {e}")))
+    }
+
+    pub fn verify(&self, root: &ClusterRootPub) -> Result<(), AuthError> {
+        if self.payload.version != 1 {
+            return Err(AuthError::CertRejected(format!(
+                "unsupported policy version {}",
+                self.payload.version
+            )));
+        }
+        if !ct_eq(
+            self.payload.cluster_fp.as_bytes(),
+            root.cluster_fp.as_bytes(),
+        ) {
+            return Err(AuthError::CertRejected("policy cluster_fp mismatch".into()));
+        }
+        let root_vk = root.verifying_key()?;
+        let bytes = self.canonical_payload_bytes()?;
+        root_vk
+            .verify_domain_b64(DOMAIN_POLICY, &bytes, &self.ca_sig_b64)
+            .map_err(|_| AuthError::CertRejected("invalid policy CA signature".into()))
+    }
+}
+
 /// Compact, Post-Quantum MITM-pinned Enrollment Ticket payload (~230 chars encoded!).
 ///
 /// Security properties (zero classical ECC / Ed25519):
@@ -328,6 +374,8 @@ pub struct EnrolledBundle {
     pub cluster_root: ClusterRootPub,
     pub node_cert: NodeCert,
     pub crl: SignedCrl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SignedPolicy>,
 }
 
 fn enroll_pop_message(ticket_id: &str, node_id: &str, kem_pk_b64: &str) -> Vec<u8> {
@@ -427,8 +475,11 @@ pub fn open_enroll_response(
             "MITM detected: returned cluster_fp does not match pinned ticket cluster_fp".into(),
         ));
     }
-    // Verify Root CA key self-consistency, CRL signature, and our issued NodeCert!
+    // Verify Root CA key self-consistency, CRL signature, optional SignedPolicy, and our issued NodeCert!
     let verifier = CertVerifier::new(bundle.cluster_root.clone(), bundle.crl.clone())?;
+    if let Some(ref pol) = bundle.policy {
+        pol.verify(&bundle.cluster_root)?;
+    }
     let _caller = verifier.verify_cert(&bundle.node_cert, now_unix_secs())?;
     // Confirm cert actually binds our own public keys.
     if bundle.node_cert.payload.sign_pk_b64 != identity.signing.public_key().to_b64()
@@ -490,6 +541,7 @@ pub struct ClusterCa {
     issued: Vec<IssuedCertRecord>,
     tickets: BTreeMap<String, TicketUsageRecord>,
     crl: SignedCrl,
+    policy: Option<SignedPolicy>,
 }
 
 impl ClusterCa {
@@ -524,6 +576,7 @@ impl ClusterCa {
             issued: Vec::new(),
             tickets: BTreeMap::new(),
             crl,
+            policy: None,
         })
     }
 
@@ -537,6 +590,35 @@ impl ClusterCa {
 
     pub fn crl(&self) -> &SignedCrl {
         &self.crl
+    }
+
+    pub fn policy(&self) -> Option<&SignedPolicy> {
+        self.policy.as_ref()
+    }
+
+    /// Sign a new monotonic cluster-wide ACL policy revision with the Cluster CA `ML-DSA-65` key.
+    pub fn sign_policy(&mut self, rules: Vec<AclRule>) -> Result<SignedPolicy, AuthError> {
+        let next_rev = self
+            .policy
+            .as_ref()
+            .map(|p| p.payload.rev.saturating_add(1))
+            .unwrap_or(1);
+        let payload = PolicyPayload {
+            version: 1,
+            cluster_fp: self.root_pub.cluster_fp.clone(),
+            rev: next_rev,
+            updated_at: now_unix_secs(),
+            rules,
+        };
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| AuthError::InvalidEncoding(format!("policy encode: {e}")))?;
+        let ca_sig_b64 = self.root_kp.sign_domain_b64(DOMAIN_POLICY, &bytes);
+        let signed = SignedPolicy {
+            payload,
+            ca_sig_b64,
+        };
+        self.policy = Some(signed.clone());
+        Ok(signed)
     }
 
     pub fn issued_certs(&self) -> &[IssuedCertRecord] {
@@ -757,6 +839,7 @@ impl ClusterCa {
             cluster_root: self.root_pub.clone(),
             node_cert: cert.clone(),
             crl: self.crl.clone(),
+            policy: self.policy.clone(),
         };
         let bundle_bytes = serde_json::to_vec(&bundle)
             .map_err(|e| AuthError::InvalidEncoding(format!("bundle encode: {e}")))?;
@@ -849,6 +932,7 @@ pub struct CertVerifier {
     root: ClusterRootPub,
     root_vk: SigningPublicKey,
     crl: RwLock<SignedCrl>,
+    policy: RwLock<Option<SignedPolicy>>,
     cache: RwLock<HashMap<([u8; 32], u64), CachedCertEntry>>,
 }
 
@@ -860,8 +944,36 @@ impl CertVerifier {
             root,
             root_vk,
             crl: RwLock::new(crl),
+            policy: RwLock::new(None),
             cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn current_policy(&self) -> Option<SignedPolicy> {
+        self.policy.read().expect("policy lock").clone()
+    }
+
+    pub fn policy_rev(&self) -> u64 {
+        self.policy
+            .read()
+            .expect("policy lock")
+            .as_ref()
+            .map(|p| p.payload.rev)
+            .unwrap_or(0)
+    }
+
+    /// Merge a newer CA-signed `SignedPolicy` received from handshake or `POST /v1/policy`.
+    ///
+    /// Returns `Ok(true)` if the policy advanced to a strictly higher revision.
+    pub fn update_policy(&self, candidate: SignedPolicy) -> Result<bool, AuthError> {
+        candidate.verify(&self.root)?;
+        let mut guard = self.policy.write().expect("policy lock");
+        let cur_rev = guard.as_ref().map(|p| p.payload.rev).unwrap_or(0);
+        if candidate.payload.rev <= cur_rev {
+            return Ok(false);
+        }
+        *guard = Some(candidate);
+        Ok(true)
     }
 
     pub fn root_pub(&self) -> &ClusterRootPub {
@@ -1058,6 +1170,10 @@ impl IdentityStore {
         self.dir.join("crl.json")
     }
 
+    fn policy_path(&self) -> PathBuf {
+        self.dir.join("policy.json")
+    }
+
     pub fn has_cluster_ca(&self) -> bool {
         self.cluster_ca_path().is_file()
     }
@@ -1114,6 +1230,9 @@ impl IdentityStore {
         write_atomic(&self.cluster_root_path(), &root_json, false)?;
         write_atomic(&self.node_cert_path(), &cert_json, false)?;
         write_atomic(&self.crl_path(), &crl_json, false)?;
+        if let Some(ref pol) = bundle.policy {
+            self.save_policy(pol)?;
+        }
         Ok(())
     }
 
@@ -1147,6 +1266,24 @@ impl IdentityStore {
         write_atomic(&self.crl_path(), &json, false)
     }
 
+    pub fn load_policy(&self) -> Result<Option<SignedPolicy>, AuthError> {
+        let path = self.policy_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| AuthError::Storage(format!("read {}: {e}", path.display())))?;
+        let pol: SignedPolicy = serde_json::from_str(&raw)
+            .map_err(|e| AuthError::Storage(format!("parse {}: {e}", path.display())))?;
+        Ok(Some(pol))
+    }
+
+    pub fn save_policy(&self, policy: &SignedPolicy) -> Result<(), AuthError> {
+        let json = serde_json::to_vec_pretty(policy)
+            .map_err(|e| AuthError::Storage(format!("encode policy: {e}")))?;
+        write_atomic(&self.policy_path(), &json, false)
+    }
+
     pub fn save_cluster_ca(&self, ca: &ClusterCa) -> Result<(), AuthError> {
         let disk = ClusterCaDisk {
             version: 1,
@@ -1163,6 +1300,9 @@ impl IdentityStore {
         write_atomic(&self.cluster_ca_path(), &ca_json, true)?;
         write_atomic(&self.cluster_root_path(), &root_json, false)?;
         self.save_crl(&ca.crl)?;
+        if let Some(ref pol) = ca.policy {
+            self.save_policy(pol)?;
+        }
         Ok(())
     }
 
@@ -1182,6 +1322,13 @@ impl IdentityStore {
         };
         let crl = self.load_crl()?;
         crl.verify(&root_pub)?;
+        let policy = match self.load_policy()? {
+            Some(p) => {
+                p.verify(&root_pub)?;
+                Some(p)
+            }
+            None => None,
+        };
         Ok(ClusterCa {
             cluster_id: disk.cluster_id,
             root_kp,
@@ -1190,6 +1337,7 @@ impl IdentityStore {
             issued: disk.issued,
             tickets: disk.tickets,
             crl,
+            policy,
         })
     }
 
@@ -1222,15 +1370,20 @@ impl IdentityStore {
             cluster_root: ca.root_pub().clone(),
             node_cert: cert.clone(),
             crl: ca.crl().clone(),
+            policy: ca.policy().cloned(),
         })?;
         Ok((ca, identity, cert))
     }
 
-    /// Load a ready-to-use `CertVerifier` from disk.
+    /// Load a ready-to-use `CertVerifier` (including any persisted `SignedPolicy`) from disk.
     pub fn load_verifier(&self) -> Result<CertVerifier, AuthError> {
         let root = self.load_cluster_root()?;
         let crl = self.load_crl()?;
-        CertVerifier::new(root, crl)
+        let verifier = CertVerifier::new(root, crl)?;
+        if let Ok(Some(pol)) = self.load_policy() {
+            let _ = verifier.update_policy(pol);
+        }
+        Ok(verifier)
     }
 }
 
@@ -1372,6 +1525,7 @@ mod tests {
             cluster_root: evil_ca.root_pub().clone(),
             node_cert: evil_cert,
             crl: evil_ca.crl().clone(),
+            policy: None,
         };
         let bytes = serde_json::to_vec(&evil_bundle).unwrap();
         let (ct, ss) = worker_id.kem.public_key().encapsulate();

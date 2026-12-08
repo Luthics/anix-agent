@@ -13,11 +13,12 @@ pub mod relay_e2e;
 pub mod transport;
 pub mod web_auth;
 
-pub use acl::{AclDecision, AclEngine, AclRule, Action, VerifiedCaller};
+pub use acl::{AclDecision, AclEngine, AclRule, Action, NodeTarget, VerifiedCaller};
 pub use cert::{
     CertVerifier, ClusterCa, ClusterRootPub, CrlPayload, EnrollRequest, EnrollResponse,
     EnrollmentTicket, IdentityStore, IssuedCertRecord, NodeCert, NodeCertPayload, NodeIdentity,
-    NodeRole, SignedCrl, TicketPayload, default_identity_dir, now_unix_secs,
+    NodeRole, PolicyPayload, SignedCrl, SignedPolicy, TicketPayload, default_identity_dir,
+    now_unix_secs,
 };
 pub use crypto::{
     AuthError, KemKeypair, KemPublicKey, KeyAlg, SigningKeypair, SigningPublicKey, aead_open,

@@ -109,14 +109,28 @@ impl Action {
     }
 }
 
-/// Declarative ACL rule configured in `hive.toml` (`[[acl]]`).
+/// Target node descriptor used when evaluating `[[acl]]` rules with explicit `dst` selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeTarget {
+    pub node_id: String,
+    pub role: NodeRole,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Declarative ACL rule configured in `hive.toml` (`[[acl]]`) or distributed cluster-wide via
+/// CA-signed [`crate::SignedPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AclRule {
-    /// Subject selectors (`role:admin`, `role:worker`, `role:readonly`, `tag:<name>`, `node:<id>`, or `*`).
+    /// Source subject selectors (`role:admin`, `role:worker`, `role:readonly`, `tag:<name>`, `node:<id>`, or `*`).
     #[serde(default)]
     pub src: Vec<String>,
-    /// Allowed action patterns (`cap:alpha.*`, `workbench:read`, `*`, etc.).
+    /// Optional destination target selectors (`role:`, `tag:`, `node:`, or `*`).
+    /// When omitted or empty, matches any target node (100% compatible with local per-host rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst: Vec<String>,
+    /// Allowed action patterns (`cap:exec.*`, `cap:notify*`, `workbench:read`, `*`, etc.).
     #[serde(default)]
     pub allow: Vec<String>,
     /// Explicit deny patterns (ALWAYS override `allow` and built-in role defaults).
@@ -162,8 +176,18 @@ impl AclEngine {
         &self.rules
     }
 
-    /// Evaluate whether `caller` is authorized to perform `action`.
+    /// Evaluate whether `caller` is authorized to perform `action` (without target-specific `dst` matching).
     pub fn check(&self, caller: &VerifiedCaller, action: &Action) -> AclDecision {
+        self.check_for_target(caller, None, action)
+    }
+
+    /// Evaluate whether `caller` is authorized to perform `action` against `target` node.
+    pub fn check_for_target(
+        &self,
+        caller: &VerifiedCaller,
+        target: Option<&NodeTarget>,
+        action: &Action,
+    ) -> AclDecision {
         // 1. Local IPC / Maildir is always trusted as LocalAdmin.
         if caller.is_local() {
             return AclDecision::allow("local IPC admin");
@@ -182,7 +206,7 @@ impl AclEngine {
 
         // 3. Explicit `deny` in any matching `[[acl]]` rule ALWAYS wins.
         for (idx, rule) in self.rules.iter().enumerate() {
-            if caller_matches_any(caller, &rule.src)
+            if rule_matches(rule, caller, target)
                 && rule.deny.iter().any(|p| glob_match(p, &action_name))
             {
                 return AclDecision::deny(format!(
@@ -202,7 +226,7 @@ impl AclEngine {
 
         // 5. Explicit `allow` in matching `[[acl]]` rule.
         for (idx, rule) in self.rules.iter().enumerate() {
-            if caller_matches_any(caller, &rule.src)
+            if rule_matches(rule, caller, target)
                 && rule.allow.iter().any(|p| glob_match(p, &action_name))
             {
                 return AclDecision::allow(format!(
@@ -253,6 +277,19 @@ fn role_baseline_allows(caller: &VerifiedCaller, action: &Action) -> bool {
     }
 }
 
+fn rule_matches(rule: &AclRule, caller: &VerifiedCaller, target: Option<&NodeTarget>) -> bool {
+    if !caller_matches_any(caller, &rule.src) {
+        return false;
+    }
+    if rule.dst.is_empty() {
+        return true;
+    }
+    let Some(t) = target else {
+        return false;
+    };
+    subject_matches_any(&t.node_id, t.role, &t.tags, &rule.dst)
+}
+
 fn caller_matches_any(caller: &VerifiedCaller, selectors: &[String]) -> bool {
     let VerifiedCaller::RemoteNode {
         node_id,
@@ -263,6 +300,15 @@ fn caller_matches_any(caller: &VerifiedCaller, selectors: &[String]) -> bool {
     else {
         return false;
     };
+    subject_matches_any(node_id, *role, tags, selectors)
+}
+
+fn subject_matches_any(
+    node_id: &str,
+    role: NodeRole,
+    tags: &[String],
+    selectors: &[String],
+) -> bool {
     selectors.iter().any(|sel| {
         let s = sel.trim();
         if s == "*" {
@@ -384,11 +430,13 @@ mod tests {
         let engine = AclEngine::new(vec![
             AclRule {
                 src: vec!["tag:gpu".into()],
+                dst: vec![],
                 allow: vec!["cap:alpha.*".into()],
                 deny: vec![],
             },
             AclRule {
                 src: vec!["role:admin".into()],
+                dst: vec![],
                 allow: vec![],
                 deny: vec!["cap:danger.*".into()],
             },
@@ -430,6 +478,108 @@ mod tests {
         assert_eq!(
             Action::for_workbench_http("POST", "/api/sessions"),
             Action::WorkbenchWrite
+        );
+    }
+
+    #[test]
+    fn three_tier_dev_builder_debug_dst_policy() {
+        let engine = AclEngine::new(vec![
+            AclRule {
+                src: vec!["tag:dev".into()],
+                dst: vec!["tag:dev".into(), "tag:builder".into()],
+                allow: vec![
+                    "cap:*".into(),
+                    "workbench:read".into(),
+                    "workbench:write".into(),
+                ],
+                deny: vec![],
+            },
+            AclRule {
+                src: vec!["tag:debug".into()],
+                dst: vec!["tag:dev".into()],
+                allow: vec!["cap:notify*".into()],
+                deny: vec![],
+            },
+        ]);
+
+        let dev_caller = remote("mac-dev", NodeRole::Worker, &["dev"]);
+        let builder_caller = remote("win-builder", NodeRole::Worker, &["builder"]);
+        let debug_caller = remote("test-debug", NodeRole::Worker, &["debug"]);
+
+        let dev_target = NodeTarget {
+            node_id: "mac-dev-2".into(),
+            role: NodeRole::Admin,
+            tags: vec!["dev".into()],
+        };
+        let builder_target = NodeTarget {
+            node_id: "win-builder".into(),
+            role: NodeRole::Worker,
+            tags: vec!["builder".into()],
+        };
+
+        // Dev -> Builder: can run cap:exec
+        assert!(
+            engine
+                .check_for_target(
+                    &dev_caller,
+                    Some(&builder_target),
+                    &Action::Capability("exec.win-builder".into()),
+                )
+                .allowed
+        );
+        // Builder -> Dev: DENIED cap:exec, cap:spawn, workbench
+        assert!(
+            !engine
+                .check_for_target(
+                    &builder_caller,
+                    Some(&dev_target),
+                    &Action::Capability("exec.mac-dev-2".into()),
+                )
+                .allowed
+        );
+        assert!(
+            !engine
+                .check_for_target(&builder_caller, Some(&dev_target), &Action::WorkbenchWrite)
+                .allowed
+        );
+        // Debug -> Dev: ALLOWED cap:notify, DENIED cap:exec & workbench:write & hitl:resolve
+        assert!(
+            engine
+                .check_for_target(
+                    &debug_caller,
+                    Some(&dev_target),
+                    &Action::Capability("notify.mac-dev-2".into()),
+                )
+                .allowed
+        );
+        assert!(
+            !engine
+                .check_for_target(
+                    &debug_caller,
+                    Some(&dev_target),
+                    &Action::Capability("exec.mac-dev-2".into()),
+                )
+                .allowed
+        );
+        assert!(
+            !engine
+                .check_for_target(&debug_caller, Some(&dev_target), &Action::WorkbenchWrite)
+                .allowed
+        );
+        assert!(
+            !engine
+                .check_for_target(&debug_caller, Some(&dev_target), &Action::HitlResolve)
+                .allowed
+        );
+        // Debug -> Builder: DENIED cap:notify (dst restricted to tag:dev)
+        assert!(
+            !engine
+                .check_for_target(
+                    &debug_caller,
+                    Some(&builder_target),
+                    &Action::Capability("notify.win-builder".into()),
+                )
+                .allowed
         );
     }
 }

@@ -97,6 +97,7 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
         identity_dir: Some(admin_id_dir.clone()),
         acl_rules: vec![AclRule {
             src: vec!["tag:gpu".into()],
+            dst: vec![],
             allow: vec!["cap:alpha.*".into()],
             deny: vec![],
         }],
@@ -347,6 +348,7 @@ fn e2e_blind_pq_relay_challenge_and_e2e_delivery() {
             cluster_root: ca.root_pub().clone(),
             node_cert: cert_b,
             crl: ca.crl().clone(),
+            policy: None,
         })
         .unwrap();
 
@@ -449,5 +451,301 @@ fn e2e_blind_pq_relay_challenge_and_e2e_delivery() {
     drop(gw_b);
     let _ = stop_tx.send(());
     let _ = relay_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
+    let root = temp_dir("policy-exec-notify");
+    let dev_id_dir = root.join("id-dev");
+    let builder_id_dir = root.join("id-builder");
+    let debug_id_dir = root.join("id-debug");
+    let dev_inbox = root.join("inbox-dev");
+    let builder_inbox = root.join("inbox-builder");
+    let debug_inbox = root.join("inbox-debug");
+
+    // 1. Bootstrap Cluster CA with 3-tier roles & tags:
+    //    - mac-dev:     admin  + tag:dev
+    //    - win-builder: worker + tag:builder
+    //    - test-debug:  worker + tag:debug
+    let mut ca = hive_auth::ClusterCa::generate("three-tier-cluster").unwrap();
+    let dev_store = IdentityStore::new(&dev_id_dir);
+    let dev_identity = dev_store.load_or_create_node_identity().unwrap();
+    let dev_cert = ca
+        .issue_node_cert(
+            "mac-dev",
+            NodeRole::Admin,
+            vec!["dev".into()],
+            dev_identity.signing.public_key(),
+            dev_identity.kem.public_key(),
+            86_400,
+        )
+        .unwrap();
+    dev_store.save_cluster_ca(&ca).unwrap();
+    dev_store
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            cluster_root: ca.root_pub().clone(),
+            node_cert: dev_cert,
+            crl: ca.crl().clone(),
+            policy: None,
+        })
+        .unwrap();
+
+    let builder_store = IdentityStore::new(&builder_id_dir);
+    let builder_identity = builder_store.load_or_create_node_identity().unwrap();
+    let builder_cert = ca
+        .issue_node_cert(
+            "win-builder",
+            NodeRole::Worker,
+            vec!["builder".into()],
+            builder_identity.signing.public_key(),
+            builder_identity.kem.public_key(),
+            86_400,
+        )
+        .unwrap();
+    builder_store
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            cluster_root: ca.root_pub().clone(),
+            node_cert: builder_cert,
+            crl: ca.crl().clone(),
+            policy: None,
+        })
+        .unwrap();
+
+    let debug_store = IdentityStore::new(&debug_id_dir);
+    let debug_identity = debug_store.load_or_create_node_identity().unwrap();
+    let debug_cert = ca
+        .issue_node_cert(
+            "test-debug",
+            NodeRole::Worker,
+            vec!["debug".into()],
+            debug_identity.signing.public_key(),
+            debug_identity.kem.public_key(),
+            86_400,
+        )
+        .unwrap();
+    debug_store
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            cluster_root: ca.root_pub().clone(),
+            node_cert: debug_cert,
+            crl: ca.crl().clone(),
+            policy: None,
+        })
+        .unwrap();
+
+    let mut dev_gw = HiveGateway::open(DaemonConfig {
+        node_id: "mac-dev".into(),
+        inbox_dir: dev_inbox.clone(),
+        listen_addr: Some("127.0.0.1:0".into()),
+        identity_dir: Some(dev_id_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let dev_addr = dev_gw.mesh_local_addr().unwrap().to_string();
+
+    let mut builder_gw = HiveGateway::open(DaemonConfig {
+        node_id: "win-builder".into(),
+        inbox_dir: builder_inbox.clone(),
+        listen_addr: Some("127.0.0.1:0".into()),
+        seeds: vec![format!("anixh://{dev_addr}")],
+        identity_dir: Some(builder_id_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let builder_addr = builder_gw.mesh_local_addr().unwrap().to_string();
+
+    let mut debug_gw = HiveGateway::open(DaemonConfig {
+        node_id: "test-debug".into(),
+        inbox_dir: debug_inbox.clone(),
+        listen_addr: Some("127.0.0.1:0".into()),
+        seeds: vec![format!("anixh://{dev_addr}")],
+        identity_dir: Some(debug_id_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait for mesh discovery
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        dev_gw.step_once();
+        builder_gw.step_once();
+        debug_gw.step_once();
+        if dev_gw
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "win-builder")
+            && dev_gw
+                .router()
+                .peer_states()
+                .iter()
+                .any(|p| p.card.id == "test-debug")
+            && debug_gw
+                .router()
+                .peer_states()
+                .iter()
+                .any(|p| p.card.id == "mac-dev")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. Sign cluster-wide SignedPolicy with `dst` selectors on CA and push to peers over APQT/1!
+    let policy = ca
+        .sign_policy(vec![
+            AclRule {
+                src: vec!["tag:dev".into()],
+                dst: vec!["tag:dev".into(), "tag:builder".into()],
+                allow: vec![
+                    "cap:*".into(),
+                    "workbench:read".into(),
+                    "workbench:write".into(),
+                ],
+                deny: vec![],
+            },
+            AclRule {
+                src: vec!["tag:debug".into()],
+                dst: vec!["tag:dev".into()],
+                allow: vec!["cap:notify*".into()],
+                deny: vec![],
+            },
+        ])
+        .unwrap();
+    let dev_pq = dev_gw.mesh_shared().unwrap().pq_config().unwrap();
+    dev_pq.verifier.update_policy(policy.clone()).unwrap();
+    dev_gw.mesh_shared().unwrap().refresh_effective_acl();
+    mesh_http::push_policy_to_peer(&builder_addr, &dev_pq, None, &policy).unwrap();
+    assert_eq!(
+        builder_gw
+            .mesh_shared()
+            .unwrap()
+            .pq_config()
+            .unwrap()
+            .verifier
+            .policy_rev(),
+        1
+    );
+
+    // 3. Dev -> Builder: `cap://exec.win-builder` SUCCEEDS and returns command stdout!
+    let exec_reply = send_envelope_wait(
+        &mut dev_gw,
+        &mut builder_gw,
+        &dev_inbox,
+        "cap://exec.win-builder",
+        r#"{"cmd":"echo pq-build-ok","timeout_sec":30}"#,
+    );
+    assert_eq!(exec_reply.headers.exit_code, Some(0));
+    let exec_json: serde_json::Value = serde_json::from_str(&exec_reply.body).unwrap();
+    assert_eq!(exec_json["ok"], true);
+    assert!(
+        exec_json["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pq-build-ok"),
+        "expected pq-build-ok in stdout, got: {}",
+        exec_reply.body
+    );
+
+    // 4. Builder -> Dev: `cap://exec.mac-dev` MUST BE DENIED (403)!
+    let builder_pq = builder_gw.mesh_shared().unwrap().pq_config().unwrap();
+    let builder_exec_attempt = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("b-exec-1".into()),
+            extra: [("to".into(), "cap://exec.mac-dev".into())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+        body: r#"{"cmd":"whoami"}"#.into(),
+    };
+    let builder_err = mesh_http::send_remote_envelope_pq(
+        &dev_addr,
+        None,
+        Some(&builder_pq),
+        None,
+        &builder_exec_attempt,
+        5_000,
+    )
+    .unwrap_err();
+    assert!(
+        builder_err.contains("403"),
+        "builder must be denied cap:exec on dev, got: {builder_err}"
+    );
+
+    // 5. Debug -> Dev: `cap://notify.mac-dev` SUCCEEDS & lands in passive human inbox with verified provenance!
+    let notify_reply = send_envelope_wait(
+        &mut debug_gw,
+        &mut dev_gw,
+        &debug_inbox,
+        "cap://notify.mac-dev",
+        r#"{"title":"Test env 500","severity":"warn","body":"Root cause found on test host"}"#,
+    );
+    assert_eq!(
+        notify_reply.headers.exit_code,
+        Some(0),
+        "notify_reply body: {}",
+        notify_reply.body
+    );
+    let inbox = dev_gw.mesh_shared().unwrap().notifications().list(true);
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].from_node, "test-debug");
+    assert_eq!(inbox[0].trust, "untrusted_report");
+    assert_eq!(inbox[0].title, "Test env 500");
+
+    // 6. Debug -> Dev: `cap://exec.mac-dev` MUST BE DENIED (403) — cannot control dev!
+    let debug_pq = debug_gw.mesh_shared().unwrap().pq_config().unwrap();
+    let debug_exec_attempt = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("d-exec-1".into()),
+            extra: [("to".into(), "cap://exec.mac-dev".into())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+        body: r#"{"cmd":"rm -rf /"}"#.into(),
+    };
+    let debug_err = mesh_http::send_remote_envelope_pq(
+        &dev_addr,
+        None,
+        Some(&debug_pq),
+        None,
+        &debug_exec_attempt,
+        5_000,
+    )
+    .unwrap_err();
+    assert!(
+        debug_err.contains("403"),
+        "debug agent must be denied cap:exec on dev, got: {debug_err}"
+    );
+
+    // 7. Debug -> Builder: `cap://notify.win-builder` MUST BE DENIED (403, dst restricted to tag:dev)!
+    let debug_notify_builder = MaildirEnvelope {
+        headers: MaildirHeaders {
+            message_id: Some("d-ntf-b".into()),
+            extra: [("to".into(), "cap://notify.win-builder".into())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+        body: "hi builder".into(),
+    };
+    let debug_b_err = mesh_http::send_remote_envelope_pq(
+        &builder_addr,
+        None,
+        Some(&debug_pq),
+        None,
+        &debug_notify_builder,
+        5_000,
+    )
+    .unwrap_err();
+    assert!(
+        debug_b_err.contains("403"),
+        "debug agent must be denied cap:notify on builder, got: {debug_b_err}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

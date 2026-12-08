@@ -233,3 +233,40 @@ export function sendHiveMessage(
     body: JSON.stringify({ target, message, wait, timeout_sec: timeoutSec }),
   });
 }
+
+export interface NotificationRecordDto {
+  id: string;
+  created_at_ms: number;
+  from_node: string;
+  from_role: string;
+  from_tags?: string[];
+  trust: string;
+  severity: string;
+  title: string;
+  body: string;
+  read: boolean;
+}
+
+export interface NotificationsResponseDto {
+  ok: boolean;
+  unread_count: number;
+  notifications: NotificationRecordDto[];
+}
+
+export function fetchHiveNotifications(): Promise<NotificationsResponseDto> {
+  return requestJson<NotificationsResponseDto>('/api/hive/notifications');
+}
+
+export function ackHiveNotification(id: string): Promise<{ ok: boolean; unread_count: number }> {
+  return requestJson<{ ok: boolean; unread_count: number }>(
+    `/api/hive/notifications/${encodeURIComponent(id)}/ack`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+  );
+}
+
+export function deleteHiveNotification(id: string): Promise<{ ok: boolean; unread_count: number }> {
+  return requestJson<{ ok: boolean; unread_count: number }>(
+    `/api/hive/notifications/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}

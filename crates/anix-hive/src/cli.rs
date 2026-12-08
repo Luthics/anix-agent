@@ -249,6 +249,75 @@ pub enum HiveCommand {
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// Manage Cluster CA-signed global ACL policy (`SignedPolicy`) distributed across all nodes.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+    /// Execute a build/test shell command on a remote Hive node over `APQT/1` (`cap://exec.<node>`).
+    Exec {
+        /// Target peer node ID (e.g. `luthics-yii`).
+        target: String,
+        /// Remote working directory on the target node.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Command timeout in seconds (default `300`, max `1800`).
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// Optional shell override on the target node (`sh`, `bash`, `powershell`, `cmd`).
+        #[arg(long)]
+        shell: Option<String>,
+        /// Emit machine-readable JSON result (recommended for agents).
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+        /// Command and arguments to run on the target node (`-- cargo test --workspace`).
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Send a passive report/notification to a remote node's human-controlled inbox (`cap://notify.<node>`).
+    Notify {
+        /// Target peer node ID (e.g. `luthicszhao-mb3`).
+        target: String,
+        /// Short title for the notification report.
+        #[arg(long)]
+        title: Option<String>,
+        /// Severity level (`info`, `warn`, `error`).
+        #[arg(long, default_value = "info")]
+        severity: String,
+        /// Delivery timeout in seconds (default `15`).
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// Emit machine-readable JSON result.
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+        /// Notification message body (joined with spaces).
+        #[arg(required = true)]
+        message: Vec<String>,
+    },
+    /// View or acknowledge notifications received in this host's human-controlled inbox.
+    Inbox {
+        /// Show only unread notifications.
+        #[arg(long)]
+        unread: bool,
+        /// Mark a notification ID (or `all`) as read.
+        #[arg(long)]
+        ack: Option<String>,
+        /// Delete a notification ID (or `all`).
+        #[arg(long)]
+        delete: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
     /// Join this machine to a Hive cluster via a Post-Quantum enrollment ticket (`anixjoin1_...`) or Relay hub (`https://vps:3777`).
     Join {
         /// PQ enrollment ticket (`anixjoin1_...`) or Relay hub URL (`https://vps:3777`).
@@ -354,6 +423,31 @@ pub enum HiveCommand {
     /// Apply `hive.toml` immediately to the running `anix-agent daemon` (reconciles deployments).
     Apply {
         /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyAction {
+    /// Inspect the active cluster-wide CA-signed ACL policy (`policy.json`) on this node.
+    Show {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Sign `[[acl]]` rules from `hive.toml` with the Cluster CA and push to all online peers over `APQT/1`.
+    Apply {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Source `hive.toml` containing `[[acl]]` rules (defaults to `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
@@ -625,6 +719,39 @@ pub fn run(command: HiveCommand) -> ExitCode {
             socket,
         } => run_revoke(node_id, config, socket),
         HiveCommand::Certs { config } => run_certs(config),
+        HiveCommand::Policy { action } => match action {
+            PolicyAction::Show { json, config } => run_policy_show(json, config),
+            PolicyAction::Apply {
+                json,
+                config,
+                socket,
+            } => run_policy_apply(json, config, socket),
+        },
+        HiveCommand::Exec {
+            target,
+            cwd,
+            timeout,
+            shell,
+            json,
+            socket,
+            cmd,
+        } => run_exec(target, cwd, timeout, shell, json, socket, cmd),
+        HiveCommand::Notify {
+            target,
+            title,
+            severity,
+            timeout,
+            json,
+            socket,
+            message,
+        } => run_notify(target, title, severity, timeout, json, socket, message),
+        HiveCommand::Inbox {
+            unread,
+            ack,
+            delete,
+            json,
+            socket,
+        } => run_inbox(unread, ack, delete, json, socket),
         HiveCommand::Join {
             target,
             node_id,
@@ -2537,4 +2664,465 @@ fn run_register(
     let _ = uds_http_json(&wsock, "DELETE", &del_path, None);
     println!("\n◈ unregistered `{id}`");
     ExitCode::SUCCESS
+}
+
+fn run_policy_show(json: bool, config: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let cfg = if cfg_path.is_file() {
+        HiveStackConfig::load(&cfg_path).ok()
+    } else {
+        None
+    };
+    let store = cfg
+        .as_ref()
+        .map(identity_store_for_cfg)
+        .unwrap_or_else(hive_auth::IdentityStore::default_store);
+
+    let signed_policy = store.load_policy().ok().flatten();
+    let local_rules = cfg.as_ref().map(|c| c.acl.clone()).unwrap_or_default();
+
+    if json {
+        let out = serde_json::json!({
+            "ok": true,
+            "identity_dir": store.dir(),
+            "signed_policy": signed_policy,
+            "local_acl_rules": local_rules,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+
+    println!("◈ anix-agent hive policy  ({})", store.dir().display());
+    if let Some(pol) = signed_policy {
+        println!(
+            "  cluster_policy: rev={} · rules={} · updated_at={}",
+            pol.payload.rev,
+            pol.payload.rules.len(),
+            pol.payload.updated_at
+        );
+        for (i, r) in pol.payload.rules.iter().enumerate() {
+            let dst = if r.dst.is_empty() {
+                "*".to_owned()
+            } else {
+                r.dst.join(", ")
+            };
+            println!(
+                "    [{i}] src=[{}] -> dst=[{}] allow=[{}] deny=[{}]",
+                r.src.join(", "),
+                dst,
+                r.allow.join(", "),
+                r.deny.join(", ")
+            );
+        }
+    } else {
+        println!("  cluster_policy: none (built-in role defaults active)");
+    }
+    if !local_rules.is_empty() {
+        println!("  local hive.toml [[acl]] ({} rule(s)):", local_rules.len());
+        for (i, r) in local_rules.iter().enumerate() {
+            let dst = if r.dst.is_empty() {
+                "*".to_owned()
+            } else {
+                r.dst.join(", ")
+            };
+            println!(
+                "    [local:{i}] src=[{}] -> dst=[{}] allow=[{}] deny=[{}]",
+                r.src.join(", "),
+                dst,
+                r.allow.join(", "),
+                r.deny.join(", ")
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let cfg = match HiveStackConfig::load(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "anix-agent hive policy apply: failed loading `{}`: {err}",
+                cfg_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = identity_store_for_cfg(&cfg);
+    if !store.has_cluster_ca() {
+        eprintln!(
+            "anix-agent hive policy apply: no Cluster CA found in `{}` (run this on the primary CA host)",
+            store.dir().display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let mut ca = match store.load_cluster_ca() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent hive policy apply: failed loading Cluster CA: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let policy = match ca.sign_policy(cfg.acl.clone()) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("anix-agent hive policy apply: failed signing policy: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = store.save_cluster_ca(&ca) {
+        eprintln!("anix-agent hive policy apply: failed saving CA/policy: {err}");
+        return ExitCode::FAILURE;
+    }
+    // Hot-reload local daemon so it immediately enforces the signed policy.
+    let _ = sync_or_start_daemon(&cfg_path, socket.clone());
+
+    // Push SignedPolicy proactively to all online P2P peers over APQT/1.
+    let mut pushed = Vec::new();
+    let mut failed = Vec::new();
+    if let Ok(info) = fetch_live_daemon_info(socket)
+        && let (Ok(id), Ok(cert), Ok(ver)) = (
+            store.load_or_create_node_identity(),
+            store.load_node_cert(),
+            store.load_verifier(),
+        )
+    {
+        let pq_cfg = hive_auth::PqServerConfig::new(
+            std::sync::Arc::new(id),
+            std::sync::Arc::new(cert),
+            std::sync::Arc::new(ver),
+        );
+        for peer in &info.topology.peers {
+            if peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://") {
+                match mesh_http::push_policy_to_peer(&peer.endpoint, &pq_cfg, None, &policy) {
+                    Ok(()) => pushed.push(peer.id.clone()),
+                    Err(err) => failed.push(format!("{}: {err}", peer.id)),
+                }
+            }
+        }
+    }
+
+    if json {
+        let out = serde_json::json!({
+            "ok": true,
+            "policy_rev": policy.payload.rev,
+            "rules_count": policy.payload.rules.len(),
+            "pushed_peers": pushed,
+            "failed_peers": failed,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!(
+            "◈ signed & applied cluster ACL policy rev={} ({} rule(s))",
+            policy.payload.rev,
+            policy.payload.rules.len()
+        );
+        println!(
+            "  pushed: {} online peer(s) updated immediately [{}] (offline peers sync automatically on APQT/1 handshake)",
+            pushed.len(),
+            pushed.join(", ")
+        );
+        for f in &failed {
+            eprintln!("  warn:   {f}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exec(
+    target: String,
+    cwd: Option<String>,
+    timeout: u64,
+    shell: Option<String>,
+    json: bool,
+    socket: Option<PathBuf>,
+    cmd: Vec<String>,
+) -> ExitCode {
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("anix-agent hive exec: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let peer_id = target
+        .trim()
+        .strip_prefix("peer://")
+        .or_else(|| target.trim().strip_prefix("cap://exec."))
+        .unwrap_or(target.trim())
+        .to_ascii_lowercase();
+    let cap_uri = format!("cap://exec.{peer_id}");
+    let command_str = cmd.join(" ");
+    let req_json = serde_json::json!({
+        "cmd": command_str,
+        "cwd": cwd,
+        "timeout_sec": timeout,
+        "shell": shell,
+    })
+    .to_string();
+
+    let wait_timeout = timeout.saturating_add(15);
+    match send_via_gateway(
+        &info.gateway_inbox,
+        &cap_uri,
+        &req_json,
+        true,
+        wait_timeout,
+        Some(&info.topology.node_id),
+    ) {
+        Ok((code, body)) => {
+            if json {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                    println!("{}", serde_json::to_string_pretty(&parsed).unwrap_or(body));
+                } else {
+                    let out = serde_json::json!({
+                        "ok": code == 0,
+                        "exit_code": code,
+                        "output": body,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                }
+            } else if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(stdout) = parsed.get("stdout").and_then(|v| v.as_str())
+                    && !stdout.is_empty()
+                {
+                    print!("{stdout}");
+                    if !stdout.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if let Some(stderr) = parsed.get("stderr").and_then(|v| v.as_str())
+                    && !stderr.is_empty()
+                {
+                    eprint!("{stderr}");
+                    if !stderr.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
+                if parsed.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+                    eprintln!(
+                        "anix-agent hive exec: command timed out after {timeout}s on `{peer_id}`"
+                    );
+                }
+            } else if code == 0 {
+                println!("{body}");
+            } else {
+                eprintln!("{body}");
+            }
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                let bounded = u8::try_from(code).unwrap_or(1).max(1);
+                ExitCode::from(bounded)
+            }
+        }
+        Err(err) => {
+            if json {
+                println!("{}", serde_json::json!({"ok": false, "error": err}));
+            } else {
+                eprintln!("anix-agent hive exec: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_notify(
+    target: String,
+    title: Option<String>,
+    severity: String,
+    timeout: u64,
+    json: bool,
+    socket: Option<PathBuf>,
+    message: Vec<String>,
+) -> ExitCode {
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("anix-agent hive notify: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let peer_id = target
+        .trim()
+        .strip_prefix("peer://")
+        .or_else(|| target.trim().strip_prefix("cap://notify."))
+        .unwrap_or(target.trim())
+        .to_ascii_lowercase();
+    let cap_uri = format!("cap://notify.{peer_id}");
+    let body_text = message.join(" ");
+    let title_text = title.unwrap_or_else(|| {
+        body_text
+            .lines()
+            .next()
+            .unwrap_or("Notification")
+            .chars()
+            .take(80)
+            .collect()
+    });
+    let payload = serde_json::json!({
+        "title": title_text,
+        "body": body_text,
+        "severity": severity,
+    })
+    .to_string();
+
+    match send_via_gateway(
+        &info.gateway_inbox,
+        &cap_uri,
+        &payload,
+        true,
+        timeout.max(1),
+        Some(&info.topology.node_id),
+    ) {
+        Ok((0, resp)) => {
+            if json {
+                println!("{resp}");
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) {
+                let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("ok");
+                let trust = v.get("trust").and_then(|s| s.as_str()).unwrap_or("report");
+                println!(
+                    "◈ notification delivered to `{peer_id}` (id={id} · trust={trust} · queued for human review)"
+                );
+            } else {
+                println!("◈ notification delivered to `{peer_id}`: {}", resp.trim());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((code, resp)) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "exit_code": code, "error": resp.trim()})
+                );
+            } else {
+                eprintln!(
+                    "anix-agent hive notify: rejected by `{peer_id}` (exit={code}): {}",
+                    resp.trim()
+                );
+            }
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            if json {
+                println!("{}", serde_json::json!({"ok": false, "error": err}));
+            } else {
+                eprintln!("anix-agent hive notify: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_inbox(
+    unread: bool,
+    ack: Option<String>,
+    delete: Option<String>,
+    json: bool,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    let wsock = default_host_web_socket(socket);
+    if let Some(target_id) = ack {
+        let path = format!("/api/hive/notifications/{target_id}/ack");
+        match uds_http_json(&wsock, "POST", &path, Some("{}")) {
+            Ok((200, resp)) => {
+                if json {
+                    println!("{resp}");
+                } else {
+                    println!("◈ acknowledged notification `{target_id}`");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Ok((code, resp)) => {
+                eprintln!("anix-agent hive inbox: HTTP {code}: {resp}");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("anix-agent hive inbox: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(target_id) = delete {
+        let path = format!("/api/hive/notifications/{target_id}");
+        match uds_http_json(&wsock, "DELETE", &path, None) {
+            Ok((200, resp)) => {
+                if json {
+                    println!("{resp}");
+                } else {
+                    println!("◈ deleted notification `{target_id}`");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Ok((code, resp)) => {
+                eprintln!("anix-agent hive inbox: HTTP {code}: {resp}");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("anix-agent hive inbox: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let path = if unread {
+        "/api/hive/notifications?unread=true"
+    } else {
+        "/api/hive/notifications"
+    };
+    match uds_http_json(&wsock, "GET", path, None) {
+        Ok((200, resp)) => {
+            if json {
+                println!("{resp}");
+                return ExitCode::SUCCESS;
+            }
+            let parsed: serde_json::Value =
+                serde_json::from_str(&resp).unwrap_or_else(|_| serde_json::json!({}));
+            let list = parsed
+                .get("notifications")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if list.is_empty() {
+                println!("◈ hive inbox: empty (no notifications)");
+                return ExitCode::SUCCESS;
+            }
+            println!("◈ hive inbox ({} notification(s)):", list.len());
+            for item in &list {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                let from = item
+                    .get("from_node")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let trust = item.get("trust").and_then(|v| v.as_str()).unwrap_or("?");
+                let sev = item
+                    .get("severity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("info");
+                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let read = item.get("read").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mark = if read { "read" } else { "UNREAD" };
+                println!("  [{mark} · {sev} · {trust}] {id}  from={from}  — {title}");
+                if !body.is_empty() && body != title {
+                    for line in body.lines().take(6) {
+                        println!("      {line}");
+                    }
+                }
+            }
+            println!("  tip: mark read with `anix-agent hive inbox --ack <id|all>`");
+            ExitCode::SUCCESS
+        }
+        Ok((code, resp)) => {
+            eprintln!("anix-agent hive inbox: HTTP {code}: {resp}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent hive inbox: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
