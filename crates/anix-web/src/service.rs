@@ -67,15 +67,24 @@ pub fn service_info() -> ServiceInfo {
     }
     #[cfg(target_os = "windows")]
     {
-        let installed = Command::new("schtasks")
-            .args(["/Query", "/TN", WINDOWS_TASK])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        if schtask_exists(WINDOWS_TASK) {
+            return ServiceInfo {
+                installed: true,
+                backend: "Task Scheduler",
+                path: None,
+            };
+        }
+        let startup = windows_startup_vbs_path(WINDOWS_TASK);
+        if startup.as_ref().is_some_and(|p| p.is_file()) {
+            return ServiceInfo {
+                installed: true,
+                backend: "Startup folder",
+                path: startup,
+            };
+        }
         ServiceInfo {
-            installed,
-            backend: "Task Scheduler",
+            installed: false,
+            backend: "Task Scheduler / Startup",
             path: None,
         }
     }
@@ -278,10 +287,10 @@ pub fn install_os_service(sock_path: &Path) -> Result<ServiceInfo, String> {
         ];
         let vbs_path = state_dir.join("launch-daemon.vbs");
         let vbs = build_windows_hidden_launcher_vbs(&exe, &args, &home_dir);
-        fs::write(&vbs_path, vbs)
+        fs::write(&vbs_path, &vbs)
             .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
         let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs_path.display());
-        run_cmd(
+        if run_cmd(
             "schtasks",
             &[
                 "/Create",
@@ -293,9 +302,27 @@ pub fn install_os_service(sock_path: &Path) -> Result<ServiceInfo, String> {
                 &tr,
                 "/F",
             ],
-        )?;
-        let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK]);
-        wait_for_socket_ready(sock_path, Duration::from_secs(8))?;
+        )
+        .is_ok()
+        {
+            if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK) {
+                let _ = fs::remove_file(startup);
+            }
+            let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK]);
+        } else {
+            // Standard (non-admin) Windows users cannot create `/SC ONLOGON` scheduled tasks;
+            // fall back cleanly to the per-user Startup folder (no administrator rights needed).
+            let startup = windows_startup_vbs_path(WINDOWS_TASK)
+                .ok_or_else(|| "cannot resolve Windows Startup folder (`%APPDATA%`)".to_owned())?;
+            if let Some(parent) = startup.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+            }
+            fs::write(&startup, &vbs)
+                .map_err(|e| format!("failed writing `{}`: {e}", startup.display()))?;
+            launch_windows_vbs(&startup)?;
+        }
+        wait_for_socket_ready(sock_path, Duration::from_secs(12))?;
         Ok(service_info())
     }
 
@@ -340,8 +367,13 @@ pub fn uninstall_os_service() -> Result<bool, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
-        run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK, "/F"])?;
+        if schtask_exists(WINDOWS_TASK) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
+            let _ = run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK, "/F"]);
+        }
+        if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK) {
+            let _ = fs::remove_file(startup);
+        }
         if let Some(dir) = HostClient::default_socket_path().parent() {
             let _ = fs::remove_file(dir.join("launch-daemon.vbs"));
         }
@@ -388,7 +420,14 @@ fn os_service_start() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
+        if schtask_exists(WINDOWS_TASK) {
+            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
+        } else if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK).filter(|p| p.is_file())
+        {
+            launch_windows_vbs(&startup)
+        } else {
+            Err("Windows daemon login service is not installed".into())
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -416,7 +455,9 @@ fn os_service_stop() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
+        if schtask_exists(WINDOWS_TASK) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
+        }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -446,8 +487,15 @@ fn os_service_restart() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
-        run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
+        if schtask_exists(WINDOWS_TASK) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
+            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
+        } else if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK).filter(|p| p.is_file())
+        {
+            launch_windows_vbs(&startup)
+        } else {
+            Err("Windows daemon login service is not installed".into())
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -694,15 +742,24 @@ pub fn web_service_info() -> ServiceInfo {
     }
     #[cfg(target_os = "windows")]
     {
-        let installed = Command::new("schtasks")
-            .args(["/Query", "/TN", WINDOWS_WEB_TASK])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        if schtask_exists(WINDOWS_WEB_TASK) {
+            return ServiceInfo {
+                installed: true,
+                backend: "Task Scheduler",
+                path: None,
+            };
+        }
+        let startup = windows_startup_vbs_path(WINDOWS_WEB_TASK);
+        if startup.as_ref().is_some_and(|p| p.is_file()) {
+            return ServiceInfo {
+                installed: true,
+                backend: "Startup folder",
+                path: startup,
+            };
+        }
         ServiceInfo {
-            installed,
-            backend: "Task Scheduler",
+            installed: false,
+            backend: "Task Scheduler / Startup",
             path: None,
         }
     }
@@ -927,6 +984,9 @@ pub fn install_web_os_service(
 
     #[cfg(target_os = "windows")]
     {
+        // Ensure the host daemon is already listening before launching the `--proxy-only` web
+        // gateway so cold `web install` never races daemon startup.
+        let _ = start_daemon(&spec.sock_path);
         let state_dir = spec
             .sock_path
             .parent()
@@ -936,10 +996,10 @@ pub fn install_web_os_service(
             workbench_core::platform::discover_home_dir().unwrap_or_else(|| state_dir.clone());
         let vbs_path = state_dir.join("launch-web.vbs");
         let vbs = build_windows_hidden_launcher_vbs(&exe, &cli_args, &home_dir);
-        fs::write(&vbs_path, vbs)
+        fs::write(&vbs_path, &vbs)
             .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
         let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs_path.display());
-        run_cmd(
+        if run_cmd(
             "schtasks",
             &[
                 "/Create",
@@ -951,9 +1011,27 @@ pub fn install_web_os_service(
                 &tr,
                 "/F",
             ],
-        )?;
-        let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK]);
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(8))?;
+        )
+        .is_ok()
+        {
+            if let Some(startup) = windows_startup_vbs_path(WINDOWS_WEB_TASK) {
+                let _ = fs::remove_file(startup);
+            }
+            let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK]);
+        } else {
+            // Standard (non-admin) Windows users cannot create `/SC ONLOGON` scheduled tasks;
+            // fall back cleanly to the per-user Startup folder (no administrator rights needed).
+            let startup = windows_startup_vbs_path(WINDOWS_WEB_TASK)
+                .ok_or_else(|| "cannot resolve Windows Startup folder (`%APPDATA%`)".to_owned())?;
+            if let Some(parent) = startup.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+            }
+            fs::write(&startup, &vbs)
+                .map_err(|e| format!("failed writing `{}`: {e}", startup.display()))?;
+            launch_windows_vbs(&startup)?;
+        }
+        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(12))?;
         Ok((web_service_info(), st))
     }
 
@@ -1003,8 +1081,17 @@ pub fn uninstall_web_os_service(sock_path: &Path) -> Result<bool, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
-        run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_WEB_TASK, "/F"])?;
+        // Stop the live `anix-agent.exe web` process FIRST (reading `web.json` before removing it),
+        // because `wscript.exe` exits immediately after spawning `anix-agent.exe` so `schtasks /End`
+        // alone does not terminate the running WebUI process!
+        let _ = stop_web(sock_path);
+        if schtask_exists(WINDOWS_WEB_TASK) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
+            let _ = run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_WEB_TASK, "/F"]);
+        }
+        if let Some(startup) = windows_startup_vbs_path(WINDOWS_WEB_TASK) {
+            let _ = fs::remove_file(startup);
+        }
         let _ = fs::remove_file(web_state_path(sock_path));
         if let Some(dir) = sock_path.parent() {
             let _ = fs::remove_file(dir.join("launch-web.vbs"));
@@ -1053,7 +1140,15 @@ fn os_web_service_start() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK])
+        if schtask_exists(WINDOWS_WEB_TASK) {
+            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK])
+        } else if let Some(startup) =
+            windows_startup_vbs_path(WINDOWS_WEB_TASK).filter(|p| p.is_file())
+        {
+            launch_windows_vbs(&startup)
+        } else {
+            Err("Windows web login service is not installed".into())
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -1081,7 +1176,9 @@ fn os_web_service_stop() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
+        if schtask_exists(WINDOWS_WEB_TASK) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
+        }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -1195,6 +1292,47 @@ pub fn is_not_running_err(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(target_os = "windows")]
+fn schtask_exists(name: &str) -> bool {
+    Command::new("schtasks")
+        .args(["/Query", "/TN", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_startup_vbs_path(name: &str) -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+            .join(format!("{name}.vbs")),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_vbs(vbs_path: &Path) -> Result<(), String> {
+    Command::new("wscript.exe")
+        .args(["//B", "//NoLogo"])
+        .arg(vbs_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "failed launching `{}` via wscript.exe: {e}",
+                vbs_path.display()
+            )
+        })
 }
 
 fn windows_vbs_escape(s: &str) -> String {

@@ -625,4 +625,77 @@ mod tests {
         engine2.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn host_socket_subscribes_to_newly_materialized_empty_tui_session() {
+        let tmp = test_temp_dir("ax-empty-sub");
+        let sock = tmp.join("h.sock");
+        let fake_anix = tmp.join("fake-anix");
+        std::fs::write(&fake_anix, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let engine = WorkbenchEngine::start(EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(ApprovalPolicy::Ask),
+        })
+        .expect("start engine");
+        let _host_socket = serve(engine.clone(), &sock).expect("serve host socket");
+
+        // Simulate TUI materializing a brand-new draft session (0 WAL turns yet) on disk, then
+        // sending `Subscribe` over `host.sock` to the already-running daemon.
+        let store = workbench_core::session::SessionStore::open(&tmp).expect("open store");
+        let agent = store.ensure_default_agent().expect("default agent");
+        let (sess_dir, meta) = store.draft_session(agent, None, None, ApprovalPolicy::Ask);
+        store
+            .materialize_session(&sess_dir, &meta)
+            .expect("materialize draft");
+
+        let client = HostClient::connect(&sock).expect("connect client");
+        let rx = client.subscribe();
+        client
+            .send(&ClientCommand::Subscribe {
+                session_id: meta.id.clone(),
+                since_seq: None,
+                limit_turns: Some(30),
+            })
+            .expect("send subscribe");
+
+        let mut got_snapshot = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(200)) {
+                match frame {
+                    HostFrame::Event {
+                        event: ServerEvent::Snapshot { snapshot },
+                        ..
+                    } if snapshot.session_id == meta.id => {
+                        got_snapshot = true;
+                        break;
+                    }
+                    HostFrame::Event {
+                        event: ServerEvent::Error { message, .. },
+                        ..
+                    } => panic!("unexpected host error on new empty session: {message}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            got_snapshot,
+            "daemon must return Snapshot for newly materialized empty session"
+        );
+
+        engine.shutdown();
+        let _ = store.delete_session(&sess_dir);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

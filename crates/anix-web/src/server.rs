@@ -44,6 +44,9 @@ pub struct AppState {
     pub dev_ui_dir: Option<PathBuf>,
     pub hive: Option<HiveWebState>,
     pub host_cache: Arc<tokio::sync::RwLock<Option<(Instant, HostInfo)>>>,
+    /// Optional shutdown trigger wired ONLY on the host daemon's internal `host.web.sock`
+    /// listener so `anix-agent daemon stop` can request graceful shutdown cross-platform.
+    pub shutdown_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_asset))
         .route("/api/host", get(api_host))
+        .route("/api/internal/shutdown", post(api_internal_shutdown))
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
@@ -210,6 +214,21 @@ async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) ->
 
 async fn serve_spa_fallback(State(state): State<AppState>) -> Response {
     serve_index(State(state)).await
+}
+
+async fn api_internal_shutdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let Some(ref notify) = state.shutdown_notify else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    notify.notify_waiters();
+    (StatusCode::OK, "shutting down").into_response()
 }
 
 async fn api_host(

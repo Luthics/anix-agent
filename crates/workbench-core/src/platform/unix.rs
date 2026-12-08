@@ -226,6 +226,18 @@ pub fn clear_tty_flusho() {
 
 pub fn init_console() {}
 
+/// No-op child-tree guard on Unix (process groups / signals handle cleanup).
+#[derive(Debug, Default)]
+pub struct ChildTreeGuard;
+
+impl ChildTreeGuard {
+    pub fn attach(_child: &std::process::Child) -> Self {
+        Self
+    }
+
+    pub fn terminate(&self) {}
+}
+
 // ---------------------------------------------------------------------------
 // Local IPC Transport (ApprovalServer <-> approve-wrap)
 // ---------------------------------------------------------------------------

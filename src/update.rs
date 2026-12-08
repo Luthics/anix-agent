@@ -131,6 +131,7 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
             println!("==> Updating anix-agent: {current_label} -> {target_tag}");
             update_agent_release(&agent_repo, &target_tag, target, &prefix)?;
             println!("✓ anix-agent updated to {target_tag}");
+            post_update_service_check(&prefix, &target_tag);
             any_updated = true;
         }
     }
@@ -139,6 +140,44 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
         println!("Everything is already up to date.");
     }
     Ok(())
+}
+
+/// After replacing `anix-agent`, refresh any live proxy-mode WebUI gateway (stateless, zero impact
+/// on running workers) and notify the user if the host daemon is still running an older binary.
+fn post_update_service_check(prefix: &Path, target_tag: &str) {
+    let sock = workbench_core::hostclient::HostClient::default_socket_path();
+    let new_exe = prefix.join("bin").join(if cfg!(windows) {
+        "anix-agent.exe"
+    } else {
+        "anix-agent"
+    });
+    if let Some(st) = anix_web::service::read_live_web_state(&sock)
+        && st.proxy_mode
+        && new_exe.is_file()
+    {
+        match Command::new(&new_exe)
+            .args(["web", "restart", "--bind", &st.bind])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            _ => {
+                println!(
+                    "  note: run `anix-agent web restart` (or `anix-agent web install`) to apply {target_tag} to WebUI"
+                );
+            }
+        }
+    }
+    if let Some(client) = workbench_core::hostclient::HostClient::try_connect(&sock) {
+        let rx = client.subscribe();
+        if let Ok(workbench_proto::HostFrame::Hello { version, .. }) =
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+            && !versions_match(&version, target_tag)
+        {
+            println!(
+                "  note: running host daemon is still v{version} — run `anix-agent daemon restart` when ready to switch to {target_tag}"
+            );
+        }
+    }
 }
 
 pub fn detect_target() -> Result<&'static str, String> {

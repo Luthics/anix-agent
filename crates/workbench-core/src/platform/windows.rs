@@ -28,6 +28,11 @@ use windows_sys::Win32::System::Console::{
     SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -289,6 +294,73 @@ pub fn signal_pid(pid: u32, _sig: StopSignal) {
         if !h.is_null() {
             let _ = TerminateProcess(h, 1);
             CloseHandle(h);
+        }
+    }
+}
+
+/// Win32 Job Object guard (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) attached to spawned child
+/// workers so killing a worker or exiting/terminating the host daemon atomically reaps the entire
+/// descendant process tree (`anix.exe`, `anix-provider-*.exe`, shell tools) with zero orphans.
+#[derive(Debug)]
+pub struct ChildTreeGuard {
+    job: usize,
+}
+
+impl ChildTreeGuard {
+    pub fn attach(child: &std::process::Child) -> Self {
+        use std::os::windows::io::AsRawHandle;
+
+        // SAFETY: Creates an anonymous Win32 Job Object configured with
+        // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns `child`'s process handle to it.
+        // If assignment fails (e.g. restricted nested job environment), the handle is closed
+        // cleanly and `ChildTreeGuard` degrades safely to `job == 0`.
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                return Self { job: 0 };
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            let ok_assign = if ok_info != 0 {
+                AssignProcessToJobObject(job, proc_handle)
+            } else {
+                0
+            };
+            if ok_assign == 0 {
+                CloseHandle(job);
+                return Self { job: 0 };
+            }
+            Self { job: job as usize }
+        }
+    }
+
+    pub fn terminate(&self) {
+        if self.job == 0 {
+            return;
+        }
+        // SAFETY: `self.job` is a live Job Object handle owned by `self`.
+        unsafe {
+            let _ = TerminateJobObject(self.job as HANDLE, 1);
+        }
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if self.job != 0 {
+            // SAFETY: Closing a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` releases the
+            // kernel handle and terminates any lingering descendant processes.
+            unsafe {
+                CloseHandle(self.job as HANDLE);
+            }
+            self.job = 0;
         }
     }
 }

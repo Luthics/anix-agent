@@ -471,6 +471,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
                         dev_ui_dir: None,
                         hive: hive_state.clone(),
                         host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+                        shutdown_notify: None,
                     });
                     tokio::spawn(async move {
                         let _ = axum::serve(uds_listener, internal_app).await;
@@ -497,6 +498,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         dev_ui_dir: cli.dev_ui.clone(),
         hive: hive_state.clone(),
         host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        shutdown_notify: None,
     };
     let app = build_router(state);
 
@@ -947,15 +949,23 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
             }
+            let internal_shutdown = Arc::new(tokio::sync::Notify::new());
+            let wait_shutdown = Arc::clone(&internal_shutdown);
             let internal_app = build_router(AppState {
                 engine: web_engine,
                 auth_token: internal_token.map(Arc::new),
                 dev_ui_dir: None,
                 hive: daemon_hive_for_web,
                 host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+                shutdown_notify: Some(internal_shutdown),
             });
             let _ = axum::serve(listener, internal_app)
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = shutdown_signal() => {}
+                        _ = wait_shutdown.notified() => {}
+                    }
+                })
                 .await;
         } else {
             shutdown_signal().await;
@@ -1110,6 +1120,44 @@ fn run_daemon_start(path: &Path) -> ExitCode {
     }
 }
 
+/// Request graceful shutdown via the daemon's authenticated internal `host.web.sock` endpoint.
+/// Ensures Windows runs `engine.shutdown()`, worker cleanup, and socket removal cleanly instead
+/// of jumping straight to `TerminateProcess`.
+fn request_graceful_daemon_shutdown(web_sock: &Path) -> bool {
+    use std::io::{Read, Write};
+
+    #[cfg(unix)]
+    let (mut stream, auth_header) = {
+        let Ok(s) = std::os::unix::net::UnixStream::connect(web_sock) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        (s, String::new())
+    };
+    #[cfg(not(unix))]
+    let (mut stream, auth_header) = {
+        let Ok((addr, tok)) = workbench_core::hostclient::read_loopback_descriptor(web_sock) else {
+            return false;
+        };
+        let Ok(s) = std::net::TcpStream::connect(&addr) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        (s, format!("Authorization: Bearer {tok}\r\n"))
+    };
+
+    let req = format!(
+        "POST /api/internal/shutdown HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    raw.starts_with("HTTP/1.1 200")
+}
+
 fn stop_process_by_socket(path: &Path) -> Result<Option<u32>, String> {
     let pid = probe_host_hello(path)
         .map(|(pid, _, _)| pid)
@@ -1117,6 +1165,16 @@ fn stop_process_by_socket(path: &Path) -> Result<Option<u32>, String> {
     let Some(pid) = pid else {
         return Ok(None);
     };
+    let web_sock = HostClient::web_socket_path(path);
+    if request_graceful_daemon_shutdown(&web_sock) {
+        let graceful_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < graceful_deadline {
+            if HostClient::try_connect(path).is_none() {
+                return Ok(Some(pid));
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
     signal_pid(pid, StopSignal::Terminate);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
