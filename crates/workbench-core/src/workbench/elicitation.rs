@@ -150,6 +150,25 @@ impl ElicitationQueue {
         self.queue.retain(|e| !e.remote);
     }
 
+    /// Cancel and remove all pending elicitations belonging to `worker_id` (e.g. on Stop/Interrupt
+    /// or worker exit) so stale cards never linger in UI clients or block idle sleep.
+    pub fn cancel_for_worker(&mut self, worker_id: &str) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(entry) = self.queue.pop_front() {
+            if entry.pending.worker_id == worker_id {
+                cancelled.push(entry.elicitation_id);
+                if !entry.remote {
+                    entry.pending.resolve(ElicitationDecision::Cancel);
+                }
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.queue = kept;
+        cancelled
+    }
+
     /// Cancel and drain every queued elicitation cleanly (used on worker/session shutdown).
     pub fn cancel_all(&mut self) {
         while let Some(entry) = self.queue.pop_front() {

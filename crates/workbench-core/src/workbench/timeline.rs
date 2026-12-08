@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::session::{AcpTurnMeta, now_rfc3339};
 use crate::wal_view::ReplayEntry;
 pub use workbench_proto::timeline::{
-    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
+    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,
+    TimelineSnapshot,
 };
 
 /// Crash-safe append-only journal persisting a bounded recent tail of live timeline state
@@ -338,6 +339,7 @@ impl TimelineProjection {
                             worker_id: worker_id.to_owned(),
                             text: text.clone(),
                             steering: false,
+                            media: Vec::new(),
                         },
                     );
                 }
@@ -474,6 +476,7 @@ impl TimelineProjection {
                         worker_id: worker_id.to_owned(),
                         text: text.clone(),
                         steering: false,
+                        media: Vec::new(),
                     },
                 ),
                 "reasoning" => (
@@ -527,30 +530,71 @@ impl TimelineProjection {
     /// Append only genuinely newer turns from ACP `session/load` onto an already-hydrated local
     /// `timeline.jsonl` (for example, when the user added turns in a standalone CLI outside
     /// `anix-agent`), without disturbing existing local tool calls, reasoning, or interrupted turns.
+    ///
+    /// Uses trailing user-message overlap matching (rather than raw local turn count) so bounded
+    /// 80-turn journal compaction never re-appends already-present turns onto the tail.
     pub fn merge_acp_replay_tail(
         &mut self,
         worker_id: &str,
         messages: &[(String, String)],
     ) -> Vec<TimelinePatch> {
-        let local_user_count = self
+        let local_users: Vec<&str> = self
             .items
             .iter()
-            .filter(|it| {
-                matches!(
-                    &it.kind,
-                    TimelineItemKind::UserMessage { worker_id: wid, .. } if wid == worker_id
-                )
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::UserMessage {
+                    worker_id: wid,
+                    text,
+                    ..
+                } if wid == worker_id => Some(text.trim()),
+                _ => None,
             })
-            .count();
-        let replay_user_positions: Vec<usize> = messages
+            .collect();
+        let replay_users: Vec<(usize, &str)> = messages
             .iter()
             .enumerate()
-            .filter_map(|(i, (role, _))| (role == "user").then_some(i))
+            .filter_map(|(i, (role, text))| (role == "user").then_some((i, text.trim())))
             .collect();
-        if replay_user_positions.len() <= local_user_count {
+        if local_users.is_empty() || replay_users.is_empty() {
             return Vec::new();
         }
-        let start_idx = replay_user_positions[local_user_count];
+
+        // Try matching the trailing 3 -> 1 local user messages against the rightmost position in
+        // the ACP replay so compacted local histories (e.g. local turns 21..=100 vs replay 1..=100)
+        // align cleanly on the actual overlap boundary.
+        let mut matched_end: Option<usize> = None;
+        for anchor_len in [3usize, 2, 1] {
+            if local_users.len() < anchor_len || replay_users.len() < anchor_len {
+                continue;
+            }
+            let needle = &local_users[local_users.len() - anchor_len..];
+            for end in (anchor_len..=replay_users.len()).rev() {
+                let window = &replay_users[end - anchor_len..end];
+                if window.iter().zip(needle.iter()).all(|((_, r), l)| r == l) {
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+            if matched_end.is_some() {
+                break;
+            }
+        }
+
+        let start_user_idx = match matched_end {
+            Some(end) if end < replay_users.len() => end,
+            Some(_) => return Vec::new(),
+            None => {
+                // Only fall back to index count when local history has not hit the compaction cap;
+                // otherwise refuse to blindly duplicate compacted turns.
+                if local_users.len() < MAX_JOURNAL_TURNS && replay_users.len() > local_users.len() {
+                    local_users.len()
+                } else {
+                    return Vec::new();
+                }
+            }
+        };
+
+        let start_idx = replay_users[start_user_idx].0;
         let mut patches = Vec::new();
         for (role, text) in &messages[start_idx..] {
             let (prefix, kind) = match role.as_str() {
@@ -560,6 +604,7 @@ impl TimelineProjection {
                         worker_id: worker_id.to_owned(),
                         text: text.clone(),
                         steering: false,
+                        media: Vec::new(),
                     },
                 ),
                 "reasoning" => (
@@ -673,6 +718,16 @@ impl TimelineProjection {
         text: impl Into<String>,
         steering: bool,
     ) -> TimelinePatch {
+        self.push_user_message_with_media(worker_id, text, steering, Vec::new())
+    }
+
+    pub fn push_user_message_with_media(
+        &mut self,
+        worker_id: &str,
+        text: impl Into<String>,
+        steering: bool,
+        media: Vec<TimelineMedia>,
+    ) -> TimelinePatch {
         let id = self.next_id("msg");
         let (_, patch) = self.append_item(
             id,
@@ -680,6 +735,7 @@ impl TimelineProjection {
                 worker_id: worker_id.to_owned(),
                 text: text.into(),
                 steering,
+                media,
             },
         );
         patch
@@ -1602,6 +1658,38 @@ mod tests {
             .expect("tool output persisted");
         assert!(tool_out.contains("truncated"));
         assert!(tool_out.len() < MAX_JOURNAL_TOOL_OUTPUT_BYTES + 128);
+
+        // Verify ACP replay merge after compaction aligns by overlap and never duplicates turns.
+        let full_replay: Vec<(String, String)> = (1..=6)
+            .flat_map(|i| {
+                [
+                    ("user".to_owned(), format!("turn {i}")),
+                    ("assistant".to_owned(), format!("reply {i}")),
+                ]
+            })
+            .collect();
+        let added = restored.merge_acp_replay_tail("main", &full_replay);
+        assert_eq!(
+            added.len(),
+            2,
+            "only turn 6 user+assistant should be appended"
+        );
+        let after_users: Vec<&str> = restored
+            .items()
+            .iter()
+            .filter_map(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after_users, vec!["turn 4", "turn 5", "turn 6"]);
+
+        // Re-running with identical replay must be a no-op (zero duplicates).
+        assert!(
+            restored
+                .merge_acp_replay_tail("main", &full_replay)
+                .is_empty()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

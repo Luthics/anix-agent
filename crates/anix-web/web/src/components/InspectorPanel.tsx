@@ -88,10 +88,13 @@ export function InspectorPanel({
   const [hiveResult, setHiveResult] = useState<string | null>(null);
 
   const sessionId = snapshot?.session_id ?? null;
+  const focusedWorker = snapshot?.focused_worker ?? null;
 
   const loadTree = useCallback(() => {
     if (!sessionId) return;
     setTreeLoading(true);
+    setTree(null);
+    setSelectedNode(null);
     fetchWalTree(sessionId, 250)
       .then((res) => {
         setTree(res);
@@ -99,7 +102,7 @@ export function InspectorPanel({
       })
       .catch(() => {})
       .finally(() => setTreeLoading(false));
-  }, [sessionId]);
+  }, [sessionId, focusedWorker]);
 
   const loadDiff = useCallback(() => {
     if (!sessionId) return;
@@ -144,7 +147,7 @@ export function InspectorPanel({
     if (tab === 'tree') loadTree();
     else if (tab === 'diff') loadDiff();
     else if (tab === 'info') loadContext();
-  }, [tab, sessionId, loadTree, loadDiff, loadContext, loadHive]);
+  }, [tab, sessionId, focusedWorker, loadTree, loadDiff, loadContext, loadHive]);
 
   const nodes = tree?.nodes ?? [];
   const treeVirtualizer = useVirtualizer({

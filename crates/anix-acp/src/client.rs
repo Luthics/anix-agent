@@ -712,7 +712,7 @@ impl AcpProcess {
 
     fn next_event_inner(
         &mut self,
-        deadline: Option<Instant>,
+        mut deadline: Option<Instant>,
         cancel_flag: Option<&AtomicBool>,
         mut steer_check: Option<&mut dyn FnMut() -> bool>,
         cancel_session_id: Option<&str>,
@@ -730,12 +730,22 @@ impl AcpProcess {
                 {
                     *cancel_sent = true;
                     let _ = self.cancel(sid);
+                    let cancel_cap = Instant::now() + Duration::from_secs(12);
+                    deadline = Some(match deadline {
+                        Some(existing) => existing.min(cancel_cap),
+                        None => cancel_cap,
+                    });
                 } else if let Some(ref mut check) = steer_check
                     && check()
                 {
                     *cancel_sent = true;
                     *steered = true;
                     let _ = self.cancel(sid);
+                    let cancel_cap = Instant::now() + Duration::from_secs(12);
+                    deadline = Some(match deadline {
+                        Some(existing) => existing.min(cancel_cap),
+                        None => cancel_cap,
+                    });
                 }
             }
             let recv_res = match deadline {
@@ -1052,8 +1062,20 @@ impl AcpProcess {
         let mut deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
         let mut cancel_sent = false;
         let mut steered = false;
+        let mut post_cancel_deadline_applied = false;
 
         loop {
+            if cancel_sent && !post_cancel_deadline_applied {
+                // Bound waiting for a backend that ignores `session/cancel` so Stop/steering
+                // can never wedge the bridge forever.
+                let cancel_cap = Instant::now() + Duration::from_secs(12);
+                deadline = Some(match deadline {
+                    Some(existing) => existing.min(cancel_cap),
+                    None => cancel_cap,
+                });
+                post_cancel_deadline_applied = true;
+            }
+            let was_cancelled = cancel_sent;
             let ev = match self.next_event_inner(
                 deadline,
                 cancel_flag,
@@ -1065,14 +1087,30 @@ impl AcpProcess {
                 Ok(Some(ev)) => ev,
                 Ok(None) => break,
                 Err(NextEventError::Timeout) => {
-                    if !cancel_sent {
-                        let _ = self.cancel(session_id);
+                    if cancel_sent {
+                        return Ok(PromptTurnResult {
+                            stop_reason: "cancelled".to_owned(),
+                            text,
+                            thought,
+                            usage: None,
+                            raw_result: Value::Null,
+                            steered,
+                        });
                     }
+                    let _ = self.cancel(session_id);
                     self.drain_cancelled_prompt(&req_id, CANCEL_DRAIN_TIMEOUT, &mut on_event);
                     return Err(TIMEOUT_ERROR.to_owned());
                 }
                 Err(NextEventError::Other(err)) => return Err(err),
             };
+            if !was_cancelled && cancel_sent && !post_cancel_deadline_applied {
+                let cancel_cap = Instant::now() + Duration::from_secs(12);
+                deadline = Some(match deadline {
+                    Some(existing) => existing.min(cancel_cap),
+                    None => cancel_cap,
+                });
+                post_cancel_deadline_applied = true;
+            }
             on_event(&ev);
             match ev {
                 AcpEvent::PromptDone {

@@ -427,7 +427,7 @@ pub struct SessionCliArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum SessionAction {
-    /// List active and recent sessions managed by the local daemon.
+    /// List active and recent sessions managed by the local or remote (`--node`) daemon.
     List {
         /// Maximum sessions to display (0 = all).
         #[arg(long = "limit", default_value_t = 30)]
@@ -447,7 +447,7 @@ pub enum SessionAction {
         #[arg(long = "json")]
         json: bool,
     },
-    /// Send a prompt or passive notification referencing another local session.
+    /// Send a prompt or passive notification to a local or remote (`--node`) session.
     Send {
         /// Target session ID or unique prefix (e.g. `s-7130`).
         id: String,
@@ -553,23 +553,23 @@ fn run_session_list(web_sock: &Path, node: Option<&str>, limit: usize, as_json: 
     let path = format!("{}/api/sessions", session_api_prefix(node));
     match local_web_ipc_json(web_sock, "GET", &path, None) {
         Ok((200, body)) => {
-            if as_json {
-                println!("{body}");
-                return ExitCode::SUCCESS;
-            }
             let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&body) else {
                 eprintln!("anix-agent session list: invalid JSON");
                 return ExitCode::FAILURE;
-            };
-            let current_sid = if node.is_none() {
-                std::env::var("ANIX_SESSION_ID").ok()
-            } else {
-                None
             };
             let shown = if limit > 0 && list.len() > limit {
                 &list[..limit]
             } else {
                 &list[..]
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(shown).unwrap_or(body));
+                return ExitCode::SUCCESS;
+            }
+            let current_sid = if node.is_none() {
+                std::env::var("ANIX_SESSION_ID").ok()
+            } else {
+                None
             };
             let node_tag = node.map(|n| format!(" on {n}")).unwrap_or_default();
             println!(
@@ -1081,6 +1081,13 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let is_loopback = cli.bind.ip().is_loopback();
     let auth_required = !cli.no_auth && !is_loopback;
+    if auth_required && cli.no_socket {
+        return Err(
+            "cannot combine `--no-socket` with a non-loopback `--bind` while pairing auth is enabled \
+             (browser pairing approval requires the local IPC socket); remove `--no-socket` or pass `--no-auth`"
+                .into(),
+        );
+    }
     let sessions_sock = host_sock_path
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
@@ -1098,7 +1105,17 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         if cli.proxy_only {
             let hp = host_path.clone();
-            let _ = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await;
+            let start_res = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await?;
+            if let Err(err) = start_res {
+                return Err(format!("failed starting upstream host daemon: {err}").into());
+            }
+            if !is_web_socket_alive(&web_sock).await {
+                return Err(format!(
+                    "upstream host daemon did not expose web IPC socket at {}",
+                    web_sock.display()
+                )
+                .into());
+            }
             return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_required, web_auth).await;
         }
     }

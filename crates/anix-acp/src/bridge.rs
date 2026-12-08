@@ -517,6 +517,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_level": session_opts.active_thought_level,
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
+            "supports_load_session": supports_load,
             "context": latest_context,
         }),
     );
@@ -648,7 +649,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     let req_model = cfg.get("model").and_then(Value::as_str);
                     let req_effort = cfg.get("effort").and_then(Value::as_str);
                     let req_mode = cfg.get("mode").and_then(Value::as_str);
-                    let changed = apply_session_config(
+                    let _changed = apply_session_config(
                         &mut proc,
                         &session.session_id,
                         &mut session_opts,
@@ -659,9 +660,10 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         &trace,
                         true,
                     );
-                    if changed {
-                        applied_live_config = true;
-                    }
+                    // Always emit reconciled `run_start` after handling `set_config` (even on
+                    // rejection) so Host/UI immediately syncs back to the backend's actual model
+                    // and effort instead of displaying a rejected target as active.
+                    applied_live_config = true;
                 }
                 continue;
             }
@@ -707,6 +709,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "thought_level": session_opts.active_thought_level,
                     "thought_config_id": session_opts.thought_config_id,
                     "available_thought_levels": session_opts.available_thought_levels,
+                    "supports_load_session": supports_load,
                     "context": latest_context,
                 }),
             );
@@ -1322,25 +1325,48 @@ fn apply_session_config(
         }
     }
 
-    if let Some(raw_effort) = requested_effort
-        && !raw_effort.trim().is_empty()
-        && !raw_effort.trim().eq_ignore_ascii_case("default")
-    {
-        let target_effort = raw_effort.trim();
+    if let Some(raw_effort) = requested_effort {
+        let trimmed = raw_effort.trim();
         let cfg_id = session_opts
             .thought_config_id
             .as_deref()
             .unwrap_or("thought_level");
-        match proc.set_config_option(session_id, cfg_id, target_effort, timeout) {
-            Ok(_) => {
-                session_opts.active_thought_level = Some(target_effort.to_owned());
-                changed = true;
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            if is_live_update {
+                let fallback = ["default", "auto", "medium"].iter().find_map(|cand| {
+                    session_opts
+                        .available_thought_levels
+                        .iter()
+                        .find(|v| v.eq_ignore_ascii_case(cand))
+                        .cloned()
+                });
+                if let Some(target_effort) = fallback {
+                    match proc.set_config_option(session_id, cfg_id, &target_effort, timeout) {
+                        Ok(_) => {
+                            session_opts.active_thought_level = Some(target_effort);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            trace.emit(
+                                "warning",
+                                json!({ "message": format!("ACP {cfg_id} reset `{target_effort}` rejected ({err})") }),
+                            );
+                        }
+                    }
+                }
             }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
-                );
+        } else {
+            match proc.set_config_option(session_id, cfg_id, trimmed, timeout) {
+                Ok(_) => {
+                    session_opts.active_thought_level = Some(trimmed.to_owned());
+                    changed = true;
+                }
+                Err(err) => {
+                    trace.emit(
+                        "warning",
+                        json!({ "message": format!("ACP {cfg_id} `{trimmed}` rejected ({err})") }),
+                    );
+                }
             }
         }
     }

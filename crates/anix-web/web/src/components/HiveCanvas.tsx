@@ -916,7 +916,7 @@ export function HiveCanvas({
             <Sparkles size={20} style={{ color: 'var(--dsh-hive-amber)' }} />
             <div style={{ fontWeight: 500, fontSize: 14 }}>Hive Mesh Not Active</div>
             <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)', maxWidth: 360 }}>
-              Run <code>anix-agent daemon restart</code> or <code>anix-agent hive invite</code> to activate local Mesh routing & peers.
+              Run <code>anix-agent daemon restart</code> or <code>anix-agent hive auth invite</code> to activate local Mesh routing & peers.
             </div>
           </div>
         )}

@@ -1701,6 +1701,7 @@ mod tests {
                         thought_level: None,
                         thought_config_id: None,
                         available_thought_levels: Vec::new(),
+                        supports_load_session: true,
                     })),
                 },
             },

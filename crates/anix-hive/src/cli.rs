@@ -2589,6 +2589,31 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
     ExitCode::SUCCESS
 }
 
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'_'
+                    | b'-'
+                    | b'.'
+                    | b'/'
+                    | b':'
+                    | b'='
+                    | b'@'
+                    | b'+'
+                    | b','
+            )
+        })
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exec(
     target: String,
@@ -2613,7 +2638,18 @@ fn run_exec(
         .unwrap_or(target.trim())
         .to_ascii_lowercase();
     let cap_uri = format!("cap://exec.{peer_id}");
-    let command_str = cmd.join(" ");
+    // If the user passed a single command string (e.g. `hive exec node -- "cargo test && ls"`),
+    // forward it verbatim to the remote shell; if multiple argv tokens were passed
+    // (e.g. `hive exec node -- wc -c 'a b.txt'`), POSIX-quote each token containing whitespace or
+    // shell metacharacters so remote `sh -c` preserves exact argument boundaries.
+    let command_str = if cmd.len() == 1 {
+        cmd[0].clone()
+    } else {
+        cmd.iter()
+            .map(|arg| shell_quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let req_json = serde_json::json!({
         "cmd": command_str,
         "cwd": cwd,

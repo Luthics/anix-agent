@@ -178,6 +178,30 @@ impl ApprovalQueue {
         self.queue.retain(|entry| !entry.remote);
     }
 
+    /// Abort and remove all pending approvals belonging to `worker_id` (e.g. on Stop/Interrupt or
+    /// worker exit) so stale cards never linger in UI clients or block idle sleep.
+    pub fn cancel_for_worker(&mut self, worker_id: &str, reason: &str) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(entry) = self.queue.pop_front() {
+            if entry.pending.worker_id == worker_id {
+                cancelled.push(entry.approval_id);
+                if !entry.remote {
+                    apply_wire_decision(
+                        entry.pending,
+                        ApprovalResponseWire::Abort {
+                            reason: reason.to_owned(),
+                        },
+                    );
+                }
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.queue = kept;
+        cancelled
+    }
+
     /// Re-evaluate queued items against the current policy and `always_allowed` set, auto-resolving
     /// any front items that no longer need interactive approval. Returns count auto-resolved.
     pub fn drain_auto_decidable_front(&mut self) -> usize {

@@ -42,6 +42,9 @@ pub struct AcpRunStartMeta {
     pub thought_config_id: Option<String>,
     #[serde(default)]
     pub available_thought_levels: Vec<String>,
+    /// Whether the ACP backend advertised `loadSession` (safe to idle-sleep and respawn).
+    #[serde(default)]
+    pub supports_load_session: bool,
 }
 
 /// Declarative capability snapshot for the active session backend.
@@ -63,6 +66,9 @@ pub struct BackendCapabilities {
     /// External ACP session identifier (when bridged via `anix-acp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
+    /// Whether an ACP backend advertised `loadSession` (safe to idle-sleep and later resume).
+    #[serde(default)]
+    pub supports_load_session: bool,
 }
 
 impl BackendCapabilities {
@@ -90,6 +96,7 @@ impl BackendCapabilities {
                 ],
             }),
             external_session_id: None,
+            supports_load_session: true,
         }
     }
 
@@ -107,6 +114,7 @@ impl BackendCapabilities {
             available_models: Vec::new(),
             effort: None,
             external_session_id,
+            supports_load_session: false,
         }
     }
 
@@ -148,6 +156,9 @@ impl BackendCapabilities {
     pub fn apply_acp_run_start(&mut self, meta: &AcpRunStartMeta) {
         if let Some(ref sid) = meta.session_id {
             self.external_session_id = Some(sid.clone());
+        }
+        if meta.supports_load_session {
+            self.supports_load_session = true;
         }
         if !meta.available_models.is_empty() {
             self.available_models = meta.available_models.clone();
@@ -198,6 +209,7 @@ mod tests {
             thought_level: Some("medium".into()),
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
+            supports_load_session: true,
         });
 
         let json = serde_json::to_string(&acp).expect("serialize capabilities");

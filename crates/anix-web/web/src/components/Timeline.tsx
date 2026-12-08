@@ -11,6 +11,7 @@ import {
   Loader2,
   Terminal,
 } from 'lucide-react';
+import { resolveMediaUrl } from '../api';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import type { SessionSnapshot, TimelineItem } from '../types';
@@ -246,7 +247,31 @@ const TimelineRow = memo(function TimelineRow({
         <div className="dsh-user-row">
           <div className="dsh-user-bubble">
             {item.steering && <div className="dsh-user-steer-tag">Steered / Queued</div>}
-            <div>{item.text}</div>
+            {item.media && item.media.length > 0 && (
+              <div className="dsh-user-media-grid">
+                {item.media.map((m) => {
+                  const src = resolveMediaUrl(m.url);
+                  return (
+                    <a
+                      key={m.id}
+                      href={src}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="dsh-user-media-link"
+                      title={m.filename}
+                    >
+                      <img
+                        src={src}
+                        alt={m.filename}
+                        className="dsh-user-media-img"
+                        loading="lazy"
+                      />
+                    </a>
+                  );
+                })}
+              </div>
+            )}
+            {item.text && <div>{item.text}</div>}
           </div>
           <div className="dsh-msg-actions">
             <CopyIconButton text={item.text} title="Copy message" />

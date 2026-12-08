@@ -44,7 +44,7 @@ interface ComposerProps {
   onSelectDirectory: (dir: string) => void;
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
-  onSend: (text: string, mediaIds: string[]) => void;
+  onSend: (text: string, mediaIds: string[]) => boolean;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
@@ -420,10 +420,11 @@ export function Composer({
       }
     }
 
-    onSend(
+    const sent = onSend(
       trimmed,
       attachments.map((a) => a.id),
     );
+    if (!sent) return;
     setText('');
     setCursor(0);
     setAttachments([]);
@@ -842,10 +843,19 @@ export function Composer({
             setCursor(el.selectionStart ?? el.value.length);
           }}
           onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files || []);
-            if (files.some((f) => f.type.startsWith('image/'))) {
+            const directFiles = Array.from(e.clipboardData.files || []).filter((f) =>
+              f.type.startsWith('image/'),
+            );
+            const itemFiles =
+              directFiles.length > 0
+                ? directFiles
+                : Array.from(e.clipboardData.items || [])
+                    .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                    .map((it) => it.getAsFile())
+                    .filter((f): f is File => f !== null);
+            if (itemFiles.length > 0) {
               e.preventDefault();
-              void handleFiles(files);
+              void handleFiles(itemFiles);
             }
           }}
           onKeyDown={(e) => {

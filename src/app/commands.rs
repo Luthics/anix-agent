@@ -1972,7 +1972,7 @@ impl Workbench {
                     ]));
                     if topo.peers.is_empty() {
                         lines.push(Line::from(Span::styled(
-                            "  (no peers connected yet; run `anix-agent hive invite` or `anix-agent hive join <anixh://...>`)",
+                            "  (no peers connected yet; run `anix-agent hive auth invite` or `anix-agent hive join <anixjoin1_...>`)",
                             Style::default().fg(Color::DarkGray),
                         )));
                     } else {

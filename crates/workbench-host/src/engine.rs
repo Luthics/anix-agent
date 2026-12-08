@@ -40,8 +40,8 @@ use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_is
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
-    SessionListItem, SessionSnapshot, TimelinePatch, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse,
+    SessionListItem, SessionSnapshot, TimelineMedia, TimelinePatch, UploadedMediaDto,
+    WalTreeNodeDto, WalTreeResponse,
 };
 
 const MAX_EVENT_RING: usize = 512;
@@ -63,6 +63,7 @@ pub struct EngineConfig {
 #[derive(Debug, Clone)]
 pub struct StoredMedia {
     pub mime: String,
+    pub filename: String,
     pub path: PathBuf,
 }
 
@@ -86,6 +87,31 @@ fn acp_idle_sleep_duration() -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
+/// Remove unread prompt envelopes in `<inbox>/new/` when the user explicitly stops/interrupts
+/// an active turn, while preserving `Anix-Control:` envelopes (e.g. `set_config`).
+fn discard_queued_inbox_prompts(inbox_dir: &Path) -> usize {
+    let new_dir = inbox_dir.join("new");
+    let Ok(entries) = std::fs::read_dir(&new_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_control = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
+            raw.lines()
+                .take_while(|l| !l.trim().is_empty())
+                .any(|l| l.to_ascii_lowercase().starts_with("anix-control:"))
+        });
+        if !is_control && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[derive(Debug)]
 struct EngineInner {
     host: WorkbenchHost,
@@ -101,7 +127,7 @@ type StdEventSubscribers = Arc<Mutex<Vec<mpsc::Sender<(u64, ServerEvent)>>>>;
 #[derive(Clone, Debug)]
 pub struct WorkbenchEngine {
     inner: Arc<Mutex<EngineInner>>,
-    events_tx: broadcast::Sender<ServerEvent>,
+    events_tx: broadcast::Sender<(u64, ServerEvent)>,
     /// Monotonic event sequence cursor for gap-free incremental reconnect (`since_seq`).
     next_seq: Arc<AtomicU64>,
     /// Bounded replay ring buffer of recent `(seq, ServerEvent)` frames.
@@ -278,7 +304,7 @@ impl WorkbenchEngine {
         Ok(engine)
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
+    pub fn subscribe_events(&self) -> broadcast::Receiver<(u64, ServerEvent)> {
         self.events_tx.subscribe()
     }
 
@@ -381,7 +407,7 @@ impl WorkbenchEngine {
             }
             ring.push_back((seq, ev.clone()));
         }
-        let _ = self.events_tx.send(ev.clone());
+        let _ = self.events_tx.send((seq, ev.clone()));
         if let Ok(mut subs) = self.std_subs.lock() {
             subs.retain(|tx| tx.send((seq, ev.clone())).is_ok());
         }
@@ -713,6 +739,25 @@ impl WorkbenchEngine {
                         let mut patches = Vec::new();
                         for (wid, code, iso) in exited {
                             let _ = finalize_isolation(&iso);
+                            let cancelled_aprs =
+                                sess.approvals.cancel_for_worker(&wid, "worker exited");
+                            let rem_aprs = sess.approvals.len();
+                            for approval_id in cancelled_aprs {
+                                to_emit.push(ServerEvent::ApprovalResolved {
+                                    session_id: sid.clone(),
+                                    approval_id,
+                                    remaining_count: rem_aprs,
+                                });
+                            }
+                            let cancelled_elcs = sess.elicitations.cancel_for_worker(&wid);
+                            let rem_elcs = sess.elicitations.len();
+                            for elicitation_id in cancelled_elcs {
+                                to_emit.push(ServerEvent::ElicitationResolved {
+                                    session_id: sid.clone(),
+                                    elicitation_id,
+                                    remaining_count: rem_elcs,
+                                });
+                            }
                             let sev = if code == 0 {
                                 NoticeSeverity::Muted
                             } else {
@@ -732,10 +777,12 @@ impl WorkbenchEngine {
                         }
                     }
 
-                    // Sleep idle ACP workers so opening historical sessions does not leak heavy
-                    // external CLI process trees indefinitely; the next prompt respawns cleanly.
+                    // Sleep idle ACP workers ONLY when the backend supports `loadSession` and has
+                    // a persisted `acp_session_id`, so sleeping never strands a non-resumable chat.
                     if let Some(max_idle) = idle_sleep
                         && sess.meta.acp_profile.is_some()
+                        && sess.capabilities.supports_load_session
+                        && sess.meta.acp_session_id.is_some()
                         && sess.approvals.is_empty()
                         && sess.elicitations.is_empty()
                         && let Some(st) = sess.workers.get("main")
@@ -1577,6 +1624,7 @@ impl WorkbenchEngine {
         let size = bytes.len();
         let stored = StoredMedia {
             mime: mime.clone(),
+            filename: filename.clone(),
             path,
         };
         guard.media_store.insert(id.clone(), stored);
@@ -1590,10 +1638,34 @@ impl WorkbenchEngine {
     }
 
     pub fn load_media(&self, id: &str) -> Option<(String, Vec<u8>)> {
+        let valid_id = !id.is_empty()
+            && id.len() <= 64
+            && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if !valid_id {
+            return None;
+        }
         let guard = self.inner.lock().unwrap();
-        let entry = guard.media_store.get(id)?;
-        let bytes = std::fs::read(&entry.path).ok()?;
-        Some((entry.mime.clone(), bytes))
+        if let Some(entry) = guard.media_store.get(id)
+            && let Ok(bytes) = std::fs::read(&entry.path)
+        {
+            return Some((entry.mime.clone(), bytes));
+        }
+        // Fallback to disk scan so `/api/media/{id}` continues working across daemon restarts.
+        for (ext, mime) in [
+            ("png", "image/png"),
+            ("jpg", "image/jpeg"),
+            ("webp", "image/webp"),
+            ("gif", "image/gif"),
+            ("bin", "application/octet-stream"),
+        ] {
+            let candidate = guard.media_dir.join(format!("{id}.{ext}"));
+            if candidate.is_file()
+                && let Ok(bytes) = std::fs::read(&candidate)
+            {
+                return Some((mime.to_owned(), bytes));
+            }
+        }
+        None
     }
 
     pub fn execute_command(&self, cmd: ClientCommand) -> Result<Option<ServerEvent>, String> {
@@ -1652,9 +1724,38 @@ impl WorkbenchEngine {
                     guard.host.focus_session(&session_id);
 
                     let mut media: Vec<(String, PathBuf)> = Vec::new();
+                    let mut timeline_media: Vec<TimelineMedia> = Vec::new();
                     for mid in &media_ids {
                         if let Some(m) = guard.media_store.get(mid) {
                             media.push((m.mime.clone(), m.path.clone()));
+                            timeline_media.push(TimelineMedia {
+                                id: mid.clone(),
+                                url: format!("/api/media/{mid}"),
+                                mime: m.mime.clone(),
+                                filename: m.filename.clone(),
+                            });
+                        } else if !mid.is_empty()
+                            && mid.len() <= 64
+                            && mid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                        {
+                            for (ext, mime) in [
+                                ("png", "image/png"),
+                                ("jpg", "image/jpeg"),
+                                ("webp", "image/webp"),
+                                ("gif", "image/gif"),
+                            ] {
+                                let candidate = guard.media_dir.join(format!("{mid}.{ext}"));
+                                if candidate.is_file() {
+                                    media.push((mime.to_owned(), candidate));
+                                    timeline_media.push(TimelineMedia {
+                                        id: mid.clone(),
+                                        url: format!("/api/media/{mid}"),
+                                        mime: mime.to_owned(),
+                                        filename: format!("{mid}.{ext}"),
+                                    });
+                                    break;
+                                }
+                            }
                         }
                     }
                     for (mime, path) in local_media {
@@ -1788,7 +1889,12 @@ impl WorkbenchEngine {
                             notice,
                         ));
                     }
-                    send_patches.push(sess.timeline.push_user_message(&wid, display, was_busy));
+                    send_patches.push(sess.timeline.push_user_message_with_media(
+                        &wid,
+                        display,
+                        was_busy,
+                        timeline_media,
+                    ));
                     to_emit.push(ServerEvent::TimelinePatches {
                         session_id: session_id.clone(),
                         patches: send_patches,
@@ -1821,8 +1927,35 @@ impl WorkbenchEngine {
                         return Err(format!("session `{session_id}` not open"));
                     };
                     let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
+                    let mut had_pending = false;
+                    let cancelled_aprs = sess
+                        .approvals
+                        .cancel_for_worker(&wid, "interrupted by user");
+                    if !cancelled_aprs.is_empty() {
+                        had_pending = true;
+                        let remaining_count = sess.approvals.len();
+                        for approval_id in cancelled_aprs {
+                            to_emit.push(ServerEvent::ApprovalResolved {
+                                session_id: session_id.clone(),
+                                approval_id,
+                                remaining_count,
+                            });
+                        }
+                    }
+                    let cancelled_elcs = sess.elicitations.cancel_for_worker(&wid);
+                    if !cancelled_elcs.is_empty() {
+                        had_pending = true;
+                        let remaining_count = sess.elicitations.len();
+                        for elicitation_id in cancelled_elcs {
+                            to_emit.push(ServerEvent::ElicitationResolved {
+                                session_id: session_id.clone(),
+                                elicitation_id,
+                                remaining_count,
+                            });
+                        }
+                    }
                     if let Some(st) = sess.workers.get_mut(&wid)
-                        && st.handle.busy
+                        && (st.handle.busy || had_pending)
                     {
                         if st.handle.pid > 0 {
                             workbench_core::platform::signal_pid(
@@ -1830,16 +1963,35 @@ impl WorkbenchEngine {
                                 workbench_core::platform::StopSignal::Interrupt,
                             );
                         }
+                        // Also discard unread queued prompt files in Maildir `new/` so Stop does
+                        // not immediately launch previously queued steering prompts.
+                        let discarded = discard_queued_inbox_prompts(&st.handle.spec.inbox_dir);
                         st.queued_steering.clear();
-                        let patch = sess.timeline.push_notice(
-                            NoticeSeverity::Warning,
-                            Some(&wid),
-                            format!("⏹ interrupted [{wid}] (SIGINT)"),
-                        );
+                        let msg = if discarded > 0 {
+                            format!(
+                                "⏹ interrupted [{wid}] (SIGINT; discarded {discarded} queued prompt(s))"
+                            )
+                        } else {
+                            format!("⏹ interrupted [{wid}] (SIGINT)")
+                        };
+                        let patch =
+                            sess.timeline
+                                .push_notice(NoticeSeverity::Warning, Some(&wid), msg);
                         to_emit.push(ServerEvent::TimelinePatches {
-                            session_id,
+                            session_id: session_id.clone(),
                             patches: vec![patch],
                         });
+                        to_emit.push(ServerEvent::WorkersUpdated {
+                            session_id: session_id.clone(),
+                            focused_worker: sess.focused_worker.clone(),
+                            policy: sess.approvals.policy,
+                            capabilities: sess.capabilities.clone(),
+                            acp_replay_pending: sess.acp_replay_pending,
+                            workers: sess.workers_snapshot(Instant::now()),
+                        });
+                        if had_pending {
+                            to_emit.push(ServerEvent::SessionsChanged);
+                        }
                     }
                 }
                 for ev in to_emit {
@@ -2120,6 +2272,12 @@ impl WorkbenchEngine {
                                 payload.insert(
                                     "effort".to_owned(),
                                     serde_json::Value::String(eff.clone()),
+                                );
+                            } else if effort.is_some() {
+                                // Explicit reset to default effort tier.
+                                payload.insert(
+                                    "effort".to_owned(),
+                                    serde_json::Value::String("default".to_owned()),
                                 );
                             }
                             let _ = w.handle.send_control(

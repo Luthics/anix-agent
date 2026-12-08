@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anix_hive::{MeshSharedState, build_mesh_router};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -203,7 +203,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))
         .route("/api/files", get(api_files))
-        .route("/api/media", post(api_upload_media))
+        .route(
+            "/api/media",
+            post(api_upload_media).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .route("/api/media/{id}", get(api_get_media))
         .route("/ws", get(ws_handler))
         .fallback(get(serve_spa_fallback))
@@ -2462,7 +2465,7 @@ async fn handle_ws_client(
         tokio::select! {
             broadcast_res = rx.recv() => {
                 match broadcast_res {
-                    Ok(ev) => {
+                    Ok((seq, ev)) => {
                         let should_send = match &ev {
                             ServerEvent::SessionsChanged
                             | ServerEvent::ApprovalRequested { .. }
@@ -2479,7 +2482,7 @@ async fn handle_ws_client(
                             }
                         };
                         if should_send
-                            && let Some(json) = serialize_ws_event(&ev, engine.current_seq())
+                            && let Some(json) = serialize_ws_event(&ev, seq)
                             && ws_tx.send(Message::Text(json.into())).await.is_err()
                         {
                             break;
