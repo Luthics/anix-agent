@@ -198,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}",
             get(api_get_session).delete(api_delete_session),
         )
+        .route("/api/sessions/{id}/send", post(api_send_session_message))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))
@@ -2084,22 +2085,169 @@ async fn api_create_session(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionGetQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    limit_turns: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendSessionMessageRequest {
+    text: String,
+    #[serde(default)]
+    from_session: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    notify: bool,
+    #[serde(default)]
+    hop: u8,
+}
+
+const MAX_CROSS_SESSION_HOPS: u8 = 2;
+
 async fn api_get_session(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<SessionGetQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    match state.engine.open_or_get_session(&id) {
-        Ok(snap) => Json(snap).into_response(),
-        Err(msg) => (
+    let engine = state.engine.clone();
+    let limit_turns = q.limit_turns;
+    match tokio::task::spawn_blocking(move || engine.open_or_get_session_limited(&id, limit_turns))
+        .await
+    {
+        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_send_session_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<SendSessionMessageRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let text = req.text.trim();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "message text must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.hop >= MAX_CROSS_SESSION_HOPS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "cross-session hop limit reached (hop={} >= max {}); refusing to create an agent loop",
+                    req.hop, MAX_CROSS_SESSION_HOPS
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    if req.notify {
+        let from_label = req
+            .from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-session");
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Message for session `{id}`"));
+        if let Some(ref hive) = state.hive {
+            let payload = anix_hive::notifications::NotifyPayload {
+                title,
+                body: format!("[from session: {from_label} -> target session: {id}]\n{text}"),
+                severity: "info".to_owned(),
+            };
+            let rec = anix_hive::notifications::NotificationRecord::from_caller(
+                &hive_auth::VerifiedCaller::LocalAdmin,
+                payload,
+            );
+            let stored = hive.mesh_shared.notifications().push(rec);
+            if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+                "event": "notification",
+                "notification": stored,
+            })) {
+                hive.mesh_shared.broadcast_sse_json(ev);
+            }
+            return Json(serde_json::json!({
+                "ok": true,
+                "mode": "notify",
+                "session_id": id,
+                "notification_id": stored.id,
+            }))
+            .into_response();
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "local Hive notification inbox is unavailable on this daemon"
+            })),
+        )
+            .into_response();
+    }
+
+    let next_hop = req.hop.saturating_add(1);
+    let formatted = if let Some(ref from_sid) = req
+        .from_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("[from session: {from_sid} | anix-hop: {next_hop}]\n{text}")
+    } else {
+        text.to_owned()
+    };
+
+    let engine = state.engine.clone();
+    let target_sid = id.clone();
+    let cmd = ClientCommand::SendPrompt {
+        session_id: id,
+        worker_id: None,
+        text: formatted,
+        media_ids: Vec::new(),
+        local_media: Vec::new(),
+    };
+    match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
+        Ok(Ok(_)) => Json(serde_json::json!({
+            "ok": true,
+            "mode": "prompt",
+            "session_id": target_sid,
+            "hop": next_hop,
+        }))
+        .into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 

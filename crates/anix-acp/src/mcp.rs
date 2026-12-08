@@ -58,6 +58,7 @@ pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
                             "name": "anix",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
+                        "instructions": build_mcp_instructions(),
                     }
                 }))
             }
@@ -104,6 +105,21 @@ pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn build_mcp_instructions() -> String {
+    let sid_hint = std::env::var("ANIX_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" (current session: `{s}`)"))
+        .unwrap_or_default();
+    format!(
+        "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
+         - Local heterogeneous subagents: use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `cancel`).\n\
+         - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> --body <b>`, `anix-agent hive inbox`.\n\
+         - Local sibling sessions (CLI): `anix-agent session list`, `anix-agent session read <id> --tail 10`, `anix-agent session send <id> \"<msg>\"` (use `--notify` to report passively without interrupting)."
+    )
 }
 
 fn tool_definitions() -> Value {
@@ -324,4 +340,23 @@ fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, S
         return Err("supervisor closed connection".to_owned());
     }
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid supervisor response: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_keeps_minimal_tool_set_and_exposes_cli_instructions() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(arr.len(), 5, "keep MCP minimal (no tool schema bloat)");
+
+        let instr = build_mcp_instructions();
+        assert!(instr.contains("anix-agent hive exec"));
+        assert!(instr.contains("anix-agent hive notify"));
+        assert!(instr.contains("anix-agent session list"));
+        assert!(instr.contains("anix-agent session read"));
+        assert!(instr.contains("anix-agent session send"));
+    }
 }

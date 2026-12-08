@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anix_acp::cli::AcpCommand;
 use anix_hive::cli::HiveCommand;
-use anix_web::{DaemonCliArgs, WebCliArgs};
+use anix_web::{DaemonCliArgs, SessionCliArgs, WebCliArgs};
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
 
@@ -98,6 +98,10 @@ pub enum SubCommand {
     /// Start or manage the unified WebUI workbench server (attaches to `anix-agent daemon`).
     #[command(name = "web")]
     Web(Box<WebCliArgs>),
+
+    /// Inspect or message sibling workbench sessions (`list`, `read`, `send`).
+    #[command(name = "session")]
+    Session(Box<SessionCliArgs>),
 
     /// Hive Agent Mesh management, invitations, routing, and declarative deployments.
     #[command(name = "hive")]
