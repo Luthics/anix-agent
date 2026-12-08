@@ -389,6 +389,10 @@ pub struct PromptTurnResult {
     pub thought: String,
     pub usage: Option<Value>,
     pub raw_result: Value,
+    /// True when the turn was cooperatively paused at a safe boundary because a mid-cycle
+    /// steering message arrived in the worker's Maildir inbox.
+    #[serde(default)]
+    pub steered: bool,
 }
 
 enum StdoutMsg {
@@ -694,28 +698,45 @@ impl AcpProcess {
         cancel_session_id: Option<&str>,
         cancel_sent: &mut bool,
     ) -> Result<Option<AcpEvent>, String> {
-        self.next_event_inner(deadline, cancel_flag, cancel_session_id, cancel_sent)
-            .map_err(NextEventError::into_string)
+        let mut steered = false;
+        self.next_event_inner(
+            deadline,
+            cancel_flag,
+            None,
+            cancel_session_id,
+            cancel_sent,
+            &mut steered,
+        )
+        .map_err(NextEventError::into_string)
     }
 
     fn next_event_inner(
         &mut self,
         deadline: Option<Instant>,
         cancel_flag: Option<&AtomicBool>,
+        mut steer_check: Option<&mut dyn FnMut() -> bool>,
         cancel_session_id: Option<&str>,
         cancel_sent: &mut bool,
+        steered: &mut bool,
     ) -> Result<Option<AcpEvent>, NextEventError> {
+        let has_polling = cancel_flag.is_some() || steer_check.is_some();
         loop {
             if !self.pending_events.is_empty() {
                 return Ok(Some(self.pending_events.remove(0)));
             }
-            if !*cancel_sent
-                && let Some(flag) = cancel_flag
-                && flag.swap(false, Ordering::AcqRel)
-                && let Some(sid) = cancel_session_id
-            {
-                *cancel_sent = true;
-                let _ = self.cancel(sid);
+            if !*cancel_sent && let Some(sid) = cancel_session_id {
+                if let Some(flag) = cancel_flag
+                    && flag.swap(false, Ordering::AcqRel)
+                {
+                    *cancel_sent = true;
+                    let _ = self.cancel(sid);
+                } else if let Some(ref mut check) = steer_check
+                    && check()
+                {
+                    *cancel_sent = true;
+                    *steered = true;
+                    let _ = self.cancel(sid);
+                }
             }
             let recv_res = match deadline {
                 Some(dl) => {
@@ -724,7 +745,7 @@ impl AcpProcess {
                         return Err(NextEventError::Timeout);
                     }
                     let remaining = dl.saturating_duration_since(now);
-                    let wait = if cancel_flag.is_some() {
+                    let wait = if has_polling {
                         remaining.min(Duration::from_millis(100))
                     } else {
                         remaining
@@ -732,7 +753,7 @@ impl AcpProcess {
                     self.rx.recv_timeout(wait)
                 }
                 None => {
-                    if cancel_flag.is_some() {
+                    if has_polling {
                         self.rx.recv_timeout(Duration::from_millis(100))
                     } else {
                         self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -769,7 +790,7 @@ impl AcpProcess {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if deadline.is_none()
-                        || (cancel_flag.is_some() && deadline.is_some_and(|dl| Instant::now() < dl))
+                        || (has_polling && deadline.is_some_and(|dl| Instant::now() < dl))
                     {
                         continue;
                     }
@@ -992,10 +1013,33 @@ impl AcpProcess {
         prompt: &[ContentBlock],
         timeout: Duration,
         cancel_flag: Option<&AtomicBool>,
-        mut on_event: F,
+        on_event: F,
     ) -> Result<PromptTurnResult, String>
     where
         F: FnMut(&AcpEvent),
+    {
+        self.run_prompt_with_steering(session_id, prompt, timeout, cancel_flag, on_event, || false)
+    }
+
+    /// Run one `session/prompt` turn with both explicit human cancellation (`cancel_flag`) and
+    /// cooperative mid-cycle steering (`should_steer`).
+    ///
+    /// Whenever `should_steer()` returns `true` (e.g., a new inbox message arrived and all
+    /// currently executing tool calls in this step have finished), `session/cancel` is sent
+    /// immediately so the caller can inject the steering prompt at the next turn boundary
+    /// instead of waiting for the entire assistant cycle to conclude.
+    pub fn run_prompt_with_steering<F, S>(
+        &mut self,
+        session_id: &str,
+        prompt: &[ContentBlock],
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_event: F,
+        mut should_steer: S,
+    ) -> Result<PromptTurnResult, String>
+    where
+        F: FnMut(&AcpEvent),
+        S: FnMut() -> bool,
     {
         let (req_id, line) = self
             .codec
@@ -1007,13 +1051,16 @@ impl AcpProcess {
         let mut thought = String::new();
         let mut deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
         let mut cancel_sent = false;
+        let mut steered = false;
 
         loop {
             let ev = match self.next_event_inner(
                 deadline,
                 cancel_flag,
+                Some(&mut should_steer),
                 Some(session_id),
                 &mut cancel_sent,
+                &mut steered,
             ) {
                 Ok(Some(ev)) => ev,
                 Ok(None) => break,
@@ -1040,6 +1087,7 @@ impl AcpProcess {
                         thought,
                         usage,
                         raw_result: raw,
+                        steered,
                     });
                 }
                 AcpEvent::ResponseError { id, error, .. } if id == req_id => {
@@ -1072,7 +1120,10 @@ impl AcpProcess {
     {
         let deadline = Some(Instant::now() + timeout);
         let mut cancel_sent = true;
-        while let Ok(Some(ev)) = self.next_event_inner(deadline, None, None, &mut cancel_sent) {
+        let mut steered = false;
+        while let Ok(Some(ev)) =
+            self.next_event_inner(deadline, None, None, None, &mut cancel_sent, &mut steered)
+        {
             on_event(&ev);
             match ev {
                 AcpEvent::PromptDone { ref id, .. } | AcpEvent::ResponseError { ref id, .. }
@@ -1467,4 +1518,120 @@ pub fn ensure_parent(path: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn run_prompt_with_steering_cancels_at_next_tool_completion_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-acp-steer-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-acp.sh");
+        // Minimal JSON-RPC mock ACP server:
+        // 1. initialize -> ok
+        // 2. session/new -> ok (sid-1)
+        // 3. session/prompt -> emits tool_call (in_progress), waits 120ms, emits tool_call_update
+        //    (completed), then waits for session/cancel and replies PromptDone { stopReason: "cancelled" }.
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"run","status":"in_progress"}}}\n'
+      sleep 0.15
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let mut proc = AcpProcess::spawn(
+            script.to_str().unwrap(),
+            &[],
+            &dir,
+            PermissionPolicy::AllowAll,
+            false,
+            false,
+            false,
+        )
+        .expect("spawn mock acp");
+        let _ = proc
+            .initialize(ClientCapabilities::default(), Duration::from_secs(5))
+            .expect("initialize");
+        let sess = proc
+            .new_session(&[], Duration::from_secs(5))
+            .expect("new_session");
+
+        let in_flight = AtomicUsize::new(0);
+        let saw_tool_completed = AtomicBool::new(false);
+        let steer_arrived = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let res = proc
+            .run_prompt_with_steering(
+                &sess.session_id,
+                &[ContentBlock::Text {
+                    text: "do work".into(),
+                }],
+                Duration::from_secs(5),
+                None,
+                |ev| {
+                    if let AcpEvent::SessionUpdate { update, .. } = ev {
+                        match update {
+                            SessionUpdate::ToolCall { .. } => {
+                                in_flight.store(1, Ordering::Release);
+                                // Simulate a user steering message arriving mid-tool.
+                                steer_arrived.store(true, Ordering::Release);
+                            }
+                            SessionUpdate::ToolCallUpdate {
+                                status: Some(st), ..
+                            } if st == "completed" => {
+                                saw_tool_completed.store(true, Ordering::Release);
+                                in_flight.store(0, Ordering::Release);
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                || steer_arrived.load(Ordering::Acquire) && in_flight.load(Ordering::Acquire) == 0,
+            )
+            .expect("steered prompt result");
+
+        assert!(res.steered, "expected steered=true");
+        assert_eq!(res.stop_reason, "cancelled");
+        assert!(
+            saw_tool_completed.load(Ordering::Acquire),
+            "must wait for in-flight tool batch to complete before sending session/cancel"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "steering must trigger immediately at tool completion boundary"
+        );
+
+        proc.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

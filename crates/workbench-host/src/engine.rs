@@ -315,18 +315,26 @@ impl WorkbenchEngine {
         since_seq: Option<u64>,
         limit_turns: Option<usize>,
     ) -> Result<Vec<(u64, ServerEvent)>, String> {
-        if let Some(last_seq) = since_seq
+        let already_open = self
+            .inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.host.session(session_id).is_some());
+        if already_open
+            && let Some(last_seq) = since_seq
             && last_seq > 0
             && let Ok(ring) = self.event_ring.lock()
         {
             let cur = self.current_seq();
+            // If `last_seq > cur`, the daemon restarted and its sequence counter reset;
+            // never treat that as caught up — fall through to a full `SessionSnapshot`.
             if last_seq == cur {
-                // Already fully caught up; still ensure the session is open.
                 drop(ring);
                 let _ = self.open_or_get_session_limited(session_id, limit_turns)?;
                 return Ok(Vec::new());
             }
-            if let Some(&(oldest_seq, _)) = ring.front()
+            if last_seq < cur
+                && let Some(&(oldest_seq, _)) = ring.front()
                 && oldest_seq <= last_seq.saturating_add(1)
             {
                 let replayed: Vec<(u64, ServerEvent)> = ring
@@ -334,6 +342,8 @@ impl WorkbenchEngine {
                     .filter(|(seq, ev)| *seq > last_seq && event_matches_session(ev, session_id))
                     .cloned()
                     .collect();
+                drop(ring);
+                let _ = self.open_or_get_session_limited(session_id, limit_turns)?;
                 return Ok(replayed);
             }
         }
@@ -1728,7 +1738,7 @@ impl WorkbenchEngine {
                     if was_busy {
                         st.queued_steering.push(truncate_line(&display, 64));
                     }
-                    let mut send_patches = Vec::new();
+                    let mut send_patches = sess.timeline.finalize_streams(&wid);
                     if let Some(notice) = custom_notice {
                         send_patches.push(sess.timeline.push_notice(
                             NoticeSeverity::Info,

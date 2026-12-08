@@ -371,15 +371,29 @@ export function useWorkbench(activeNodeId: string | null = null) {
         } catch {
           return;
         }
-        if (typeof msg._seq === 'number' && msg._seq > lastSeqRef.current) {
+        if (typeof msg._seq === 'number') {
           const sid =
             msg.type === 'snapshot'
               ? msg.snapshot.session_id
               : 'session_id' in msg
                 ? msg.session_id
                 : null;
-          if (!sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null) {
-            lastSeqRef.current = msg._seq;
+          const matchesActive =
+            !sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null;
+          if (matchesActive) {
+            if (msg.type === 'snapshot') {
+              // Always adopt the authoritative snapshot cursor (including after a daemon restart
+              // where server `_seq` resets below our previous `lastSeqRef.current`).
+              lastSeqRef.current = msg._seq;
+            } else if (msg._seq > lastSeqRef.current) {
+              lastSeqRef.current = msg._seq;
+            } else if (msg._seq > 0 && msg._seq < lastSeqRef.current) {
+              // Daemon restarted and sequence counter rolled back; request a full snapshot.
+              lastSeqRef.current = 0;
+              if (activeSessionIdRef.current && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'subscribe', session_id: activeSessionIdRef.current }));
+              }
+            }
           }
         }
         switch (msg.type) {

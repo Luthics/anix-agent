@@ -30,7 +30,7 @@ pub use workbench_proto::{
 
 use super::approval::ApprovalQueue;
 use super::elicitation::ElicitationQueue;
-use super::timeline::{NoticeSeverity, TimelinePatch, TimelineProjection};
+use super::timeline::{NoticeSeverity, TIMELINE_JOURNAL_FILE, TimelinePatch, TimelineProjection};
 
 /// Active or recently finished shell/tool invocation tracked by a worker.
 #[derive(Debug, Clone)]
@@ -599,6 +599,14 @@ impl SessionRuntime {
             meta.acp_session_id.as_deref(),
             meta.reasoning_effort.as_deref(),
         );
+        let mut timeline = TimelineProjection::new();
+        let mut effective_acp_replay_pending = acp_replay_pending;
+        if persisted && meta.acp_profile.is_some() {
+            let journal_path = session_dir.join(TIMELINE_JOURNAL_FILE);
+            if timeline.hydrate_from_journal(&journal_path) {
+                effective_acp_replay_pending = false;
+            }
+        }
         Self {
             session_dir,
             meta,
@@ -608,13 +616,13 @@ impl SessionRuntime {
             draft_provider,
             draft_max_tokens,
             capabilities,
-            acp_replay_pending,
+            acp_replay_pending: effective_acp_replay_pending,
             workers: BTreeMap::new(),
             focused_worker: "main".into(),
             next_worker_seq: 1,
             approvals: ApprovalQueue::new(policy, always_allowed),
             elicitations: ElicitationQueue::new(),
-            timeline: TimelineProjection::new(),
+            timeline,
         }
     }
 
@@ -752,11 +760,28 @@ impl SessionRuntime {
                 if worker_id == "main" {
                     if let Some(meta) = acp_meta {
                         self.capabilities.apply_acp_run_start(&meta);
-                        if let Some(ref sid) = meta.session_id
-                            && self.meta.acp_session_id.as_deref() != Some(sid.as_str())
-                        {
-                            self.meta.acp_session_id = Some(sid.clone());
-                            meta_dirty = true;
+                        if let Some(ref sid) = meta.session_id {
+                            match self.meta.acp_session_id.as_deref() {
+                                None => {
+                                    self.meta.acp_session_id = Some(sid.clone());
+                                    meta_dirty = true;
+                                }
+                                Some(existing) if existing == sid.as_str() => {}
+                                Some(existing) => {
+                                    let text = format!(
+                                        "⚠ [{worker_id}] ACP server reported session `{sid}` instead of bound `{existing}`; preserving original session ID"
+                                    );
+                                    out.patches.push(self.timeline.push_notice(
+                                        NoticeSeverity::Warning,
+                                        Some(&worker_id),
+                                        text.clone(),
+                                    ));
+                                    out.effects.push(RuntimeEffect::Notice {
+                                        severity: NoticeSeverity::Warning,
+                                        text,
+                                    });
+                                }
+                            }
                         }
                         if let Some(ref lvl) = meta.thought_level {
                             if let Some(st) = self.workers.get_mut(&worker_id) {
@@ -883,6 +908,10 @@ impl SessionRuntime {
                     let drop_n = (count as usize).min(st.queued_steering.len());
                     st.queued_steering.drain(0..drop_n);
                 }
+                // Finalize any open reasoning/assistant stream before the steered response starts
+                // so post-steer tokens always appear below the steering user message.
+                out.patches
+                    .extend(self.timeline.finalize_streams(&worker_id));
                 let text =
                     format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle");
                 out.patches.push(self.timeline.push_notice(
@@ -1498,12 +1527,24 @@ impl SessionRuntime {
                 worker_id,
                 messages,
             } => {
-                if worker_id == "main" && self.acp_replay_pending {
-                    self.acp_replay_pending = false;
-                    out.patches
-                        .push(self.timeline.seed_from_acp_replay(&worker_id, &messages));
-                    out.effects
-                        .push(RuntimeEffect::AcpSessionReplayed { messages });
+                if worker_id == "main" {
+                    if self.acp_replay_pending {
+                        self.acp_replay_pending = false;
+                        out.patches.push(
+                            self.timeline
+                                .seed_from_acp_replay_preserving_live(&worker_id, &messages),
+                        );
+                        out.effects
+                            .push(RuntimeEffect::AcpSessionReplayed { messages });
+                    } else {
+                        // Local `timeline.jsonl` was already hydrated: preserve full local
+                        // tool cards, reasoning, and interrupted turns; only append genuinely
+                        // newer turns added externally outside `anix-agent`.
+                        let extra = self.timeline.merge_acp_replay_tail(&worker_id, &messages);
+                        if !extra.is_empty() {
+                            out.patches.extend(extra);
+                        }
+                    }
                 }
             }
             WorkerEvent::StderrLine { worker_id, line } => {
@@ -1577,5 +1618,124 @@ impl SessionRuntime {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::AcpRunStartMeta;
+    use workbench_proto::timeline::TimelineItemKind;
+
+    fn make_test_session(acp_session_id: Option<&str>) -> SessionRuntime {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-rt-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let meta = SessionMeta {
+            id: "s-test".into(),
+            title: "[acp:agy] test".into(),
+            cwd: dir.clone(),
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+            agent_path: dir.join("default.agent"),
+            active_wal: dir.join("main.wal.jsonl"),
+            active_leaf: None,
+            model: Some("gemini-3".into()),
+            provider: Some("acp:agy".into()),
+            acp_profile: Some("agy".into()),
+            acp_session_id: acp_session_id.map(str::to_owned),
+            reasoning_effort: None,
+            approval_policy: ApprovalPolicy::Ask,
+            import_source: None,
+            external_session_id: None,
+            last_context_tokens: None,
+            last_context_max_tokens: None,
+        };
+        let mut sess = SessionRuntime::new(
+            dir.clone(),
+            meta,
+            false,
+            "gemini-3".into(),
+            "acp:agy".into(),
+            0,
+            ApprovalPolicy::Ask,
+            HashSet::new(),
+            false,
+        );
+        sess.workers.insert(
+            "main".into(),
+            WorkerRuntime::new(WorkerHandle::mock_for_test(1, &dir)),
+        );
+        sess
+    }
+
+    #[test]
+    fn run_start_refuses_to_overwrite_existing_bound_acp_session_id() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::RunStart {
+                    worker_id: "main".into(),
+                    model: "gemini-3".into(),
+                    provider: "acp:agy".into(),
+                    shell: "acp".into(),
+                    leaf_id: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    acp_meta: Some(Box::new(AcpRunStartMeta {
+                        session_id: Some("brand-new-empty-uuid".into()),
+                        available_models: Vec::new(),
+                        thought_level: None,
+                        thought_config_id: None,
+                        available_thought_levels: Vec::new(),
+                    })),
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        assert_eq!(sess.meta.acp_session_id.as_deref(), Some("orig-uuid-1234"));
+        assert!(out.patches.iter().any(|p| matches!(
+            p,
+            TimelinePatch::Append { item }
+                if matches!(&item.kind, TimelineItemKind::Notice { severity: NoticeSeverity::Warning, text, .. } if text.contains("preserving original session ID"))
+        )));
+    }
+
+    #[test]
+    fn inbox_steered_finalizes_open_stream_before_next_reply() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        sess.timeline.push_text_delta("main", "first part ");
+        sess.timeline.push_user_message("main", "change plan", true);
+
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::InboxSteered {
+                    worker_id: "main".into(),
+                    count: 1,
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        sess.timeline.push_text_delta("main", "second reply");
+
+        // Items: [0] first assistant (finalized), [1] steering user msg, [2] steered notice, [3] new assistant below!
+        assert_eq!(sess.timeline.items().len(), 4);
+        assert!(matches!(
+            &sess.timeline.items()[0].kind,
+            TimelineItemKind::AssistantMessage { text, streaming: false, .. } if text == "first part "
+        ));
+        assert!(matches!(
+            &sess.timeline.items()[3].kind,
+            TimelineItemKind::AssistantMessage { text, .. } if text == "second reply"
+        ));
     }
 }

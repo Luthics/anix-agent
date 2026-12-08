@@ -853,6 +853,57 @@ impl Drop for WorkerHandle {
     }
 }
 
+#[cfg(test)]
+impl WorkerHandle {
+    pub(crate) fn mock_for_test(instance_id: u64, dir: &Path) -> Self {
+        Self {
+            instance_id,
+            spec: WorkerSpec {
+                id: "main".into(),
+                anix_bin: PathBuf::from("anix"),
+                agent_path: dir.join("default.agent"),
+                cwd: dir.to_path_buf(),
+                wal_path: dir.join("main.wal.jsonl"),
+                inbox_dir: dir.join("inbox"),
+                leaf: None,
+                config_file: None,
+                provider: Some("acp:agy".into()),
+                model: Some("gemini-3".into()),
+                max_tokens: None,
+                max_turns: None,
+                reasoning_effort: None,
+                effort_params: None,
+                base_shell: None,
+                approve_sock: dir.join("approve.sock"),
+                sandbox: None,
+                notify_dir: None,
+                idle_timeout_secs: 0,
+                self_exe: None,
+                acp_profile: Some("agy".into()),
+                acp_bin: None,
+                acp_resume_session: None,
+                acp_log_path: None,
+                hive_inbox: None,
+            },
+            child: None,
+            child_tree: None,
+            remote: None,
+            _owner: None,
+            silenced: Arc::new(AtomicBool::new(false)),
+            pid: 0,
+            alive: true,
+            busy: false,
+            current_model: "gemini-3".into(),
+            current_provider: "acp:agy".into(),
+            current_leaf: None,
+            context: None,
+            session_usage: TokenUsage::default(),
+            session_cost_usd: None,
+            holds: Vec::new(),
+        }
+    }
+}
+
 /// Invoke `anix fork <src_wal> [--leaf <id>] -o <dst_wal>` via Layer 1 CLI.
 pub fn run_anix_fork(
     anix_bin: &Path,
