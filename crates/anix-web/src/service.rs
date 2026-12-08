@@ -638,7 +638,6 @@ pub struct WebRuntimeState {
 pub struct WebServiceSpec {
     pub bind: std::net::SocketAddr,
     pub sock_path: PathBuf,
-    pub token: Option<String>,
     pub no_auth: bool,
     pub dev_ui: Option<PathBuf>,
 }
@@ -655,9 +654,6 @@ impl WebServiceSpec {
         ];
         if self.no_auth {
             args.push("--no-auth".to_owned());
-        } else if let Some(ref tok) = self.token {
-            args.push("--token".to_owned());
-            args.push(tok.clone());
         }
         if let Some(ref dev) = self.dev_ui {
             args.push("--dev-ui".to_owned());
@@ -1387,7 +1383,6 @@ mod tests {
         let web_spec = WebServiceSpec {
             bind: "0.0.0.0:3777".parse().unwrap(),
             sock_path: PathBuf::from("/Users/me/.local/state/anix-agent/host.sock"),
-            token: Some("tok_123".into()),
             no_auth: false,
             dev_ui: None,
         };
@@ -1400,7 +1395,7 @@ mod tests {
         assert!(web_plist.contains("<string>dev.anix.agent.web</string>"));
         assert!(web_plist.contains("<string>--proxy-only</string>"));
         assert!(web_plist.contains("<string>0.0.0.0:3777</string>"));
-        assert!(web_plist.contains("<string>tok_123</string>"));
+        assert!(!web_plist.contains("--token"));
 
         let web_unit = render_linux_web_systemd_unit(
             Path::new("/home/me/.local/bin/anix-agent"),

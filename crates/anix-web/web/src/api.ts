@@ -37,30 +37,10 @@ export class ApiError extends Error {
   }
 }
 
-export function getAuthToken(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const queryToken = params.get('token');
-  if (queryToken) {
-    localStorage.setItem('anix.token', queryToken);
-    return queryToken;
-  }
-  return localStorage.getItem('anix.token');
-}
-
-export function setAuthToken(token: string): void {
-  const trimmed = token.trim();
-  if (trimmed) {
-    localStorage.setItem('anix.token', trimmed);
-  } else {
-    localStorage.removeItem('anix.token');
-  }
-}
-
 export interface AuthStatusDto {
   auth_required: boolean;
   authenticated: boolean;
   pairing_enabled: boolean;
-  legacy_token_enabled: boolean;
 }
 
 export interface PairingChallengeDto {
@@ -77,7 +57,6 @@ export async function fetchAuthStatus(): Promise<AuthStatusDto> {
       auth_required: true,
       authenticated: false,
       pairing_enabled: true,
-      legacy_token_enabled: false,
     };
   }
   return (await res.json()) as AuthStatusDto;
@@ -106,34 +85,10 @@ export async function pollDevicePairing(
   return (await res.json()) as { status: 'pending' | 'approved' | 'denied' | 'expired' };
 }
 
-export async function verifyAuthToken(token: string): Promise<boolean> {
-  const trimmed = token.trim();
-  if (!trimmed) return false;
-  try {
-    const res = await fetch('/api/host', {
-      credentials: 'same-origin',
-      headers: { Authorization: `Bearer ${trimmed}` },
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  const token = getAuthToken();
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  return headers;
-}
-
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     credentials: 'same-origin',
-    headers: authHeaders(init?.headers as Record<string, string> | undefined),
   });
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
@@ -152,10 +107,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function buildWsUrl(nodeId: string | null = activeApiNodeId): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const token = getAuthToken();
-  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
   const path = nodeId ? `/ws/nodes/${encodeURIComponent(nodeId)}` : '/ws';
-  return `${proto}//${window.location.host}${path}${qs}`;
+  return `${proto}//${window.location.host}${path}`;
 }
 
 export function fetchHost(nodeId: string | null = activeApiNodeId): Promise<HostInfo> {
@@ -260,8 +213,6 @@ export function fetchHiveMesh(entry?: string): Promise<GlobalMeshView> {
 export function buildHiveStreamUrl(entry?: string): string {
   const params = new URLSearchParams();
   if (entry?.trim()) params.set('entry', entry.trim());
-  const token = getAuthToken();
-  if (token) params.set('token', token);
   const qs = params.toString();
   return `/api/hive/stream${qs ? `?${qs}` : ''}`;
 }

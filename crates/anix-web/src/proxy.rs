@@ -13,14 +13,13 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use hive_auth::{WebAuthManager, ct_eq};
+use hive_auth::WebAuthManager;
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 #[cfg(unix)]
@@ -36,17 +35,10 @@ type UpstreamStream = tokio::net::TcpStream;
 #[derive(Clone, Debug)]
 pub struct ProxyState {
     pub web_sock: PathBuf,
-    /// When `true` (non-loopback bind without `--no-auth`), require valid `HttpOnly` session cookie
-    /// (or explicit legacy token fallback).
+    /// When `true` (non-loopback bind without `--no-auth`), require valid `HttpOnly` session cookie.
     pub auth_required: bool,
     pub web_auth: Arc<WebAuthManager>,
-    pub auth_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokenQuery {
-    token: Option<String>,
 }
 
 /// Bind an internal HTTP/WS listener for attached `anix-agent web` proxies.
@@ -130,18 +122,6 @@ pub async fn is_web_socket_alive(path: &Path) -> bool {
     connect_internal_web_socket(path).await.is_ok()
 }
 
-fn query_token_from_uri(uri: &Uri) -> Option<&str> {
-    let query = uri.query()?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "token"
-        {
-            return Some(v);
-        }
-    }
-    None
-}
-
 fn is_public_auth_path(path: &str) -> bool {
     matches!(
         path,
@@ -161,41 +141,20 @@ fn is_local_only_path(path: &str) -> bool {
         || path.starts_with("/api/hive/register")
 }
 
-fn check_proxy_auth(
-    state: &ProxyState,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
-) -> Result<(), Response> {
-    if !state.auth_required && state.auth_token.is_none() {
+fn check_proxy_auth(state: &ProxyState, headers: &HeaderMap) -> Result<(), Response> {
+    if !state.auth_required {
         return Ok(());
     }
-    // 1. Primary browser auth: `HttpOnly; SameSite=Strict` session cookie (auto-reloaded on mtime).
+    // Primary and only human browser auth: `HttpOnly; SameSite=Strict` session cookie.
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
         && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
     {
         return Ok(());
     }
-    // 2. Explicit legacy token fallback (Bearer header or query param, constant-time).
-    if let Some(expected) = state.auth_token.as_deref().map(String::as_str) {
-        if let Some(auth) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            && ct_eq(auth.as_bytes(), expected.as_bytes())
-        {
-            return Ok(());
-        }
-        if let Some(qt) = query_token
-            && ct_eq(qt.as_bytes(), expected.as_bytes())
-        {
-            return Ok(());
-        }
-    }
     let body = serde_json::json!({
         "ok": false,
         "error": "authentication required",
         "auth_mode": "pairing",
-        "legacy_token_enabled": state.auth_token.is_some(),
     });
     Err((
         StatusCode::UNAUTHORIZED,
@@ -230,19 +189,14 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .with_state(state)
 }
 
-async fn proxy_auth_status(
-    State(state): State<ProxyState>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    let auth_required = state.auth_required || state.auth_token.is_some();
-    let authenticated = check_proxy_auth(&state, &headers, query_token_from_uri(&uri)).is_ok();
+async fn proxy_auth_status(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
+    let auth_required = state.auth_required;
+    let authenticated = check_proxy_auth(&state, &headers).is_ok();
     let body = serde_json::json!({
         "ok": true,
         "auth_required": auth_required,
         "authenticated": authenticated,
         "pairing_enabled": true,
-        "legacy_token_enabled": state.auth_token.is_some(),
     });
     (
         StatusCode::OK,
@@ -288,10 +242,9 @@ async fn ws_proxy_handler(
     State(state): State<ProxyState>,
     headers: HeaderMap,
     uri: Uri,
-    Query(q): Query<TokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_proxy_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_proxy_auth(&state, &headers) {
         return resp;
     }
     let (upstream_stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await
@@ -394,7 +347,7 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     }
     if path.starts_with("/api/")
         && !is_public_auth_path(path)
-        && let Err(resp) = check_proxy_auth(&state, req.headers(), query_token_from_uri(req.uri()))
+        && let Err(resp) = check_proxy_auth(&state, req.headers())
     {
         return resp;
     }
@@ -523,8 +476,7 @@ mod tests {
         let proxy_app = build_proxy_router(ProxyState {
             web_sock: web_sock.clone(),
             auth_required: false,
-            web_auth: Arc::new(WebAuthManager::open(None, None)),
-            auth_token: None,
+            web_auth: Arc::new(WebAuthManager::open(None)),
             dev_ui_dir: None,
         });
         let proxy_task = tokio::spawn(async move {
@@ -578,8 +530,8 @@ mod tests {
         let web_sock = dir.join("host.web.sock");
         let sessions_path = dir.join("web_sessions.json");
 
-        let daemon_auth = Arc::new(WebAuthManager::open(Some(sessions_path.clone()), None));
-        let proxy_auth = Arc::new(WebAuthManager::open(Some(sessions_path), None));
+        let daemon_auth = Arc::new(WebAuthManager::open(Some(sessions_path.clone())));
+        let proxy_auth = Arc::new(WebAuthManager::open(Some(sessions_path)));
 
         // Upstream `host.web.sock` has auth_required=false (just like real `anix-agent daemon`!)
         let (listener, internal_tok) = bind_internal_web_socket(&web_sock).expect("bind web.sock");
@@ -619,7 +571,9 @@ mod tests {
             .route(
                 "/api/auth/pair/poll",
                 get(
-                    move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                    move |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
                         let mgr = Arc::clone(&daemon_auth_poll);
                         async move {
                             let id = q.get("id").map(String::as_str).unwrap_or("");
@@ -652,7 +606,6 @@ mod tests {
             web_sock: web_sock.clone(),
             auth_required: true,
             web_auth: proxy_auth,
-            auth_token: None,
             dev_ui_dir: None,
         });
         let proxy_task = tokio::spawn(async move {

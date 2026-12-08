@@ -32,7 +32,7 @@ use axum::routing::{any, delete, get, post};
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{
     APQT_PREFACE, AclEngine, AclRule, Action, ClusterCa, EnrollRequest, IdentityStore,
-    PqClientPool, PqServerConfig, SignedCrl, VerifiedCaller, accept_pq_async, ct_eq,
+    PqClientPool, PqServerConfig, SignedCrl, VerifiedCaller, accept_pq_async,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
@@ -137,7 +137,6 @@ pub struct NetworkReloadConfig {
     pub labels: BTreeMap<String, String>,
     pub taints: Vec<String>,
     pub identity_dir: Option<PathBuf>,
-    pub require_pq_transport: bool,
     pub acl_rules: Vec<AclRule>,
 }
 
@@ -320,8 +319,6 @@ pub struct MeshSharedState {
     identity_store: RwLock<Option<IdentityStore>>,
     /// P1 #4b Default-Deny Capability ACL engine.
     acl: RwLock<AclEngine>,
-    /// Enforce `APQT/1` encrypted transport for all protected Mesh endpoints when PQ identity is enrolled.
-    require_pq_transport: RwLock<bool>,
     /// Keep-alive `APQT/1` HTTP/1.1 connection pool for outbound P2P requests.
     pq_pool: Arc<PqClientPool>,
     /// Dedicated channel carrying network-received envelopes with cryptographically verified `VerifiedCaller`.
@@ -394,7 +391,6 @@ impl MeshSharedState {
             cluster_ca: RwLock::new(None),
             identity_store: RwLock::new(None),
             acl: RwLock::new(AclEngine::default()),
-            require_pq_transport: RwLock::new(true),
             pq_pool: Arc::new(PqClientPool::new()),
             remote_envelope_tx: RwLock::new(None),
         })
@@ -405,7 +401,6 @@ impl MeshSharedState {
         pq_config: Option<Arc<PqServerConfig>>,
         cluster_ca: Option<Arc<Mutex<ClusterCa>>>,
         identity_store: Option<IdentityStore>,
-        require_pq_transport: bool,
     ) {
         if let Ok(mut g) = self.pq_config.write() {
             *g = pq_config;
@@ -415,9 +410,6 @@ impl MeshSharedState {
         }
         if let Ok(mut g) = self.identity_store.write() {
             *g = identity_store;
-        }
-        if let Ok(mut g) = self.require_pq_transport.write() {
-            *g = require_pq_transport;
         }
         self.pq_pool.clear();
     }
@@ -436,10 +428,6 @@ impl MeshSharedState {
 
     pub fn pq_pool(&self) -> Arc<PqClientPool> {
         Arc::clone(&self.pq_pool)
-    }
-
-    pub fn is_pq_required(&self) -> bool {
-        self.pq_config().is_some() && self.require_pq_transport.read().map(|g| *g).unwrap_or(true)
     }
 
     pub fn set_acl_rules(&self, rules: Vec<AclRule>) {
@@ -656,41 +644,25 @@ fn json_err(status: StatusCode, msg: &str) -> Response {
 fn authenticate_and_authorize(
     caller_ext: Option<&VerifiedCaller>,
     transport_ext: Option<MeshTransportKind>,
-    headers: &HeaderMap,
-    query: Option<&str>,
+    _headers: &HeaderMap,
+    _query: Option<&str>,
     state: &MeshSharedState,
     action: &Action,
 ) -> Result<VerifiedCaller, Response> {
     let transport = transport_ext.unwrap_or(MeshTransportKind::LocalIpc);
 
     // 1. Cryptographically verified caller from `APQT/1` mutual-auth handshake (or local IPC).
+    // Plaintext network connections are NEVER accepted on authenticated `/v1/*` endpoints.
     let caller = if let Some(c) = caller_ext {
         c.clone()
     } else if transport == MeshTransportKind::LocalIpc {
         // Local IPC (`host.web.sock`) without network listener wrapper.
         VerifiedCaller::LocalAdmin
-    } else if state.is_pq_required() {
-        // Plaintext network connection rejected when PQ identity is active!
+    } else {
         return Err(json_err(
             StatusCode::UPGRADE_REQUIRED,
             "APQT/1 post-quantum mutual-auth transport required (use `anix-agent hive join <ticket>`)",
         ));
-    } else {
-        // Legacy / un-enrolled compatibility mode: verify shared token in constant time,
-        // still enforcing hard local-only lockouts!
-        check_legacy_token(headers, query, state)?;
-        // Even in legacy token mode, a TCP network caller is NEVER LocalAdmin.
-        VerifiedCaller::RemoteNode {
-            node_id: headers
-                .get("x-hive-node-id")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("legacy-peer")
-                .to_owned(),
-            key_fp: "legacy-token".into(),
-            cert_serial: 0,
-            role: hive_auth::NodeRole::Admin,
-            tags: Vec::new(),
-        }
     };
 
     // 2. Evaluate P1 #4b ACL engine (includes hard lockouts for `MeshRegisterLocal` & `InternalAdmin`).
@@ -699,44 +671,6 @@ fn authenticate_and_authorize(
         return Err(json_err(StatusCode::FORBIDDEN, &decision.reason));
     }
     Ok(caller)
-}
-
-fn check_legacy_token(
-    headers: &HeaderMap,
-    query: Option<&str>,
-    state: &MeshSharedState,
-) -> Result<(), Response> {
-    let Some(expected) = state.token() else {
-        return Ok(());
-    };
-    let supplied = headers
-        .get("x-hive-token")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    v.strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                })
-        })
-        .or_else(|| {
-            query.and_then(|q| {
-                q.split('&').find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    (k == "token").then_some(v)
-                })
-            })
-        });
-    if supplied.is_some_and(|s| ct_eq(s.as_bytes(), expected.as_bytes())) {
-        Ok(())
-    } else {
-        Err(json_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid or missing hive token",
-        ))
-    }
 }
 
 async fn handle_enroll(State(state): State<Arc<MeshSharedState>>, body: Bytes) -> Response {
@@ -1861,27 +1795,30 @@ pub fn post_json(
     Ok((status, resp_body))
 }
 
-/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway, using pooled
-/// Keep-Alive `APQT/1` encrypted transport when `pq_cfg` is provided.
+/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway over pooled
+/// Keep-Alive `APQT/1` encrypted transport (strict PQ-only; never downgrades to plaintext).
 pub fn post_json_with_pq(
     endpoint: &str,
     path: &str,
-    token: Option<&str>,
+    _token: Option<&str>,
     pq_cfg: Option<&PqServerConfig>,
     pq_pool: Option<&PqClientPool>,
     body: &[u8],
     timeout_ms: u64,
 ) -> Result<(u16, Vec<u8>), String> {
-    if let Some(cfg) = pq_cfg {
-        let host_port = parse_mesh_host_port(endpoint)?;
-        let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
-        if let Some(pool) = pq_pool {
-            return pool.request_json(&host_port, "POST", path, body, cfg, timeout);
-        }
-        let one_shot = PqClientPool::new();
-        return one_shot.request_json(&host_port, "POST", path, body, cfg, timeout);
+    let Some(cfg) = pq_cfg else {
+        return Err(
+            "post-quantum node identity not enrolled (run `anix-agent hive invite` or `anix-agent hive join <ticket>`)"
+                .to_owned(),
+        );
+    };
+    let host_port = parse_mesh_host_port(endpoint)?;
+    let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
+    if let Some(pool) = pq_pool {
+        return pool.request_json(&host_port, "POST", path, body, cfg, timeout);
     }
-    post_json(endpoint, path, token, body, timeout_ms)
+    let one_shot = PqClientPool::new();
+    one_shot.request_json(&host_port, "POST", path, body, cfg, timeout)
 }
 
 /// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope` (PQ-aware).

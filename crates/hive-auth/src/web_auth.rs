@@ -127,14 +127,12 @@ struct InnerState {
 #[derive(Debug)]
 pub struct WebAuthManager {
     sessions_path: Option<PathBuf>,
-    /// Optional legacy static token fallback (only when explicitly configured via `--token`).
-    legacy_token: Option<String>,
     inner: Mutex<InnerState>,
 }
 
 impl WebAuthManager {
     /// Load persisted browser sessions from `sessions_path` (if provided).
-    pub fn open(sessions_path: Option<PathBuf>, legacy_token: Option<String>) -> Self {
+    pub fn open(sessions_path: Option<PathBuf>) -> Self {
         let mut sessions = Vec::new();
         let mut sessions_digest = None;
         if let Some(ref p) = sessions_path
@@ -153,7 +151,6 @@ impl WebAuthManager {
         }
         Self {
             sessions_path,
-            legacy_token: legacy_token.filter(|s| !s.trim().is_empty()),
             inner: Mutex::new(InnerState {
                 sessions,
                 sessions_digest,
@@ -161,18 +158,6 @@ impl WebAuthManager {
                 one_time: Vec::new(),
             }),
         }
-    }
-
-    pub fn has_legacy_token(&self) -> bool {
-        self.legacy_token.is_some()
-    }
-
-    /// Check if an explicit legacy token matches (constant-time).
-    pub fn verify_legacy_token(&self, candidate: &str) -> bool {
-        let Some(ref expected) = self.legacy_token else {
-            return false;
-        };
-        ct_eq(candidate.as_bytes(), expected.as_bytes())
     }
 
     /// Verify a browser `Cookie` header value containing `anix_session=<secret>`.
@@ -518,7 +503,7 @@ mod tests {
 
     #[test]
     fn pairing_approve_redeem_verify_and_revoke() {
-        let mgr = WebAuthManager::open(None, None);
+        let mgr = WebAuthManager::open(None);
         let challenge = mgr.start_pairing("Mozilla/5.0 Chrome/130.0");
         assert_eq!(challenge.status, PairingStatus::Pending);
         assert_eq!(challenge.code.len(), 7); // XXX-XXX
@@ -555,7 +540,7 @@ mod tests {
 
     #[test]
     fn one_time_login_redeems_only_once() {
-        let mgr = WebAuthManager::open(None, None);
+        let mgr = WebAuthManager::open(None);
         let ticket = mgr.create_one_time_login(Some("MacBook Safari".into()));
         let (secret, view) = mgr
             .redeem_one_time_login(&ticket.code, "Safari/18.0")

@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use anix_hive::{
     DaemonConfig, HiveGateway, HiveReconciler, HiveStackConfig, NetworkReloadConfig, SpawnerConfig,
@@ -71,11 +72,7 @@ pub struct WebCliArgs {
     )]
     pub sandbox: Option<String>,
 
-    /// Optional Bearer / `?token=` auth secret (auto-generated when binding non-loopback).
-    #[arg(long = "token", env = "ANIX_WEB_TOKEN", global = true)]
-    pub token: Option<String>,
-
-    /// Disable token auth even on non-loopback addresses (not recommended on untrusted networks).
+    /// Disable browser pairing auth even on non-loopback addresses (not recommended on untrusted networks).
     #[arg(long = "no-auth", global = true)]
     pub no_auth: bool,
 
@@ -240,20 +237,9 @@ fn build_web_service_spec(
         .socket
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
-    // Default non-loopback auth is Device Pairing + HttpOnly Session Cookie (decoupled from machine keys!).
-    // Legacy static `--token` is passed through only when explicitly provided.
-    let token = if cli.no_auth {
-        None
-    } else {
-        cli.token
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-    };
     service::WebServiceSpec {
         bind: cli.bind,
         sock_path,
-        token,
         no_auth: cli.no_auth,
         dev_ui: cli.dev_ui.clone(),
     }
@@ -629,7 +615,7 @@ fn run_web_sessions(host_sock: &Path, action: Option<&WebSessionsAction>) -> Exi
     }
 }
 
-fn format_web_url(local_addr: SocketAddr, _auth_token: Option<&String>) -> String {
+fn format_web_url(local_addr: SocketAddr) -> String {
     let display_host = if local_addr.ip().is_unspecified() {
         "127.0.0.1".to_owned()
     } else {
@@ -637,6 +623,53 @@ fn format_web_url(local_addr: SocketAddr, _auth_token: Option<&String>) -> Strin
     };
     // Never embed secrets in `?token=` URLs!
     format!("http://{display_host}:{}/", local_addr.port())
+}
+
+const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// Run `axum::serve` until `shutdown` fires, then allow up to `drain_timeout` for in-flight
+/// HTTP requests to finish before dropping long-lived SSE/WebSocket connections so
+/// `daemon stop/restart` and `web stop/restart` never hang indefinitely.
+async fn serve_with_bounded_shutdown<L>(
+    listener: L,
+    app: axum::Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    drain_timeout: Duration,
+) -> io::Result<()>
+where
+    L: axum::serve::Listener + Send + 'static,
+    L::Addr: std::fmt::Debug + Send,
+{
+    let trigger = Arc::new(tokio::sync::Notify::new());
+    let wait_trigger = Arc::clone(&trigger);
+    let mut server_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                wait_trigger.notified().await;
+            })
+            .await
+    });
+
+    tokio::select! {
+        res = &mut server_handle => {
+            return match res {
+                Ok(inner) => inner,
+                Err(_) => Ok(()),
+            };
+        }
+        () = shutdown => {
+            trigger.notify_waiters();
+        }
+    }
+
+    match tokio::time::timeout(drain_timeout, &mut server_handle).await {
+        Ok(Ok(inner)) => inner,
+        Ok(Err(_)) => Ok(()),
+        Err(_) => {
+            server_handle.abort();
+            Ok(())
+        }
+    }
 }
 
 async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -653,21 +686,12 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let is_loopback = cli.bind.ip().is_loopback();
     let auth_required = !cli.no_auth && !is_loopback;
-    let auth_token = if cli.no_auth {
-        None
-    } else {
-        cli.token
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|t| Arc::new(t.to_owned()))
-    };
     let sessions_sock = host_sock_path
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
-    let web_auth = Arc::new(WebAuthManager::open(
-        Some(web_sessions_path(&sessions_sock)),
-        auth_token.as_deref().cloned(),
-    ));
+    let web_auth = Arc::new(WebAuthManager::open(Some(web_sessions_path(
+        &sessions_sock,
+    ))));
 
     // If a live `anix-agent daemon` (or primary `anix-agent web`) is already hosting `web.sock`,
     // attach as a lightweight HTTP/WS proxy so TUI and WebUI share the exact same live workers
@@ -675,30 +699,12 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref host_path) = host_sock_path {
         let web_sock = HostClient::web_socket_path(host_path);
         if is_web_socket_alive(&web_sock).await {
-            return run_web_proxy(
-                &cli,
-                &cwd,
-                host_path,
-                &web_sock,
-                auth_required,
-                web_auth,
-                auth_token,
-            )
-            .await;
+            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_required, web_auth).await;
         }
         if cli.proxy_only {
             let hp = host_path.clone();
             let _ = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await;
-            return run_web_proxy(
-                &cli,
-                &cwd,
-                host_path,
-                &web_sock,
-                auth_required,
-                web_auth,
-                auth_token,
-            )
-            .await;
+            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_required, web_auth).await;
         }
     }
 
@@ -741,7 +747,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
                         auth_required: false,
                         local_ipc: true,
                         web_auth: Arc::clone(&web_auth),
-                        auth_token: internal_token.map(Arc::new),
+                        internal_ipc_token: internal_token.map(Arc::new),
                         dev_ui_dir: None,
                         hive: hive_state.clone(),
                         host_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -771,7 +777,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         auth_required,
         local_ipc: false,
         web_auth: Arc::clone(&web_auth),
-        auth_token: auth_token.clone(),
+        internal_ipc_token: None,
         dev_ui_dir: cli.dev_ui.clone(),
         hive: hive_state.clone(),
         host_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -781,7 +787,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     print_web_banner(
         local_addr,
-        auth_required || auth_token.is_some(),
+        auth_required,
         &cwd,
         hive_state.as_ref(),
         host_socket.as_ref().map(|s| s.path()),
@@ -797,8 +803,8 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         &service::WebRuntimeState {
             pid: std::process::id(),
             bind: local_addr.to_string(),
-            url: format_web_url(local_addr, auth_token.as_deref()),
-            auth_enabled: auth_required || auth_token.is_some(),
+            url: format_web_url(local_addr),
+            auth_enabled: auth_required,
             proxy_mode: false,
             socket: host_socket.as_ref().map(|s| s.path().display().to_string()),
         },
@@ -806,14 +812,18 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown_engine = engine.clone();
     let shutdown_hive = Arc::clone(&hive_shutdown);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
+    serve_with_bounded_shutdown(
+        listener,
+        app,
+        async move {
             shutdown_signal().await;
             eprintln!("\n◈ anix-agent web shutting down...");
             shutdown_hive.store(true, Ordering::SeqCst);
             shutdown_engine.shutdown();
-        })
-        .await?;
+        },
+        GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await?;
 
     service::clear_web_runtime_state_if_owned(&state_sock);
 
@@ -838,7 +848,6 @@ async fn run_web_proxy(
     web_sock: &Path,
     auth_required: bool,
     web_auth: Arc<WebAuthManager>,
-    auth_token: Option<Arc<String>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(cli.bind).await?;
     let local_addr = listener.local_addr()?;
@@ -847,13 +856,12 @@ async fn run_web_proxy(
         web_sock: web_sock.to_path_buf(),
         auth_required,
         web_auth,
-        auth_token: auth_token.clone(),
         dev_ui_dir: cli.dev_ui.clone(),
     });
 
     print_web_banner(
         local_addr,
-        auth_required || auth_token.is_some(),
+        auth_required,
         cwd,
         None,
         Some(host_sock),
@@ -866,19 +874,23 @@ async fn run_web_proxy(
         &service::WebRuntimeState {
             pid: std::process::id(),
             bind: local_addr.to_string(),
-            url: format_web_url(local_addr, auth_token.as_deref()),
-            auth_enabled: auth_required || auth_token.is_some(),
+            url: format_web_url(local_addr),
+            auth_enabled: auth_required,
             proxy_mode: true,
             socket: Some(host_sock.display().to_string()),
         },
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
+    serve_with_bounded_shutdown(
+        listener,
+        app,
+        async move {
             shutdown_signal().await;
             eprintln!("\n◈ anix-agent web detaching from host daemon...");
-        })
-        .await?;
+        },
+        GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await?;
 
     service::clear_web_runtime_state_if_owned(host_sock);
     Ok(())
@@ -1021,7 +1033,6 @@ fn start_embedded_daemon_hive(
                             labels: cfg.labels.clone(),
                             taints: cfg.taints.clone(),
                             identity_dir: cfg.identity_dir.clone(),
-                            require_pq_transport: cfg.require_pq_transport.unwrap_or(true),
                             acl_rules: cfg.acl.clone(),
                         });
                         desired = cfg.deployments;
@@ -1236,10 +1247,9 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
             }
-            let daemon_web_auth = Arc::new(WebAuthManager::open(
-                Some(web_sessions_path(&host_sock_display)),
-                None,
-            ));
+            let daemon_web_auth = Arc::new(WebAuthManager::open(Some(web_sessions_path(
+                &host_sock_display,
+            ))));
             let internal_shutdown = Arc::new(tokio::sync::Notify::new());
             let wait_shutdown = Arc::clone(&internal_shutdown);
             let internal_app = build_router(AppState {
@@ -1247,20 +1257,24 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 auth_required: false,
                 local_ipc: true,
                 web_auth: daemon_web_auth,
-                auth_token: internal_token.map(Arc::new),
+                internal_ipc_token: internal_token.map(Arc::new),
                 dev_ui_dir: None,
                 hive: daemon_hive_for_web,
                 host_cache: Arc::new(tokio::sync::RwLock::new(None)),
                 shutdown_notify: Some(internal_shutdown),
             });
-            let _ = axum::serve(listener, internal_app)
-                .with_graceful_shutdown(async move {
+            let _ = serve_with_bounded_shutdown(
+                listener,
+                internal_app,
+                async move {
                     tokio::select! {
                         _ = shutdown_signal() => {}
                         _ = wait_shutdown.notified() => {}
                     }
-                })
-                .await;
+                },
+                GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
+            )
+            .await;
         } else {
             shutdown_signal().await;
         }
@@ -1625,8 +1639,8 @@ mod web_auth_tests {
         let sess_path = dir.join("web_sessions.json");
 
         // Daemon creates manager, starts pairing, approves code -> writes `web_sessions.json`
-        let daemon_mgr = WebAuthManager::open(Some(sess_path.clone()), None);
-        let proxy_mgr = WebAuthManager::open(Some(sess_path.clone()), None);
+        let daemon_mgr = WebAuthManager::open(Some(sess_path.clone()));
+        let proxy_mgr = WebAuthManager::open(Some(sess_path.clone()));
 
         let challenge = daemon_mgr.start_pairing("Chrome/130");
         let view = daemon_mgr
@@ -1647,5 +1661,57 @@ mod web_auth_tests {
         assert!(proxy_mgr.verify_cookie_header(&cookie).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_shutdown_does_not_hang_on_long_lived_connections() {
+        use axum::routing::get;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/hang",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                "never"
+            }),
+        );
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wait = Arc::clone(&notify);
+        let srv = tokio::spawn(async move {
+            serve_with_bounded_shutdown(
+                listener,
+                app,
+                async move { wait.notified().await },
+                Duration::from_millis(150),
+            )
+            .await
+        });
+
+        // Open a long-lived request that never completes (simulates SSE / WebSocket).
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t0 = std::time::Instant::now();
+        notify.notify_waiters();
+        let res = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server must shut down within bounded drain timeout")
+            .expect("task join");
+        assert!(res.is_ok());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "shutdown took too long: {:?}",
+            t0.elapsed()
+        );
+        drop(client);
     }
 }

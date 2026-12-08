@@ -95,7 +95,6 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
         inbox_dir: admin_inbox.clone(),
         listen_addr: Some("127.0.0.1:0".into()),
         identity_dir: Some(admin_id_dir.clone()),
-        require_pq_transport: true,
         acl_rules: vec![AclRule {
             src: vec!["tag:gpu".into()],
             allow: vec!["cap:alpha.*".into()],
@@ -134,7 +133,6 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
             admin_store.load_cluster_ca().unwrap(),
         ))),
         Some(admin_store.clone()),
-        true,
     );
 
     // 4. Worker enrolls over `POST /v1/enroll` (encrypted with ML-KEM-768 + ChaCha20-Poly1305)
@@ -156,7 +154,6 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
         listen_addr: Some("127.0.0.1:0".into()),
         seeds: vec![format!("anixh://{admin_addr}")],
         identity_dir: Some(worker_id_dir.clone()),
-        require_pq_transport: true,
         gossip_interval_ms: 200,
         ..Default::default()
     })

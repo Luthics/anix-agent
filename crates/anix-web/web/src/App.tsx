@@ -59,7 +59,6 @@ export function App() {
     wsStatus,
     authRequired,
     markPaired,
-    unlockWithToken,
     toasts,
     switchingSessionId,
     sendCommand,
@@ -762,13 +761,6 @@ export function App() {
         onPaired={() => {
           markPaired();
           void hiveMesh.refresh();
-        }}
-        onUnlock={async (token) => {
-          const ok = await unlockWithToken(token);
-          if (ok) {
-            void hiveMesh.refresh();
-          }
-          return ok;
         }}
       />
 

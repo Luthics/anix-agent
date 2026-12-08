@@ -41,13 +41,15 @@ pub struct HiveWebState {
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub engine: WorkbenchEngine,
-    /// Require browser session cookie (or explicit legacy token) for `/api/*` and `/ws*`.
+    /// Require browser `HttpOnly` session cookie for `/api/*` and `/ws*`.
     pub auth_required: bool,
     /// True ONLY on the local IPC (`host.web.sock`) listener; unlocks `/api/auth/approve`,
     /// `/api/auth/login-ticket`, and `/api/internal/shutdown`.
     pub local_ipc: bool,
     pub web_auth: Arc<WebAuthManager>,
-    pub auth_token: Option<Arc<String>>,
+    /// Machine-internal loopback IPC secret used ONLY when `local_ipc == true` on Windows
+    /// (replaces Unix domain socket `0600` permissions; never used for human browser auth).
+    pub internal_ipc_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
     pub hive: Option<HiveWebState>,
     pub host_cache: Arc<tokio::sync::RwLock<Option<(Instant, HostInfo)>>>,
@@ -91,36 +93,43 @@ fn check_auth(
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), Response> {
-    if !state.auth_required && state.auth_token.is_none() {
+    if state.local_ipc {
+        if let Some(expected) = state.internal_ipc_token.as_deref() {
+            if let Some(auth) = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                && ct_eq(auth.as_bytes(), expected.as_bytes())
+            {
+                return Ok(());
+            }
+            if let Some(qt) = query_token
+                && ct_eq(qt.as_bytes(), expected.as_bytes())
+            {
+                return Ok(());
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"ok":false,"error":"internal IPC authentication required"}"#,
+            )
+                .into_response());
+        }
         return Ok(());
     }
-    // 1. Primary Human Browser Auth: `HttpOnly; SameSite=Strict` session cookie.
+    if !state.auth_required {
+        return Ok(());
+    }
+    // Primary and only human browser auth: `HttpOnly; SameSite=Strict` session cookie.
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
         && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
     {
         return Ok(());
     }
-    // 2. Explicit legacy token or Windows loopback internal IPC token (constant-time).
-    if let Some(expected) = state.auth_token.as_deref() {
-        if let Some(auth) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            && ct_eq(auth.as_bytes(), expected.as_bytes())
-        {
-            return Ok(());
-        }
-        if let Some(qt) = query_token
-            && ct_eq(qt.as_bytes(), expected.as_bytes())
-        {
-            return Ok(());
-        }
-    }
     let body = serde_json::json!({
         "ok": false,
         "error": "authentication required",
         "auth_mode": "pairing",
-        "legacy_token_enabled": state.auth_token.is_some(),
     });
     Err((
         StatusCode::UNAUTHORIZED,
@@ -306,13 +315,12 @@ async fn api_auth_status(State(state): State<AppState>, headers: HeaderMap) -> R
         .and_then(|v| v.to_str().ok())
         .and_then(|c| state.web_auth.verify_cookie_header(c))
         .is_some();
-    let authenticated = (!state.auth_required && state.auth_token.is_none()) || cookie_ok;
+    let authenticated = !state.auth_required || cookie_ok;
     Json(serde_json::json!({
         "ok": true,
-        "auth_required": state.auth_required || state.auth_token.is_some(),
+        "auth_required": state.auth_required,
         "authenticated": authenticated,
         "pairing_enabled": true,
-        "legacy_token_enabled": state.auth_token.is_some(),
     }))
     .into_response()
 }
@@ -836,13 +844,7 @@ async fn api_hive_invite(
         .unwrap_or(&topo.advertise)
         .to_string();
     let direct_uri = format!("anixh://{adv_clean}");
-    let token = hive.mesh_shared.token();
-    let join_cmd = match token.as_deref() {
-        Some(tok) if !tok.is_empty() => {
-            format!("anix-agent hive join {direct_uri} --token {tok}")
-        }
-        _ => format!("anix-agent hive join {direct_uri}"),
-    };
+    let join_cmd = "anix-agent hive invite   # then run `anix-agent hive join <anixjoin1_...>` on the new node".to_owned();
     Json(serde_json::json!({
         "ok": true,
         "node_id": topo.node_id,
@@ -850,7 +852,7 @@ async fn api_hive_invite(
         "direct_uri": direct_uri,
         "relay_url": topo.relay_url,
         "relay_connected": topo.relay_connected,
-        "token_configured": token.as_deref().is_some_and(|t| !t.is_empty()),
+        "pq_enabled": hive.mesh_shared.pq_config().is_some(),
         "join_cmd": join_cmd,
     }))
     .into_response()
