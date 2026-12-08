@@ -547,6 +547,30 @@ fn start_embedded_daemon_hive(
     let stop_gw = Arc::clone(shutdown);
     threads.push(thread::spawn(move || gw.run_until(stop_gw)));
 
+    if let Some(ref cfg) = loaded_cfg
+        && cfg.spawner.enabled
+    {
+        let sp_cfg = SpawnerConfig {
+            node_id: cfg.node_id.clone(),
+            state_dir: hive_state_root.join("spawner"),
+            peers_dir: hive_state_root.join("peers"),
+            agents_dir: cfg.spawner.agents_dir.clone(),
+            anix_bin: Some(engine.anix_bin()),
+            acp_bin: std::env::current_exe().ok(),
+            max_agents: cfg.spawner.max_agents.max(1),
+            ..Default::default()
+        };
+        match AgentSpawner::open(sp_cfg) {
+            Ok(mut sp) => {
+                let stop_sp = Arc::clone(shutdown);
+                threads.push(thread::spawn(move || sp.run_until(stop_sp)));
+            }
+            Err(err) => {
+                eprintln!("  warn: embedded Hive spawner unavailable ({err})");
+            }
+        }
+    }
+
     // Declarative Reconciler + Live Network Hot-Reload loop (`[[deployment]]` Scale-to-Zero +
     // self-healing + `hive apply` / `hive join` / `hive invite` zero-downtime hot-reload).
     let (reconcile_tx, reconcile_rx) = std::sync::mpsc::channel::<Option<PathBuf>>();

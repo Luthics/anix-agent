@@ -286,6 +286,7 @@ pub struct MeshSharedState {
     pub gossip_tx: mpsc::Sender<PeerAnnouncement>,
     pub local_peer_tx: mpsc::Sender<LocalPeerCmd>,
     pub wakeup: Arc<WakeSignal>,
+    started_at: std::time::Instant,
 }
 
 impl MeshSharedState {
@@ -347,6 +348,7 @@ impl MeshSharedState {
             gossip_tx,
             local_peer_tx,
             wakeup,
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -444,28 +446,32 @@ impl MeshSharedState {
     }
 
     pub fn topology_snapshot(&self) -> TopologySnapshot {
-        self.topology
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| TopologySnapshot {
-                ok: true,
-                node_id: self.node_id.clone(),
-                advertise: self.advertise(),
-                listen: None,
-                seeds: Vec::new(),
-                relay_url: None,
-                relay_connected: false,
-                dlq_count: 0,
-                os: std::env::consts::OS.to_string(),
-                arch: std::env::consts::ARCH.to_string(),
-                uptime_ms: 0,
-                inflight: 0,
-                capabilities: Vec::new(),
-                labels: BTreeMap::new(),
-                taints: Vec::new(),
-                peers: Vec::new(),
-                recent_events: Vec::new(),
-            })
+        let uptime_ms = self.started_at.elapsed().as_millis() as u64;
+        let mut snap =
+            self.topology
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| TopologySnapshot {
+                    ok: true,
+                    node_id: self.node_id.clone(),
+                    advertise: self.advertise(),
+                    listen: None,
+                    seeds: Vec::new(),
+                    relay_url: None,
+                    relay_connected: false,
+                    dlq_count: 0,
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    uptime_ms,
+                    inflight: 0,
+                    capabilities: Vec::new(),
+                    labels: BTreeMap::new(),
+                    taints: Vec::new(),
+                    peers: Vec::new(),
+                    recent_events: Vec::new(),
+                });
+        snap.uptime_ms = uptime_ms;
+        snap
     }
 }
 

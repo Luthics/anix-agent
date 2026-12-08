@@ -754,7 +754,7 @@ export function InspectorPanel({
                   >
                     <div style={{ fontSize: 13, fontWeight: 500 }}>{hiveStatus.node_id}</div>
                     <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)' }}>
-                      hive://{hiveStatus.advertise}
+                      anixh://{hiveStatus.advertise}
                     </div>
                     <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5 }}>
                       peers: {hiveStatus.topology?.peers.length ?? 0} · inflight: {hiveStatus.topology?.inflight ?? 0} · caps: {(hiveStatus.topology?.capabilities ?? []).join(', ') || 'none'}
