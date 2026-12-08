@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
+import { AuthTokenModal } from './components/AuthTokenModal';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
@@ -58,6 +59,8 @@ export function App() {
     sessions,
     snapshot,
     wsStatus,
+    authRequired,
+    unlockWithToken,
     toasts,
     switchingSessionId,
     sendCommand,
@@ -751,6 +754,17 @@ export function App() {
         host={host}
         onClose={() => setNewModalOpen(false)}
         onCreate={createNewSession}
+      />
+
+      <AuthTokenModal
+        open={authRequired}
+        onUnlock={async (token) => {
+          const ok = await unlockWithToken(token);
+          if (ok) {
+            void hiveMesh.refresh();
+          }
+          return ok;
+        }}
       />
 
       {toasts.length > 0 && (

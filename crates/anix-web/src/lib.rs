@@ -216,7 +216,7 @@ fn build_web_service_spec(
     } else if let Some(t) = cli.token.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(t.to_owned())
     } else if generate_persistent_token && !cli.bind.ip().is_loopback() {
-        Some(Uuid::new_v4().simple().to_string())
+        Some(resolve_default_web_token(&sock_path))
     } else {
         None
     };
@@ -227,6 +227,53 @@ fn build_web_service_spec(
         no_auth: cli.no_auth,
         dev_ui: cli.dev_ui.clone(),
     }
+}
+
+/// Resolve the default auth token for non-loopback `anix-agent web` binds when `--token` /
+/// `ANIX_WEB_TOKEN` is not set:
+/// 1. Reuse the shared Hive Mesh `token` from `hive.toml` so every node in the same cluster
+///    shares one consistent access token across devices and restarts.
+/// 2. Otherwise read (or generate once and persist `0600`) `<state_dir>/web.token`.
+fn resolve_default_web_token(sock_path: &Path) -> String {
+    let hive_token = {
+        let cfg_path = resolve_default_config_path();
+        if cfg_path.is_file() {
+            HiveStackConfig::load(&cfg_path)
+                .ok()
+                .and_then(|cfg| cfg.token)
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        } else {
+            None
+        }
+    };
+    let state_dir = sock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    resolve_default_web_token_with(hive_token.as_deref(), &state_dir)
+}
+
+fn resolve_default_web_token_with(hive_token: Option<&str>, state_dir: &Path) -> String {
+    if let Some(tok) = hive_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return tok.to_owned();
+    }
+    let token_path = state_dir.join("web.token");
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let generated = Uuid::new_v4().simple().to_string();
+    let _ = std::fs::create_dir_all(state_dir);
+    let _ = std::fs::write(&token_path, format!("{generated}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    generated
 }
 
 fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
@@ -397,22 +444,25 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         None => std::env::current_dir()?,
     };
 
+    let host_sock_path = (!cli.no_socket).then(|| {
+        cli.socket
+            .clone()
+            .unwrap_or_else(HostClient::default_socket_path)
+    });
+
     let is_loopback = cli.bind.ip().is_loopback();
     let auth_token = if cli.no_auth {
         None
     } else if let Some(t) = cli.token.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(Arc::new(t.to_owned()))
     } else if !is_loopback {
-        Some(Arc::new(Uuid::new_v4().simple().to_string()))
+        let token_sock = host_sock_path
+            .clone()
+            .unwrap_or_else(HostClient::default_socket_path);
+        Some(Arc::new(resolve_default_web_token(&token_sock)))
     } else {
         None
     };
-
-    let host_sock_path = (!cli.no_socket).then(|| {
-        cli.socket
-            .clone()
-            .unwrap_or_else(HostClient::default_socket_path)
-    });
 
     // If a live `anix-agent daemon` (or primary `anix-agent web`) is already hosting `web.sock`,
     // attach as a lightweight HTTP/WS proxy so TUI and WebUI share the exact same live workers
@@ -641,6 +691,7 @@ fn start_embedded_daemon_hive(
             let hive_root = state_dir.join("hive");
             let inbox_dir = hive_root.join("inbox");
             let node_id = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| {
@@ -1316,5 +1367,32 @@ fn run_daemon_uninstall(path: &Path) -> ExitCode {
             eprintln!("anix-agent daemon uninstall: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn default_web_token_reuses_hive_token_or_persists_locally() {
+        let dir = std::env::temp_dir().join(format!("anix-web-tok-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. When a Hive cluster token is configured, always reuse it.
+        assert_eq!(
+            resolve_default_web_token_with(Some("anix_shared_cluster_tok"), &dir),
+            "anix_shared_cluster_tok"
+        );
+        assert!(!dir.join("web.token").exists());
+
+        // 2. Without a Hive token, generate once and persist identically across restarts.
+        let first = resolve_default_web_token_with(None, &dir);
+        assert!(!first.is_empty());
+        assert!(dir.join("web.token").is_file());
+        let second = resolve_default_web_token_with(None, &dir);
+        assert_eq!(first, second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
