@@ -1887,10 +1887,17 @@ impl Workbench {
             }
         }
         if let Some(ref acp_bin) = self.host.acp_bin {
-            match std::process::Command::new(acp_bin)
-                .args(["check", profile])
-                .output()
-            {
+            let is_standalone_anix_acp = acp_bin
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("anix-acp"));
+            let mut cmd = std::process::Command::new(acp_bin);
+            if is_standalone_anix_acp {
+                cmd.args(["check", profile]);
+            } else {
+                cmd.args(["acp", "check", profile]);
+            }
+            match cmd.output() {
                 Ok(out) if out.status.success() => {}
                 Ok(out) => {
                     let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -1906,7 +1913,7 @@ impl Workbench {
                     self.push_notice(
                         terminal,
                         Color::Red,
-                        format!("✗ failed running `anix-acp check {profile}`: {err}"),
+                        format!("✗ failed running `anix-agent acp check {profile}`: {err}"),
                     )?;
                     return Ok(false);
                 }
