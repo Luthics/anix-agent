@@ -179,6 +179,11 @@ export function useWorkbench(activeNodeId: string | null = null) {
     return true;
   }, []);
 
+  const markPaired = useCallback(() => {
+    setAuthRequired(false);
+    setAuthEpoch((n) => n + 1);
+  }, []);
+
   const refreshSessions = useCallback(async () => {
     try {
       const [list, info] = await Promise.all([
@@ -519,6 +524,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
     snapshot,
     wsStatus,
     authRequired,
+    markPaired,
     unlockWithToken,
     toasts,
     switchingSessionId,

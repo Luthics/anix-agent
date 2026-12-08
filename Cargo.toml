@@ -9,6 +9,7 @@ members = [
     "crates/acp-codec",
     "crates/anix-acp",
     "crates/hive-router",
+    "crates/hive-auth",
     "crates/anix-hive",
     "crates/anix-web",
 ]
@@ -86,3 +87,13 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 opt-level = "z"
+
+# Optimize pure-Rust post-quantum & AEAD hot paths for speed while keeping overall binary compact.
+[profile.release.package.ml-dsa]
+opt-level = 3
+
+[profile.release.package.ml-kem]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3

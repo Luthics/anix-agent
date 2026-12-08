@@ -56,11 +56,62 @@ export function setAuthToken(token: string): void {
   }
 }
 
+export interface AuthStatusDto {
+  auth_required: boolean;
+  authenticated: boolean;
+  pairing_enabled: boolean;
+  legacy_token_enabled: boolean;
+}
+
+export interface PairingChallengeDto {
+  challenge_id: string;
+  code: string;
+  expires_at: number;
+  status: 'pending' | 'approved' | 'denied' | 'expired';
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatusDto> {
+  const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
+  if (!res.ok) {
+    return {
+      auth_required: true,
+      authenticated: false,
+      pairing_enabled: true,
+      legacy_token_enabled: false,
+    };
+  }
+  return (await res.json()) as AuthStatusDto;
+}
+
+export async function startDevicePairing(): Promise<PairingChallengeDto> {
+  const res = await fetch('/api/auth/pair/start', {
+    method: 'POST',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) {
+    throw new ApiError(`failed starting pairing (${res.status})`, res.status);
+  }
+  return (await res.json()) as PairingChallengeDto;
+}
+
+export async function pollDevicePairing(
+  challengeId: string,
+): Promise<{ status: 'pending' | 'approved' | 'denied' | 'expired' }> {
+  const res = await fetch(`/api/auth/pair/poll?id=${encodeURIComponent(challengeId)}`, {
+    credentials: 'same-origin',
+  });
+  if (!res.ok) {
+    return { status: 'expired' };
+  }
+  return (await res.json()) as { status: 'pending' | 'approved' | 'denied' | 'expired' };
+}
+
 export async function verifyAuthToken(token: string): Promise<boolean> {
   const trimmed = token.trim();
   if (!trimmed) return false;
   try {
     const res = await fetch('/api/host', {
+      credentials: 'same-origin',
       headers: { Authorization: `Bearer ${trimmed}` },
     });
     return res.ok;
@@ -81,6 +132,7 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
+    credentials: 'same-origin',
     headers: authHeaders(init?.headers as Record<string, string> | undefined),
   });
   if (!res.ok) {

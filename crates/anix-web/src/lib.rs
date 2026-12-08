@@ -18,7 +18,7 @@ use anix_hive::{
     resolve_default_config_path,
 };
 use clap::{Args, Subcommand};
-use uuid::Uuid;
+use hive_auth::WebAuthManager;
 use workbench_core::hostclient::HostClient;
 use workbench_core::platform::{StopSignal, signal_pid};
 use workbench_proto::{ApprovalPolicy, HostFrame};
@@ -117,6 +117,35 @@ pub enum WebAction {
     Install,
     /// Stop and remove the `anix-agent web` user-level OS login service.
     Uninstall,
+    /// Approve a browser's 6-digit pairing code (e.g. `anix-agent web approve 482-917`) over local IPC.
+    Approve {
+        /// 6-digit pairing code displayed in the browser.
+        code: String,
+        /// Optional friendly label for this browser session (e.g. `MacBook Chrome`).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Generate a single-use browser login link (`HttpOnly` session cookie; no `?token=` leak).
+    Login {
+        /// Optional friendly label for this browser session.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List or revoke active WebUI browser sessions (`anix-agent web sessions [revoke <id|all>]`).
+    Sessions {
+        /// Optional action (`revoke`) + session ID or `all`.
+        #[command(subcommand)]
+        action: Option<WebSessionsAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WebSessionsAction {
+    /// Revoke a specific browser session ID, or `all` to sign out every browser immediately.
+    Revoke {
+        /// Session ID (e.g. `ws_...`) or `all`.
+        session_id: String,
+    },
 }
 
 /// Arguments for `anix-agent daemon` (headless host: owns all workers, no HTTP server).
@@ -205,20 +234,21 @@ pub fn run(args: WebCliArgs) -> ExitCode {
 
 fn build_web_service_spec(
     cli: &WebCliArgs,
-    generate_persistent_token: bool,
+    _generate_persistent_token: bool,
 ) -> service::WebServiceSpec {
     let sock_path = cli
         .socket
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
+    // Default non-loopback auth is Device Pairing + HttpOnly Session Cookie (decoupled from machine keys!).
+    // Legacy static `--token` is passed through only when explicitly provided.
     let token = if cli.no_auth {
         None
-    } else if let Some(t) = cli.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(t.to_owned())
-    } else if generate_persistent_token && !cli.bind.ip().is_loopback() {
-        Some(resolve_default_web_token(&sock_path))
     } else {
-        None
+        cli.token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
     };
     service::WebServiceSpec {
         bind: cli.bind,
@@ -229,51 +259,12 @@ fn build_web_service_spec(
     }
 }
 
-/// Resolve the default auth token for non-loopback `anix-agent web` binds when `--token` /
-/// `ANIX_WEB_TOKEN` is not set:
-/// 1. Reuse the shared Hive Mesh `token` from `hive.toml` so every node in the same cluster
-///    shares one consistent access token across devices and restarts.
-/// 2. Otherwise read (or generate once and persist `0600`) `<state_dir>/web.token`.
-fn resolve_default_web_token(sock_path: &Path) -> String {
-    let hive_token = {
-        let cfg_path = resolve_default_config_path();
-        if cfg_path.is_file() {
-            HiveStackConfig::load(&cfg_path)
-                .ok()
-                .and_then(|cfg| cfg.token)
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-        } else {
-            None
-        }
-    };
+fn web_sessions_path(sock_path: &Path) -> PathBuf {
     let state_dir = sock_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    resolve_default_web_token_with(hive_token.as_deref(), &state_dir)
-}
-
-fn resolve_default_web_token_with(hive_token: Option<&str>, state_dir: &Path) -> String {
-    if let Some(tok) = hive_token.map(str::trim).filter(|s| !s.is_empty()) {
-        return tok.to_owned();
-    }
-    let token_path = state_dir.join("web.token");
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    let generated = Uuid::new_v4().simple().to_string();
-    let _ = std::fs::create_dir_all(state_dir);
-    let _ = std::fs::write(&token_path, format!("{generated}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-    }
-    generated
+    state_dir.join("web_sessions.json")
 }
 
 fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
@@ -307,7 +298,11 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
                 println!("  bind:    {}", st.bind);
                 println!(
                     "  auth:    {}",
-                    if st.auth_enabled { "token" } else { "disabled" }
+                    if st.auth_enabled {
+                        "pairing + HttpOnly cookie"
+                    } else {
+                        "disabled (loopback / --no-auth)"
+                    }
                 );
                 println!("  service: {svc_desc}");
                 println!(
@@ -423,19 +418,225 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        WebAction::Approve { code, label } => run_web_approve(&sock_path, code, label.as_deref()),
+        WebAction::Login { label } => run_web_login(&sock_path, label.as_deref()),
+        WebAction::Sessions { action } => run_web_sessions(&sock_path, action.as_ref()),
     }
 }
 
-fn format_web_url(local_addr: SocketAddr, auth_token: Option<&String>) -> String {
+fn local_web_ipc_json(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+
+    #[cfg(unix)]
+    let (mut stream, auth_header) = {
+        let s = std::os::unix::net::UnixStream::connect(web_sock).map_err(|e| {
+            format!(
+                "cannot connect to local daemon `{}` ({e}); is `anix-agent daemon` or `anix-agent web` running?",
+                web_sock.display()
+            )
+        })?;
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        (s, String::new())
+    };
+    #[cfg(not(unix))]
+    let (mut stream, auth_header) = {
+        let (addr, tok) =
+            workbench_core::hostclient::read_loopback_descriptor(web_sock).map_err(|e| {
+                format!(
+                    "cannot read local daemon descriptor `{}` ({e})",
+                    web_sock.display()
+                )
+            })?;
+        let s = std::net::TcpStream::connect(&addr)
+            .map_err(|e| format!("cannot connect to local daemon `{addr}` ({e})"))?;
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        (s, format!("Authorization: Bearer {tok}\r\n"))
+    };
+
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.write_all(body_bytes))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("IPC write failed: {e}"))?;
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("IPC read failed: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed local IPC HTTP response".to_owned())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    Ok((status, resp_body.to_owned()))
+}
+
+fn run_web_approve(host_sock: &Path, code: &str, label: Option<&str>) -> ExitCode {
+    let web_sock = HostClient::web_socket_path(host_sock);
+    let payload = serde_json::json!({ "code": code, "label": label }).to_string();
+    match local_web_ipc_json(&web_sock, "POST", "/api/auth/approve", Some(&payload)) {
+        Ok((200, body)) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(sess) = v.get("session")
+            {
+                let sid = sess
+                    .get("session_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("?");
+                let lbl = sess
+                    .get("label")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Browser");
+                println!("◈ approved browser pairing code `{code}`");
+                println!("  session: {sid} ({lbl})");
+                println!("  cookie:  HttpOnly; SameSite=Strict (auto-signed in on browser)");
+                return ExitCode::SUCCESS;
+            }
+            println!("◈ approved browser pairing code `{code}`");
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent web approve failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent web approve: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_web_login(host_sock: &Path, label: Option<&str>) -> ExitCode {
+    let web_sock = HostClient::web_socket_path(host_sock);
+    let payload = serde_json::json!({ "label": label }).to_string();
+    match local_web_ipc_json(&web_sock, "POST", "/api/auth/login-ticket", Some(&payload)) {
+        Ok((200, body)) => {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+                eprintln!("anix-agent web login: invalid response JSON");
+                return ExitCode::FAILURE;
+            };
+            let Some(code) = v.get("code").and_then(|s| s.as_str()) else {
+                eprintln!("anix-agent web login: missing code in response");
+                return ExitCode::FAILURE;
+            };
+            let base_url = service::read_live_web_state(host_sock)
+                .map(|st| st.url.trim_end_matches('/').to_owned())
+                .unwrap_or_else(|| "http://127.0.0.1:3777".to_owned());
+            let clean_base = base_url
+                .split('?')
+                .next()
+                .unwrap_or(&base_url)
+                .trim_end_matches('/');
+            println!("◈ one-time browser login link (valid 2m, single-use, sets HttpOnly cookie):");
+            println!("  {clean_base}/auth/redeem?code={code}");
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent web login failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent web login: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_web_sessions(host_sock: &Path, action: Option<&WebSessionsAction>) -> ExitCode {
+    let web_sock = HostClient::web_socket_path(host_sock);
+    if let Some(WebSessionsAction::Revoke { session_id }) = action {
+        let path = format!("/api/auth/sessions/{session_id}");
+        return match local_web_ipc_json(&web_sock, "DELETE", &path, None) {
+            Ok((200, body)) => {
+                let removed = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("removed").and_then(|n| n.as_u64()))
+                    .unwrap_or(0);
+                println!("◈ revoked {removed} browser session(s) (`{session_id}`)");
+                ExitCode::SUCCESS
+            }
+            Ok((status, body)) => {
+                eprintln!("anix-agent web sessions revoke failed (HTTP {status}): {body}");
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                eprintln!("anix-agent web sessions revoke: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    match local_web_ipc_json(&web_sock, "GET", "/api/auth/sessions", None) {
+        Ok((200, body)) => {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+                eprintln!("anix-agent web sessions: invalid JSON");
+                return ExitCode::FAILURE;
+            };
+            let sessions = v
+                .get("sessions")
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let pending = v
+                .get("pending_pairings")
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            println!("◈ active WebUI browser sessions ({}):", sessions.len());
+            for s in &sessions {
+                let id = s.get("session_id").and_then(|x| x.as_str()).unwrap_or("?");
+                let lbl = s.get("label").and_then(|x| x.as_str()).unwrap_or("Browser");
+                println!("  - {id:<22} {lbl}");
+            }
+            if !pending.is_empty() {
+                println!();
+                println!("  pending pairing codes ({}):", pending.len());
+                for p in &pending {
+                    let code = p.get("code").and_then(|x| x.as_str()).unwrap_or("?");
+                    println!("  - {code}   (approve with: `anix-agent web approve {code}`)");
+                }
+            }
+            if !sessions.is_empty() {
+                println!();
+                println!(
+                    "  tip: revoke a browser with `anix-agent web sessions revoke <session_id|all>`"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent web sessions failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent web sessions: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_web_url(local_addr: SocketAddr, _auth_token: Option<&String>) -> String {
     let display_host = if local_addr.ip().is_unspecified() {
         "127.0.0.1".to_owned()
     } else {
         local_addr.ip().to_string()
     };
-    match auth_token {
-        Some(tok) => format!("http://{display_host}:{}/?token={tok}", local_addr.port()),
-        None => format!("http://{display_host}:{}/", local_addr.port()),
-    }
+    // Never embed secrets in `?token=` URLs!
+    format!("http://{display_host}:{}/", local_addr.port())
 }
 
 async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -451,33 +652,53 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let is_loopback = cli.bind.ip().is_loopback();
+    let auth_required = !cli.no_auth && !is_loopback;
     let auth_token = if cli.no_auth {
         None
-    } else if let Some(t) = cli.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(Arc::new(t.to_owned()))
-    } else if !is_loopback {
-        let token_sock = host_sock_path
-            .clone()
-            .unwrap_or_else(HostClient::default_socket_path);
-        Some(Arc::new(resolve_default_web_token(&token_sock)))
     } else {
-        None
+        cli.token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|t| Arc::new(t.to_owned()))
     };
+    let sessions_sock = host_sock_path
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
+    let web_auth = Arc::new(WebAuthManager::open(
+        Some(web_sessions_path(&sessions_sock)),
+        auth_token.as_deref().cloned(),
+    ));
 
     // If a live `anix-agent daemon` (or primary `anix-agent web`) is already hosting `web.sock`,
     // attach as a lightweight HTTP/WS proxy so TUI and WebUI share the exact same live workers
     // regardless of which was started first.
-    // When launched with `--proxy-only` (via `anix-agent web install/start`), ensure the host
-    // daemon is running first so `daemon` always remains the sole owner of `host.sock` & workers.
     if let Some(ref host_path) = host_sock_path {
         let web_sock = HostClient::web_socket_path(host_path);
         if is_web_socket_alive(&web_sock).await {
-            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_token).await;
+            return run_web_proxy(
+                &cli,
+                &cwd,
+                host_path,
+                &web_sock,
+                auth_required,
+                web_auth,
+                auth_token,
+            )
+            .await;
         }
         if cli.proxy_only {
             let hp = host_path.clone();
             let _ = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await;
-            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_token).await;
+            return run_web_proxy(
+                &cli,
+                &cwd,
+                host_path,
+                &web_sock,
+                auth_required,
+                web_auth,
+                auth_token,
+            )
+            .await;
         }
     }
 
@@ -517,6 +738,9 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let internal_app = build_router(AppState {
                         engine: engine.clone(),
+                        auth_required: false,
+                        local_ipc: true,
+                        web_auth: Arc::clone(&web_auth),
                         auth_token: internal_token.map(Arc::new),
                         dev_ui_dir: None,
                         hive: hive_state.clone(),
@@ -544,6 +768,9 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         engine: engine.clone(),
+        auth_required,
+        local_ipc: false,
+        web_auth: Arc::clone(&web_auth),
         auth_token: auth_token.clone(),
         dev_ui_dir: cli.dev_ui.clone(),
         hive: hive_state.clone(),
@@ -554,7 +781,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     print_web_banner(
         local_addr,
-        auth_token.as_deref(),
+        auth_required || auth_token.is_some(),
         &cwd,
         hive_state.as_ref(),
         host_socket.as_ref().map(|s| s.path()),
@@ -571,7 +798,7 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
             pid: std::process::id(),
             bind: local_addr.to_string(),
             url: format_web_url(local_addr, auth_token.as_deref()),
-            auth_enabled: auth_token.is_some(),
+            auth_enabled: auth_required || auth_token.is_some(),
             proxy_mode: false,
             socket: host_socket.as_ref().map(|s| s.path().display().to_string()),
         },
@@ -609,6 +836,8 @@ async fn run_web_proxy(
     cwd: &Path,
     host_sock: &Path,
     web_sock: &Path,
+    auth_required: bool,
+    web_auth: Arc<WebAuthManager>,
     auth_token: Option<Arc<String>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(cli.bind).await?;
@@ -616,13 +845,15 @@ async fn run_web_proxy(
 
     let app = build_proxy_router(ProxyState {
         web_sock: web_sock.to_path_buf(),
+        auth_required,
+        web_auth,
         auth_token: auth_token.clone(),
         dev_ui_dir: cli.dev_ui.clone(),
     });
 
     print_web_banner(
         local_addr,
-        auth_token.as_deref(),
+        auth_required || auth_token.is_some(),
         cwd,
         None,
         Some(host_sock),
@@ -636,7 +867,7 @@ async fn run_web_proxy(
             pid: std::process::id(),
             bind: local_addr.to_string(),
             url: format_web_url(local_addr, auth_token.as_deref()),
-            auth_enabled: auth_token.is_some(),
+            auth_enabled: auth_required || auth_token.is_some(),
             proxy_mode: true,
             socket: Some(host_sock.display().to_string()),
         },
@@ -789,6 +1020,9 @@ fn start_embedded_daemon_hive(
                                 .unwrap_or(cfg.advertise.is_some()),
                             labels: cfg.labels.clone(),
                             taints: cfg.taints.clone(),
+                            identity_dir: cfg.identity_dir.clone(),
+                            require_pq_transport: cfg.require_pq_transport.unwrap_or(true),
+                            acl_rules: cfg.acl.clone(),
                         });
                         desired = cfg.deployments;
                     }
@@ -813,7 +1047,7 @@ fn start_embedded_daemon_hive(
 
 fn print_web_banner(
     local_addr: SocketAddr,
-    auth_token: Option<&String>,
+    auth_enabled: bool,
     cwd: &Path,
     hive_state: Option<&HiveWebState>,
     host_sock: Option<&Path>,
@@ -825,13 +1059,15 @@ fn print_web_banner(
     } else {
         local_addr.ip().to_string()
     };
-    let url = match auth_token {
-        Some(tok) => format!("http://{display_host}:{}/?token={tok}", local_addr.port()),
-        None => format!("http://{display_host}:{}/", local_addr.port()),
-    };
+    let url = format!("http://{display_host}:{}/", local_addr.port());
 
     eprintln!("◈ anix-agent web v{}", workbench_proto::APP_VERSION);
     eprintln!("  url:  {url}");
+    if auth_enabled {
+        eprintln!(
+            "  auth: device pairing + HttpOnly cookie (`anix-agent web approve <code>` or `anix-agent web login`)"
+        );
+    }
     eprintln!("  cwd:  {}", cwd.display());
     if let Some(hs) = hive_state {
         eprintln!(
@@ -1000,10 +1236,17 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
             }
+            let daemon_web_auth = Arc::new(WebAuthManager::open(
+                Some(web_sessions_path(&host_sock_display)),
+                None,
+            ));
             let internal_shutdown = Arc::new(tokio::sync::Notify::new());
             let wait_shutdown = Arc::clone(&internal_shutdown);
             let internal_app = build_router(AppState {
                 engine: web_engine,
+                auth_required: false,
+                local_ipc: true,
+                web_auth: daemon_web_auth,
                 auth_token: internal_token.map(Arc::new),
                 dev_ui_dir: None,
                 hive: daemon_hive_for_web,
@@ -1371,27 +1614,37 @@ fn run_daemon_uninstall(path: &Path) -> ExitCode {
 }
 
 #[cfg(test)]
-mod token_tests {
+mod web_auth_tests {
     use super::*;
 
     #[test]
-    fn default_web_token_reuses_hive_token_or_persists_locally() {
-        let dir = std::env::temp_dir().join(format!("anix-web-tok-{}", Uuid::new_v4().simple()));
+    fn web_sessions_persisted_and_reloaded_across_proxy_and_daemon() {
+        let dir = std::env::temp_dir().join(format!("anix-web-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let sess_path = dir.join("web_sessions.json");
 
-        // 1. When a Hive cluster token is configured, always reuse it.
+        // Daemon creates manager, starts pairing, approves code -> writes `web_sessions.json`
+        let daemon_mgr = WebAuthManager::open(Some(sess_path.clone()), None);
+        let proxy_mgr = WebAuthManager::open(Some(sess_path.clone()), None);
+
+        let challenge = daemon_mgr.start_pairing("Chrome/130");
+        let view = daemon_mgr
+            .approve_pairing_code(&challenge.code, Some("Test Mac".into()))
+            .unwrap();
+        let (_, secret) = daemon_mgr.poll_pairing(&challenge.challenge_id);
+        let secret = secret.expect("secret issued");
+
+        // Proxy automatically sees the newly persisted session without restart!
+        let cookie = format!("anix_session={secret}");
         assert_eq!(
-            resolve_default_web_token_with(Some("anix_shared_cluster_tok"), &dir),
-            "anix_shared_cluster_tok"
+            proxy_mgr.verify_cookie_header(&cookie).as_deref(),
+            Some(view.session_id.as_str())
         );
-        assert!(!dir.join("web.token").exists());
 
-        // 2. Without a Hive token, generate once and persist identically across restarts.
-        let first = resolve_default_web_token_with(None, &dir);
-        assert!(!first.is_empty());
-        assert!(dir.join("web.token").is_file());
-        let second = resolve_default_web_token_with(None, &dir);
-        assert_eq!(first, second);
+        // Revoking on daemon immediately invalidates on proxy!
+        assert_eq!(daemon_mgr.revoke_session(&view.session_id).unwrap(), 1);
+        assert!(proxy_mgr.verify_cookie_header(&cookie).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

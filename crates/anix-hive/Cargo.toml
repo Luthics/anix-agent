@@ -10,9 +10,10 @@ license = "Apache-2.0"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+hive-auth = { path = "../hive-auth" }
 hive-router = { path = "../hive-router" }
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
