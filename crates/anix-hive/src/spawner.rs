@@ -497,9 +497,16 @@ impl AgentSpawner {
                     .open(agent_root.join("stderr.log"))
                     .map_err(|e| format!("failed opening stderr log: {e}"))?;
 
+                let is_standalone_anix_acp = acp_bin
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("anix-acp"));
                 let mut cmd = Command::new(&acp_bin);
-                cmd.current_dir(&work_dir)
-                    .args(["acp", "bridge", "--profile", prof])
+                cmd.current_dir(&work_dir);
+                if !is_standalone_anix_acp {
+                    cmd.arg("acp");
+                }
+                cmd.args(["bridge", "--profile", prof])
                     .args(["--inbox", &inbox_dir.display().to_string()])
                     .args(["--log", &obs_log.display().to_string()]);
                 if let Some(ref m) = model.filter(|s| !s.trim().is_empty()) {

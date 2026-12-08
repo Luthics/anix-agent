@@ -195,13 +195,20 @@ fn resolve_anix_binary() -> Option<PathBuf> {
 }
 
 fn resolve_anix_tui_binary() -> Option<PathBuf> {
-    if let Some(found) = resolve_command_on_path("anix-tui") {
-        return Some(found);
+    if let Ok(exe) = std::env::current_exe()
+        && exe.is_file()
+    {
+        return Some(exe);
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/bin/anix-tui");
-        if cand.is_file() {
-            return Some(cand);
+    for name in ["anix-agent", "anix-tui"] {
+        if let Some(found) = resolve_command_on_path(name) {
+            return Some(found);
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(home).join(".local/bin").join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None

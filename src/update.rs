@@ -583,11 +583,17 @@ timeout_sec = 120
 "#;
 
 fn install_tui_from_stage(stage: &Path, prefix: &Path) -> Result<(), String> {
+    let agent_bin = exe_name("anix-agent");
+    let agent_src = stage.join("bin").join(&agent_bin);
+    if agent_src.is_file() {
+        return atomic_install_exec(&agent_src, &prefix.join("bin").join(&agent_bin));
+    }
     let tui_bin = exe_name("anix-tui");
     let src = stage.join("bin").join(&tui_bin);
     if !src.is_file() {
         return Err(format!(
-            "unexpected archive layout: missing {}",
+            "unexpected archive layout: missing {} (or {})",
+            agent_src.display(),
             src.display()
         ));
     }

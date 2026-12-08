@@ -571,7 +571,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             if !body.is_empty() {
                 let is_interactive_user = trace.is_attached()
                     && env.headers.from.as_deref().is_some_and(|f| {
-                        f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-tui")
+                        f.eq_ignore_ascii_case("user")
+                            || f.eq_ignore_ascii_case("anix-tui")
+                            || f.eq_ignore_ascii_case("anix-agent")
                     });
                 if let Some(ref from) = env.headers.from
                     && !is_interactive_user

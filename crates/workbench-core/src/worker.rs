@@ -428,29 +428,35 @@ impl WorkerHandle {
                 .clone()
                 .or_else(|| spec.self_exe.clone())
                 .unwrap_or_else(env_self_exe);
+            let is_standalone_anix_acp = acp_bin
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("anix-acp"));
             let mut c = Command::new(&acp_bin);
-            c.current_dir(&spec.cwd)
-                .args([
-                    "acp",
-                    "bridge",
-                    "--profile",
-                    acp_profile,
-                    "--inbox",
-                    &spec.inbox_dir.display().to_string(),
-                    "--cwd",
-                    &spec.cwd.display().to_string(),
-                    "--approve-ipc",
-                    &spec.approve_sock.display().to_string(),
-                    "--worker-id",
-                    &spec.id,
-                    "--permission",
-                    "readonly",
-                    "--poll-ms",
-                    "50",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
+            c.current_dir(&spec.cwd);
+            if !is_standalone_anix_acp {
+                c.arg("acp");
+            }
+            c.args([
+                "bridge",
+                "--profile",
+                acp_profile,
+                "--inbox",
+                &spec.inbox_dir.display().to_string(),
+                "--cwd",
+                &spec.cwd.display().to_string(),
+                "--approve-ipc",
+                &spec.approve_sock.display().to_string(),
+                "--worker-id",
+                &spec.id,
+                "--permission",
+                "readonly",
+                "--poll-ms",
+                "50",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
             if let Some(ref model) = spec.model
                 && !model.trim().is_empty()
@@ -1175,7 +1181,7 @@ fn str_field(v: Option<&Value>) -> String {
 }
 
 fn env_self_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("anix-tui"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("anix-agent"))
 }
 
 fn format_cli_param(key: &str, val: &Value) -> String {
