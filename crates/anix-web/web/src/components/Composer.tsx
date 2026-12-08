@@ -148,23 +148,40 @@ export function Composer({
 
   const sessionId = snapshot?.session_id;
   const isBusy = Boolean(focusedWorker?.busy);
-  const timelineLen = snapshot?.timeline.items.length ?? 0;
+  const workerTotalTurns = focusedWorker?.total_turns ?? 0;
   const workerCtxTokens = focusedWorker?.context?.tokens ?? null;
   const workerModel = focusedWorker?.model ?? '';
+  const loadedCtxSidRef = useRef<string | null>(null);
 
-  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & telemetry updates
+  // Immediately clear stale bottom-dock stats when switching sessions so previous session's
+  // turns/tokens/context never flash onto the newly selected session.
+  useEffect(() => {
+    setCtxBreakdown(null);
+    loadedCtxSidRef.current = null;
+  }, [sessionId]);
+
+  // Populate DSH bottom dock (Activity / Usage / ContextMeter) on session open and turn/telemetry
+  // milestones — intentionally NOT on every timeline item/tool delta — with debouncing after initial load.
   useEffect(() => {
     if (!sessionId || variant !== 'docked') return;
     let cancelled = false;
-    fetchContext(sessionId)
-      .then((res) => {
-        if (!cancelled) setCtxBreakdown(res);
-      })
-      .catch(() => {});
+    const isInitialForSession = loadedCtxSidRef.current !== sessionId;
+    const delayMs = isInitialForSession ? 0 : 300;
+    const timer = window.setTimeout(() => {
+      fetchContext(sessionId)
+        .then((res) => {
+          if (!cancelled) {
+            loadedCtxSidRef.current = sessionId;
+            setCtxBreakdown(res);
+          }
+        })
+        .catch(() => {});
+    }, delayMs);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [sessionId, variant, isBusy, timelineLen, workerCtxTokens, workerModel]);
+  }, [sessionId, variant, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
 
   useEffect(() => {
     if (!openMenu) return;

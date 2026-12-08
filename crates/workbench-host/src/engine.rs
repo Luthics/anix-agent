@@ -1548,6 +1548,18 @@ impl WorkbenchEngine {
                 Some(c) => (true, c.tokens, u64::from(c.max_tokens)),
                 None => (false, 0, 0),
             };
+            let live_turns = st.map(|w| w.total_turns as usize).unwrap_or(0);
+            let timeline_user_turns = sess
+                .timeline
+                .items()
+                .iter()
+                .filter(|it| {
+                    matches!(
+                        it.kind,
+                        workbench_proto::TimelineItemKind::UserMessage { .. }
+                    )
+                })
+                .count();
             return Ok(ContextBreakdownDto {
                 supported: false,
                 context_known,
@@ -1560,7 +1572,7 @@ impl WorkbenchEngine {
                 thinking_tokens: 0,
                 tool_call_tokens: 0,
                 tool_output_tokens: 0,
-                turns: st.map(|w| w.total_turns as usize).unwrap_or(0),
+                turns: live_turns.max(timeline_user_turns),
                 cache_read_tokens: usage.cached_tokens.unwrap_or(0),
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,

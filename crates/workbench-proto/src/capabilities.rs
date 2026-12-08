@@ -45,6 +45,9 @@ pub struct AcpRunStartMeta {
     /// Whether the ACP backend advertised `loadSession` (safe to idle-sleep and respawn).
     #[serde(default)]
     pub supports_load_session: bool,
+    /// Native slash commands advertised by the ACP backend (e.g. `goal`, `plan`, `compact`, `boost`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_commands: Vec<String>,
 }
 
 /// Declarative capability snapshot for the active session backend.
@@ -69,6 +72,9 @@ pub struct BackendCapabilities {
     /// Whether an ACP backend advertised `loadSession` (safe to idle-sleep and later resume).
     #[serde(default)]
     pub supports_load_session: bool,
+    /// Native slash commands advertised by the ACP backend (e.g. `goal`, `plan`, `compact`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_commands: Vec<String>,
 }
 
 impl BackendCapabilities {
@@ -97,6 +103,7 @@ impl BackendCapabilities {
             }),
             external_session_id: None,
             supports_load_session: true,
+            available_commands: Vec::new(),
         }
     }
 
@@ -115,6 +122,7 @@ impl BackendCapabilities {
             effort: None,
             external_session_id,
             supports_load_session: false,
+            available_commands: Vec::new(),
         }
     }
 
@@ -159,6 +167,16 @@ impl BackendCapabilities {
         }
         if meta.supports_load_session {
             self.supports_load_session = true;
+        }
+        if !meta.available_commands.is_empty() {
+            self.available_commands = meta.available_commands.clone();
+            if self
+                .available_commands
+                .iter()
+                .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"))
+            {
+                self.supports_compact = true;
+            }
         }
         if !meta.available_models.is_empty() {
             self.available_models = meta.available_models.clone();
@@ -210,6 +228,7 @@ mod tests {
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
             supports_load_session: true,
+            available_commands: vec!["goal".into(), "compact".into()],
         });
 
         let json = serde_json::to_string(&acp).expect("serialize capabilities");

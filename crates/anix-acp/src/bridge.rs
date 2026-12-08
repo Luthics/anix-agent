@@ -506,6 +506,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     );
 
     let provider_label = format!("acp:{}", opts.name);
+    let mut last_announced_commands = proc.metrics.available_commands.clone();
     trace.emit(
         "run_start",
         json!({
@@ -518,6 +519,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
             "supports_load_session": supports_load,
+            "available_commands": last_announced_commands,
             "context": latest_context,
         }),
     );
@@ -610,6 +612,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             }
             if continuing_steered_cycle {
                 continuing_steered_cycle = false;
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({
@@ -697,7 +719,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             }
         }
 
-        if applied_live_config {
+        if applied_live_config || proc.metrics.available_commands != last_announced_commands {
+            last_announced_commands = proc.metrics.available_commands.clone();
             trace.emit(
                 "run_start",
                 json!({
@@ -710,6 +733,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "thought_config_id": session_opts.thought_config_id,
                     "available_thought_levels": session_opts.available_thought_levels,
                     "supports_load_session": supports_load,
+                    "available_commands": last_announced_commands,
                     "context": latest_context,
                 }),
             );
@@ -1175,6 +1199,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     continue;
                 }
 
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({
@@ -1208,6 +1252,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "message": err,
                     }),
                 );
+                if proc.metrics.available_commands != last_announced_commands {
+                    last_announced_commands = proc.metrics.available_commands.clone();
+                    trace.emit(
+                        "run_start",
+                        json!({
+                            "model": session_opts.active_model,
+                            "provider": provider_label,
+                            "shell": "acp",
+                            "acp_session_id": session.session_id,
+                            "available_models": session_opts.available_models,
+                            "thought_level": session_opts.active_thought_level,
+                            "thought_config_id": session_opts.thought_config_id,
+                            "available_thought_levels": session_opts.available_thought_levels,
+                            "supports_load_session": supports_load,
+                            "available_commands": last_announced_commands,
+                            "context": latest_context,
+                        }),
+                    );
+                }
+
                 trace.emit(
                     "cycle_end",
                     json!({

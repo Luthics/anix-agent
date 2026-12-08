@@ -183,7 +183,11 @@ export function computeSlashCandidates(
     const out: PaletteCandidate[] = [];
 
     for (const cmd of BUILTIN_SLASH_COMMANDS) {
-      if (cmd.nativeOnly && !isNative) continue;
+      if (cmd.name === '/compact') {
+        if (caps && !caps.supports_compact) continue;
+      } else if (cmd.nativeOnly && !isNative) {
+        continue;
+      }
       if (cmd.acpRequired && !acpAvailable) continue;
       if (
         q === '/' ||
@@ -214,6 +218,25 @@ export function computeSlashCandidates(
           description: custom.description || `Custom ${custom.source}`,
           badge: custom.source,
           insertValue: `${custom.name} `,
+          executeOnEnter: false,
+          kind: 'slash',
+        });
+      }
+    }
+
+    const seenNames = new Set(out.map((c) => c.label.toLowerCase()));
+    for (const acpCmd of caps?.available_commands ?? []) {
+      const normalized = acpCmd.startsWith('/') ? acpCmd : `/${acpCmd}`;
+      const lower = normalized.toLowerCase();
+      if (seenNames.has(lower)) continue;
+      seenNames.add(lower);
+      if (q === '/' || lower.includes(q)) {
+        out.push({
+          id: `acp:${lower}`,
+          label: normalized,
+          description: 'ACP backend slash command',
+          badge: caps?.kind.type === 'acp' ? caps.kind.profile : 'acp',
+          insertValue: `${normalized} `,
           executeOnEnter: false,
           kind: 'slash',
         });

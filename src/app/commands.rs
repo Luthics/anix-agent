@@ -619,7 +619,17 @@ impl Workbench {
         media: Vec<(String, PathBuf)>,
     ) -> io::Result<()> {
         if media.is_empty() && payload_text.starts_with('/') {
-            return self.handle_slash_command(terminal, &payload_text);
+            let cmd_tok = payload_text.split_whitespace().next().unwrap_or("");
+            let is_local_slash = resolve_builtin_slash(cmd_tok).is_some()
+                || self
+                    .custom_commands
+                    .iter()
+                    .any(|e| e.slash_name.eq_ignore_ascii_case(cmd_tok));
+            // On ACP sessions, pass unrecognized `/commands` (e.g. `/goal`, `/plan`, `/boost`,
+            // `/grill-me`, etc.) verbatim to the ACP backend instead of rejecting them locally.
+            if is_local_slash || self.session().meta.acp_profile.is_none() {
+                return self.handle_slash_command(terminal, &payload_text);
+            }
         }
         if media.is_empty() && payload_text.starts_with('!') {
             return self.run_bang_command(terminal, &payload_text);

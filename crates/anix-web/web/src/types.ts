@@ -37,6 +37,8 @@ export interface BackendCapabilities {
   available_models: string[];
   effort?: EffortControlSpec | null;
   external_session_id?: string | null;
+  supports_load_session?: boolean;
+  available_commands?: string[];
 }
 
 export interface PlanStep {
