@@ -1,13 +1,17 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
+  Copy,
   Folder,
   Laptop,
   MessageSquare,
   Monitor,
   Moon,
+  MoreHorizontal,
   Network,
   PanelLeft,
+  Pin,
+  PinOff,
   Plus,
   Search,
   SquarePen,
@@ -37,10 +41,25 @@ interface SidebarProps {
   activeSessionId: string | null;
   switchingSessionId: string | null;
   onSelectSession: (id: string) => void;
-  onOpenNewModal: () => void;
+  onOpenNewModal: (cwd?: string) => void;
   onDeleteSession: (id: string) => void;
+  onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
+}
+
+const DEFAULT_VISIBLE_PER_PROJECT = 5;
+const PINNED_PROJECTS_KEY = 'anix.sidebar.pinnedProjects';
+
+function loadPinnedProjects(): string[] {
+  try {
+    const raw = window.localStorage.getItem(PINNED_PROJECTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 function AnixMark({ size = 20 }: { size?: number }) {
@@ -80,12 +99,47 @@ export function Sidebar({
   onSelectSession,
   onOpenNewModal,
   onDeleteSession,
+  onToast,
   themePref,
   onChangeTheme,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [pinnedProjects, setPinnedProjects] = useState<string[]>(() => loadPinnedProjects());
+  const [openMenuCwd, setOpenMenuCwd] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openMenuCwd) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setOpenMenuCwd(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuCwd(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [openMenuCwd]);
+
+  const togglePinProject = (cwd: string) => {
+    setPinnedProjects((prev) => {
+      const next = prev.includes(cwd) ? prev.filter((x) => x !== cwd) : [cwd, ...prev];
+      try {
+        window.localStorage.setItem(PINNED_PROJECTS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
 
   // Group sessions by workspace directory just like DSH Desktop's WorkspaceBrowser
   const workspaceGroups = useMemo(() => {
@@ -100,7 +154,11 @@ export function Sidebar({
         )
       : sessions;
 
-    const map = new Map<string, { cwd: string; name: string; isCurrent: boolean; items: SessionListItem[] }>();
+    const map = new Map<
+      string,
+      { cwd: string; name: string; isCurrent: boolean; isPinned: boolean; items: SessionListItem[] }
+    >();
+    const pinnedSet = new Set(pinnedProjects);
     for (const s of filtered) {
       const key = s.cwd || host?.cwd || 'Workspace';
       let grp = map.get(key);
@@ -109,6 +167,7 @@ export function Sidebar({
           cwd: key,
           name: folderBaseName(key),
           isCurrent: s.is_current_project,
+          isPinned: pinnedSet.has(key),
           items: [],
         };
         map.set(key, grp);
@@ -117,10 +176,11 @@ export function Sidebar({
       grp.items.push(s);
     }
     return Array.from(map.values()).sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
-  }, [sessions, query, host?.cwd]);
+  }, [sessions, query, host?.cwd, pinnedProjects]);
 
   const cycleTheme = () => {
     const order: ThemePref[] = ['light', 'dark', 'system'];
@@ -333,11 +393,33 @@ export function Sidebar({
           </div>
         ) : (
           workspaceGroups.map((grp) => {
-            const isClosed = Boolean(collapsedGroups[grp.cwd]) && !query.trim();
+            const hasQuery = Boolean(query.trim());
+            const isClosed = Boolean(collapsedGroups[grp.cwd]) && !hasQuery;
+            const isExpanded = Boolean(expandedProjects[grp.cwd]) || hasQuery;
+            const menuOpen = openMenuCwd === grp.cwd;
+            const visibleItems = (() => {
+              if (isExpanded || grp.items.length <= DEFAULT_VISIBLE_PER_PROJECT) {
+                return grp.items;
+              }
+              const head = grp.items.slice(0, DEFAULT_VISIBLE_PER_PROJECT);
+              const activeId = switchingSessionId ?? activeSessionId;
+              if (activeId && !head.some((it) => it.id === activeId)) {
+                const activeItem = grp.items.find((it) => it.id === activeId);
+                if (activeItem) return [...head, activeItem];
+              }
+              return head;
+            })();
+            const hiddenCount = grp.items.length - visibleItems.length;
+            const deletableItems = grp.items.filter((it) => it.id !== activeSessionId);
+
             return (
-              <div key={grp.cwd} style={{ marginBottom: 4 }}>
+              <div
+                key={grp.cwd}
+                className="dsh-project-group"
+                ref={menuOpen ? menuContainerRef : undefined}
+              >
                 <div
-                  className="dsh-project-row"
+                  className={`dsh-project-row${menuOpen ? ' menu-open' : ''}`}
                   title={grp.cwd}
                   onClick={() =>
                     setCollapsedGroups((prev) => ({ ...prev, [grp.cwd]: !prev[grp.cwd] }))
@@ -355,10 +437,111 @@ export function Sidebar({
                     />
                   </span>
                   <span className="dsh-project-name">{grp.name}</span>
+                  {grp.isPinned && (
+                    <Pin size={11} className="dsh-project-pin-icon" aria-label="Pinned project" />
+                  )}
+                  <span className="dsh-project-actions">
+                    <button
+                      type="button"
+                      className="dsh-row-action-btn"
+                      title="Project actions"
+                      aria-expanded={menuOpen}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenMenuCwd((prev) => (prev === grp.cwd ? null : grp.cwd));
+                      }}
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="dsh-row-action-btn"
+                      title={`New session in ${grp.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenMenuCwd(null);
+                        onChangeView('chat');
+                        onOpenNewModal(grp.cwd);
+                        if (isMobile) onCloseMobile();
+                      }}
+                    >
+                      <SquarePen size={13} />
+                    </button>
+                  </span>
                 </div>
 
+                {menuOpen && (
+                  <div className="dsh-project-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="dsh-project-menu-item"
+                      onClick={() => {
+                        togglePinProject(grp.cwd);
+                        setOpenMenuCwd(null);
+                      }}
+                    >
+                      {grp.isPinned ? <PinOff size={13} /> : <Pin size={13} />}
+                      <span>{grp.isPinned ? 'Unpin project' : 'Pin to top'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="dsh-project-menu-item"
+                      onClick={() => {
+                        setOpenMenuCwd(null);
+                        onChangeView('chat');
+                        onOpenNewModal(grp.cwd);
+                        if (isMobile) onCloseMobile();
+                      }}
+                    >
+                      <SquarePen size={13} />
+                      <span>New session here</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="dsh-project-menu-item"
+                      onClick={() => {
+                        setOpenMenuCwd(null);
+                        void navigator.clipboard.writeText(grp.cwd).then(() => {
+                          onToast?.(`Copied ${grp.cwd}`, 'info');
+                        });
+                      }}
+                    >
+                      <Copy size={13} />
+                      <span>Copy path</span>
+                    </button>
+                    {deletableItems.length > 0 && (
+                      <>
+                        <div className="dsh-project-menu-sep" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="dsh-project-menu-item danger"
+                          onClick={() => {
+                            setOpenMenuCwd(null);
+                            if (
+                              window.confirm(
+                                `Delete ${deletableItems.length} non-active session(s) in "${grp.name}"?`,
+                              )
+                            ) {
+                              for (const item of deletableItems) {
+                                onDeleteSession(item.id);
+                              }
+                            }
+                          }}
+                        >
+                          <Trash2 size={13} />
+                          <span>Clear sessions ({deletableItems.length})</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {!isClosed &&
-                  grp.items.map((s) => {
+                  visibleItems.map((s) => {
                     const isSelected = s.id === activeSessionId || s.id === switchingSessionId;
                     const cleanTitle = s.title
                       .replace(/^\[acp:[^\]]+\]\s*/, '')
@@ -442,6 +625,18 @@ export function Sidebar({
                       </div>
                     );
                   })}
+
+                {!isClosed && !hasQuery && grp.items.length > DEFAULT_VISIBLE_PER_PROJECT && (
+                  <button
+                    type="button"
+                    className="dsh-project-more-btn"
+                    onClick={() =>
+                      setExpandedProjects((prev) => ({ ...prev, [grp.cwd]: !isExpanded }))
+                    }
+                  >
+                    {isExpanded ? 'Show less' : `Show more (+${hiddenCount})`}
+                  </button>
+                )}
               </div>
             );
           })

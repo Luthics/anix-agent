@@ -167,6 +167,7 @@ export function App() {
   const [inspectorWidth, setInspectorWidth] = useState(390);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalTab, setNewModalTab] = useState<'new' | 'external'>('new');
+  const [newModalCwd, setNewModalCwd] = useState<string | null>(null);
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
     setInspectorTab((prev) => (prev === tab ? null : tab));
@@ -567,13 +568,15 @@ export function App() {
         activeSessionId={snapshot?.session_id ?? null}
         switchingSessionId={switchingSessionId}
         onSelectSession={selectSession}
-        onOpenNewModal={() => {
+        onOpenNewModal={(cwd) => {
           setNewModalTab('new');
+          setNewModalCwd(cwd ?? null);
           setNewModalOpen(true);
         }}
         onDeleteSession={(id) => {
           void removeSession(id).catch((e: Error) => pushToast(e.message, 'error'));
         }}
+        onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
       />
@@ -885,8 +888,12 @@ export function App() {
       <NewSessionModal
         open={newModalOpen}
         initialTab={newModalTab}
+        initialCwd={newModalCwd}
         host={host}
-        onClose={() => setNewModalOpen(false)}
+        onClose={() => {
+          setNewModalOpen(false);
+          setNewModalCwd(null);
+        }}
         onCreate={createNewSession}
       />
 
