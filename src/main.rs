@@ -9,6 +9,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(SubCommand::Daemon(args)) => return anix_web::run_daemon(*args),
         Some(SubCommand::Web(args)) => return anix_web::run(*args),
+        Some(SubCommand::Session(args)) => return anix_web::run_session(*args),
         Some(SubCommand::Hive { command }) => return anix_hive::cli::run(*command),
         Some(SubCommand::Acp { command }) => return anix_acp::cli::run(*command),
         Some(SubCommand::ApproveWrap {

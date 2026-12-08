@@ -410,6 +410,331 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
     }
 }
 
+/// CLI arguments for `anix-agent session` (inspect & message local workbench sessions).
+#[derive(Debug, Clone, Args)]
+pub struct SessionCliArgs {
+    /// Custom host daemon attach socket path (defaults to `~/.local/state/anix-agent/host.sock`).
+    #[arg(long = "socket", value_name = "PATH", global = true)]
+    pub socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub action: SessionAction,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum SessionAction {
+    /// List active and recent sessions managed by the local daemon.
+    List {
+        /// Maximum sessions to display (0 = all).
+        #[arg(long = "limit", default_value_t = 30)]
+        limit: usize,
+        /// Output raw JSON array.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Read the recent timeline of a session (read-only; does not interrupt running workers).
+    Read {
+        /// Session ID or unique prefix (e.g. `s-7130`).
+        id: String,
+        /// Number of recent user turns to include (0 = full retained history).
+        #[arg(long = "tail", default_value_t = 10)]
+        tail: usize,
+        /// Output raw JSON snapshot.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Send a prompt or passive notification referencing another local session.
+    Send {
+        /// Target session ID or unique prefix (e.g. `s-7130`).
+        id: String,
+        /// Deliver passively into the WebUI notification inbox instead of interrupting the target session.
+        #[arg(long = "notify")]
+        notify: bool,
+        /// Optional title when using `--notify`.
+        #[arg(long = "title")]
+        title: Option<String>,
+        /// Optional sender label (defaults to `$ANIX_SESSION_ID`).
+        #[arg(long = "from")]
+        from: Option<String>,
+        /// Cross-session hop depth (auto-enforced max 2 to prevent infinite agent loops).
+        #[arg(long = "hop", default_value_t = 0)]
+        hop: u8,
+        /// Message body to deliver.
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+    },
+}
+
+/// Entry point for `anix-agent session`.
+pub fn run_session(args: SessionCliArgs) -> ExitCode {
+    let sock_path = args.socket.unwrap_or_else(HostClient::default_socket_path);
+    let web_sock = HostClient::web_socket_path(&sock_path);
+    match args.action {
+        SessionAction::List { limit, json } => run_session_list(&web_sock, limit, json),
+        SessionAction::Read { id, tail, json } => run_session_read(&web_sock, &id, tail, json),
+        SessionAction::Send {
+            id,
+            notify,
+            title,
+            from,
+            hop,
+            message,
+        } => run_session_send(
+            &web_sock,
+            &id,
+            notify,
+            title.as_deref(),
+            from.as_deref(),
+            hop,
+            &message.join(" "),
+        ),
+    }
+}
+
+fn resolve_session_id_prefix(web_sock: &Path, raw_id: &str) -> Result<String, String> {
+    let needle = raw_id.trim();
+    if needle.is_empty() {
+        return Err("session ID must not be empty".to_owned());
+    }
+    let (status, body) = local_web_ipc_json(web_sock, "GET", "/api/sessions", None)?;
+    if status != 200 {
+        return Err(format!("GET /api/sessions failed (HTTP {status}): {body}"));
+    }
+    let list: Vec<serde_json::Value> =
+        serde_json::from_str(&body).map_err(|e| format!("invalid sessions JSON: {e}"))?;
+    if let Some(exact) = list
+        .iter()
+        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(needle))
+        .and_then(|s| s.get("id").and_then(|v| v.as_str()))
+    {
+        return Ok(exact.to_owned());
+    }
+    let matches: Vec<String> = list
+        .iter()
+        .filter_map(|s| s.get("id").and_then(|v| v.as_str()))
+        .filter(|id| id.starts_with(needle))
+        .map(str::to_owned)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => Err(format!("session `{needle}` not found")),
+        _ => Err(format!(
+            "ambiguous session prefix `{needle}` matches: {}",
+            matches.join(", ")
+        )),
+    }
+}
+
+fn run_session_list(web_sock: &Path, limit: usize, as_json: bool) -> ExitCode {
+    match local_web_ipc_json(web_sock, "GET", "/api/sessions", None) {
+        Ok((200, body)) => {
+            if as_json {
+                println!("{body}");
+                return ExitCode::SUCCESS;
+            }
+            let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&body) else {
+                eprintln!("anix-agent session list: invalid JSON");
+                return ExitCode::FAILURE;
+            };
+            let current_sid = std::env::var("ANIX_SESSION_ID").ok();
+            let shown = if limit > 0 && list.len() > limit {
+                &list[..limit]
+            } else {
+                &list[..]
+            };
+            println!("◈ sessions ({} shown / {} total):", shown.len(), list.len());
+            for s in shown {
+                let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let is_self = current_sid.as_deref() == Some(id);
+                let marker = if is_self { "*" } else { " " };
+                let busy = s.get("is_busy").and_then(|v| v.as_bool()).unwrap_or(false);
+                let open = s.get("is_open").and_then(|v| v.as_bool()).unwrap_or(false);
+                let state = if busy {
+                    "busy"
+                } else if open {
+                    "open"
+                } else {
+                    "idle"
+                };
+                let backend = s
+                    .get("acp_profile")
+                    .and_then(|v| v.as_str())
+                    .map(|p| format!("acp:{p}"))
+                    .unwrap_or_else(|| "native".to_owned());
+                let turns = s.get("turn_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let cwd = s.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                println!(
+                    "{marker} {id:<14} {state:<5} {backend:<10} {turns:>4}t  {title}  ({cwd})"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session list failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session list: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn truncate_display(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}… (+{} chars)", count - max_chars)
+}
+
+fn run_session_read(web_sock: &Path, raw_id: &str, tail: usize, as_json: bool) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, raw_id) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("anix-agent session read: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = if tail > 0 {
+        format!("/api/sessions/{sid}?limit_turns={tail}")
+    } else {
+        format!("/api/sessions/{sid}")
+    };
+    match local_web_ipc_json(web_sock, "GET", &path, None) {
+        Ok((200, body)) => {
+            if as_json {
+                println!("{body}");
+                return ExitCode::SUCCESS;
+            }
+            let Ok(snap) = serde_json::from_str::<serde_json::Value>(&body) else {
+                eprintln!("anix-agent session read: invalid JSON");
+                return ExitCode::FAILURE;
+            };
+            let title = snap.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = snap.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let items = snap
+                .get("timeline")
+                .and_then(|t| t.get("items"))
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let total = snap
+                .get("timeline")
+                .and_then(|t| t.get("total_items"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(items.len() as u64);
+            println!(
+                "◈ session {sid} — {title} ({cwd}) [{}/{} items]",
+                items.len(),
+                total
+            );
+            for item in &items {
+                let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+                match kind {
+                    "user_message" => {
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("\n[user] {}", truncate_display(text.trim(), 600));
+                    }
+                    "assistant_message" => {
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("\n[assistant] {}", truncate_display(text.trim(), 1200));
+                    }
+                    "tool_call" => {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let cmd = item.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                        let exit = item
+                            .get("exit_code")
+                            .and_then(|v| v.as_i64())
+                            .map(|c| format!(" exit={c}"))
+                            .unwrap_or_default();
+                        println!(
+                            "  [tool:{name}{exit}] {}",
+                            truncate_display(cmd.trim(), 160)
+                        );
+                    }
+                    "reasoning" => {
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("  [reasoning] {}", truncate_display(text.trim(), 200));
+                    }
+                    "notice" => {
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("  [notice] {}", truncate_display(text.trim(), 240));
+                    }
+                    _ => {}
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session read failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session read: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_session_send(
+    web_sock: &Path,
+    raw_id: &str,
+    notify: bool,
+    title: Option<&str>,
+    from_override: Option<&str>,
+    hop: u8,
+    message: &str,
+) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, raw_id) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("anix-agent session send: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let env_self = std::env::var("ANIX_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if !notify && env_self.as_deref() == Some(sid.as_str()) {
+        eprintln!(
+            "anix-agent session send: refusing to send a prompt to own session `{sid}` (use `--notify` to post a notification)"
+        );
+        return ExitCode::FAILURE;
+    }
+    let from_session = from_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(env_self);
+    let payload = serde_json::json!({
+        "text": message,
+        "from_session": from_session,
+        "title": title,
+        "notify": notify,
+        "hop": hop,
+    })
+    .to_string();
+    let path = format!("/api/sessions/{sid}/send");
+    match local_web_ipc_json(web_sock, "POST", &path, Some(&payload)) {
+        Ok((200, body)) => {
+            println!("{body}");
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session send failed (HTTP {status}): {body}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session send: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn local_web_ipc_json(
     web_sock: &Path,
     method: &str,
@@ -426,7 +751,7 @@ fn local_web_ipc_json(
                 web_sock.display()
             )
         })?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
         (s, String::new())
     };
     #[cfg(not(unix))]
@@ -440,7 +765,7 @@ fn local_web_ipc_json(
             })?;
         let s = std::net::TcpStream::connect(&addr)
             .map_err(|e| format!("cannot connect to local daemon `{addr}` ({e})"))?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
         (s, format!("Authorization: Bearer {tok}\r\n"))
     };
 
@@ -468,7 +793,33 @@ fn local_web_ipc_json(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
-    Ok((status, resp_body.to_owned()))
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded = if is_chunked {
+        decode_chunked_body(resp_body)
+    } else {
+        resp_body.to_owned()
+    };
+    Ok((status, decoded))
+}
+
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((size_hex, after)) = rest.split_once("\r\n") {
+        let Ok(n) = usize::from_str_radix(size_hex.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            break;
+        };
+        if n == 0 || after.len() < n {
+            break;
+        }
+        out.push_str(&after[..n]);
+        rest = after[n..].strip_prefix("\r\n").unwrap_or(&after[n..]);
+    }
+    out
 }
 
 fn run_web_approve(host_sock: &Path, code: &str, label: Option<&str>) -> ExitCode {
@@ -1713,5 +2064,15 @@ mod web_auth_tests {
             t0.elapsed()
         );
         drop(client);
+    }
+
+    #[test]
+    fn decode_chunked_body_and_truncate_display_handle_utf8_cleanly() {
+        let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(chunked), "hello world");
+
+        let cjk = "你好世界测试消息";
+        assert_eq!(truncate_display(cjk, 4), "你好世界… (+4 chars)");
+        assert_eq!(truncate_display("short", 10), "short");
     }
 }

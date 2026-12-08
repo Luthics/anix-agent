@@ -244,20 +244,29 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         }) {
             Ok(sup) => {
                 if let Ok(exe) = std::env::current_exe() {
+                    let mut mcp_env = vec![
+                        EnvVarSpec {
+                            name: "ANIX_ACP_CTL".to_owned(),
+                            value: sup.ctl_socket_path().display().to_string(),
+                        },
+                        EnvVarSpec {
+                            name: "ANIX_ACP_DEPTH".to_owned(),
+                            value: depth.to_string(),
+                        },
+                    ];
+                    if let Ok(sid) = std::env::var("ANIX_SESSION_ID")
+                        && !sid.trim().is_empty()
+                    {
+                        mcp_env.push(EnvVarSpec {
+                            name: "ANIX_SESSION_ID".to_owned(),
+                            value: sid.trim().to_owned(),
+                        });
+                    }
                     effective_mcp_servers.push(McpServerSpec {
                         name: "anix".to_owned(),
                         command: exe.display().to_string(),
                         args: vec!["acp".to_owned(), "mcp".to_owned()],
-                        env: vec![
-                            EnvVarSpec {
-                                name: "ANIX_ACP_CTL".to_owned(),
-                                value: sup.ctl_socket_path().display().to_string(),
-                            },
-                            EnvVarSpec {
-                                name: "ANIX_ACP_DEPTH".to_owned(),
-                                value: depth.to_string(),
-                            },
-                        ],
+                        env: mcp_env,
                     });
                 }
                 Some(sup)
