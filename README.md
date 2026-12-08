@@ -1,7 +1,7 @@
 # anix-agent
 
-[![Release](https://img.shields.io/github/v/release/Luthics/anix-tui?style=flat-square)](https://github.com/Luthics/anix-tui/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-tui/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-tui/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Luthics/anix-agent?style=flat-square)](https://github.com/Luthics/anix-agent/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-agent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-agent/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
 `anix-agent` is the unified Layer 3–4 Agent Workbench & Mesh platform built on top of [Anix](https://github.com/Luthics/anix). It ships as a single static binary for Linux, macOS, and Windows, bundling:
@@ -21,13 +21,13 @@ The installer verifies `SHA256SUMS.txt` and bootstraps the `anix` runtime automa
 Install on macOS or Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Luthics/anix-tui/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
 ```
 
 Install on Windows (PowerShell 5.1 or 7):
 
 ```powershell
-irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Luthics/anix-agent/main/install.ps1 | iex
 ```
 
 Start in a project directory:
@@ -98,7 +98,7 @@ Installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -AgentOnly` or `$
 - `--version v0.0.6` / `--anix-version v0.0.14`: pin specific release tags
 - `--prefix ~/.local` / `-Prefix $HOME\.local`: set a custom install prefix
 
-Standalone Windows executables (`anix-agent-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to [GitHub Releases](https://github.com/Luthics/anix-tui/releases).
+Standalone Windows executables (`anix-agent-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to [GitHub Releases](https://github.com/Luthics/anix-agent/releases).
 
 To build from source (requires Rust 1.85+ and `anix` v0.0.14+ in `$PATH` or `~/.local/bin/anix`):
 

@@ -1,8 +1,8 @@
-# One-line Windows installer for anix-agent (https://github.com/Luthics/anix-tui)
+# One-line Windows installer for anix-agent (https://github.com/Luthics/anix-agent)
 # Requires Windows 10 (1809+) or Windows 11 (built-in tar.exe and curl.exe).
 #
 # Usage (PowerShell 5.1 / PowerShell 7):
-#   irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Luthics/anix-agent/main/install.ps1 | iex
 #
 # Environment overrides (for `irm ... | iex`):
 #   $env:ANIX_AGENT_VERSION  = "v0.0.6"          # Pin anix-agent release tag (default: latest)
@@ -11,7 +11,7 @@
 #   $env:ANIX_AGENT_ONLY     = "1"               # Install anix-agent only (skip bootstrapping anix)
 #   $env:ANIX_WITH_ANIX      = "1"               # Force install/upgrade anix even if already present
 #   $env:ANIX_NO_MODIFY_PATH = "1"               # Skip adding bin dir to User PATH
-#   $env:ANIX_AGENT_REPO     = "Luthics/anix-tui" # Override release repo
+#   $env:ANIX_AGENT_REPO     = "Luthics/anix-agent" # Override release repo
 #   $env:GITHUB_TOKEN / $env:GH_TOKEN            # Optional token for private repos
 param(
     [string]$Version = "",
@@ -27,7 +27,7 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
-$Repo = if ($env:ANIX_AGENT_REPO) { $env:ANIX_AGENT_REPO } else { "Luthics/anix-tui" }
+$Repo = if ($env:ANIX_AGENT_REPO) { $env:ANIX_AGENT_REPO } else { "Luthics/anix-agent" }
 $AnixRepo = if ($env:ANIX_REPO) { $env:ANIX_REPO } else { "Luthics/anix" }
 $HomeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($env:HOME) { $env:HOME } else { $HOME }
 if (-not $Prefix) {

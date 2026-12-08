@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn draw_scrollback_rows_trims_trailing_spaces_for_clean_url_copy() {
-        let url_part = "https://github.com/Luthics/anix-tui/issues/2";
+        let url_part = "https://github.com/Luthics/anix-agent/issues/2";
         let cjk_line = "中文结尾核";
         let width: u16 = 80;
         let area = Rect::new(0, 0, width, 3);

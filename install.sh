@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
-# One-line installer for anix-agent (https://github.com/Luthics/anix-tui)
+# One-line installer for anix-agent (https://github.com/Luthics/anix-agent)
 # Usage (public repo):
-#   curl -fsSL https://raw.githubusercontent.com/Luthics/anix-tui/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
 #
 # Usage (private repo, using GitHub CLI or GITHUB_TOKEN/GH_TOKEN):
-#   gh api repos/Luthics/anix-tui/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
+#   gh api repos/Luthics/anix-agent/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 #
 # Options / environment overrides:
 #   --version vX.Y.Z          / ANIX_AGENT_VERSION=v0.0.6   Pin anix-agent release tag (default: latest)
@@ -12,12 +12,12 @@
 #   --prefix DIR              / ANIX_PREFIX=$HOME/.local    Install prefix (default: ~/.local)
 #   --agent-only              / ANIX_AGENT_ONLY=1           Install anix-agent only (do not bootstrap anix)
 #   --with-anix               / ANIX_WITH_ANIX=1            Install/upgrade anix even if already present
-#   ANIX_AGENT_REPO=Luthics/anix-tui
+#   ANIX_AGENT_REPO=Luthics/anix-agent
 #   ANIX_REPO=Luthics/anix
 #   GITHUB_TOKEN / GH_TOKEN   Optional GitHub token (needed if repo is private and `gh` is absent)
 set -eu
 
-REPO="${ANIX_AGENT_REPO:-Luthics/anix-tui}"
+REPO="${ANIX_AGENT_REPO:-Luthics/anix-agent}"
 ANIX_REPO="${ANIX_REPO:-Luthics/anix}"
 PREFIX="${ANIX_PREFIX:-$HOME/.local}"
 VERSION="${ANIX_AGENT_VERSION:-}"

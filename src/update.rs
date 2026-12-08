@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const DEFAULT_AGENT_REPO: &str = "Luthics/anix-tui";
+const DEFAULT_AGENT_REPO: &str = "Luthics/anix-agent";
 const DEFAULT_ANIX_REPO: &str = "Luthics/anix";
 
 /// Options for `anix-agent update`.
@@ -736,12 +736,12 @@ mod tests {
         );
         assert_eq!(
             extract_tag_from_redirect_url(
-                "https://github.com/Luthics/anix-tui/releases/tag/v0.0.2"
+                "https://github.com/Luthics/anix-agent/releases/tag/v0.0.2"
             ),
             Some("v0.0.2".to_owned())
         );
         assert_eq!(
-            extract_tag_from_redirect_url("https://github.com/Luthics/anix-tui/releases"),
+            extract_tag_from_redirect_url("https://github.com/Luthics/anix-agent/releases"),
             None
         );
         assert!(detect_target().is_ok());

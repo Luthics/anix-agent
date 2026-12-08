@@ -24,7 +24,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "Unified POSIX-native Agent Workbench & Mesh platform (TUI + WebUI + Hive Mesh + ACP Bridge) for Anix"
 license = "Apache-2.0"
-repository = "https://github.com/Luthics/anix-tui"
+repository = "https://github.com/Luthics/anix-agent"
 authors = ["Luthics <27689212+Luthics@users.noreply.github.com>"]
 
 [[bin]]
