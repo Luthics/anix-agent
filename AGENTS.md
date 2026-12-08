@@ -39,6 +39,6 @@ Before committing:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
-4. When modifying `crates/anix-web/web`: `(cd crates/anix-web/web && pnpm run build)` and commit the updated `crates/anix-web/web/dist/` assets.
+4. When modifying `crates/anix-web/web`: `(cd crates/anix-web/web && bun install --frozen-lockfile && bun run build)` and commit the updated `crates/anix-web/web/dist/` assets.
 5. Verify shell scripts when modified: `sh -n install.sh && bash -n scripts/*.sh .githooks/pre-push`
 6. Use Conventional Commits (GPG-signed with `git commit -S` when configured).

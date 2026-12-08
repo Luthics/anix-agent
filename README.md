@@ -104,7 +104,7 @@ To build from source (requires Rust 1.85+ and `anix` v0.0.14+ in `$PATH` or `~/.
 
 ```sh
 # Optional: rebuild embedded WebUI assets (only needed when editing crates/anix-web/web)
-(cd crates/anix-web/web && pnpm install --frozen-lockfile && pnpm run build)
+(cd crates/anix-web/web && bun install --frozen-lockfile && bun run build)
 
 cargo build --release
 install -m 0755 target/release/anix-agent ~/.local/bin/anix-agent
