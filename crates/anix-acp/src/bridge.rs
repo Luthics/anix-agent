@@ -1439,25 +1439,25 @@ fn apply_session_config(
         && !raw_mode.trim().is_empty()
     {
         let requested = raw_mode.trim();
-        // If server advertised explicit mode options, resolve logical modes (`plan`/`default`/`auto`)
-        // to the backend's exact option value. If the backend advertises no `mode` option at all
-        // during a live policy toggle (e.g. Ask <-> Auto), avoid noisy warnings and rely on the
-        // host `ApprovalQueue`.
-        let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
-        let should_try = resolved_mode.is_some()
-            || !is_live_update
-            || requested.eq_ignore_ascii_case("plan")
-            || session_opts.mode_config_id.is_some();
-        if should_try {
-            let target = resolved_mode.as_deref().unwrap_or(requested);
-            let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
-            match proc.set_config_option(session_id, cfg_id, target, timeout) {
-                Ok(_) => {
-                    session_opts.active_mode = Some(target.to_owned());
-                    changed = true;
-                }
-                Err(err) => {
-                    if !is_live_update || requested.eq_ignore_ascii_case("plan") {
+        // Only send `session/set_config_option` for mode when the ACP server actually advertises
+        // a `mode` config option (`mode_config_id` or `available_modes`). Backends without a mode
+        // config option (such as `agy`) enforce Ask/Auto/Plan via Host's `ApprovalQueue` instead.
+        if session_opts.mode_config_id.is_some() || !session_opts.available_modes.is_empty() {
+            let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
+            if let Some(target) = resolved_mode.or_else(|| {
+                session_opts
+                    .available_modes
+                    .is_empty()
+                    .then(|| requested.to_owned())
+            }) && session_opts.active_mode.as_deref() != Some(target.as_str())
+            {
+                let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
+                match proc.set_config_option(session_id, cfg_id, &target, timeout) {
+                    Ok(_) => {
+                        session_opts.active_mode = Some(target);
+                        changed = true;
+                    }
+                    Err(err) => {
                         trace.emit(
                             "warning",
                             json!({ "message": format!("ACP mode `{target}` not applied ({err})") }),
