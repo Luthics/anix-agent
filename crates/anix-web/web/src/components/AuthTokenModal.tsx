@@ -24,6 +24,8 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
   const [submitting, setSubmitting] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onPairedRef = useRef(onPaired);
+  onPairedRef.current = onPaired;
 
   const beginPairing = useCallback(async () => {
     setPairError(null);
@@ -32,14 +34,14 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
       const [st, ch] = await Promise.all([fetchAuthStatus(), startDevicePairing()]);
       setLegacyEnabled(st.legacy_token_enabled);
       if (st.authenticated) {
-        onPaired();
+        onPairedRef.current();
         return;
       }
       setChallenge(ch);
     } catch {
       setPairError('Could not start device pairing — check that the Anix host is reachable.');
     }
-  }, [onPaired]);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -58,7 +60,7 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
       if (cancelled) return;
       if (res.status === 'approved') {
         window.clearInterval(timer);
-        onPaired();
+        onPairedRef.current();
       } else if (res.status === 'expired' || res.status === 'denied') {
         window.clearInterval(timer);
         setChallenge((prev) => (prev ? { ...prev, status: res.status } : null));
@@ -68,7 +70,7 @@ export function AuthTokenModal({ open, onPaired, onUnlock }: AuthTokenModalProps
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [open, challenge, onPaired]);
+  }, [open, challenge]);
 
   useEffect(() => {
     if (showLegacy) {

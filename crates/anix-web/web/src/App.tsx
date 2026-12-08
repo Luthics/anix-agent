@@ -52,8 +52,6 @@ export function App() {
   } | null>(null);
   const [spawnModalOpen, setSpawnModalOpen] = useState(false);
 
-  const hiveMesh = useHiveMesh(true);
-
   const {
     host,
     sessions,
@@ -71,6 +69,8 @@ export function App() {
     pushToast,
     dismissToast,
   } = useWorkbench(activeNodeId);
+
+  const hiveMesh = useHiveMesh(!authRequired);
 
   const handleChangeView = useCallback((view: 'chat' | 'hive') => {
     setActiveView(view);

@@ -223,10 +223,33 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
     Router::new()
         .route("/", get(proxy_ui_index))
         .route("/assets/{*path}", get(proxy_ui_asset))
+        .route("/api/auth/status", get(proxy_auth_status))
         .route("/ws", get(ws_proxy_handler))
         .route("/ws/nodes/{node_id}", get(ws_proxy_handler))
         .fallback(http_proxy_handler)
         .with_state(state)
+}
+
+async fn proxy_auth_status(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let auth_required = state.auth_required || state.auth_token.is_some();
+    let authenticated = check_proxy_auth(&state, &headers, query_token_from_uri(&uri)).is_ok();
+    let body = serde_json::json!({
+        "ok": true,
+        "auth_required": auth_required,
+        "authenticated": authenticated,
+        "pairing_enabled": true,
+        "legacy_token_enabled": state.auth_token.is_some(),
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+        .into_response()
 }
 
 async fn proxy_ui_index(State(state): State<ProxyState>) -> Response {
@@ -538,6 +561,196 @@ mod tests {
             resp2.starts_with("HTTP/1.1 404"),
             "proxy must reject /api/internal/*, got: {resp2}"
         );
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_auth_status_reports_unauthenticated_until_paired_cookie_set() {
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/ax-pxa-{short}"));
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("ax-pxa-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let web_sock = dir.join("host.web.sock");
+        let sessions_path = dir.join("web_sessions.json");
+
+        let daemon_auth = Arc::new(WebAuthManager::open(Some(sessions_path.clone()), None));
+        let proxy_auth = Arc::new(WebAuthManager::open(Some(sessions_path), None));
+
+        // Upstream `host.web.sock` has auth_required=false (just like real `anix-agent daemon`!)
+        let (listener, internal_tok) = bind_internal_web_socket(&web_sock).expect("bind web.sock");
+        let daemon_auth_start = Arc::clone(&daemon_auth);
+        let daemon_auth_poll = Arc::clone(&daemon_auth);
+        let tok_ping = internal_tok.clone();
+        let upstream = Router::new()
+            .route(
+                "/api/host",
+                get(move |headers: HeaderMap| async move {
+                    if let Some(ref expected) = tok_ping {
+                        let got = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.strip_prefix("Bearer "));
+                        if got != Some(expected.as_str()) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                    }
+                    (StatusCode::OK, r#"{"ok":true}"#).into_response()
+                }),
+            )
+            .route(
+                "/api/auth/pair/start",
+                axum::routing::post(move || {
+                    let mgr = Arc::clone(&daemon_auth_start);
+                    async move {
+                        let ch = mgr.start_pairing("TestBrowser");
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "challenge_id": ch.challenge_id,
+                            "code": ch.code,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/auth/pair/poll",
+                get(
+                    move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                        let mgr = Arc::clone(&daemon_auth_poll);
+                        async move {
+                            let id = q.get("id").map(String::as_str).unwrap_or("");
+                            let (st, sec) = mgr.poll_pairing(id);
+                            let mut resp =
+                                axum::Json(serde_json::json!({"ok": true, "status": st}))
+                                    .into_response();
+                            if let Some(s) = sec {
+                                let hdr = WebAuthManager::build_set_cookie_header(&s, false);
+                                resp.headers_mut().append(
+                                    header::SET_COOKIE,
+                                    HeaderValue::from_str(&hdr).unwrap(),
+                                );
+                            }
+                            resp
+                        }
+                    },
+                ),
+            );
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        // Proxy has `auth_required: true` (non-loopback WebUI!)
+        let proxy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_app = build_proxy_router(ProxyState {
+            web_sock: web_sock.clone(),
+            auth_required: true,
+            web_auth: proxy_auth,
+            auth_token: None,
+            dev_ui_dir: None,
+        });
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        async fn http_req(addr: std::net::SocketAddr, raw: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+
+        // 1. `/api/host` without cookie -> 401
+        let r1 = http_req(
+            proxy_addr,
+            "GET /api/host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 401"), "got: {r1}");
+
+        // 2. `/api/auth/status` without cookie MUST return authenticated=false (NOT upstream's true!)
+        let r2 = http_req(
+            proxy_addr,
+            "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 200"), "got: {r2}");
+        let body2 = r2.split_once("\r\n\r\n").unwrap().1;
+        let v2: serde_json::Value = serde_json::from_str(body2).unwrap();
+        assert_eq!(v2["auth_required"], true);
+        assert_eq!(v2["authenticated"], false);
+
+        // 3. Start pairing via proxy -> approve locally on daemon -> poll via proxy -> receive Set-Cookie
+        let r3 = http_req(
+            proxy_addr,
+            "POST /api/auth/pair/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let v3: serde_json::Value =
+            serde_json::from_str(r3.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let ch_id = v3["challenge_id"].as_str().unwrap();
+        let code = v3["code"].as_str().unwrap();
+
+        // Approve over TCP proxy MUST be 403 Forbidden!
+        let r_forbid = http_req(
+            proxy_addr,
+            "POST /api/auth/approve HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(r_forbid.starts_with("HTTP/1.1 403"), "got: {r_forbid}");
+
+        // Approve locally on daemon
+        daemon_auth.approve_pairing_code(code, None).unwrap();
+
+        // Poll via proxy -> gets Set-Cookie
+        let r4 = http_req(
+            proxy_addr,
+            &format!(
+                "GET /api/auth/pair/poll?id={ch_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let cookie_line = r4
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("missing Set-Cookie header");
+        let cookie_pair = cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap();
+
+        // 4. `/api/auth/status` & `/api/host` WITH cookie -> authenticated=true & 200 OK!
+        let r5 = http_req(
+            proxy_addr,
+            &format!(
+                "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let v5: serde_json::Value =
+            serde_json::from_str(r5.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v5["authenticated"], true);
+
+        let r6 = http_req(
+            proxy_addr,
+            &format!(
+                "GET /api/host HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r6.starts_with("HTTP/1.1 200"), "got: {r6}");
 
         proxy_task.abort();
         upstream_task.abort();
