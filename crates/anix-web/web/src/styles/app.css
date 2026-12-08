@@ -350,6 +350,10 @@ a:hover {
   margin-bottom: 4px;
 }
 
+.dsh-project-group.has-open-menu {
+  z-index: 50;
+}
+
 .dsh-project-row:hover,
 .dsh-project-row.menu-open {
   background: var(--dsw-alias-interactive-bg-hover);
@@ -416,13 +420,13 @@ a:hover {
   position: absolute;
   top: 34px;
   right: 4px;
-  z-index: 40;
-  min-width: 176px;
+  z-index: 60;
+  min-width: 184px;
   padding: 5px;
-  border-radius: 11px;
+  border-radius: var(--dsw-radius-lg);
   border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-surface));
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-elevation-prominent);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -434,8 +438,12 @@ a:hover {
   gap: 8px;
   width: 100%;
   padding: 7px 10px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
   border-radius: 7px;
   font-size: 13px;
+  line-height: 18px;
   color: var(--dsw-alias-label-primary);
   text-align: left;
   transition: background-color 100ms ease;
@@ -466,6 +474,9 @@ a:hover {
   height: 28px;
   padding: 0 8px 0 22px;
   margin-top: 2px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
   border-radius: var(--dsw-radius-md);
   font-size: 12.5px;
   color: var(--dsw-alias-label-tertiary);
