@@ -1,0 +1,208 @@
+//! Declarative backend capability model shared across TUI, WebUI, and Desktop clients.
+//!
+//! Frontends inspect [`BackendCapabilities`] instead of branching on backend-specific
+//! `is_acp` / native checks.
+
+use serde::{Deserialize, Serialize};
+
+/// Underlying execution backend driving a workbench session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Native Layer 1 `anix` kernel with WAL DAG, rewind/fork, compact, and worktrees.
+    NativeAnix,
+    /// External coding agent bridged via `anix-acp bridge` (e.g. `agy`, `claude`, `codex`, `gemini`).
+    Acp { profile: String },
+}
+
+/// Unified reasoning-effort / thought-level control exposed to any UI surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffortControlSpec {
+    /// Optional ACP `config_id` required by `set_config_option` (None for native `anix` effort).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    /// Currently active effort / thought level (if announced or configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Valid selectable levels (e.g. `["off", "low", "medium", "high", "xhigh"]` or ACP options).
+    #[serde(default)]
+    pub available: Vec<String>,
+}
+
+/// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpRunStartMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_config_id: Option<String>,
+    #[serde(default)]
+    pub available_thought_levels: Vec<String>,
+}
+
+/// Declarative capability snapshot for the active session backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub kind: BackendKind,
+    pub supports_wal_tree: bool,
+    pub supports_rewind: bool,
+    pub supports_fork: bool,
+    pub supports_compact: bool,
+    pub supports_worktree_isolation: bool,
+    /// Backend-announced selectable models (populated by ACP `run_start`; empty for native `anix`,
+    /// which resolves models from `models.toml` + `/models` cache).
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    /// Unified effort / thought control metadata when the backend exposes selectable levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortControlSpec>,
+    /// External ACP session identifier (when bridged via `anix-acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+}
+
+impl BackendCapabilities {
+    /// Construct capabilities for a native Layer 1 `anix` session.
+    pub fn for_native(effort: Option<String>) -> Self {
+        Self {
+            kind: BackendKind::NativeAnix,
+            supports_wal_tree: true,
+            supports_rewind: true,
+            supports_fork: true,
+            supports_compact: true,
+            supports_worktree_isolation: true,
+            available_models: Vec::new(),
+            effort: Some(EffortControlSpec {
+                config_id: None,
+                current: effort,
+                available: vec![
+                    "off".into(),
+                    "minimal".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
+            }),
+            external_session_id: None,
+        }
+    }
+
+    /// Construct capabilities for an ACP-bridged session.
+    pub fn for_acp(profile: impl Into<String>, external_session_id: Option<String>) -> Self {
+        Self {
+            kind: BackendKind::Acp {
+                profile: profile.into(),
+            },
+            supports_wal_tree: false,
+            supports_rewind: false,
+            supports_fork: false,
+            supports_compact: false,
+            supports_worktree_isolation: false,
+            available_models: Vec::new(),
+            effort: None,
+            external_session_id,
+        }
+    }
+
+    /// Construct capabilities from optional ACP session metadata.
+    pub fn from_session_meta(
+        acp_profile: Option<&str>,
+        acp_session_id: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
+        match acp_profile {
+            Some(profile) => Self::for_acp(profile, acp_session_id.map(str::to_owned)),
+            None => Self::for_native(reasoning_effort.map(str::to_owned)),
+        }
+    }
+
+    pub fn is_acp(&self) -> bool {
+        matches!(self.kind, BackendKind::Acp { .. })
+    }
+
+    pub fn acp_profile(&self) -> Option<&str> {
+        match &self.kind {
+            BackendKind::Acp { profile } => Some(profile.as_str()),
+            BackendKind::NativeAnix => None,
+        }
+    }
+
+    pub fn effort_config_id(&self) -> Option<&str> {
+        self.effort.as_ref().and_then(|e| e.config_id.as_deref())
+    }
+
+    pub fn effort_levels(&self) -> &[String] {
+        self.effort
+            .as_ref()
+            .map(|e| e.available.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Update backend capabilities from an ACP `run_start` announcement.
+    pub fn apply_acp_run_start(&mut self, meta: &AcpRunStartMeta) {
+        if let Some(ref sid) = meta.session_id {
+            self.external_session_id = Some(sid.clone());
+        }
+        if !meta.available_models.is_empty() {
+            self.available_models = meta.available_models.clone();
+        }
+        if meta.thought_config_id.is_some()
+            || !meta.available_thought_levels.is_empty()
+            || meta.thought_level.is_some()
+        {
+            let effort = self.effort.get_or_insert_with(|| EffortControlSpec {
+                config_id: None,
+                current: None,
+                available: Vec::new(),
+            });
+            if meta.thought_config_id.is_some() {
+                effort.config_id = meta.thought_config_id.clone();
+            }
+            if !meta.available_thought_levels.is_empty() {
+                effort.available = meta.available_thought_levels.clone();
+            }
+            if meta.thought_level.is_some() {
+                effort.current = meta.thought_level.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_and_acp_capabilities_serialize_and_apply_run_start() {
+        let native = BackendCapabilities::for_native(Some("high".into()));
+        assert!(!native.is_acp());
+        assert!(native.supports_wal_tree);
+        assert!(native.supports_rewind);
+        assert!(native.supports_fork);
+        assert!(native.supports_compact);
+        assert!(native.supports_worktree_isolation);
+
+        let mut acp = BackendCapabilities::for_acp("agy", None);
+        assert!(acp.is_acp());
+        assert!(!acp.supports_wal_tree);
+
+        acp.apply_acp_run_start(&AcpRunStartMeta {
+            session_id: Some("uuid-1234".into()),
+            available_models: vec!["claude-opus-5-5".into()],
+            thought_level: Some("medium".into()),
+            thought_config_id: Some("thought_level".into()),
+            available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
+        });
+
+        let json = serde_json::to_string(&acp).expect("serialize capabilities");
+        let back: BackendCapabilities =
+            serde_json::from_str(&json).expect("deserialize capabilities");
+        assert_eq!(back, acp);
+    }
+}

@@ -1,12 +1,18 @@
-# anix-tui
+# anix-agent
 
-[![Release](https://img.shields.io/github/v/release/Luthics/anix-tui?style=flat-square)](https://github.com/Luthics/anix-tui/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-tui/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-tui/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Luthics/anix-agent?style=flat-square)](https://github.com/Luthics/anix-agent/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Luthics/anix-agent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Luthics/anix-agent/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-`anix-tui` is the interactive terminal interface for [Anix](https://github.com/Luthics/anix). It ships as a single static binary for Linux, macOS, and Windows, and streams replies inline so your terminal's native scrollback and text selection keep working.
+`anix-agent` is the unified Layer 3–4 Agent Workbench & Mesh platform built on top of [Anix](https://github.com/Luthics/anix). It ships as a single static binary for Linux, macOS, and Windows, bundling:
 
-Shell command approvals (`ask`, `auto`, `plan`) run over a local IPC channel so they never fight with child processes over the terminal. Conversation history is stored in shared Anix session files under `~/.local/share/anix/sessions/`, supporting branching, rewinding, parallel workers, and importing sessions from Claude Code, Codex, and Antigravity.
+- **Interactive TUI (`anix-agent`)** — inline streaming replies that preserve your terminal's native scrollback and text selection, with IPC-backed shell approvals (`ask`, `auto`, `plan`), Tree WAL branching/rewinding, and parallel Maildir workers.
+- **Headless Host Daemon (`anix-agent daemon`)** — owns live worker sessions over a local attach socket so TUI and WebUI clients can attach, detach, and reconnect seamlessly.
+- **Desktop & Mobile WebUI (`anix-agent web`)** — embedded React workbench with token-protected remote access, mobile-first layout, remote device/folder switching, and live Honeycomb Hive topology canvas.
+- **Hive Agent Mesh (`anix-agent hive`)** — decentralized P2P & Relay mesh with built-in agent spawning, federated topology discovery, and remote Workbench proxying across machines.
+- **ACP Bridge (`anix-agent acp`)** — Agent Client Protocol adapter for connecting external coding agents (Claude Code, Codex, Antigravity, Gemini) with `session/load` and elicitation support.
+
+Conversation history is stored in shared Anix session files under `~/.local/share/anix/sessions/`, supporting branching, rewinding, parallel workers, and importing sessions from Claude Code, Codex, and Antigravity.
 
 ## Getting started
 
@@ -15,33 +21,38 @@ The installer verifies `SHA256SUMS.txt` and bootstraps the `anix` runtime automa
 Install on macOS or Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Luthics/anix-tui/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
 ```
 
 Install on Windows (PowerShell 5.1 or 7):
 
 ```powershell
-irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Luthics/anix-agent/main/install.ps1 | iex
 ```
 
 Start in a project directory:
 
 ```sh
 cd /path/to/project
-anix-tui
+anix-agent
 ```
 
-Common flags:
+Common subcommands and flags:
 
 ```sh
-anix-tui -r                                 # Resume latest session for this project
-anix-tui --model openai-responses/gpt-5.4   # Override <provider>/<model> or [routes] alias
-anix-tui --mode auto                        # Start in ask, auto, or plan approval mode
-anix-tui ~/.config/anix/agents/bash.agent   # Launch with a specific *.agent script
-anix-tui update                             # Self-update both anix-tui and anix
+anix-agent -r                                 # Resume latest session for this project
+anix-agent --model openai-responses/gpt-5.4   # Override <provider>/<model> or [routes] alias
+anix-agent --mode auto                        # Start in ask, auto, or plan approval mode
+anix-agent ~/.config/anix/agents/bash.agent   # Launch with a specific *.agent script
+
+anix-agent daemon                             # Start headless host daemon (+ embedded Hive gateway)
+anix-agent web                                # Start / manage the WebUI workbench (desktop + mobile)
+anix-agent hive status                        # Inspect Hive mesh peers, topology, and invitations
+anix-agent acp --help                         # Run ACP peer bridge, probe, or orchestrator MCP
+anix-agent update                             # Self-update both anix-agent and anix
 ```
 
-## Commands and shortcuts
+## TUI commands and shortcuts
 
 | Command / Key | Action |
 | :--- | :--- |
@@ -80,21 +91,26 @@ anix-tui update                             # Self-update both anix-tui and anix
 
 ## Installer options and building from source
 
-Installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -TuiOnly` or `$env:ANIX_*`):
+Installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -AgentOnly` or `$env:ANIX_*`):
 
-- `--tui-only` / `-TuiOnly`: install `anix-tui` without bootstrapping `anix`
+- `--agent-only` / `-AgentOnly`: install `anix-agent` without bootstrapping `anix`
 - `--with-anix` / `-WithAnix`: install or upgrade `anix` even if already present
-- `--version v0.0.5` / `--anix-version v0.0.14`: pin specific release tags
+- `--version v0.0.6` / `--anix-version v0.0.14`: pin specific release tags
 - `--prefix ~/.local` / `-Prefix $HOME\.local`: set a custom install prefix
 
-Standalone Windows executables (`anix-tui-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to [GitHub Releases](https://github.com/Luthics/anix-tui/releases).
+Standalone Windows executables (`anix-agent-<tag>-x86_64-pc-windows-msvc.exe`) are also attached directly to [GitHub Releases](https://github.com/Luthics/anix-agent/releases).
 
-To build from source (requires `anix` v0.0.14+ in `$PATH` or `~/.local/bin/anix`):
+To build from source (requires Rust 1.85+ and `anix` v0.0.14+ in `$PATH` or `~/.local/bin/anix`):
 
 ```sh
+# Optional: rebuild embedded WebUI assets (only needed when editing crates/anix-web/web)
+(cd crates/anix-web/web && bun install --frozen-lockfile && bun run build)
+
 cargo build --release
-install -m 0755 target/release/anix-tui ~/.local/bin/anix-tui
+install -m 0755 target/release/anix-agent ~/.local/bin/anix-agent
 ```
+
+Development builds automatically embed the commit hash in `--version` (`0.0.6-dev.<hash>`). Release tags are guarded by [`scripts/check-release-version.sh`](scripts/check-release-version.sh) and [`scripts/release-tag.sh`](scripts/release-tag.sh) so `-dev` versions cannot be tagged or published.
 
 ## Configuration and data paths
 
@@ -102,9 +118,12 @@ install -m 0755 target/release/anix-tui ~/.local/bin/anix-tui
 | :--- | :--- |
 | `~/.config/anix/config.toml` | Kernel providers, `[routes]`, and defaults (managed by `anix`) |
 | `~/.local/share/anix/sessions/` | Shared Anix conversation sessions and Tree WALs (accessible across Layer 3+ frontends) |
-| `~/.config/anix-tui/config.json` | TUI preferences (status bar, approval mode, bang mode, currency/FX) |
-| `~/.config/anix-tui/models.toml` | Optional custom context windows, effort profiles, and pricing rules |
-| `~/.local/share/anix-tui/` | TUI-local prompt history (`history.jsonl`) and default agent script |
+| `~/.config/anix-agent/config.json` | Workbench preferences (status bar, approval mode, bang mode, currency/FX) |
+| `~/.config/anix-agent/models.toml` | Optional custom context windows, effort profiles, and pricing rules |
+| `~/.config/anix-agent/hive.toml` | Optional Hive mesh gateway settings (auto-falls back from legacy paths) |
+| `~/.local/share/anix-agent/` | Local prompt history (`history.jsonl`) and default agent script |
+| `~/.local/state/anix-agent/` | Host daemon attach socket, WebUI runtime state, and Hive node state (`hive/`) |
+| `~/.cache/anix-agent/models-cache.json` | Cached model discovery metadata |
 
 ## License
 

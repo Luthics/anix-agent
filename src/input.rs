@@ -14,6 +14,7 @@ pub const COMPLETION_VISIBLE_ROWS: usize = 5;
 /// completion, `/help`, and `handle_slash_command` dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinSlashCommand {
+    Acp,
     Agent,
     Compact,
     Config,
@@ -23,6 +24,7 @@ pub enum BuiltinSlashCommand {
     Export,
     Fork,
     Help,
+    Hive,
     Import,
     Inspect,
     Memory,
@@ -30,6 +32,7 @@ pub enum BuiltinSlashCommand {
     Model,
     New,
     Quit,
+    Reconnect,
     Resume,
     Rewind,
     Send,
@@ -51,6 +54,13 @@ pub struct SlashCommandSpec {
 
 /// All built-in slash commands and aliases offered by live completion, `/help`, and command dispatch.
 pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        command: BuiltinSlashCommand::Acp,
+        name: "/acp",
+        args_hint: "[agy|claude|codex|gemini|load|off]",
+        description: "Switch backend to an ACP agent, load an external session via ACP, or return to anix",
+        execute_on_enter: false,
+    },
     SlashCommandSpec {
         command: BuiltinSlashCommand::Agent,
         name: "/agent",
@@ -76,7 +86,7 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         command: BuiltinSlashCommand::Config,
         name: "/config",
         args_hint: "[key] [value]",
-        description: "Interactive settings panel & ~/.config/anix-tui/config.json",
+        description: "Interactive settings panel & ~/.config/anix-agent/config.json",
         execute_on_enter: true,
     },
     SlashCommandSpec {
@@ -129,6 +139,13 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         execute_on_enter: true,
     },
     SlashCommandSpec {
+        command: BuiltinSlashCommand::Hive,
+        name: "/hive",
+        args_hint: "[peers|resolve <uri>|send <uri> <msg>]",
+        description: "Inspect Hive Mesh peers or send a routed message",
+        execute_on_enter: true,
+    },
+    SlashCommandSpec {
         command: BuiltinSlashCommand::Import,
         name: "/import",
         args_hint: "[claude|codex|antigravity|<path>]",
@@ -174,7 +191,14 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         command: BuiltinSlashCommand::Quit,
         name: "/quit",
         args_hint: "",
-        description: "Gracefully stop all workers and exit",
+        description: "Detach from host daemon and exit TUI",
+        execute_on_enter: true,
+    },
+    SlashCommandSpec {
+        command: BuiltinSlashCommand::Reconnect,
+        name: "/reconnect",
+        args_hint: "",
+        description: "Immediately reconnect to the host daemon socket",
         execute_on_enter: true,
     },
     SlashCommandSpec {
@@ -1489,6 +1513,70 @@ fn compute_completion(
             append_space: false,
         })
         .collect(),
+        ("/acp", 0, _) => [
+            (
+                "agy",
+                "Google Antigravity CLI native ACP server",
+                true,
+                false,
+            ),
+            ("claude", "Claude Code via claude-agent-acp", true, false),
+            ("codex", "OpenAI Codex via codex-acp", true, false),
+            ("gemini", "Gemini CLI ACP mode", true, false),
+            (
+                "load",
+                "Browse & continue an external session natively via ACP session/load",
+                false,
+                true,
+            ),
+            ("off", "Return to native Layer 1 anix kernel", true, false),
+        ]
+        .into_iter()
+        .filter(|(v, _, _, _)| v.starts_with(&q))
+        .map(|(v, desc, exec, space)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: exec,
+            append_space: space,
+        })
+        .collect(),
+        ("/acp", 1, Some("load")) => [
+            (
+                "all",
+                "Browse all Claude Code, Codex, and Antigravity sessions",
+            ),
+            (
+                "agy",
+                "Browse Antigravity sessions (~/.gemini/antigravity-cli/brain)",
+            ),
+            ("claude", "Browse Claude Code sessions (~/.claude/projects)"),
+            ("codex", "Browse Codex CLI sessions (~/.codex/sessions)"),
+        ]
+        .into_iter()
+        .filter(|(v, _)| v.starts_with(&q))
+        .map(|(v, desc)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: true,
+            append_space: false,
+        })
+        .collect(),
+        ("/acp", 1, Some("agy" | "claude" | "codex" | "gemini")) => [(
+            "load",
+            "Open session picker to continue an existing conversation via ACP session/load",
+        )]
+        .into_iter()
+        .filter(|(v, _)| v.starts_with(&q))
+        .map(|(v, desc)| CompletionItem {
+            label: v.to_owned(),
+            insert: v.to_owned(),
+            description: desc.to_owned(),
+            execute_on_enter: true,
+            append_space: false,
+        })
+        .collect(),
         ("/agent", 0, _) => ctx
             .agents
             .iter()
@@ -2210,5 +2298,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn acp_load_chained_subcommand_completion_works() {
+        let cwd = std::env::temp_dir();
+        let ctx = CompletionContext {
+            cwd: &cwd,
+            files: &[],
+            agents: &[],
+            workers: &[],
+            sessions: &[],
+            models: &[],
+            provider: None,
+            configured_providers: &[],
+            models_file: None,
+            custom_commands: &[],
+        };
+
+        let mut input = InputBox::new();
+        for ch in "/acp lo".chars() {
+            input.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), ctx);
+        }
+        let menu = input.completion().expect("/acp lo completion opens");
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].insert, "load");
+
+        // Pressing Enter on `load` appends space and chains directly into source completion.
+        let act = input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), ctx);
+        assert!(matches!(act, InputAction::None));
+        assert_eq!(input.text(), "/acp load ");
+        let sub = input.completion().expect("chained /acp load sub-menu");
+        let labels: Vec<&str> = sub.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["all", "agy", "claude", "codex"]);
+
+        // Typing `ag` + Enter submits `/acp load agy`.
+        for ch in "ag".chars() {
+            input.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), ctx);
+        }
+        match input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), ctx) {
+            InputAction::Submit { payload, .. } => assert_eq!(payload, "/acp load agy"),
+            InputAction::None => panic!("expected /acp load agy submit"),
+        }
     }
 }

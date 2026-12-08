@@ -703,16 +703,16 @@ mod tests {
     #[test]
     fn osc_title_dedup_and_bell_osc9_alert_sequences() {
         let mut term = test_terminal();
-        term.set_window_title("▶ anix-tui — demo\x07\n");
+        term.set_window_title("▶ anix-agent — demo\x07\n");
         let after_first = term.backend.writer.len();
         // Repeating the identical sanitized title must emit zero extra bytes.
-        term.set_window_title("▶ anix-tui — demo");
+        term.set_window_title("▶ anix-agent — demo");
         assert_eq!(term.backend.writer.len(), after_first);
 
-        term.notify_user("anix-tui: finished (12.4s)");
+        term.notify_user("anix-agent: finished (12.4s)");
         let out = String::from_utf8(term.backend.writer).unwrap();
-        assert!(out.contains("\x1b]2;▶ anix-tui — demo\x07"));
-        assert!(out.contains("\x07\x1b]9;anix-tui: finished (12.4s)\x07"));
+        assert!(out.contains("\x1b]2;▶ anix-agent — demo\x07"));
+        assert!(out.contains("\x07\x1b]9;anix-agent: finished (12.4s)\x07"));
     }
 
     #[test]
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn draw_scrollback_rows_trims_trailing_spaces_for_clean_url_copy() {
-        let url_part = "https://github.com/Luthics/anix-tui/issues/2";
+        let url_part = "https://github.com/Luthics/anix-agent/issues/2";
         let cjk_line = "中文结尾核";
         let width: u16 = 80;
         let area = Rect::new(0, 0, width, 3);

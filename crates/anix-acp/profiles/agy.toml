@@ -1,0 +1,5 @@
+name = "agy"
+command = "agy"
+args = ["acp", "--stdio"]
+default_permission = "readonly"
+notes = "Google Antigravity CLI native ACP server (verified live on v1.5.25: protocolVersion=1, loadSession=true, internal tool execution with session/request_permission gating, usage_update + prompt usage, /compact advertised via available_commands_update). Authenticate beforehand via `agy` or `agy acp --login`."

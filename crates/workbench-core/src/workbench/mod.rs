@@ -1,0 +1,432 @@
+//! UI-agnostic Layer 3 workbench core (`WorkbenchHost` + `SessionRuntime` + `TimelineProjection`).
+//!
+//! Strictly zero `ratatui` or `crossterm` imports: this module defines the clean architectural
+//! seam that will split directly into `crates/workbench-core` and `crates/workbench-proto` in
+//! Step 2 so TUI, WebUI, and Tauri Desktop share one runtime engine.
+
+pub mod approval;
+pub mod elicitation;
+pub mod runtime;
+pub mod timeline;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::approve::ApprovalServer;
+use crate::config::{AgentConfig, AgentState};
+use crate::models::{ModelsCacheFile, ModelsFile, query_anix_models, resolve_context_window};
+use crate::session::{ConfiguredProvider, SessionStore};
+use crate::worker::WorkerSpec;
+
+pub use approval::{
+    ApprovalDecision, ApprovalQueue, ApprovalSummary, EnqueueApprovalOutcome, QueuedApproval,
+    ResolvedApproval,
+};
+pub use elicitation::{
+    ElicitationDecision, ElicitationMode, ElicitationQueue, ElicitationSummary, QueuedElicitation,
+};
+pub use runtime::{
+    ActiveToolSnapshot, RuntimeEffect, SessionRuntime, SessionSnapshot, ToolRunState,
+    TurnTpsTracker, WorkerEventOutcome, WorkerRuntime, WorkerSnapshot,
+    apply_live_llm_response_stats, reconcile_cycle_end_turns,
+};
+pub use timeline::{
+    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineProjection,
+    TimelineSnapshot,
+};
+pub use workbench_proto::capabilities::{BackendCapabilities, BackendKind, EffortControlSpec};
+
+/// Process-wide Layer 3 workbench host owning global configuration, model catalogs, the
+/// `ApprovalServer`, and one or more live [`SessionRuntime`] instances.
+///
+/// - Single-session frontends (like `anix-agent` TUI) focus one active session in `sessions`.
+/// - Multi-session frontends (WebUI / Desktop) can hold many concurrent `SessionRuntime`s across
+///   projects inside the same host.
+#[derive(Debug)]
+pub struct WorkbenchHost {
+    pub store: SessionStore,
+    pub anix_bin: PathBuf,
+    pub acp_bin: Option<PathBuf>,
+    pub config_file: Option<PathBuf>,
+    pub base_shell: Option<String>,
+    pub sandbox: Option<String>,
+    pub approval_server: Option<ApprovalServer>,
+
+    pub agent_config_path: PathBuf,
+    pub agent_config: AgentConfig,
+    pub agent_state_path: PathBuf,
+    pub agent_state: AgentState,
+    pub models_file_path: PathBuf,
+    pub models_file: ModelsFile,
+    pub models_cache: ModelsCacheFile,
+    pub configured_providers: Vec<ConfiguredProvider>,
+    pub kernel_default_provider: Option<String>,
+    pub kernel_default_model: Option<String>,
+    pub models_refreshing: bool,
+    /// Optional embedded Hive gateway Maildir injected as `ANIX_HIVE` into every worker.
+    pub hive_inbox: Option<PathBuf>,
+
+    sessions: BTreeMap<String, SessionRuntime>,
+    active_session_id: String,
+}
+
+impl WorkbenchHost {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: SessionStore,
+        anix_bin: PathBuf,
+        acp_bin: Option<PathBuf>,
+        config_file: Option<PathBuf>,
+        base_shell: Option<String>,
+        sandbox: Option<String>,
+        approval_server: Option<ApprovalServer>,
+        agent_config_path: PathBuf,
+        agent_config: AgentConfig,
+        agent_state_path: PathBuf,
+        agent_state: AgentState,
+        models_file_path: PathBuf,
+        models_file: ModelsFile,
+        models_cache: ModelsCacheFile,
+        configured_providers: Vec<ConfiguredProvider>,
+        kernel_default_provider: Option<String>,
+        kernel_default_model: Option<String>,
+        initial_session: SessionRuntime,
+    ) -> Self {
+        let active_session_id = initial_session.id().to_owned();
+        let mut sessions = BTreeMap::new();
+        sessions.insert(active_session_id.clone(), initial_session);
+        Self {
+            store,
+            anix_bin,
+            acp_bin,
+            config_file,
+            base_shell,
+            sandbox,
+            approval_server,
+            agent_config_path,
+            agent_config,
+            agent_state_path,
+            agent_state,
+            models_file_path,
+            models_file,
+            models_cache,
+            configured_providers,
+            kernel_default_provider,
+            kernel_default_model,
+            models_refreshing: false,
+            hive_inbox: None,
+            sessions,
+            active_session_id,
+        }
+    }
+
+    pub fn active_session_id(&self) -> &str {
+        &self.active_session_id
+    }
+
+    pub fn active_session(&self) -> &SessionRuntime {
+        self.sessions
+            .get(&self.active_session_id)
+            .expect("WorkbenchHost always maintains an active session")
+    }
+
+    pub fn active_session_mut(&mut self) -> &mut SessionRuntime {
+        self.sessions
+            .get_mut(&self.active_session_id)
+            .expect("WorkbenchHost always maintains an active session")
+    }
+
+    /// Replace the active session slot (used by single-session TUI switches like `/resume`, `/new`,
+    /// `/clear`, `/import`, `/acp`).
+    pub fn replace_active_session(&mut self, next: SessionRuntime) {
+        self.sessions.remove(&self.active_session_id);
+        let next_id = next.id().to_owned();
+        self.sessions.insert(next_id.clone(), next);
+        self.active_session_id = next_id;
+    }
+
+    /// Open an additional concurrent session (for multi-session WebUI / Desktop).
+    pub fn open_session(&mut self, session: SessionRuntime, focus: bool) -> String {
+        let id = session.id().to_owned();
+        self.sessions.insert(id.clone(), session);
+        if focus {
+            self.active_session_id = id.clone();
+        }
+        id
+    }
+
+    /// Switch active focus to an already-open session by ID.
+    pub fn focus_session(&mut self, session_id: &str) -> bool {
+        if self.sessions.contains_key(session_id) {
+            self.active_session_id = session_id.to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn session(&self, session_id: &str) -> Option<&SessionRuntime> {
+        self.sessions.get(session_id)
+    }
+
+    pub fn session_mut(&mut self, session_id: &str) -> Option<&mut SessionRuntime> {
+        self.sessions.get_mut(session_id)
+    }
+
+    pub fn open_session_ids(&self) -> Vec<&str> {
+        self.sessions.keys().map(String::as_str).collect()
+    }
+
+    pub fn open_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Remove a closed session (never removes the last remaining active session).
+    pub fn close_session(&mut self, session_id: &str) -> Option<SessionRuntime> {
+        if self.sessions.len() <= 1 {
+            return None;
+        }
+        let removed = self.sessions.remove(session_id)?;
+        if self.active_session_id == session_id
+            && let Some(first) = self.sessions.keys().next().cloned()
+        {
+            self.active_session_id = first;
+        }
+        Some(removed)
+    }
+
+    /// Reload `models.toml` and offline `anix models` catalog without network I/O.
+    pub fn reload_catalog_offline(&mut self) -> Option<String> {
+        let (mf, warn) = ModelsFile::load_at(&self.models_file_path);
+        self.models_file = mf;
+        if let Ok(cat) = query_anix_models(&self.anix_bin, self.config_file.as_deref(), None, true)
+        {
+            self.configured_providers = cat.to_configured_providers();
+            self.kernel_default_provider = cat.default_provider;
+            self.kernel_default_model = cat.default_model;
+        }
+        warn.or_else(|| {
+            self.models_file
+                .check_dangling_providers(&self.configured_providers)
+        })
+    }
+
+    /// Infer the wire dialect (`anthropic`, `openai-responses`, `openai-compat`) for a provider.
+    pub fn dialect_for_provider(&self, provider: Option<&str>) -> Option<&str> {
+        let p = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")?;
+        if let Some(cp) = self
+            .configured_providers
+            .iter()
+            .find(|cp| cp.name.eq_ignore_ascii_case(p))
+            && let Some(d) = cp.inferred_dialect()
+        {
+            return Some(d);
+        }
+        let low = p.to_ascii_lowercase();
+        if low.contains("anthropic") {
+            Some("anthropic")
+        } else if low.contains("responses") {
+            Some("openai-responses")
+        } else if low.contains("compat") {
+            Some("openai-compat")
+        } else {
+            None
+        }
+    }
+
+    /// Recompute `draft_model`, `draft_provider`, and `draft_max_tokens` for the active session.
+    pub fn refresh_active_draft_defaults(&mut self) {
+        let agent_path = self.active_session().meta.agent_path.clone();
+        let meta_model = self.active_session().meta.model.clone();
+        let meta_provider = self.active_session().meta.provider.clone();
+        let (cfg_model, cfg_provider, max_tok) = self.store.preview_agent_defaults(
+            &agent_path,
+            self.kernel_default_provider.as_deref(),
+            self.kernel_default_model.as_deref(),
+            &self.configured_providers,
+        );
+        let draft_model = meta_model.or(cfg_model).unwrap_or_else(|| "default".into());
+        let draft_provider = meta_provider.or(cfg_provider).unwrap_or_else(|| "-".into());
+        let draft_max_tokens = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
+            Some(&draft_provider),
+            &draft_model,
+        )
+        .map(|w| w.tokens)
+        .unwrap_or(max_tok);
+        let sess = self.active_session_mut();
+        sess.draft_model = draft_model;
+        sess.draft_provider = draft_provider;
+        sess.draft_max_tokens = draft_max_tokens;
+    }
+
+    /// Build a fully resolved [`WorkerSpec`] for spawning a worker inside the active session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_active_worker_spec(
+        &self,
+        id: String,
+        agent_path: PathBuf,
+        wal_path: PathBuf,
+        inbox_dir: PathBuf,
+        leaf: Option<u64>,
+        model: Option<String>,
+        provider: Option<String>,
+        reasoning_effort: Option<String>,
+        notify_dir: Option<PathBuf>,
+        idle_timeout_secs: u64,
+    ) -> WorkerSpec {
+        let sess = self.active_session();
+        let eff_model = model.as_deref().unwrap_or(&sess.draft_model);
+        let eff_provider = provider.as_deref().or_else(|| {
+            let p = sess.draft_provider.trim();
+            (!p.is_empty() && p != "-").then_some(p)
+        });
+        let eff_dialect = self.dialect_for_provider(eff_provider);
+        let max_tokens = resolve_context_window(
+            &self.models_file,
+            &self.models_cache,
+            eff_provider,
+            eff_model,
+        )
+        .map(|w| w.tokens);
+        let effort_params = Some(
+            self.models_file
+                .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
+                .resolve_params(reasoning_effort.as_deref()),
+        );
+        let is_main = id == "main";
+        let worker_cwd = if sess.meta.cwd.is_dir() {
+            sess.meta.cwd.clone()
+        } else {
+            self.store.cwd.clone()
+        };
+        WorkerSpec {
+            id,
+            anix_bin: self.anix_bin.clone(),
+            agent_path,
+            cwd: worker_cwd,
+            wal_path,
+            inbox_dir,
+            leaf,
+            config_file: self.config_file.clone(),
+            provider,
+            model,
+            max_tokens,
+            max_turns: self.agent_config.max_turns,
+            reasoning_effort,
+            effort_params,
+            base_shell: self.base_shell.clone(),
+            approve_sock: self
+                .approval_server
+                .as_ref()
+                .map(|s| s.socket_path().to_path_buf())
+                .unwrap_or_default(),
+            sandbox: self.sandbox.clone(),
+            notify_dir,
+            idle_timeout_secs,
+            self_exe: None,
+            acp_profile: if is_main {
+                sess.meta.acp_profile.clone()
+            } else {
+                None
+            },
+            acp_bin: self.acp_bin.clone(),
+            acp_resume_session: if is_main {
+                sess.meta.acp_session_id.clone()
+            } else {
+                None
+            },
+            acp_log_path: if is_main && sess.meta.acp_profile.is_some() {
+                Some(sess.session_dir.join("acp-bridge.jsonl"))
+            } else {
+                None
+            },
+            hive_inbox: self.hive_inbox.clone(),
+        }
+    }
+
+    /// Gracefully shut down every worker across all open sessions.
+    pub fn shutdown_all_sessions(&mut self) {
+        for sess in self.sessions.values_mut() {
+            sess.shutdown_all_workers();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    use crate::session::SessionMeta;
+    use workbench_proto::ApprovalPolicy;
+
+    use super::*;
+
+    fn dummy_session(id: &str, acp_profile: Option<&str>) -> SessionRuntime {
+        let mut meta = SessionMeta {
+            id: id.into(),
+            title: format!("Session {id}"),
+            cwd: PathBuf::from("/tmp/proj"),
+            agent_path: PathBuf::from("/tmp/default.agent"),
+            active_wal: PathBuf::from(format!("/tmp/{id}/wal.jsonl")),
+            active_leaf: None,
+            model: Some("gpt-5".into()),
+            provider: Some("openai-responses".into()),
+            reasoning_effort: Some("high".into()),
+            approval_policy: ApprovalPolicy::Ask,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            acp_profile: acp_profile.map(str::to_owned),
+            acp_session_id: None,
+            import_source: None,
+            external_session_id: None,
+            last_context_tokens: None,
+            last_context_max_tokens: None,
+        };
+        if let Some(p) = acp_profile {
+            meta.provider = Some(format!("acp:{p}"));
+        }
+        SessionRuntime::new(
+            PathBuf::from(format!("/tmp/{id}")),
+            meta,
+            false,
+            "gpt-5".into(),
+            "openai-responses".into(),
+            256_000,
+            ApprovalPolicy::Ask,
+            HashSet::new(),
+            false,
+        )
+    }
+
+    #[test]
+    fn session_snapshot_serializes_cleanly_for_web_and_desktop() {
+        let mut sess = dummy_session("s-alpha", None);
+        sess.timeline
+            .push_user_message("main", "implement step 1", false);
+        let snap = sess.snapshot(Instant::now());
+        assert_eq!(snap.session_id, "s-alpha");
+        assert!(snap.capabilities.supports_wal_tree);
+        assert_eq!(snap.timeline.items.len(), 1);
+
+        let json = serde_json::to_string(&snap).expect("serialize SessionSnapshot");
+        let parsed: SessionSnapshot =
+            serde_json::from_str(&json).expect("deserialize SessionSnapshot");
+        assert_eq!(parsed.session_id, "s-alpha");
+        assert_eq!(parsed.timeline.items.len(), 1);
+    }
+
+    #[test]
+    fn acp_session_capabilities_reflect_backend_constraints() {
+        let sess = dummy_session("s-acp", Some("agy"));
+        assert!(sess.capabilities.is_acp());
+        assert!(!sess.capabilities.supports_wal_tree);
+        assert!(!sess.capabilities.supports_fork);
+        assert!(!sess.capabilities.supports_rewind);
+        assert!(!sess.capabilities.supports_compact);
+    }
+}

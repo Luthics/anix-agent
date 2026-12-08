@@ -1,0 +1,1425 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Database,
+  FileText,
+  Folder,
+  Gauge,
+  Laptop,
+  Loader2,
+  MoreHorizontal,
+  Network,
+  Plus,
+  Shield,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
+import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import {
+  computeSlashCandidates,
+  detectAtMention,
+  type MentionSpan,
+  type PaletteCandidate,
+} from '../lib/slash';
+import type {
+  ApprovalPolicy,
+  ContextBreakdownDto,
+  GlobalMeshNode,
+  HostInfo,
+  SessionSnapshot,
+  UploadedMediaDto,
+} from '../types';
+
+interface ComposerProps {
+  variant: 'hero' | 'docked';
+  host: HostInfo | null;
+  snapshot: SessionSnapshot | null;
+  fallbackModel?: string | null;
+  activeNodeId: string | null;
+  gateways: GlobalMeshNode[];
+  recentDirs: string[];
+  onSelectNode: (nodeId: string | null) => void;
+  onSelectDirectory: (dir: string) => void;
+  onOpenHiveView: () => void;
+  onOpenNewModal: () => void;
+  onSend: (text: string, mediaIds: string[]) => void;
+  onSlashCommand: (rawLine: string) => boolean;
+  onInterrupt: () => void;
+  onSetModel: (model: string, effort?: string) => void;
+  onSetPolicy: (policy: ApprovalPolicy) => void;
+  onCompact: () => void;
+  onError: (msg: string) => void;
+}
+
+const POLICY_LABELS: Record<ApprovalPolicy, string> = {
+  ask: 'Ask',
+  auto: 'Auto',
+  plan: 'Plan',
+};
+
+const POLICIES: ApprovalPolicy[] = ['ask', 'auto', 'plan'];
+
+function ContextRingSvg({ pct }: { pct: number }) {
+  const r = 5.5;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, pct));
+  const offset = circ * (1 - clamped / 100);
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke="var(--dsw-alias-border-l3)"
+        strokeWidth="1.8"
+      />
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke={
+          clamped >= 85
+            ? 'var(--dsw-alias-state-warn-primary)'
+            : 'var(--dsw-alias-label-tertiary)'
+        }
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeDasharray={circ}
+        strokeDashoffset={offset}
+        transform="rotate(-90 7 7)"
+      />
+    </svg>
+  );
+}
+
+export function Composer({
+  variant,
+  host,
+  snapshot,
+  fallbackModel,
+  activeNodeId,
+  gateways,
+  recentDirs,
+  onSelectNode,
+  onSelectDirectory,
+  onOpenHiveView,
+  onOpenNewModal,
+  onSend,
+  onSlashCommand,
+  onInterrupt,
+  onSetModel,
+  onSetPolicy,
+  onCompact,
+  onError,
+}: ComposerProps) {
+  const [text, setText] = useState('');
+  const [cursor, setCursor] = useState(0);
+  const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [openMenu, setOpenMenu] = useState<
+    'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
+  >(null);
+  const [customDir, setCustomDir] = useState('');
+  const [modelSearch, setModelSearch] = useState('');
+  const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
+
+  // Floating `/` slash & `@` file mention palette state
+  const [paletteDismissed, setPaletteDismissed] = useState(false);
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const [atFiles, setAtFiles] = useState<string[]>([]);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const paletteListRef = useRef<HTMLDivElement | null>(null);
+
+  const focusedWorker = useMemo(() => {
+    if (!snapshot) return null;
+    return (
+      snapshot.workers.find((w) => w.worker_id === snapshot.focused_worker) ??
+      snapshot.workers[0] ??
+      null
+    );
+  }, [snapshot]);
+
+  const sessionId = snapshot?.session_id;
+  const isBusy = Boolean(focusedWorker?.busy);
+  const timelineLen = snapshot?.timeline.items.length ?? 0;
+  const workerCtxTokens = focusedWorker?.context?.tokens ?? null;
+  const workerModel = focusedWorker?.model ?? '';
+
+  // Populate DSH bottom dock (Activity / Usage / ContextMeter) immediately on session open & telemetry updates
+  useEffect(() => {
+    if (!sessionId || variant !== 'docked') return;
+    let cancelled = false;
+    fetchContext(sessionId)
+      .then((res) => {
+        if (!cancelled) setCtxBreakdown(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, variant, isBusy, timelineLen, workerCtxTokens, workerModel]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [openMenu]);
+
+  useEffect(() => {
+    if ((openMenu === 'context' || openMenu === 'usage') && sessionId) {
+      fetchContext(sessionId)
+        .then((res) => setCtxBreakdown(res))
+        .catch(() => {});
+    }
+  }, [openMenu, sessionId]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const floor = variant === 'hero' ? 52 : 36;
+    el.style.height = `${Math.min(280, Math.max(floor, el.scrollHeight))}px`;
+  }, [text, variant]);
+
+  const isAcp = snapshot?.capabilities.kind.type === 'acp';
+  const acpProfile =
+    snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+  const isBootingAcp =
+    Boolean(isAcp) &&
+    isBusy &&
+    (snapshot?.capabilities.available_models.length ?? 0) === 0 &&
+    !focusedWorker?.model;
+
+  // Strictly capability-driven model catalog: never leak native models into ACP sessions!
+  const selectableModels = useMemo(() => {
+    if (!snapshot) return [];
+    if (isAcp) return snapshot.capabilities.available_models;
+    return host?.known_models ?? [];
+  }, [snapshot, isAcp, host?.known_models]);
+
+  const recentSelectableModels = useMemo(() => {
+    const rawRecent = host?.recent_models ?? [];
+    if (rawRecent.length === 0 || selectableModels.length === 0) return [];
+    const allowedLower = new Map<string, string>();
+    for (const m of selectableModels) {
+      allowedLower.set(m.toLowerCase(), m);
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const acpPrefix = isAcp && acpProfile ? `acp:${acpProfile.toLowerCase()}/` : null;
+    for (const r of rawRecent) {
+      const trimmed = r.trim();
+      const lower = trimmed.toLowerCase();
+      if (acpPrefix) {
+        if (!lower.startsWith(acpPrefix)) continue;
+        const bare = trimmed.slice(acpPrefix.length);
+        const canonical = allowedLower.get(bare.toLowerCase());
+        if (canonical && !seen.has(canonical.toLowerCase())) {
+          seen.add(canonical.toLowerCase());
+          out.push(canonical);
+        }
+      } else {
+        if (lower.startsWith('acp:')) continue;
+        const canonical = allowedLower.get(lower);
+        if (canonical && !seen.has(canonical.toLowerCase())) {
+          seen.add(canonical.toLowerCase());
+          out.push(canonical);
+        }
+      }
+    }
+    return out.slice(0, 6);
+  }, [host?.recent_models, selectableModels, isAcp, acpProfile]);
+
+  const filteredModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return selectableModels;
+    return selectableModels.filter((m) => m.toLowerCase().includes(q));
+  }, [selectableModels, modelSearch]);
+
+  const currentModelRaw =
+    focusedWorker?.model ||
+    (snapshot?.draft_model && snapshot.draft_model !== 'default' ? snapshot.draft_model : '') ||
+    (!isAcp ? fallbackModel || '' : '');
+  const currentProvider =
+    focusedWorker?.provider ||
+    (snapshot?.draft_provider && snapshot.draft_provider !== '-' ? snapshot.draft_provider : '');
+  const currentModelDisplay = isBootingAcp
+    ? `Connecting ${acpProfile}…`
+    : shortModelLabel(currentProvider, currentModelRaw);
+
+  const effortSpec = snapshot?.capabilities.effort ?? null;
+  const effortOptions = effortSpec?.available ?? [];
+  const currentEffort = effortSpec?.current || snapshot?.draft_effort || 'default';
+
+  const activeMention: MentionSpan | null = useMemo(
+    () => (paletteDismissed ? null : detectAtMention(text, cursor)),
+    [text, cursor, paletteDismissed],
+  );
+
+  const mentionQuery = activeMention?.query;
+  useEffect(() => {
+    if (mentionQuery === undefined) {
+      setAtFiles([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      fetchWorkspaceFiles(sessionId, mentionQuery)
+        .then((list) => {
+          if (!cancelled) setAtFiles(list);
+        })
+        .catch(() => {
+          if (!cancelled) setAtFiles([]);
+        });
+    }, 65);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [sessionId, mentionQuery]);
+
+  const { paletteMode, paletteCandidates } = useMemo<{
+    paletteMode: 'file' | 'slash' | null;
+    paletteCandidates: PaletteCandidate[];
+  }>(() => {
+    if (paletteDismissed) return { paletteMode: null, paletteCandidates: [] };
+
+    if (activeMention) {
+      const items: PaletteCandidate[] = atFiles.map((filePath) => {
+        const slashIdx = filePath.lastIndexOf('/');
+        const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+        const dir = slashIdx >= 0 ? filePath.slice(0, slashIdx) : '';
+        return {
+          id: `file:${filePath}`,
+          label: base,
+          description: dir,
+          insertValue: `@${filePath} `,
+          executeOnEnter: false,
+          kind: 'file',
+        };
+      });
+      return { paletteMode: items.length > 0 ? 'file' : null, paletteCandidates: items };
+    }
+
+    const slashItems = computeSlashCandidates(
+      text,
+      snapshot?.capabilities ?? null,
+      selectableModels,
+      host?.acp_available ?? false,
+      host?.custom_commands ?? [],
+    );
+    if (slashItems && slashItems.length > 0) {
+      return { paletteMode: 'slash', paletteCandidates: slashItems };
+    }
+    return { paletteMode: null, paletteCandidates: [] };
+  }, [
+    paletteDismissed,
+    activeMention,
+    atFiles,
+    text,
+    snapshot?.capabilities,
+    selectableModels,
+    host?.acp_available,
+    host?.custom_commands,
+  ]);
+
+  useEffect(() => {
+    setPaletteIndex(0);
+  }, [paletteMode, text]);
+
+  useEffect(() => {
+    const list = paletteListRef.current;
+    if (!list) return;
+    const el = list.children[paletteIndex] as HTMLElement | undefined;
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [paletteIndex]);
+
+  const applyCandidate = (cand: PaletteCandidate, triggeredByEnter: boolean) => {
+    if (cand.kind === 'file' && activeMention) {
+      const nextText =
+        text.slice(0, activeMention.start) + cand.insertValue + text.slice(activeMention.end);
+      const nextCursor = activeMention.start + cand.insertValue.length;
+      setText(nextText);
+      setCursor(nextCursor);
+      setPaletteDismissed(false);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+      return;
+    }
+
+    if (triggeredByEnter && cand.executeOnEnter) {
+      const handled = onSlashCommand(cand.insertValue.trim());
+      setText('');
+      setCursor(0);
+      setPaletteDismissed(false);
+      if (!handled && snapshot) {
+        onSend(cand.insertValue.trim(), []);
+      }
+      return;
+    }
+
+    setText(cand.insertValue);
+    setCursor(cand.insertValue.length);
+    setPaletteDismissed(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(cand.insertValue.length, cand.insertValue.length);
+      }
+    });
+  };
+
+  const handleFiles = async (files: FileList | File[]) => {
+    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (imgs.length === 0) return;
+    setUploading(true);
+    try {
+      const uploaded: UploadedMediaDto[] = [];
+      for (const f of imgs) {
+        uploaded.push(await uploadMedia(f));
+      }
+      setAttachments((prev) => [...prev, ...uploaded]);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Image upload failed');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleSend = () => {
+    if (!snapshot) return;
+    const trimmed = text.trim();
+    if (!trimmed && attachments.length === 0) return;
+
+    if (trimmed.startsWith('/') && attachments.length === 0) {
+      const handled = onSlashCommand(trimmed);
+      if (handled) {
+        setText('');
+        setCursor(0);
+        setPaletteDismissed(false);
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        return;
+      }
+    }
+
+    onSend(
+      trimmed,
+      attachments.map((a) => a.id),
+    );
+    setText('');
+    setCursor(0);
+    setAttachments([]);
+    setPaletteDismissed(false);
+    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+  };
+
+  // Unified DSH bottom dock readings (prefers live worker stats, falls back to persisted/recovered context)
+  const liveCtxMax = focusedWorker?.context?.max_tokens ?? 0;
+  const hasLiveCtx = liveCtxMax > 0;
+  const ctxKnown = hasLiveCtx || (ctxBreakdown?.context_known !== false && (ctxBreakdown?.max_tokens ?? 0) > 0);
+  const ctxTokens = hasLiveCtx
+    ? focusedWorker?.context?.tokens ?? 0
+    : ctxKnown
+      ? ctxBreakdown?.active_tokens ?? 0
+      : 0;
+  const ctxMax = hasLiveCtx ? liveCtxMax : ctxKnown ? ctxBreakdown?.max_tokens ?? 0 : 0;
+  const ctxIsEstimated = !hasLiveCtx && Boolean(ctxBreakdown?.is_estimated);
+  const ctxPct =
+    ctxKnown && ctxMax > 0 && ctxTokens > 0
+      ? Math.min(100, Math.round((ctxTokens / ctxMax) * 100))
+      : null;
+
+  const inputTok = focusedWorker?.session_usage.input_tokens || ctxBreakdown?.input_tokens || 0;
+  const outputTok = focusedWorker?.session_usage.output_tokens || ctxBreakdown?.output_tokens || 0;
+  const cacheReadTok =
+    focusedWorker?.session_usage.cached_tokens || ctxBreakdown?.cache_read_tokens || 0;
+  const totalTok = inputTok + outputTok;
+  const cacheHitPct =
+    inputTok > 0 && cacheReadTok > 0 ? Math.min(100, Math.round((cacheReadTok / inputTok) * 100)) : null;
+
+  const totalTurns = focusedWorker?.total_turns || ctxBreakdown?.turns || 0;
+  const totalTools = focusedWorker?.total_tools || 0;
+  const tps = focusedWorker?.live_tps;
+  const ttftMs = focusedWorker?.last_ttft_ms;
+  const costDisplay = ctxBreakdown?.cost_display || fmtCost(focusedWorker?.session_cost_usd);
+
+  const canSend = Boolean(snapshot && (text.trim().length > 0 || attachments.length > 0));
+  const planSteps = focusedWorker?.plan_steps ?? [];
+  const activeStep = planSteps.find((s) => s.status === 'in_progress');
+  const doneSteps = planSteps.filter((s) => s.status === 'done').length;
+
+  const activeCwd = snapshot?.cwd || host?.cwd || '';
+  const folderName = useMemo(() => {
+    if (!activeCwd) return 'Workspace';
+    const parts = activeCwd.replace(/\/+$/, '').split('/').filter(Boolean);
+    return parts[parts.length - 1] || activeCwd;
+  }, [activeCwd]);
+
+  const localGw = gateways.find((g) => g.is_local);
+  const activeDeviceLabel = activeNodeId ? activeNodeId : '此计算机';
+
+  return (
+    <div ref={rootRef} className={`dsh-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
+      {planSteps.length > 0 && (
+        <div className="dsh-plan-dock">
+          <strong style={{ color: 'var(--dsw-alias-label-primary)' }}>
+            Plan {doneSteps}/{planSteps.length}
+          </strong>
+          {activeStep && <span>· {activeStep.title}</span>}
+        </div>
+      )}
+
+      {/* ChatGPT Desktop-inspired tucked context tray: Device · Folder · More */}
+      <div className="dsh-composer-tray">
+        {/* Device selector */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className={`dsh-tray-btn${activeNodeId ? ' remote' : ''}`}
+            aria-expanded={openMenu === 'device'}
+            onClick={() => setOpenMenu((v) => (v === 'device' ? null : 'device'))}
+            title={
+              activeNodeId
+                ? `Running on remote Hive node: ${activeNodeId}`
+                : `Running on this computer (${localGw?.id || host?.hostname || 'local'})`
+            }
+          >
+            <Laptop size={13.5} />
+            <span>{activeDeviceLabel}</span>
+            {activeNodeId && <span className="dsh-tray-dot" />}
+          </button>
+
+          {openMenu === 'device' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 252 }}>
+              <div className="dsh-menu-section-label">Run On Device (Hive Mesh)</div>
+              <button
+                type="button"
+                className={`dsh-menu-item${activeNodeId === null ? ' active' : ''}`}
+                onClick={() => {
+                  onSelectNode(null);
+                  setOpenMenu(null);
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <span className="dsh-hive-dot ok" />
+                  <span>此计算机</span>
+                  <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                    {localGw?.id || host?.hostname || 'local'}
+                  </span>
+                </span>
+                {activeNodeId === null && <Check size={14} />}
+              </button>
+
+              {gateways
+                .filter((g) => !g.is_local)
+                .map((gw) => {
+                  const selected = activeNodeId === gw.id;
+                  const disabled = !gw.online;
+                  return (
+                    <button
+                      key={gw.id}
+                      type="button"
+                      disabled={disabled}
+                      className={`dsh-menu-item${selected ? ' active' : ''}`}
+                      style={{ opacity: disabled ? 0.45 : 1 }}
+                      title={
+                        disabled
+                          ? `${gw.id} is offline`
+                          : `${gw.id} (${gw.os || 'remote'} · ${gw.advertise || ''})`
+                      }
+                      onClick={() => {
+                        onSelectNode(gw.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <span className={`dsh-hive-dot ${gw.online ? 'ok' : 'err'}`} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {gw.id}
+                        </span>
+                        {gw.ewma_latency_ms != null && gw.online && (
+                          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                            {Math.round(gw.ewma_latency_ms)}ms
+                          </span>
+                        )}
+                      </span>
+                      {selected && <Check size={14} />}
+                    </button>
+                  );
+                })}
+
+              {gateways.filter((g) => !g.is_local).length === 0 && (
+                <div
+                  style={{
+                    padding: '6px 10px',
+                    fontSize: 11.5,
+                    color: 'var(--dsw-alias-label-caption)',
+                  }}
+                >
+                  暂无其他已连接设备
+                </div>
+              )}
+
+              <div className="dsh-stat-dialog-rule" style={{ margin: '4px 0' }} />
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenHiveView();
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Network size={13} />
+                  <span>打开 Hive 蜂巢拓扑图</span>
+                </span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Folder selector */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className="dsh-tray-btn"
+            aria-expanded={openMenu === 'folder'}
+            onClick={() => {
+              setCustomDir(activeCwd);
+              setOpenMenu((v) => (v === 'folder' ? null : 'folder'));
+            }}
+            title={activeCwd || 'Workspace folder'}
+          >
+            <Folder size={13.5} />
+            <span className="dsh-tray-folder-name">{folderName}</span>
+          </button>
+
+          {openMenu === 'folder' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 290 }}>
+              <div className="dsh-menu-section-label">
+                Workspace Folder ({activeDeviceLabel})
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = customDir.trim();
+                  if (!next || next === activeCwd) {
+                    setOpenMenu(null);
+                    return;
+                  }
+                  onSelectDirectory(next);
+                  setOpenMenu(null);
+                }}
+                style={{ padding: '4px 6px 6px', display: 'flex', gap: 6 }}
+              >
+                <input
+                  type="text"
+                  className="dsh-search-input"
+                  style={{ paddingLeft: 9, fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}
+                  placeholder="/path/to/workspace"
+                  autoFocus
+                  value={customDir}
+                  onChange={(e) => setCustomDir(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="dsh-hive-btn primary"
+                  style={{ height: 28, padding: '0 9px', flexShrink: 0 }}
+                >
+                  Open
+                </button>
+              </form>
+
+              {recentDirs.length > 0 && (
+                <div className="dsh-menu-list" style={{ maxHeight: 190 }}>
+                  {recentDirs.map((dir) => {
+                    const active = dir === activeCwd;
+                    const parts = dir.replace(/\/+$/, '').split('/').filter(Boolean);
+                    const base = parts[parts.length - 1] || dir;
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        className={`dsh-menu-item${active ? ' active' : ''}`}
+                        title={dir}
+                        onClick={() => {
+                          if (!active) onSelectDirectory(dir);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, textAlign: 'left' }}>
+                          <span style={{ fontSize: 12.5 }}>{base}</span>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: 'var(--dsw-alias-label-caption)',
+                              fontFamily: 'var(--ds-font-family-code)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {dir}
+                          </span>
+                        </span>
+                        {active && <Check size={14} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* More actions (...) */}
+        <div className="dsh-popover-anchor">
+          <button
+            type="button"
+            className="dsh-tray-btn icon-only"
+            aria-expanded={openMenu === 'more'}
+            onClick={() => setOpenMenu((v) => (v === 'more' ? null : 'more'))}
+            title="Session & Engine options"
+          >
+            <MoreHorizontal size={14} />
+          </button>
+
+          {openMenu === 'more' && (
+            <div className="dsh-menu-surface align-left" style={{ minWidth: 220 }}>
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenNewModal();
+                }}
+              >
+                <span>Switch Engine / New Session…</span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘K</span>
+              </button>
+              <button
+                type="button"
+                className="dsh-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenHiveView();
+                }}
+              >
+                <span>Hive Mesh Topology</span>
+                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div
+        className="dsh-composer-card"
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          if (e.dataTransfer.files?.length) {
+            e.preventDefault();
+            void handleFiles(e.dataTransfer.files);
+          }
+        }}
+      >
+        {paletteMode && paletteCandidates.length > 0 && (
+          <div className="dsh-trigger-menu" role="listbox" aria-label="Command palette">
+            <div className="dsh-trigger-header">
+              <span>{paletteMode === 'file' ? 'Workspace files' : 'Commands'}</span>
+              <span>{paletteCandidates.length}</span>
+            </div>
+            <div ref={paletteListRef} className="dsh-trigger-list">
+              {paletteCandidates.map((cand, idx) => {
+                const selected = idx === paletteIndex;
+                return (
+                  <button
+                    key={cand.id}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className={`dsh-trigger-row${selected ? ' selected' : ''}`}
+                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyCandidate(cand, true);
+                    }}
+                  >
+                    {cand.kind === 'file' ? (
+                      <FileText
+                        size={14}
+                        style={{ flexShrink: 0, color: 'var(--dsw-alias-label-tertiary)' }}
+                      />
+                    ) : (
+                      <Terminal
+                        size={13}
+                        style={{
+                          flexShrink: 0,
+                          color: selected
+                            ? 'var(--dsw-alias-state-business-primary)'
+                            : 'var(--dsw-alias-label-tertiary)',
+                        }}
+                      />
+                    )}
+                    <span className="dsh-trigger-name">{cand.label}</span>
+                    {cand.argsHint && <span className="dsh-trigger-args">{cand.argsHint}</span>}
+                    {cand.badge && <span className="dsh-trigger-badge">{cand.badge}</span>}
+                    {cand.description && (
+                      <span className="dsh-trigger-desc">{cand.description}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="dsh-trigger-hint">
+              <span>↑↓ navigate</span>
+              <span>Tab complete</span>
+              <span>Enter {paletteMode === 'file' ? 'insert' : 'select / run'}</span>
+              <span>Esc dismiss</span>
+            </div>
+          </div>
+        )}
+
+        {attachments.length > 0 && (
+          <div className="dsh-composer-attachments">
+            {attachments.map((att) => (
+              <div key={att.id} className="dsh-attach-pill">
+                <img src={att.url} alt={att.filename} className="dsh-attach-thumb" />
+                <span style={{ maxWidth: 130, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {att.filename}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          className="dsh-composer-textarea"
+          rows={1}
+          value={text}
+          placeholder={
+            isBootingAcp
+              ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
+              : isBusy
+                ? 'Type to steer or queue next message… (/ commands, @ files)'
+                : 'Ask anything, type / for commands or @ for files…'
+          }
+          onChange={(e) => {
+            setText(e.target.value);
+            setCursor(e.target.selectionStart ?? e.target.value.length);
+            setPaletteDismissed(false);
+          }}
+          onSelect={(e) => {
+            const el = e.currentTarget;
+            setCursor(el.selectionStart ?? el.value.length);
+          }}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData.files || []);
+            if (files.some((f) => f.type.startsWith('image/'))) {
+              e.preventDefault();
+              void handleFiles(files);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+
+            if (paletteMode && paletteCandidates.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setPaletteIndex((i) => (i + 1) % paletteCandidates.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setPaletteIndex(
+                  (i) => (i - 1 + paletteCandidates.length) % paletteCandidates.length,
+                );
+                return;
+              }
+              if (e.key === 'Tab') {
+                e.preventDefault();
+                const cand = paletteCandidates[paletteIndex];
+                if (cand) applyCandidate(cand, false);
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setPaletteDismissed(true);
+                return;
+              }
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                const cand = paletteCandidates[paletteIndex];
+                if (cand) {
+                  applyCandidate(cand, true);
+                  return;
+                }
+              }
+            }
+
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              handleSend();
+            }
+          }}
+        />
+
+        {/* DSH InputBar toolbar: left (+ attach + Permission policy), right (Effort + Model + Send/Stop) */}
+        <div className="dsh-composer-toolbar">
+          <div className="dsh-toolbar-left">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void handleFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="dsh-circle-add"
+              title="Attach image (or paste / drag-drop)"
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {uploading ? (
+                <Loader2 size={15} className="dsh-spin" />
+              ) : (
+                <Plus size={16} strokeWidth={2} />
+              )}
+            </button>
+
+            {snapshot && (
+              <div className="dsh-popover-anchor">
+                <button
+                  type="button"
+                  className="dsh-ghost-trigger"
+                  aria-expanded={openMenu === 'policy'}
+                  onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
+                  title="Approval policy"
+                >
+                  <Shield size={13} />
+                  <span>{POLICY_LABELS[snapshot.policy]}</span>
+                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                </button>
+                {openMenu === 'policy' && (
+                  <div className="dsh-menu-surface align-left" style={{ minWidth: 180 }}>
+                    <div className="dsh-menu-list">
+                      {POLICIES.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          className={`dsh-menu-item${snapshot.policy === p ? ' active' : ''}`}
+                          onClick={() => {
+                            onSetPolicy(p);
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span>
+                            {p === 'ask'
+                              ? 'Ask before commands'
+                              : p === 'auto'
+                                ? 'Auto approve'
+                                : 'Plan (Read-only)'}
+                          </span>
+                          {snapshot.policy === p && <Check size={14} />}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="dsh-toolbar-right">
+            {effortOptions.length > 0 && (
+              <div className="dsh-popover-anchor">
+                <button
+                  type="button"
+                  className="dsh-ghost-trigger"
+                  aria-expanded={openMenu === 'effort'}
+                  onClick={() => setOpenMenu((v) => (v === 'effort' ? null : 'effort'))}
+                  title="Reasoning effort"
+                >
+                  <span>{currentEffort}</span>
+                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                </button>
+                {openMenu === 'effort' && (
+                  <div className="dsh-menu-surface" style={{ minWidth: 140 }}>
+                    <div className="dsh-menu-list">
+                      {effortOptions.map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          className={`dsh-menu-item${lvl === currentEffort ? ' active' : ''}`}
+                          onClick={() => {
+                            const targetModel = currentModelRaw || selectableModels[0] || '';
+                            onSetModel(targetModel, lvl);
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span>{lvl}</span>
+                          {lvl === currentEffort && <Check size={14} />}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-ghost-trigger"
+                disabled={!snapshot || selectableModels.length === 0}
+                aria-expanded={openMenu === 'model'}
+                onClick={() => {
+                  setModelSearch('');
+                  setOpenMenu((v) => (v === 'model' ? null : 'model'));
+                }}
+                title={currentModelRaw || currentModelDisplay}
+              >
+                {isBootingAcp && (
+                  <Loader2
+                    size={12}
+                    className="dsh-spin"
+                    style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+                  />
+                )}
+                <span className="dsh-ghost-trigger-label">{currentModelDisplay}</span>
+                {selectableModels.length > 0 && (
+                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                )}
+              </button>
+              {openMenu === 'model' && selectableModels.length > 0 && (
+                <div className="dsh-menu-surface">
+                  {selectableModels.length > 7 && (
+                    <div className="dsh-menu-search">
+                      <input
+                        type="text"
+                        className="dsh-search-input"
+                        style={{ paddingLeft: 10 }}
+                        placeholder="Search models…"
+                        autoFocus
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                      />
+                    </div>
+                  )}
+                  <div className="dsh-menu-list">
+                    {!modelSearch.trim() && recentSelectableModels.length > 0 && (
+                      <>
+                        <div className="dsh-menu-section-label">Recent</div>
+                        {recentSelectableModels.map((m) => {
+                          const active =
+                            m === currentModelRaw ||
+                            m === `${currentProvider}/${currentModelRaw}` ||
+                            shortModelLabel('', m) === currentModelRaw;
+                          const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                          const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                          return (
+                            <button
+                              key={`recent:${m}`}
+                              type="button"
+                              className={`dsh-menu-item${active ? ' active' : ''}`}
+                              onClick={() => {
+                                const targetEffort =
+                                  rememberedEffort ||
+                                  (currentEffort === 'default' ? undefined : currentEffort);
+                                onSetModel(m, targetEffort);
+                                setOpenMenu(null);
+                              }}
+                            >
+                              <span
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  fontFamily: 'var(--ds-font-family-code)',
+                                  fontSize: 12,
+                                }}
+                              >
+                                {m}
+                              </span>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                {rememberedEffort && (
+                                  <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                    {rememberedEffort}
+                                  </span>
+                                )}
+                                {active && <Check size={14} />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        <div className="dsh-menu-section-label" style={{ marginTop: 4 }}>
+                          All Models
+                        </div>
+                      </>
+                    )}
+                    {filteredModels.map((m) => {
+                        const active =
+                          m === currentModelRaw ||
+                          m === `${currentProvider}/${currentModelRaw}` ||
+                          shortModelLabel('', m) === currentModelRaw;
+                        const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                        const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            className={`dsh-menu-item${active ? ' active' : ''}`}
+                            onClick={() => {
+                              const targetEffort =
+                                rememberedEffort ||
+                                (currentEffort === 'default' ? undefined : currentEffort);
+                              onSetModel(m, targetEffort);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontFamily: 'var(--ds-font-family-code)',
+                                fontSize: 12,
+                              }}
+                            >
+                              {m}
+                            </span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                              {rememberedEffort && (
+                                <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                  {rememberedEffort}
+                                </span>
+                              )}
+                              {active && <Check size={14} />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {isBusy && !isBootingAcp && (
+              <button
+                type="button"
+                className="dsh-circle-stop"
+                onClick={onInterrupt}
+                title="Stop generation (SIGINT)"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <rect x="3" y="3" width="10" height="10" rx="2.5" fill="currentColor" />
+                </svg>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="dsh-circle-send"
+              disabled={!canSend}
+              onClick={handleSend}
+              title={isBusy ? 'Queue / Steer prompt' : 'Send message (Enter)'}
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path
+                  d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
+                  fill="currentColor"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Exact DSH Bottom Dock: ActivityPill · UsagePill · ContextMeter */}
+      {variant === 'docked' && (
+        <div className="dsh-composer-dock">
+          {/* 1. ActivityPill (Gauge + turns / tok/s) */}
+          {(totalTurns > 0 || (tps != null && tps > 0)) && (
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-stat-pill"
+                aria-expanded={openMenu === 'activity'}
+                onClick={() => setOpenMenu((v) => (v === 'activity' ? null : 'activity'))}
+                title="Session activity & speed"
+              >
+                <Gauge size={13} />
+                <span>
+                  {totalTurns > 0 ? (
+                    <>
+                      {totalTurns}
+                      <span className="dsh-hide-xs">{` turn${totalTurns === 1 ? '' : 's'}`}</span>
+                      <span className="dsh-show-xs">t</span>
+                    </>
+                  ) : null}
+                  {tps != null && tps > 0 ? (
+                    <span className="dsh-hide-xs">
+                      {totalTurns > 0 ? ' · ' : ''}
+                      {tps.toFixed(0)} tok/s
+                    </span>
+                  ) : null}
+                </span>
+              </button>
+              {openMenu === 'activity' && (
+                <div className="dsh-menu-surface center dsh-ctx-panel">
+                  <div className="dsh-stat-dialog-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Gauge size={13} />
+                      Activity
+                    </span>
+                    <span>
+                      {totalTurns} turn{totalTurns === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="dsh-stat-dialog-rule" />
+                  <div className="dsh-ctx-row">
+                    <span>Tool calls</span>
+                    <span>{totalTools}</span>
+                  </div>
+                  {ttftMs != null && (
+                    <div className="dsh-ctx-row">
+                      <span>TTFT</span>
+                      <span>{fmtDuration(ttftMs)}</span>
+                    </div>
+                  )}
+                  {tps != null && tps > 0 && (
+                    <div className="dsh-ctx-row">
+                      <span>Decode speed</span>
+                      <span>{tps.toFixed(1)} tok/s</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 2. UsagePill (Database + total tokens · cache hit %) */}
+          {totalTok > 0 && (
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-stat-pill"
+                aria-expanded={openMenu === 'usage'}
+                onClick={() => setOpenMenu((v) => (v === 'usage' ? null : 'usage'))}
+                title="Token usage & cache hit"
+              >
+                <Database size={13} />
+                <span>
+                  {fmtTokens(totalTok)}
+                  <span className="dsh-hide-xs"> tokens</span>
+                  {cacheHitPct !== null && (
+                    <span className="dsh-hide-xs">{` · ${cacheHitPct}% cache`}</span>
+                  )}
+                  {costDisplay ? ` · ${costDisplay}` : ''}
+                </span>
+              </button>
+              {openMenu === 'usage' && (
+                <div className="dsh-menu-surface center dsh-ctx-panel">
+                  <div className="dsh-stat-dialog-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Database size={13} />
+                      Token Usage
+                    </span>
+                    <span>{totalTok.toLocaleString()}</span>
+                  </div>
+                  <div className="dsh-stat-dialog-rule" />
+                  {cacheHitPct !== null && (
+                    <div className="dsh-ctx-row">
+                      <span>Cache hit</span>
+                      <span>{cacheHitPct}%</span>
+                    </div>
+                  )}
+                  <div className="dsh-ctx-row">
+                    <span>Input</span>
+                    <span>{inputTok.toLocaleString()}</span>
+                  </div>
+                  {cacheReadTok > 0 && (
+                    <div className="dsh-ctx-row">
+                      <span>Cached reads</span>
+                      <span>{cacheReadTok.toLocaleString()}</span>
+                    </div>
+                  )}
+                  <div className="dsh-ctx-row">
+                    <span>Output</span>
+                    <span>{outputTok.toLocaleString()}</span>
+                  </div>
+                  {costDisplay && (
+                    <div className="dsh-ctx-row">
+                      <span>Cost</span>
+                      <span>{costDisplay}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 3. ContextMeter (SVG Ring + %) */}
+          {ctxPct !== null && (
+            <div className="dsh-popover-anchor">
+              <button
+                type="button"
+                className="dsh-stat-pill"
+                aria-expanded={openMenu === 'context'}
+                onClick={() => setOpenMenu((v) => (v === 'context' ? null : 'context'))}
+                title="Context window occupancy"
+              >
+                <ContextRingSvg pct={ctxPct} />
+                <span>{ctxPct}%</span>
+              </button>
+
+              {openMenu === 'context' && (
+                <div className="dsh-menu-surface center dsh-ctx-panel">
+                  <div className="dsh-stat-dialog-head">
+                    <span>
+                      Context Window{ctxIsEstimated ? ' (est.)' : ''}
+                    </span>
+                    <span>
+                      {fmtTokens(ctxTokens)} / {fmtTokens(ctxMax)}
+                    </span>
+                  </div>
+
+                  {ctxBreakdown && ctxBreakdown.supported && ctxBreakdown.max_tokens > 0 ? (
+                    <>
+                      <div className="dsh-ctx-bar">
+                        {[
+                          ['var(--dsw-alias-chart-system)', ctxBreakdown.system_tokens],
+                          [
+                            'var(--dsw-alias-chart-messages)',
+                            ctxBreakdown.user_tokens + ctxBreakdown.assistant_tokens,
+                          ],
+                          [
+                            'var(--dsw-alias-chart-tools)',
+                            ctxBreakdown.tool_call_tokens + ctxBreakdown.tool_output_tokens,
+                          ],
+                        ].map(([color, val], i) => {
+                          const denom = Math.max(ctxBreakdown.max_tokens, ctxBreakdown.active_tokens, 1);
+                          const w = Math.min(100, ((val as number) / denom) * 100);
+                          if (w <= 0) return null;
+                          return (
+                            <div
+                              key={i}
+                              style={{ width: `${w}%`, background: color as string, minWidth: 2 }}
+                            />
+                          );
+                        })}
+                      </div>
+                      <div className="dsh-ctx-row">
+                        <span>
+                          <span
+                            className="dsh-ctx-swatch"
+                            style={{ background: 'var(--dsw-alias-chart-system)' }}
+                          />
+                          System
+                        </span>
+                        <span>{fmtTokens(ctxBreakdown.system_tokens)}</span>
+                      </div>
+                      <div className="dsh-ctx-row">
+                        <span>
+                          <span
+                            className="dsh-ctx-swatch"
+                            style={{ background: 'var(--dsw-alias-chart-messages)' }}
+                          />
+                          Messages
+                        </span>
+                        <span>
+                          {fmtTokens(ctxBreakdown.user_tokens + ctxBreakdown.assistant_tokens)}
+                        </span>
+                      </div>
+                      <div className="dsh-ctx-row">
+                        <span>
+                          <span
+                            className="dsh-ctx-swatch"
+                            style={{ background: 'var(--dsw-alias-chart-tools)' }}
+                          />
+                          Tools
+                        </span>
+                        <span>
+                          {fmtTokens(
+                            ctxBreakdown.tool_call_tokens + ctxBreakdown.tool_output_tokens,
+                          )}
+                        </span>
+                      </div>
+                    </>
+                  ) : ctxMax > 0 ? (
+                    <div className="dsh-ctx-bar">
+                      <div
+                        style={{
+                          width: `${Math.min(100, (ctxTokens / ctxMax) * 100)}%`,
+                          background:
+                            ctxPct >= 85
+                              ? 'var(--dsw-alias-state-warn-primary)'
+                              : 'var(--dsw-alias-chart-messages)',
+                          minWidth: ctxTokens > 0 ? 3 : 0,
+                        }}
+                      />
+                    </div>
+                  ) : null}
+
+                  {snapshot?.capabilities.supports_compact && (
+                    <>
+                      <div className="dsh-stat-dialog-rule" />
+                      <button
+                        type="button"
+                        className="dsh-menu-item"
+                        style={{ padding: '4px 6px', fontSize: 12 }}
+                        disabled={isBusy}
+                        onClick={() => {
+                          onCompact();
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span>Compact context</span>
+                        <span style={{ color: 'var(--dsw-alias-label-caption)', fontSize: 11 }}>
+                          /compact
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

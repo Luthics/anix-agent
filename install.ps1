@@ -1,22 +1,23 @@
-# One-line Windows installer for anix-tui (https://github.com/Luthics/anix-tui)
+# One-line Windows installer for anix-agent (https://github.com/Luthics/anix-agent)
 # Requires Windows 10 (1809+) or Windows 11 (built-in tar.exe and curl.exe).
 #
 # Usage (PowerShell 5.1 / PowerShell 7):
-#   irm https://raw.githubusercontent.com/Luthics/anix-tui/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Luthics/anix-agent/main/install.ps1 | iex
 #
 # Environment overrides (for `irm ... | iex`):
-#   $env:ANIX_TUI_VERSION    = "v0.0.5"          # Pin anix-tui release tag (default: latest)
+#   $env:ANIX_AGENT_VERSION  = "v0.0.6"          # Pin anix-agent release tag (default: latest)
 #   $env:ANIX_VERSION        = "v0.0.14"         # Pin underlying anix runtime tag
 #   $env:ANIX_PREFIX         = "$HOME\.local"    # Install prefix (default: %USERPROFILE%\.local)
-#   $env:ANIX_TUI_ONLY       = "1"               # Install anix-tui only (skip bootstrapping anix)
+#   $env:ANIX_AGENT_ONLY     = "1"               # Install anix-agent only (skip bootstrapping anix)
 #   $env:ANIX_WITH_ANIX      = "1"               # Force install/upgrade anix even if already present
 #   $env:ANIX_NO_MODIFY_PATH = "1"               # Skip adding bin dir to User PATH
+#   $env:ANIX_AGENT_REPO     = "Luthics/anix-agent" # Override release repo
 #   $env:GITHUB_TOKEN / $env:GH_TOKEN            # Optional token for private repos
 param(
     [string]$Version = "",
     [string]$AnixVersion = "",
     [string]$Prefix = "",
-    [switch]$TuiOnly,
+    [switch]$AgentOnly,
     [switch]$WithAnix,
     [switch]$NoModifyPath
 )
@@ -26,16 +27,16 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
-$Repo = if ($env:ANIX_TUI_REPO) { $env:ANIX_TUI_REPO } else { "Luthics/anix-tui" }
+$Repo = if ($env:ANIX_AGENT_REPO) { $env:ANIX_AGENT_REPO } else { "Luthics/anix-agent" }
 $AnixRepo = if ($env:ANIX_REPO) { $env:ANIX_REPO } else { "Luthics/anix" }
 $HomeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($env:HOME) { $env:HOME } else { $HOME }
 if (-not $Prefix) {
     $Prefix = if ($env:ANIX_PREFIX) { $env:ANIX_PREFIX } else { Join-Path $HomeDir ".local" }
 }
-if (-not $Version -and $env:ANIX_TUI_VERSION) { $Version = $env:ANIX_TUI_VERSION }
+if (-not $Version -and $env:ANIX_AGENT_VERSION) { $Version = $env:ANIX_AGENT_VERSION }
 if (-not $AnixVersion -and $env:ANIX_VERSION) { $AnixVersion = $env:ANIX_VERSION }
 if ($AnixVersion) { $WithAnix = $true }
-if (-not $TuiOnly -and $env:ANIX_TUI_ONLY -eq "1") { $TuiOnly = $true }
+if (-not $AgentOnly -and $env:ANIX_AGENT_ONLY -eq "1") { $AgentOnly = $true }
 if (-not $WithAnix -and $env:ANIX_WITH_ANIX -eq "1") { $WithAnix = $true }
 if (-not $NoModifyPath -and $env:ANIX_NO_MODIFY_PATH -eq "1") { $NoModifyPath = $true }
 $Token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }
@@ -63,7 +64,7 @@ function Resolve-LatestVersion {
         }
     }
     try {
-        $headers = @{ Accept = "application/vnd.github+json"; "User-Agent" = "anix-tui-installer" }
+        $headers = @{ Accept = "application/vnd.github+json"; "User-Agent" = "anix-agent-installer" }
         if ($Token) { $headers["Authorization"] = "Bearer $Token" }
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
         if ($rel.tag_name -like "v*") { return $rel.tag_name }
@@ -72,13 +73,15 @@ function Resolve-LatestVersion {
         $tag = (& gh release view -R $Repo --json tagName -q .tagName 2>$null)
         if ($LASTEXITCODE -eq 0 -and $tag -and $tag.Trim() -like "v*") { return $tag.Trim() }
     }
-    throw "Failed to resolve latest release tag for $Repo. Set `$env:ANIX_TUI_VERSION or log in with 'gh auth login'."
+    throw "Failed to resolve latest release tag for $Repo. Set `$env:ANIX_AGENT_VERSION or log in with 'gh auth login'."
 }
 
 function Download-ReleaseAssets([string]$DestDir, [string]$ArchiveName) {
     $baseUrl = "https://github.com/$Repo/releases/download/$Version"
     $archiveDest = Join-Path $DestDir $ArchiveName
     $sumsDest = Join-Path $DestDir "SHA256SUMS.txt"
+
+    Remove-Item -Force -ErrorAction SilentlyContinue $archiveDest, $sumsDest
 
     try {
         Invoke-WebRequest -Uri "$baseUrl/$ArchiveName" -OutFile $archiveDest -UseBasicParsing
@@ -96,12 +99,12 @@ function Download-ReleaseAssets([string]$DestDir, [string]$ArchiveName) {
 
     if ($Token) {
         Write-Host "    Direct download unavailable; trying GitHub API token ..."
-        $headers = @{ Authorization = "Bearer $Token"; Accept = "application/vnd.github+json"; "User-Agent" = "anix-tui-installer" }
+        $headers = @{ Authorization = "Bearer $Token"; Accept = "application/vnd.github+json"; "User-Agent" = "anix-agent-installer" }
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/$Version" -Headers $headers
         foreach ($name in @($ArchiveName, "SHA256SUMS.txt")) {
             $asset = $rel.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
             if (-not $asset) { throw "Asset '$name' not found in $Repo release $Version" }
-            $dlHeaders = @{ Authorization = "Bearer $Token"; Accept = "application/octet-stream"; "User-Agent" = "anix-tui-installer" }
+            $dlHeaders = @{ Authorization = "Bearer $Token"; Accept = "application/octet-stream"; "User-Agent" = "anix-agent-installer" }
             Invoke-WebRequest -Uri $asset.url -Headers $dlHeaders -OutFile (Join-Path $DestDir $name) -UseBasicParsing
         }
         return
@@ -165,12 +168,13 @@ $Target = Get-AgentTarget
 if (-not $Version) { $Version = Resolve-LatestVersion }
 if ($Version -notlike "v*") { $Version = "v$Version" }
 
-$Archive = "anix-tui-$Version-$Target.tar.gz"
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("anix-tui-install-" + [guid]::NewGuid().ToString("N"))
+$Stem = "anix-agent-$Version-$Target"
+$Archive = "$Stem.tar.gz"
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("anix-agent-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
-    Write-Host "==> Installing anix-tui $Version ($Target)"
+    Write-Host "==> Installing anix-agent $Version ($Target)"
     Download-ReleaseAssets -DestDir $TmpDir -ArchiveName $Archive
 
     Write-Host "==> Verifying SHA-256 checksum ..."
@@ -180,26 +184,26 @@ try {
     & tar.exe -xzf (Join-Path $TmpDir $Archive) -C $TmpDir
     if ($LASTEXITCODE -ne 0) { throw "tar.exe extraction failed with exit code $LASTEXITCODE" }
 
-    $Stage = Join-Path $TmpDir "anix-tui-$Version-$Target"
-    $TuiSrc = Join-Path $Stage "bin\anix-tui.exe"
-    if (-not (Test-Path $TuiSrc)) {
-        throw "Unexpected archive layout: missing $TuiSrc"
+    $Stage = Join-Path $TmpDir $Stem
+    $BinSrc = Join-Path $Stage "bin\anix-agent.exe"
+    if (-not (Test-Path $BinSrc)) {
+        throw "Unexpected archive layout: missing $BinSrc"
     }
 
     $BinDir = Join-Path $Prefix "bin"
-    $TuiDst = Join-Path $BinDir "anix-tui.exe"
-    Install-Binary $TuiSrc $TuiDst
+    $BinDst = Join-Path $BinDir "anix-agent.exe"
+    Install-Binary $BinSrc $BinDst
 
     if (-not $NoModifyPath) {
         Ensure-UserPath $BinDir
     }
 
-    # Bootstrap underlying `anix` runtime via `anix-tui.exe update --anix-only` (unified Rust installer).
-    if (-not $TuiOnly) {
+    # Bootstrap underlying `anix` runtime via `anix-agent.exe update --anix-only` (unified Rust installer).
+    if (-not $AgentOnly) {
         $hasAnix = (Test-Path (Join-Path $BinDir "anix.exe")) -or ($null -ne (Get-Command anix.exe -ErrorAction SilentlyContinue))
         if (-not $hasAnix -or $WithAnix) {
             Write-Host ""
-            Write-Host "==> Bootstrapping Anix runtime ($AnixRepo) via anix-tui update ..."
+            Write-Host "==> Bootstrapping Anix runtime ($AnixRepo) via anix-agent update ..."
             $updateArgs = @("update", "--anix-only", "--prefix", $Prefix)
             if ($AnixVersion) {
                 $updateArgs += @("--anix-version", $AnixVersion)
@@ -209,9 +213,9 @@ try {
             $prevAnixRepo = $env:ANIX_REPO
             $env:ANIX_REPO = $AnixRepo
             try {
-                & $TuiDst @updateArgs
+                & $BinDst @updateArgs
                 if ($LASTEXITCODE -ne 0) {
-                    throw "anix-tui update --anix-only failed (exit code $LASTEXITCODE). Use -TuiOnly to skip."
+                    throw "anix-agent update --anix-only failed (exit code $LASTEXITCODE). Use -AgentOnly to skip."
                 }
             } finally {
                 $env:ANIX_REPO = $prevAnixRepo
@@ -220,18 +224,19 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Installed anix-tui successfully:"
-    Write-Host "  $(& $TuiDst --version)"
+    Write-Host "Installed anix-agent successfully:"
+    Write-Host "  $(& $BinDst --version)"
     $anixExe = Join-Path $BinDir "anix.exe"
     if (Test-Path $anixExe) {
         Write-Host "  $(& $anixExe --version)"
     }
-    Write-Host "  Binary: $TuiDst"
+    Write-Host "  Binary: $BinDst"
     Write-Host ""
     Write-Host "Next steps:"
     Write-Host "  1. Verify runtime: anix --doctor"
-    Write-Host "  2. Launch TUI:     anix-tui"
-    Write-Host "  3. Future updates: anix-tui update"
+    Write-Host "  2. Launch TUI:     anix-agent"
+    Write-Host "  3. Launch WebUI:   anix-agent web"
+    Write-Host "  4. Future updates: anix-agent update"
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }

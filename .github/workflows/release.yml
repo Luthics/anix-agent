@@ -43,6 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify release version (no -dev)
+        if: github.event_name == 'push'
+        shell: bash
+        run: bash scripts/check-release-version.sh "${GITHUB_REF_NAME}"
+
       - name: Install musl-tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -64,10 +69,10 @@ jobs:
       - name: Verify static linkage (Linux musl)
         if: matrix.musl
         run: |
-          BIN="target/${{ matrix.target }}/release/anix-tui"
+          BIN="target/${{ matrix.target }}/release/anix-agent"
           file "${BIN}"
           if ldd "${BIN}" 2>&1 | grep -q '=>'; then
-            echo "ERROR: anix-tui is dynamically linked" >&2
+            echo "ERROR: anix-agent is dynamically linked" >&2
             exit 1
           fi
 
@@ -79,15 +84,15 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="dev-${GITHUB_SHA::7}"
           fi
-          STAGE="dist/anix-tui-${TAG}-${{ matrix.target }}"
+          STAGE="dist/anix-agent-${TAG}-${{ matrix.target }}"
           BIN_DIR="target/${{ matrix.target }}/release"
 
           install -d -m 0755 "${STAGE}/bin"
-          install -m 0755 "${BIN_DIR}/anix-tui" "${STAGE}/bin/anix-tui"
+          install -m 0755 "${BIN_DIR}/anix-agent" "${STAGE}/bin/anix-agent"
           install -m 0644 LICENSE README.md "${STAGE}/"
 
           mkdir -p artifacts
-          tar -C dist -czf "artifacts/anix-tui-${TAG}-${{ matrix.target }}.tar.gz" "anix-tui-${TAG}-${{ matrix.target }}"
+          tar -C dist -czf "artifacts/anix-agent-${TAG}-${{ matrix.target }}.tar.gz" "anix-agent-${TAG}-${{ matrix.target }}"
 
       - name: Package archive & standalone binary (Windows)
         if: matrix.windows
@@ -98,17 +103,17 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
           }
-          $dirName = "anix-tui-$tag-${{ matrix.target }}"
+          $dirName = "anix-agent-$tag-${{ matrix.target }}"
           $stage = Join-Path "dist" $dirName
           $binDir = "target/${{ matrix.target }}/release"
 
           New-Item -ItemType Directory -Force -Path "$stage/bin", "artifacts" | Out-Null
-          Copy-Item "$binDir/anix-tui.exe" "$stage/bin/anix-tui.exe"
+          Copy-Item "$binDir/anix-agent.exe" "$stage/bin/anix-agent.exe"
           Copy-Item "LICENSE", "README.md" "$stage/"
 
           & tar.exe -C dist -czf "artifacts/$dirName.tar.gz" $dirName
           if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
-          Copy-Item "$binDir/anix-tui.exe" "artifacts/$dirName.exe"
+          Copy-Item "$binDir/anix-agent.exe" "artifacts/$dirName.exe"
 
       - uses: actions/upload-artifact@v4
         with:

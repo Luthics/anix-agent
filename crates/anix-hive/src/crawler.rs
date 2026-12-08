@@ -1,0 +1,925 @@
+//! Federated BFS Mesh Topology Crawler (`GET /v1/topology` with `/v1/health` fallback)
+//! and upstream `/v1/events` SSE subscriber for multi-machine Hive visualization.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::mesh_http::{MeshSharedState, RouteEventRecord, TopologyPeerView, TopologySnapshot};
+
+const CRAWL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CRAWL_NODES: usize = 64;
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteTopology {
+    node_id: String,
+    advertise: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    arch: String,
+    #[serde(default)]
+    uptime_ms: u64,
+    #[serde(default)]
+    inflight: usize,
+    #[serde(default)]
+    relay_connected: bool,
+    #[serde(default)]
+    workbench_available: bool,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    taints: Vec<String>,
+    #[serde(default)]
+    peers: Vec<RemotePeerView>,
+    #[serde(default)]
+    recent_events: Vec<MeshEvent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteHealth {
+    node_id: String,
+    #[serde(default)]
+    advertise: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    arch: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemotePeerView {
+    id: String,
+    endpoint: String,
+    #[serde(default)]
+    scheme: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    taints: Vec<String>,
+    #[serde(default)]
+    is_relay: bool,
+    #[serde(default)]
+    dynamic: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    cost_tier: u8,
+    #[serde(default)]
+    inflight: u32,
+    #[serde(default)]
+    ewma_latency_ms: f64,
+    #[serde(default)]
+    successes: u64,
+    #[serde(default)]
+    failures: u64,
+    #[serde(default)]
+    pheromones: BTreeMap<String, f64>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl From<TopologyPeerView> for RemotePeerView {
+    fn from(p: TopologyPeerView) -> Self {
+        Self {
+            id: p.id,
+            endpoint: p.endpoint,
+            scheme: p.scheme,
+            capabilities: p.capabilities,
+            labels: p.labels,
+            taints: p.taints,
+            is_relay: p.is_relay,
+            dynamic: p.dynamic,
+            enabled: p.enabled,
+            cost_tier: p.cost_tier,
+            inflight: p.inflight,
+            ewma_latency_ms: p.ewma_latency_ms,
+            successes: p.successes,
+            failures: p.failures,
+            pheromones: p.pheromones,
+        }
+    }
+}
+
+impl From<RouteEventRecord> for MeshEvent {
+    fn from(ev: RouteEventRecord) -> Self {
+        Self {
+            seq: ev.seq,
+            ts_ms: ev.ts_ms,
+            kind: ev.kind,
+            node_id: ev.node_id,
+            target: ev.target,
+            peer_id: ev.peer_id,
+            exit_code: ev.exit_code,
+            detail: ev.detail,
+        }
+    }
+}
+
+impl From<TopologySnapshot> for RemoteTopology {
+    fn from(t: TopologySnapshot) -> Self {
+        Self {
+            node_id: t.node_id,
+            advertise: t.advertise,
+            os: t.os,
+            arch: t.arch,
+            uptime_ms: t.uptime_ms,
+            inflight: t.inflight,
+            relay_connected: t.relay_connected,
+            workbench_available: t.workbench_available,
+            capabilities: t.capabilities,
+            labels: t.labels,
+            taints: t.taints,
+            peers: t.peers.into_iter().map(RemotePeerView::from).collect(),
+            recent_events: t.recent_events.into_iter().map(MeshEvent::from).collect(),
+        }
+    }
+}
+
+/// Unified node in the global mesh graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshNode {
+    pub id: String,
+    /// `"gateway"` | `"channel"` | `"spawner"` | `"agent"`
+    pub kind: String,
+    pub online: bool,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub workbench_available: bool,
+    #[serde(default)]
+    pub relay_connected: bool,
+    pub legacy_health_only: bool,
+    pub host_gateway: Option<String>,
+    pub advertise: Option<String>,
+    pub endpoint: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub uptime_ms: Option<u64>,
+    pub inflight: u32,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
+    pub cost_tier: Option<u8>,
+    pub successes: u64,
+    pub failures: u64,
+    pub ewma_latency_ms: Option<f64>,
+    pub pheromones: BTreeMap<String, f64>,
+}
+
+/// Directed edge between two nodes in the global mesh graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshEdge {
+    pub from: String,
+    pub to: String,
+    /// `"mesh"` (cross-machine `anixh://` / `hive://`) or `"local"` (`maildir://` / plugin)
+    pub kind: String,
+    pub scheme: String,
+    #[serde(default)]
+    pub is_relay: bool,
+    pub dynamic: bool,
+    pub enabled: bool,
+    pub inflight: u32,
+    pub ewma_latency_ms: f64,
+    pub successes: u64,
+    pub failures: u64,
+    pub pheromone_avg: f64,
+}
+
+/// Recent routing event collected from any crawled gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub peer_id: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Complete federated mesh snapshot served by `GET /api/hive/mesh` and `GET /api/hive/stream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalMeshView {
+    pub ok: bool,
+    pub entry: String,
+    pub local_node_id: Option<String>,
+    pub crawled_at_ms: u64,
+    pub gateways_crawled: usize,
+    pub errors: Vec<String>,
+    pub nodes: Vec<MeshNode>,
+    pub edges: Vec<MeshEdge>,
+    pub events: Vec<MeshEvent>,
+}
+
+/// Extract canonical `host:port` from `anixh://host:port`, `hive://host:port`, `http://host:port`, or bare `host:port`.
+pub fn normalize_host_port(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("anixh://")
+        .or_else(|| trimmed.strip_prefix("hive://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let host_port = stripped.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() || !host_port.contains(':') {
+        return Err(format!(
+            "invalid gateway address `{raw}` (expected host:port)"
+        ));
+    }
+    Ok(host_port.to_string())
+}
+
+fn is_mesh_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
+    scheme.eq_ignore_ascii_case("anixh")
+        || scheme.eq_ignore_ascii_case("hive")
+        || endpoint.starts_with("anixh://")
+        || endpoint.starts_with("hive://")
+}
+
+fn strip_mesh_scheme(endpoint: &str) -> &str {
+    endpoint
+        .strip_prefix("anixh://")
+        .or_else(|| endpoint.strip_prefix("hive://"))
+        .unwrap_or(endpoint)
+}
+
+fn ingest_topology(
+    topo: RemoteTopology,
+    local_node_id: Option<&str>,
+    nodes: &mut BTreeMap<String, MeshNode>,
+    edges: &mut BTreeMap<(String, String), MeshEdge>,
+    events: &mut Vec<MeshEvent>,
+    visited_addrs: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    let gw_id = topo.node_id.clone();
+    let is_local = local_node_id == Some(gw_id.as_str());
+    if let Ok(adv_norm) = normalize_host_port(&topo.advertise) {
+        visited_addrs.insert(adv_norm);
+    }
+
+    let adv_clean = strip_mesh_scheme(&topo.advertise).to_string();
+    let existing_stats = nodes.get(&gw_id).cloned();
+
+    nodes.insert(
+        gw_id.clone(),
+        MeshNode {
+            id: gw_id.clone(),
+            kind: "gateway".into(),
+            online: true,
+            is_local,
+            workbench_available: topo.workbench_available || is_local,
+            relay_connected: topo.relay_connected,
+            legacy_health_only: false,
+            host_gateway: None,
+            advertise: if adv_clean.is_empty() {
+                None
+            } else {
+                Some(adv_clean.clone())
+            },
+            endpoint: if adv_clean.is_empty() {
+                None
+            } else {
+                Some(format!("anixh://{adv_clean}"))
+            },
+            os: (!topo.os.is_empty()).then_some(topo.os.clone()),
+            arch: (!topo.arch.is_empty()).then_some(topo.arch.clone()),
+            uptime_ms: Some(topo.uptime_ms),
+            inflight: topo.inflight as u32,
+            capabilities: topo.capabilities.clone(),
+            labels: topo.labels.clone(),
+            taints: topo.taints.clone(),
+            cost_tier: existing_stats.as_ref().and_then(|n| n.cost_tier),
+            successes: existing_stats.as_ref().map_or(0, |n| n.successes),
+            failures: existing_stats.as_ref().map_or(0, |n| n.failures),
+            ewma_latency_ms: existing_stats.as_ref().and_then(|n| n.ewma_latency_ms),
+            pheromones: existing_stats.map(|n| n.pheromones).unwrap_or_default(),
+        },
+    );
+
+    for peer in topo.peers {
+        let is_mesh_peer = is_mesh_peer_endpoint(&peer.scheme, &peer.endpoint);
+        let ph_avg = if peer.pheromones.is_empty() {
+            0.50
+        } else {
+            peer.pheromones.values().sum::<f64>() / (peer.pheromones.len() as f64)
+        };
+
+        edges.insert(
+            (gw_id.clone(), peer.id.clone()),
+            MeshEdge {
+                from: gw_id.clone(),
+                to: peer.id.clone(),
+                kind: if is_mesh_peer {
+                    "mesh".into()
+                } else {
+                    "local".into()
+                },
+                scheme: if peer.scheme.is_empty() {
+                    if is_mesh_peer {
+                        "anixh".into()
+                    } else {
+                        "maildir".into()
+                    }
+                } else if peer.scheme.eq_ignore_ascii_case("hive") {
+                    "anixh".into()
+                } else {
+                    peer.scheme.clone()
+                },
+                is_relay: peer.is_relay,
+                dynamic: peer.dynamic,
+                enabled: peer.enabled,
+                inflight: peer.inflight,
+                ewma_latency_ms: peer.ewma_latency_ms,
+                successes: peer.successes,
+                failures: peer.failures,
+                pheromone_avg: ph_avg,
+            },
+        );
+
+        if is_mesh_peer {
+            if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
+                && visited_addrs.insert(next_addr.clone())
+            {
+                queue.push_back(next_addr);
+            }
+            // Merge link metrics onto an already-discovered gateway or insert an offline placeholder.
+            if let Some(existing) = nodes.get_mut(&peer.id) {
+                if existing.ewma_latency_ms.is_none() && peer.ewma_latency_ms > 0.0 {
+                    existing.ewma_latency_ms = Some(peer.ewma_latency_ms);
+                }
+                existing.successes = existing.successes.max(peer.successes);
+                existing.failures = existing.failures.max(peer.failures);
+                if existing.pheromones.is_empty() && !peer.pheromones.is_empty() {
+                    existing.pheromones = peer.pheromones.clone();
+                }
+            } else {
+                let adv = strip_mesh_scheme(&peer.endpoint).to_string();
+                nodes.insert(
+                    peer.id.clone(),
+                    MeshNode {
+                        id: peer.id.clone(),
+                        kind: "gateway".into(),
+                        online: false,
+                        is_local: local_node_id == Some(peer.id.as_str()),
+                        workbench_available: false,
+                        relay_connected: false,
+                        legacy_health_only: false,
+                        host_gateway: None,
+                        advertise: Some(adv.clone()),
+                        endpoint: Some(format!("anixh://{adv}")),
+                        os: peer.labels.get("os").cloned(),
+                        arch: peer.labels.get("arch").cloned(),
+                        uptime_ms: None,
+                        inflight: peer.inflight,
+                        capabilities: peer.capabilities.clone(),
+                        labels: peer.labels.clone(),
+                        taints: peer.taints.clone(),
+                        cost_tier: Some(peer.cost_tier),
+                        successes: peer.successes,
+                        failures: peer.failures,
+                        ewma_latency_ms: Some(peer.ewma_latency_ms),
+                        pheromones: peer.pheromones.clone(),
+                    },
+                );
+            }
+        } else {
+            let kind = classify_local_peer(&peer.id, &peer.capabilities);
+            nodes.insert(
+                peer.id.clone(),
+                MeshNode {
+                    id: peer.id.clone(),
+                    kind: kind.into(),
+                    online: peer.enabled,
+                    is_local: false,
+                    workbench_available: false,
+                    relay_connected: false,
+                    legacy_health_only: false,
+                    host_gateway: Some(gw_id.clone()),
+                    advertise: None,
+                    endpoint: Some(peer.endpoint.clone()),
+                    os: peer.labels.get("os").cloned(),
+                    arch: peer.labels.get("arch").cloned(),
+                    uptime_ms: None,
+                    inflight: peer.inflight,
+                    capabilities: peer.capabilities.clone(),
+                    labels: peer.labels.clone(),
+                    taints: peer.taints.clone(),
+                    cost_tier: Some(peer.cost_tier),
+                    successes: peer.successes,
+                    failures: peer.failures,
+                    ewma_latency_ms: Some(peer.ewma_latency_ms),
+                    pheromones: peer.pheromones.clone(),
+                },
+            );
+        }
+    }
+
+    events.extend(topo.recent_events);
+}
+
+/// Crawl the entire reachable Anix Hive mesh starting directly from the in-process
+/// [`MeshSharedState`] (zero extra HTTP hop for self) and fanning out via BFS to remote peers.
+///
+/// If `entry_override` is `Some` and points to a different gateway address, crawls from that
+/// entry gateway instead.
+pub fn crawl_mesh_from_shared(
+    shared: &MeshSharedState,
+    entry_override: Option<&str>,
+) -> GlobalMeshView {
+    let token = shared.token();
+    let local_topo = shared.topology_snapshot();
+    let local_id = local_topo.node_id.clone();
+    let local_adv = strip_mesh_scheme(&local_topo.advertise).to_string();
+
+    if let Some(custom) = entry_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let same_as_local = custom.eq_ignore_ascii_case(&local_id)
+            || normalize_host_port(custom)
+                .ok()
+                .zip(normalize_host_port(&local_adv).ok())
+                .is_some_and(|(a, b)| a == b);
+        if !same_as_local {
+            let mut view = crawl_mesh(custom, token.as_deref());
+            view.local_node_id = Some(local_id.clone());
+            for n in &mut view.nodes {
+                if n.id == local_id {
+                    n.is_local = true;
+                    n.workbench_available = true;
+                }
+            }
+            return view;
+        }
+    }
+
+    let crawled_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut errors = Vec::new();
+    let mut nodes: BTreeMap<String, MeshNode> = BTreeMap::new();
+    let mut edges: BTreeMap<(String, String), MeshEdge> = BTreeMap::new();
+    let mut events: Vec<MeshEvent> = Vec::new();
+    let mut visited_addrs: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    if let Ok(norm) = normalize_host_port(&local_adv) {
+        visited_addrs.insert(norm);
+    }
+
+    ingest_topology(
+        RemoteTopology::from(local_topo),
+        Some(&local_id),
+        &mut nodes,
+        &mut edges,
+        &mut events,
+        &mut visited_addrs,
+        &mut queue,
+    );
+
+    let mut gateways_crawled = 1usize;
+    crawl_queue(
+        &mut queue,
+        &mut visited_addrs,
+        &mut gateways_crawled,
+        Some(&local_id),
+        token.as_deref(),
+        &mut nodes,
+        &mut edges,
+        &mut events,
+        &mut errors,
+    );
+
+    finalize_view(
+        if local_adv.is_empty() {
+            local_id.clone()
+        } else {
+            format!("anixh://{local_adv}")
+        },
+        Some(local_id),
+        crawled_at_ms,
+        gateways_crawled,
+        errors,
+        nodes,
+        edges,
+        events,
+    )
+}
+
+/// Crawl the entire reachable Anix Hive mesh starting from ANY single gateway node URI/host:port.
+pub fn crawl_mesh(entry: &str, token: Option<&str>) -> GlobalMeshView {
+    let crawled_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut errors = Vec::new();
+    let mut nodes: BTreeMap<String, MeshNode> = BTreeMap::new();
+    let mut edges: BTreeMap<(String, String), MeshEdge> = BTreeMap::new();
+    let mut events: Vec<MeshEvent> = Vec::new();
+    let mut visited_addrs: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    match normalize_host_port(entry) {
+        Ok(addr) => {
+            visited_addrs.insert(addr.clone());
+            queue.push_back(addr);
+        }
+        Err(err) => {
+            return GlobalMeshView {
+                ok: false,
+                entry: entry.to_string(),
+                local_node_id: None,
+                crawled_at_ms,
+                gateways_crawled: 0,
+                errors: vec![err],
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                events: Vec::new(),
+            };
+        }
+    }
+
+    let mut gateways_crawled = 0usize;
+    crawl_queue(
+        &mut queue,
+        &mut visited_addrs,
+        &mut gateways_crawled,
+        None,
+        token,
+        &mut nodes,
+        &mut edges,
+        &mut events,
+        &mut errors,
+    );
+
+    finalize_view(
+        entry.to_string(),
+        None,
+        crawled_at_ms,
+        gateways_crawled,
+        errors,
+        nodes,
+        edges,
+        events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crawl_queue(
+    queue: &mut VecDeque<String>,
+    visited_addrs: &mut BTreeSet<String>,
+    gateways_crawled: &mut usize,
+    local_node_id: Option<&str>,
+    token: Option<&str>,
+    nodes: &mut BTreeMap<String, MeshNode>,
+    edges: &mut BTreeMap<(String, String), MeshEdge>,
+    events: &mut Vec<MeshEvent>,
+    errors: &mut Vec<String>,
+) {
+    while let Some(host_port) = queue.pop_front() {
+        if *gateways_crawled >= MAX_CRAWL_NODES {
+            break;
+        }
+        match fetch_node_topology(&host_port, token) {
+            Ok(NodeFetch::Full(topo)) => {
+                *gateways_crawled += 1;
+                ingest_topology(
+                    topo,
+                    local_node_id,
+                    nodes,
+                    edges,
+                    events,
+                    visited_addrs,
+                    queue,
+                );
+            }
+            Ok(NodeFetch::HealthOnly(h)) => {
+                *gateways_crawled += 1;
+                let gw_id = h.node_id.clone();
+                let adv = if h.advertise.is_empty() {
+                    host_port.clone()
+                } else {
+                    strip_mesh_scheme(&h.advertise).to_string()
+                };
+                nodes.insert(
+                    gw_id.clone(),
+                    MeshNode {
+                        id: gw_id.clone(),
+                        kind: "gateway".into(),
+                        online: true,
+                        is_local: local_node_id == Some(gw_id.as_str()),
+                        workbench_available: false,
+                        relay_connected: false,
+                        legacy_health_only: true,
+                        host_gateway: None,
+                        advertise: Some(adv.clone()),
+                        endpoint: Some(format!("anixh://{adv}")),
+                        os: (!h.os.is_empty()).then_some(h.os),
+                        arch: (!h.arch.is_empty()).then_some(h.arch),
+                        uptime_ms: None,
+                        inflight: 0,
+                        capabilities: h.capabilities,
+                        labels: BTreeMap::new(),
+                        taints: Vec::new(),
+                        cost_tier: None,
+                        successes: 0,
+                        failures: 0,
+                        ewma_latency_ms: None,
+                        pheromones: BTreeMap::new(),
+                    },
+                );
+            }
+            Err(err) => {
+                errors.push(format!("{host_port}: {err}"));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_view(
+    entry: String,
+    local_node_id: Option<String>,
+    crawled_at_ms: u64,
+    gateways_crawled: usize,
+    errors: Vec<String>,
+    nodes: BTreeMap<String, MeshNode>,
+    edges: BTreeMap<(String, String), MeshEdge>,
+    mut events: Vec<MeshEvent>,
+) -> GlobalMeshView {
+    events.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.seq.cmp(&a.seq)));
+    events.truncate(80);
+    GlobalMeshView {
+        ok: gateways_crawled > 0,
+        entry,
+        local_node_id,
+        crawled_at_ms,
+        gateways_crawled,
+        errors,
+        nodes: nodes.into_values().collect(),
+        edges: edges.into_values().collect(),
+        events,
+    }
+}
+
+/// Resolve a remote gateway `node_id` to its `host:port` HTTP address using direct local peers
+/// first, falling back to a federated crawl if the node is reachable multi-hop.
+pub fn resolve_node_http_addr(shared: &MeshSharedState, node_id: &str) -> Option<String> {
+    let topo = shared.topology_snapshot();
+    for p in &topo.peers {
+        if p.id.eq_ignore_ascii_case(node_id)
+            && is_mesh_peer_endpoint(&p.scheme, &p.endpoint)
+            && let Ok(addr) = normalize_host_port(&p.endpoint)
+        {
+            return Some(addr);
+        }
+    }
+    let view = crawl_mesh_from_shared(shared, None);
+    view.nodes.into_iter().find_map(|n| {
+        if n.kind == "gateway" && n.id.eq_ignore_ascii_case(node_id) {
+            n.advertise
+                .as_deref()
+                .or(n.endpoint.as_deref())
+                .and_then(|ep| normalize_host_port(ep).ok())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn classify_local_peer(id: &str, caps: &[String]) -> &'static str {
+    let lower_id = id.to_ascii_lowercase();
+    if lower_id.starts_with("spawner-")
+        || caps
+            .iter()
+            .any(|c| c.to_ascii_lowercase().starts_with("spawn."))
+    {
+        "spawner"
+    } else if lower_id.contains("channel")
+        || lower_id.contains("feishu")
+        || lower_id.contains("telegram")
+        || caps.iter().any(|c| {
+            let l = c.to_ascii_lowercase();
+            l.starts_with("notify.") || l.starts_with("im.")
+        })
+    {
+        "channel"
+    } else {
+        "agent"
+    }
+}
+
+enum NodeFetch {
+    Full(RemoteTopology),
+    HealthOnly(RemoteHealth),
+}
+
+fn fetch_node_topology(host_port: &str, token: Option<&str>) -> Result<NodeFetch, String> {
+    match http_get(host_port, "/v1/topology", token) {
+        Ok((200, body)) => {
+            let topo: RemoteTopology =
+                serde_json::from_slice(&body).map_err(|e| format!("bad /v1/topology JSON: {e}"))?;
+            Ok(NodeFetch::Full(topo))
+        }
+        Ok((404, _)) => {
+            let (status, body) = http_get(host_port, "/v1/health", None)?;
+            if status != 200 {
+                return Err(format!("/v1/health returned HTTP {status}"));
+            }
+            let h: RemoteHealth =
+                serde_json::from_slice(&body).map_err(|e| format!("bad /v1/health JSON: {e}"))?;
+            Ok(NodeFetch::HealthOnly(h))
+        }
+        Ok((status, body)) => Err(format!(
+            "/v1/topology returned HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn http_get(host_port: &str, path: &str, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve failed: {e}"))?
+        .next()
+        .ok_or_else(|| "no resolved address".to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, CRAWL_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(CRAWL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CRAWL_TIMEOUT));
+
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "missing HTTP status".to_string())?;
+    Ok((status, raw[split + 4..].to_vec()))
+}
+
+/// Subscribe to an upstream gateway's `GET /v1/events` SSE stream and invoke `on_push`
+/// whenever a `data:` event arrives (zero client polling).
+pub fn subscribe_upstream_sse(
+    entry: &str,
+    token: Option<&str>,
+    mut on_push: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let host_port = normalize_host_port(entry)?;
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve failed: {e}"))?
+        .next()
+        .ok_or_else(|| "no resolved address".to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, CRAWL_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(CRAWL_TIMEOUT));
+
+    let mut req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: {host_port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
+    );
+    if let Some(tok) = token {
+        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("read status: {e}"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("upstream /v1/events returned HTTP {status}"));
+    }
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return Err("upstream closed during headers".into()),
+            Ok(_) => {
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.starts_with("data:") && !on_push() {
+                    return Ok(());
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => return Err(format!("sse read error: {err}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_anixh_hive_http_and_bare_addresses() {
+        assert_eq!(
+            normalize_host_port("anixh://100.64.0.1:19001").unwrap(),
+            "100.64.0.1:19001"
+        );
+        assert_eq!(
+            normalize_host_port("hive://100.64.0.1:19001/v1/topology").unwrap(),
+            "100.64.0.1:19001"
+        );
+        assert_eq!(
+            normalize_host_port("http://127.0.0.1:19001").unwrap(),
+            "127.0.0.1:19001"
+        );
+        assert_eq!(
+            normalize_host_port("10.0.0.5:19001").unwrap(),
+            "10.0.0.5:19001"
+        );
+        assert!(normalize_host_port("missing-port").is_err());
+    }
+
+    #[test]
+    fn classifies_local_peers_by_id_and_capabilities() {
+        assert_eq!(
+            classify_local_peer("spawner-mac", &["spawn.agent".into()]),
+            "spawner"
+        );
+        assert_eq!(
+            classify_local_peer("channel-feishu", &["notify.human".into()]),
+            "channel"
+        );
+        assert_eq!(
+            classify_local_peer("review-bot", &["code.review".into()]),
+            "agent"
+        );
+    }
+}

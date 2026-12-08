@@ -2,30 +2,34 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use anix_tui::cli::{Cli, SubCommand};
+use anix_agent::cli::{Cli, SubCommand};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(SubCommand::Daemon(args)) => return anix_web::run_daemon(*args),
+        Some(SubCommand::Web(args)) => return anix_web::run(*args),
+        Some(SubCommand::Hive { command }) => return anix_hive::cli::run(*command),
+        Some(SubCommand::Acp { command }) => return anix_acp::cli::run(*command),
         Some(SubCommand::ApproveWrap {
             ipc,
             worker_id,
             wrapped,
-        }) => return anix_tui::approve::run_approve_wrap(&ipc, &worker_id, &wrapped),
+        }) => return anix_agent::approve::run_approve_wrap(&ipc, &worker_id, &wrapped),
         Some(SubCommand::Update {
             check,
             version,
             anix_version,
-            tui_only,
+            agent_only,
             anix_only,
             prefix,
             force,
         }) => {
-            return anix_tui::update::run_update(&anix_tui::update::UpdateOptions {
+            return anix_agent::update::run_update(&anix_agent::update::UpdateOptions {
                 check,
                 version,
                 anix_version,
-                tui_only,
+                agent_only,
                 anix_only,
                 prefix,
                 force,
@@ -34,10 +38,10 @@ fn main() -> ExitCode {
         None => {}
     }
 
-    match anix_tui::app::run_interactive(cli) {
+    match anix_agent::app::run_interactive(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("anix-tui: {err}");
+            eprintln!("anix-agent: {err}");
             ExitCode::FAILURE
         }
     }

@@ -1,28 +1,28 @@
 #!/usr/bin/env sh
-# One-line installer for anix-tui (https://github.com/Luthics/anix-tui)
+# One-line installer for anix-agent (https://github.com/Luthics/anix-agent)
 # Usage (public repo):
-#   curl -fsSL https://raw.githubusercontent.com/Luthics/anix-tui/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Luthics/anix-agent/main/install.sh | sh
 #
 # Usage (private repo, using GitHub CLI or GITHUB_TOKEN/GH_TOKEN):
-#   gh api repos/Luthics/anix-tui/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
+#   gh api repos/Luthics/anix-agent/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 #
 # Options / environment overrides:
-#   --version vX.Y.Z          / ANIX_TUI_VERSION=v0.0.5     Pin anix-tui release tag (default: latest)
+#   --version vX.Y.Z          / ANIX_AGENT_VERSION=v0.0.6   Pin anix-agent release tag (default: latest)
 #   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.14        Pin anix runtime release tag when bootstrapping anix
 #   --prefix DIR              / ANIX_PREFIX=$HOME/.local    Install prefix (default: ~/.local)
-#   --tui-only                / ANIX_TUI_ONLY=1             Install anix-tui only (do not bootstrap anix)
+#   --agent-only              / ANIX_AGENT_ONLY=1           Install anix-agent only (do not bootstrap anix)
 #   --with-anix               / ANIX_WITH_ANIX=1            Install/upgrade anix even if already present
-#   ANIX_TUI_REPO=Luthics/anix-tui
+#   ANIX_AGENT_REPO=Luthics/anix-agent
 #   ANIX_REPO=Luthics/anix
 #   GITHUB_TOKEN / GH_TOKEN   Optional GitHub token (needed if repo is private and `gh` is absent)
 set -eu
 
-REPO="${ANIX_TUI_REPO:-Luthics/anix-tui}"
+REPO="${ANIX_AGENT_REPO:-Luthics/anix-agent}"
 ANIX_REPO="${ANIX_REPO:-Luthics/anix}"
 PREFIX="${ANIX_PREFIX:-$HOME/.local}"
-VERSION="${ANIX_TUI_VERSION:-}"
+VERSION="${ANIX_AGENT_VERSION:-}"
 ANIX_VERSION="${ANIX_VERSION:-}"
-TUI_ONLY="${ANIX_TUI_ONLY:-0}"
+AGENT_ONLY="${ANIX_AGENT_ONLY:-0}"
 WITH_ANIX="${ANIX_WITH_ANIX:-0}"
 TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
@@ -44,14 +44,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 0 ] || { echo "install.sh: --prefix requires an argument" >&2; exit 2; }
       PREFIX="$1"
       ;;
-    --tui-only)
-      TUI_ONLY=1
+    --agent-only)
+      AGENT_ONLY=1
       ;;
     --with-anix)
       WITH_ANIX=1
       ;;
     -h|--help)
-      sed -n '2,17p' "$0" 2>/dev/null || echo "Usage: install.sh [--version vX.Y.Z] [--anix-version vX.Y.Z] [--prefix DIR] [--tui-only | --with-anix]"
+      sed -n '2,17p' "$0" 2>/dev/null || echo "Usage: install.sh [--version vX.Y.Z] [--anix-version vX.Y.Z] [--prefix DIR] [--agent-only | --with-anix]"
       exit 0
       ;;
     *)
@@ -137,7 +137,7 @@ resolve_latest_version() {
       v*) printf '%s' "$tag"; return 0 ;;
     esac
   fi
-  printf '%s' "v0.0.5"
+  die "failed to resolve latest release tag for ${REPO}; pass --version vX.Y.Z or log in with 'gh auth login'"
 }
 
 download_release_assets() {
@@ -145,11 +145,14 @@ download_release_assets() {
   archive_name="$2"
   base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 
+  rm -f "${dest_dir}/${archive_name}" "${dest_dir}/SHA256SUMS.txt"
+
   # Fast path: public direct download
   if fetch "${base_url}/${archive_name}" "${dest_dir}/${archive_name}" 2>/dev/null \
      && fetch "${base_url}/SHA256SUMS.txt" "${dest_dir}/SHA256SUMS.txt" 2>/dev/null; then
     return 0
   fi
+  rm -f "${dest_dir}/${archive_name}" "${dest_dir}/SHA256SUMS.txt"
 
   # Private repo fallback 1: authenticated `gh` CLI
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -212,12 +215,17 @@ TARGET="$(detect_target)"
 if [ -z "$VERSION" ]; then
   VERSION="$(resolve_latest_version)"
 fi
+case "$VERSION" in
+  v*) ;;
+  *) VERSION="v${VERSION}" ;;
+esac
 
-ARCHIVE="anix-tui-${VERSION}-${TARGET}.tar.gz"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/anix-tui-install.XXXXXX")"
+STEM="anix-agent-${VERSION}-${TARGET}"
+ARCHIVE="${STEM}.tar.gz"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/anix-agent-install.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-say "==> Installing anix-tui ${VERSION} (${TARGET})"
+say "==> Installing anix-agent ${VERSION} (${TARGET})"
 download_release_assets "${TMP_DIR}" "${ARCHIVE}"
 
 say "==> Verifying SHA-256 checksum ..."
@@ -225,42 +233,43 @@ verify_sha256 "${TMP_DIR}/${ARCHIVE}" "${TMP_DIR}/SHA256SUMS.txt"
 
 say "==> Extracting and installing into ${PREFIX}/bin ..."
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-STAGE="${TMP_DIR}/anix-tui-${VERSION}-${TARGET}"
-[ -f "${STAGE}/bin/anix-tui" ] || die "unexpected archive layout: missing ${STAGE}/bin/anix-tui"
+STAGE="${TMP_DIR}/${STEM}"
+[ -f "${STAGE}/bin/anix-agent" ] || die "unexpected archive layout: missing ${STAGE}/bin/anix-agent"
 
 mkdir -p "${PREFIX}/bin"
-TMP_BIN="${PREFIX}/bin/.anix-tui.new.$$"
-install -m 0755 "${STAGE}/bin/anix-tui" "${TMP_BIN}"
-mv -f "${TMP_BIN}" "${PREFIX}/bin/anix-tui"
+TMP_BIN="${PREFIX}/bin/.anix-agent.new.$$"
+install -m 0755 "${STAGE}/bin/anix-agent" "${TMP_BIN}"
+mv -f "${TMP_BIN}" "${PREFIX}/bin/anix-agent"
+INSTALLED_BIN="${PREFIX}/bin/anix-agent"
 
-# Bootstrap underlying `anix` runtime via `anix-tui update --anix-only` (unified Rust installer).
-if [ "$TUI_ONLY" != "1" ]; then
+# Bootstrap underlying `anix` runtime via `anix-agent update --anix-only` (unified Rust installer).
+if [ "$AGENT_ONLY" != "1" ]; then
   HAS_ANIX=0
   if [ -x "${PREFIX}/bin/anix" ] || command -v anix >/dev/null 2>&1; then
     HAS_ANIX=1
   fi
   if [ "$HAS_ANIX" = "0" ] || [ "$WITH_ANIX" = "1" ]; then
     say ""
-    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) via anix-tui update ..."
+    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) via anix-agent update ..."
     if [ -n "$ANIX_VERSION" ]; then
-      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-tui" update --anix-only --prefix "${PREFIX}" --anix-version "${ANIX_VERSION}"
+      ANIX_REPO="${ANIX_REPO}" "${INSTALLED_BIN}" update --anix-only --prefix "${PREFIX}" --anix-version "${ANIX_VERSION}"
     elif [ "$WITH_ANIX" = "1" ]; then
-      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-tui" update --anix-only --prefix "${PREFIX}" --force
+      ANIX_REPO="${ANIX_REPO}" "${INSTALLED_BIN}" update --anix-only --prefix "${PREFIX}" --force
     else
-      ANIX_REPO="${ANIX_REPO}" "${PREFIX}/bin/anix-tui" update --anix-only --prefix "${PREFIX}"
+      ANIX_REPO="${ANIX_REPO}" "${INSTALLED_BIN}" update --anix-only --prefix "${PREFIX}"
     fi
   fi
 fi
 
 say ""
-say "Installed anix-tui successfully:"
-say "  $("${PREFIX}/bin/anix-tui" --version)"
+say "Installed anix-agent successfully:"
+say "  $("${INSTALLED_BIN}" --version)"
 if [ -x "${PREFIX}/bin/anix" ]; then
   say "  $("${PREFIX}/bin/anix" --version)"
 elif command -v anix >/dev/null 2>&1; then
   say "  $(anix --version)"
 fi
-say "  Binary: ${PREFIX}/bin/anix-tui"
+say "  Binary: ${INSTALLED_BIN}"
 
 case ":${PATH}:" in
   *":${PREFIX}/bin:"*) ;;
@@ -274,5 +283,6 @@ esac
 say ""
 say "Next steps:"
 say "  1. Verify runtime: anix --doctor"
-say "  2. Launch TUI:     anix-tui"
-say "  3. Future updates: anix-tui update"
+say "  2. Launch TUI:     anix-agent"
+say "  3. Launch WebUI:   anix-agent web"
+say "  4. Future updates: anix-agent update"

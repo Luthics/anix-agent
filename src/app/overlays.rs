@@ -217,6 +217,8 @@ pub(super) struct ImportPicker {
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) status_msg: Option<String>,
+    /// When opened via `/acp load`, `Enter` defaults to true ACP `session/load` instead of static WAL import.
+    pub(super) acp_load_mode: bool,
 }
 
 impl ImportPicker {
@@ -291,7 +293,24 @@ impl Workbench {
         terminal: &mut UiTerminal,
         initial_tab: ImportTab,
     ) -> io::Result<()> {
-        let items = discover_all_sessions(&self.store.home_dir, &self.store.cwd, None);
+        self.open_import_overlay_with_mode(terminal, initial_tab, false)
+    }
+
+    pub(super) fn open_acp_load_overlay(
+        &mut self,
+        terminal: &mut UiTerminal,
+        initial_tab: ImportTab,
+    ) -> io::Result<()> {
+        self.open_import_overlay_with_mode(terminal, initial_tab, true)
+    }
+
+    fn open_import_overlay_with_mode(
+        &mut self,
+        terminal: &mut UiTerminal,
+        initial_tab: ImportTab,
+        acp_load_mode: bool,
+    ) -> io::Result<()> {
+        let items = discover_all_sessions(&self.host.store.home_dir, &self.host.store.cwd, None);
         if items.is_empty() {
             return self.push_notice(
                 terminal,
@@ -305,6 +324,7 @@ impl Workbench {
             query: String::new(),
             selected: 0,
             status_msg: None,
+            acp_load_mode,
         };
         picker.clamp_selection();
         self.overlay = Overlay::Import(picker);
@@ -321,7 +341,7 @@ impl Workbench {
         keep_selected: usize,
         status_msg: Option<String>,
     ) -> MemoryPicker {
-        let cwd = &self.store.cwd;
+        let cwd = &self.host.store.cwd;
         let config_dir = anix_config_dir();
         let memory_dir = anix_memory_dir(cwd);
         let hooks_dir = anix_hooks_pre_context_dir();
@@ -516,7 +536,7 @@ impl Workbench {
         &mut self,
         terminal: &mut UiTerminal,
     ) -> io::Result<()> {
-        let mem_dir = anix_memory_dir(&self.store.cwd);
+        let mem_dir = anix_memory_dir(&self.host.store.cwd);
         let prompt = format!(
             "Please inspect and consolidate the project Auto Memory directory at `{}`:\n\
 1. Read `MEMORY.md` and all `*.md` topic files inside it.\n\
@@ -543,7 +563,7 @@ impl Workbench {
                         "cannot auto-restore non-builtin hook `{name}`; install your script manually"
                     ));
                 }
-                let Some(hook_bin) = resolve_anix_hook_bin(&self.anix_bin) else {
+                let Some(hook_bin) = resolve_anix_hook_bin(&self.host.anix_bin) else {
                     return Err("could not locate `anix-hook` binary in libexec/anix/".into());
                 };
                 crate::platform::enable_builtin_hook(&hook_bin, hook_path)?;
@@ -558,7 +578,7 @@ impl Workbench {
         raw_arg: &str,
     ) -> io::Result<()> {
         let width = self.term_width(terminal).saturating_sub(2).max(28);
-        let cwd = &self.store.cwd;
+        let cwd = &self.host.store.cwd;
         let is_git = std::process::Command::new("git")
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(cwd)
@@ -706,8 +726,8 @@ impl Workbench {
     pub(super) fn open_transcript_overlay(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         let width = self.term_width(terminal).saturating_sub(2).max(28);
         let mut entries: Vec<DetailEntry> = self
-            .workers
-            .get(&self.focused_worker)
+            .session()
+            .focused()
             .map(|st| st.detail_log.clone())
             .unwrap_or_default();
         if entries.is_empty() {
@@ -1043,11 +1063,12 @@ impl Workbench {
                     KeyCode::Char('e') => {
                         let next = !self.expand_details;
                         self.expand_details = next;
-                        let _ = self
-                            .agent_config
-                            .update_and_save(&self.agent_config_path, |c| {
+                        let _ = self.host.agent_config.update_and_save(
+                            &self.host.agent_config_path,
+                            |c| {
                                 c.expand_details = next;
-                            });
+                            },
+                        );
                         viewer.status_msg = Some(format!(
                             "auto-expand default -> {}",
                             if self.expand_details { "on" } else { "off" }
@@ -1380,8 +1401,7 @@ type: project
                         self.submit_memory_consolidation(terminal)?;
                     }
                     KeyCode::Char('c') => {
-                        if self.session_persisted && self.workers.contains_key(&self.focused_worker)
-                        {
+                        if self.session().persisted && self.session().focused().is_some() {
                             self.handle_slash_command(terminal, "/compact")?;
                         } else {
                             self.push_notice(
@@ -1398,6 +1418,7 @@ type: project
             }
             Overlay::Import(mut picker) => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Tab => {
@@ -1458,16 +1479,44 @@ type: project
                         picker.clamp_selection();
                         self.overlay = Overlay::Import(picker);
                     }
-                    KeyCode::Char(c) if !ctrl => {
+                    KeyCode::Char('l') if ctrl => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            self.load_external_via_acp(terminal, &item)?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Enter if alt => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            self.load_external_via_acp(terminal, &item)?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
                         picker.query.push(c);
                         picker.selected = 0;
                         picker.status_msg = None;
                         picker.clamp_selection();
                         self.overlay = Overlay::Import(picker);
                     }
-                    KeyCode::Enter => {
+                    KeyCode::Char('i') if ctrl => {
                         if let Some(item) = picker.selected_item().cloned() {
                             self.import_from_path(terminal, &item.path, Some(item.source))?;
+                        } else {
+                            picker.status_msg = Some("no matching session selected".into());
+                            self.overlay = Overlay::Import(picker);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = picker.selected_item().cloned() {
+                            if picker.acp_load_mode {
+                                self.load_external_via_acp(terminal, &item)?;
+                            } else {
+                                self.import_from_path(terminal, &item.path, Some(item.source))?;
+                            }
                         } else {
                             picker.status_msg = Some("no matching session selected".into());
                             self.overlay = Overlay::Import(picker);
@@ -1682,19 +1731,20 @@ type: project
                             let active_prov = self.focused_provider();
                             let (_, bare) = parse_provider_model_spec(
                                 m,
-                                &self.configured_providers,
+                                &self.host.configured_providers,
                                 active_prov.as_deref(),
                             );
                             let m_owned = m.clone();
                             let bare_owned = bare.clone();
                             let had = self
+                                .host
                                 .agent_state
                                 .recent_models
                                 .iter()
                                 .any(|x| x == &m_owned || x == &bare_owned);
                             if had {
-                                let _ = self.agent_state.update_and_save(
-                                    &self.agent_state_path,
+                                let _ = self.host.agent_state.update_and_save(
+                                    &self.host.agent_state_path,
                                     |st| {
                                         st.remove_recent_model(&m_owned);
                                         st.remove_recent_model(&bare_owned);
@@ -1785,21 +1835,19 @@ type: project
                                 scroll,
                             };
                         } else {
-                            let wid = self.focused_worker.clone();
-                            let (_, cur_leaf) = self.focused_wal_and_leaf();
+                            let wid = self.session().focused_worker.clone();
                             let lid = row.id;
-                            self.respawn_worker(
-                                terminal,
-                                &wid,
-                                None,
-                                Some(Some(lid)),
-                                None,
-                                None,
-                                None,
-                                None,
-                            )?;
-                            if cur_leaf != Some(lid) {
-                                self.record_rewind_notice(cur_leaf, lid, false);
+                            let session_id = self.session().meta.id.clone();
+                            if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
+                                session_id,
+                                leaf_id: lid,
+                            }) {
+                                self.push_notice(
+                                    terminal,
+                                    Color::Red,
+                                    format!("failed rewinding leaf on host: {err}"),
+                                )?;
+                                return Ok(());
                             }
                             self.push_notice(
                                 terminal,
@@ -1838,7 +1886,7 @@ type: project
                 }
             },
             Overlay::Workers { mut selected } => {
-                let ids: Vec<String> = self.workers.keys().cloned().collect();
+                let ids: Vec<String> = self.session().workers.keys().cloned().collect();
                 let subs = self.all_active_subagents();
                 let total_rows = ids.len() + subs.len();
                 if total_rows > 0 && selected >= total_rows {
@@ -1858,14 +1906,28 @@ type: project
                     }
                     KeyCode::Enter => {
                         if let Some(id) = ids.get(selected) {
-                            self.focused_worker = id.clone();
+                            self.session_mut().focused_worker = id.clone();
+                            if self.live_host_client().is_some() && self.session().persisted {
+                                let session_id = self.session().meta.id.clone();
+                                let _ = self.send_host_command(&ClientCommand::FocusWorker {
+                                    session_id,
+                                    worker_id: id.clone(),
+                                });
+                            }
                             self.push_notice(
                                 terminal,
                                 Color::Cyan,
                                 format!("▶ switched focus to worker `{id}`"),
                             )?;
                         } else if let Some((parent_wid, sub)) = subs.get(selected - ids.len()) {
-                            self.focused_worker = parent_wid.clone();
+                            self.session_mut().focused_worker = parent_wid.clone();
+                            if self.live_host_client().is_some() && self.session().persisted {
+                                let session_id = self.session().meta.id.clone();
+                                let _ = self.send_host_command(&ClientCommand::FocusWorker {
+                                    session_id,
+                                    worker_id: parent_wid.clone(),
+                                });
+                            }
                             self.push_notice(
                                 terminal,
                                 Color::Cyan,
@@ -1882,13 +1944,21 @@ type: project
                                 self.hint_line = Some("cannot kill `main` worker".into());
                                 self.overlay = Overlay::Workers { selected };
                             } else {
+                                if self.live_host_client().is_some() && self.session().persisted {
+                                    let session_id = self.session().meta.id.clone();
+                                    let _ = self.send_host_command(&ClientCommand::StopWorker {
+                                        session_id,
+                                        worker_id: id.clone(),
+                                    });
+                                }
                                 let mut iso = WorkerIsolation::Shared;
-                                if let Some(mut w) = self.workers.remove(id) {
+                                if let Some(mut w) = self.session_mut().workers.remove(id) {
                                     w.handle.stop(crate::platform::StopSignal::Terminate);
                                     iso = std::mem::take(&mut w.isolation);
                                 }
-                                if self.focused_worker == *id {
-                                    self.focused_worker = "main".into();
+                                self.text_streamers.remove(id);
+                                if self.session().focused_worker == *id {
+                                    self.session_mut().focused_worker = "main".into();
                                 }
                                 self.push_notice(
                                     terminal,
@@ -1909,7 +1979,7 @@ type: project
                                     crate::platform::StopSignal::Terminate,
                                 );
                             }
-                            if let Some(st) = self.workers.get_mut(parent_wid) {
+                            if let Some(st) = self.session_mut().workers.get_mut(parent_wid) {
                                 st.active_subagents.retain(|s| s.id != sub.id);
                             }
                             self.push_notice(
@@ -1946,10 +2016,17 @@ type: project
                                 updated.title = new_title.clone();
                                 updated.updated_at = now_rfc3339();
                                 if save_session_meta(&sel.session_dir, &updated).is_ok() {
-                                    if updated.id == self.meta.id {
-                                        self.meta.title = new_title.clone();
+                                    if updated.id == self.session().meta.id {
+                                        self.session_mut().meta.title = new_title.clone();
                                     }
-                                    picker.all_items = self.store.list_all_sessions();
+                                    if self.live_host_client().is_some() {
+                                        let _ =
+                                            self.send_host_command(&ClientCommand::RenameSession {
+                                                session_id: updated.id.clone(),
+                                                title: new_title.clone(),
+                                            });
+                                    }
+                                    picker.all_items = self.host.store.list_all_sessions();
                                     picker.status_msg = Some(format!("renamed -> \"{new_title}\""));
                                 }
                             }
@@ -1975,14 +2052,15 @@ type: project
                     ResumeMode::ConfirmDelete => match key.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') => {
                             if let Some(sel) = picker.selected_item().cloned() {
-                                if sel.meta.id == self.meta.id {
+                                if sel.meta.id == self.session().meta.id {
                                     picker.status_msg =
                                         Some("cannot delete the currently active session".into());
-                                } else if let Err(err) = self.store.delete_session(&sel.session_dir)
+                                } else if let Err(err) =
+                                    self.host.store.delete_session(&sel.session_dir)
                                 {
                                     picker.status_msg = Some(format!("delete failed: {err}"));
                                 } else {
-                                    picker.all_items = self.store.list_all_sessions();
+                                    picker.all_items = self.host.store.list_all_sessions();
                                     picker.status_msg =
                                         Some(format!("deleted session {}", sel.meta.id));
                                 }
@@ -2057,7 +2135,7 @@ type: project
                             }
                             KeyCode::F(4) | KeyCode::Delete => {
                                 if let Some(sel) = picker.selected_item() {
-                                    if sel.meta.id == self.meta.id {
+                                    if sel.meta.id == self.session().meta.id {
                                         picker.status_msg = Some(
                                             "cannot delete the currently active session".into(),
                                         );
@@ -2069,11 +2147,12 @@ type: project
                             }
                             KeyCode::Enter => {
                                 if let Some(chosen) = picker.selected_item().cloned() {
-                                    if chosen.meta.id == self.meta.id {
+                                    if chosen.meta.id == self.session().meta.id {
+                                        let cur_id = self.session().meta.id.clone();
                                         self.push_notice(
                                             terminal,
                                             Color::DarkGray,
-                                            format!("already on session {}", self.meta.id),
+                                            format!("already on session {cur_id}"),
                                         )?;
                                     } else {
                                         self.switch_session(
@@ -2108,15 +2187,15 @@ type: project
     }
 
     pub(super) fn config_setting_rows(&self) -> Vec<(&'static str, String)> {
-        let preset_name = if self.agent_config.status_bar == DEFAULT_STATUS_BAR {
+        let preset_name = if self.host.agent_config.status_bar == DEFAULT_STATUS_BAR {
             "default".to_owned()
-        } else if self.agent_config.status_bar == PRESET_MINIMAL {
+        } else if self.host.agent_config.status_bar == PRESET_MINIMAL {
             "minimal".to_owned()
-        } else if self.agent_config.status_bar == PRESET_FULL {
+        } else if self.host.agent_config.status_bar == PRESET_FULL {
             "full".to_owned()
-        } else if self.agent_config.status_bar == PRESET_DSH {
+        } else if self.host.agent_config.status_bar == PRESET_DSH {
             "dsh".to_owned()
-        } else if self.agent_config.status_bar == PRESET_DSH2 {
+        } else if self.host.agent_config.status_bar == PRESET_DSH2 {
             "dsh2".to_owned()
         } else {
             "custom".to_owned()
@@ -2124,33 +2203,33 @@ type: project
         vec![
             (
                 "Bang mode (!cmd)",
-                self.agent_config.bang_mode.as_str().to_owned(),
+                self.host.agent_config.bang_mode.as_str().to_owned(),
             ),
             (
                 "Default approval mode",
-                self.agent_config.default_mode.as_str().to_owned(),
+                self.host.agent_config.default_mode.as_str().to_owned(),
             ),
             (
                 "Auto-resume last session",
-                self.agent_config.auto_resume_last.to_string(),
+                self.host.agent_config.auto_resume_last.to_string(),
             ),
             (
                 "Expand thinking & tools",
-                self.agent_config.expand_details.to_string(),
+                self.host.agent_config.expand_details.to_string(),
             ),
             (
                 "Replay turns on /resume",
-                self.agent_config.replay_turns.to_string(),
+                self.host.agent_config.replay_turns.to_string(),
             ),
             (
                 "Notify after (secs)",
-                if self.agent_config.notify_after_secs == 0 {
+                if self.host.agent_config.notify_after_secs == 0 {
                     "off".to_owned()
                 } else {
-                    format!("{}s", self.agent_config.notify_after_secs)
+                    format!("{}s", self.host.agent_config.notify_after_secs)
                 },
             ),
-            ("Display currency", self.agent_config.currency.clone()),
+            ("Display currency", self.host.agent_config.currency.clone()),
             ("Status bar preset", preset_name),
         ]
     }
@@ -2172,8 +2251,9 @@ type: project
     pub(super) fn toggle_config_setting(&mut self, idx: usize) -> String {
         let mut summary = String::new();
         let _ = self
+            .host
             .agent_config
-            .update_and_save(&self.agent_config_path, |cfg| {
+            .update_and_save(&self.host.agent_config_path, |cfg| {
                 summary = match idx {
                     0 => {
                         cfg.bang_mode = match cfg.bang_mode {
@@ -2241,11 +2321,10 @@ type: project
                 };
             });
         if idx == 1 {
-            self.policy = self.agent_config.default_mode;
-            self.meta.approval_policy = self.policy;
-            self.persist_meta_if_materialized();
+            let next_mode = self.host.agent_config.default_mode;
+            self.set_session_policy(next_mode);
         } else if idx == 3 {
-            self.expand_details = self.agent_config.expand_details;
+            self.expand_details = self.host.agent_config.expand_details;
         }
         summary
     }
@@ -2287,24 +2366,23 @@ type: project
         pt: &RewindPoint,
         action_idx: usize,
     ) -> io::Result<()> {
-        let wid = self.focused_worker.clone();
         let (_, cur_leaf) = self.focused_wal_and_leaf();
         let target = pt.before_leaf.unwrap_or(pt.after_leaf);
 
         match action_idx {
             0 => {
                 // Rewind conversation (Tree WAL only; keep workspace files untouched) & pre-fill prompt.
-                self.respawn_worker(
-                    terminal,
-                    &wid,
-                    None,
-                    Some(Some(target)),
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
-                self.record_rewind_notice(cur_leaf, target, false);
+                let session_id = self.session().meta.id.clone();
+                if let Err(err) = self.send_host_command(&ClientCommand::RewindLeaf {
+                    session_id,
+                    leaf_id: target,
+                }) {
+                    return self.push_notice(
+                        terminal,
+                        Color::Red,
+                        format!("failed rewinding conversation on host: {err}"),
+                    );
+                }
                 self.input.set_text(pt.prompt_text.clone());
                 self.push_notice(
                     terminal,

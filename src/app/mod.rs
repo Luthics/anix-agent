@@ -2,12 +2,13 @@
 //! driving persistent `anix` workers via Maildir, `--trace-fd 9`, and UDS `approve-wrap`.
 
 mod commands;
+mod elicitation;
 mod overlays;
 mod render;
 mod terminal;
 mod util;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -17,20 +18,18 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anix_proto::provider::TokenUsage;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::approve::{
-    ApprovalResponseWire, ApprovalServer, PendingApproval, extract_argv0, try_auto_decide,
-};
+use crate::approve::extract_argv0;
 use crate::cli::{ApprovalPolicy, Cli};
 use crate::config::{
     AgentConfig, AgentState, BangMode, ResolvedEffortProfile, normalize_effort_input,
 };
+use crate::hostclient::{ClientEvent, ClientLinkState, HostClient, ReconnectClient, WakeCallback};
 use crate::import::{
     ExternalSessionSummary, ImportSource, discover_all_sessions, load_external_session,
     write_imported_wal,
@@ -44,14 +43,18 @@ use crate::markdown::{
     render_diff_line, render_markdown, wrap_prefixed_lines,
 };
 use crate::models::{
-    CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, TurnUsageRecord,
-    evaluate_session_cost, format_money, now_unix_secs, parse_rfc3339_unix, query_anix_models,
-    resolve_context_window, resolve_model_price_hint, resolve_session_cost,
+    CachedModel, CostBreakdown, ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money,
+    now_unix_secs, query_anix_models, resolve_context_window, resolve_model_price_hint,
+    resolve_session_cost,
+};
+use crate::proto::{
+    ClientCommand, DeltaField, ServerEvent, TimelineItem, TimelineItemKind, TimelinePatch,
+    WorkerSnapshot,
 };
 use crate::session::{
     ConfiguredProvider, CustomSlashEntry, CustomSlashKind, HistoryEntry, SessionMeta, SessionStore,
     SessionSummary, format_provider_model, format_relative_time, now_rfc3339,
-    parse_provider_model_spec, resolve_anix_bin, save_session_meta,
+    parse_provider_model_spec, resolve_anix_acp_bin, resolve_anix_bin, save_session_meta,
 };
 use crate::statusbar::{
     AVAILABLE_VARS, DEFAULT_STATUS_BAR, PRESET_DSH, PRESET_DSH2, PRESET_FULL, PRESET_MINIMAL,
@@ -62,17 +65,20 @@ use crate::statusbar::{
 use crate::wal_view::{
     ContextBreakdown, DetailEntry, ExportMetadata, ReplayEntry, RewindPoint, WalGraph,
     analyze_wal_context, export_wal_to_markdown, load_last_assistant_reply, load_recent_replay,
-    load_wal_detail_entries, load_wal_reported_cost, load_wal_turn_usages, load_wal_usage_summary,
-    resolve_resumable_leaf,
+    load_wal_detail_entries, resolve_resumable_leaf,
 };
+use crate::workbench::{
+    ApprovalDecision, NoticeSeverity, QueuedApproval, SessionRuntime, ToolRunState, WorkbenchHost,
+    WorkerRuntime,
+};
+#[cfg(test)]
+use crate::workbench::{TurnTpsTracker, apply_live_llm_response_stats, reconcile_cycle_end_turns};
 use crate::worker::{
-    PlanStep, PlanStepStatus, TrackedHold, TrackedSubagent, WorkerEvent, WorkerHandle,
-    WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
+    PlanStep, PlanStepStatus, TrackedSubagent, WorkerHandle, WorkerMessage, WorkerSpec,
 };
-use crate::worktree::{
-    IsolationExitStatus, WorkerIsolation, create_cow_copy, create_git_worktree, finalize_isolation,
-};
+use crate::worktree::{IsolationExitStatus, WorkerIsolation, finalize_isolation};
 
+use elicitation::{ElicitationFormState, ElicitationKeyOutcome};
 use overlays::{
     ConfigPicker, ConfigTab, DiffViewer, HistorySearchPicker, HookState, ImportPicker, ImportTab,
     MemoryEntryKind, MemoryPicker, ModelPicker, Overlay, ResumeMode, ResumePicker, ResumeTab,
@@ -110,410 +116,22 @@ enum AppEvent {
     Paste(String),
     Resize,
     Tick,
-    Worker(WorkerMessage),
-    Approval(PendingApproval),
     BangDone(BangResult),
     ModelsSynced(ModelSyncResult),
+    HostWake,
 }
 
-#[derive(Debug, Clone)]
-struct ToolRunState {
-    id: String,
-    name: String,
-    cmd: String,
-    output: Option<String>,
-    exit_code: Option<i32>,
-    turn_id: Option<u64>,
-    started_at: Instant,
-    duration: Option<Duration>,
-}
-
-/// Tracks per-turn & per-cycle LLM throughput (TPS), TTFT, and non-overlapping LLM vs. tool
-/// durations so tool execution, interactive approval waits, and inter-turn gaps never drag down
-/// status bar TPS.
-#[derive(Debug, Default)]
-pub(super) struct TurnTpsTracker {
-    /// Start of the current LLM API request (`LlmRequestStart`).
-    llm_req_started_at: Option<Instant>,
-    /// Start of current TTFT wait (set on `CycleStart`, `LlmRequestStart`, and when all tools end).
-    turn_wait_since: Option<Instant>,
-    /// Start of the active LLM streaming window (only `Some` while receiving deltas for this turn).
-    stream_started_at: Option<Instant>,
-    /// Timestamp of the latest received delta in this turn (prevents live TPS decay while tool
-    /// call JSON arguments stream silently before `LlmResponse`).
-    stream_last_delta_at: Option<Instant>,
-    /// Streamed reasoning + text characters for the current LLM turn only.
-    stream_chars: usize,
-    /// Wall-clock start of the active tool execution span (`active_tools` transitioning `0 -> 1`).
-    tool_phase_started_at: Option<Instant>,
-    /// Accumulated LLM generation duration (ms) across completed turns in this cycle (excludes
-    /// tool execution, interactive approvals, and inter-turn TTFT gaps).
-    cycle_gen_ms: u64,
-    /// Accumulated LLM request duration (ms) across completed turns in this cycle.
-    cycle_llm_ms: u64,
-    /// Accumulated non-overlapping wall-clock tool execution duration (ms) in this cycle.
-    cycle_tool_ms: u64,
-    pub(super) last_ttft_ms: Option<u64>,
-    pub(super) last_tps: Option<f64>,
-    pub(super) last_llm_ms: Option<u64>,
-    pub(super) last_tool_ms: Option<u64>,
-    pub(super) last_elapsed_ms: Option<u64>,
-}
-
-impl TurnTpsTracker {
-    pub(super) fn on_cycle_start(&mut self, now: Instant) {
-        self.llm_req_started_at = None;
-        self.turn_wait_since = Some(now);
-        self.stream_started_at = None;
-        self.stream_last_delta_at = None;
-        self.stream_chars = 0;
-        self.tool_phase_started_at = None;
-        self.cycle_gen_ms = 0;
-        self.cycle_llm_ms = 0;
-        self.cycle_tool_ms = 0;
-    }
-
-    pub(super) fn on_llm_request_start(&mut self, now: Instant) {
-        // Close any dangling tool span defensively before the next LLM request starts.
-        if let Some(phase_start) = self.tool_phase_started_at.take() {
-            self.cycle_tool_ms = self
-                .cycle_tool_ms
-                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
-        }
-        self.llm_req_started_at = Some(now);
-        self.turn_wait_since = Some(now);
-        self.stream_started_at = None;
-        self.stream_last_delta_at = None;
-        self.stream_chars = 0;
-    }
-
-    pub(super) fn on_stream_delta(&mut self, char_count: usize, now: Instant) {
-        if let Some(since) = self.turn_wait_since.take() {
-            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
-        }
-        if self.stream_started_at.is_none() {
-            self.stream_started_at = Some(now);
-        }
-        self.stream_last_delta_at = Some(now);
-        self.stream_chars = self.stream_chars.saturating_add(char_count);
-    }
-
-    pub(super) fn on_llm_response(&mut self, usage: Option<&TokenUsage>, now: Instant) {
-        let req_ms = self
-            .llm_req_started_at
-            .take()
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        let raw_gen_ms = self
-            .stream_started_at
-            .take()
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        let wait_ms = self
-            .turn_wait_since
-            .take()
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        self.stream_last_delta_at = None;
-        let chars = std::mem::take(&mut self.stream_chars);
-
-        let turn_req_ms = req_ms.or(raw_gen_ms).or(wait_ms);
-        // Prefer pure decode duration (first delta -> llm_response) when streaming lasted >=100ms;
-        // fall back to full request duration for oneshot/single-chunk responses or silent tool calls.
-        let turn_gen_ms = match raw_gen_ms {
-            Some(g) if g >= 100 => Some(g),
-            _ => turn_req_ms
-                .filter(|&r| r > 0)
-                .or_else(|| raw_gen_ms.filter(|&g| g > 0)),
-        };
-
-        if let Some(r) = turn_req_ms {
-            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r);
-        }
-        if let Some(g) = turn_gen_ms {
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(g);
-        }
-
-        if let Some(u) = usage
-            && u.output_tokens > 0
-            && let Some(ms) = turn_gen_ms
-            && ms > 0
-        {
-            self.last_tps = Some(u.output_tokens as f64 / (ms as f64 / 1000.0));
-        } else if chars >= 8
-            && let Some(ms) = raw_gen_ms
-            && ms >= 250
-        {
-            self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
-        }
-    }
-
-    pub(super) fn on_tool_start(&mut self, active_tools_before: usize, now: Instant) {
-        if let Some(since) = self.turn_wait_since.take() {
-            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
-        }
-        // Defensive fallback if a trace stream emits `ToolStart` without a preceding `LlmResponse`:
-        // freeze the current LLM stream window immediately so tool time is never counted in TPS.
-        let had_stream = self.stream_started_at.is_some();
-        if let Some(started) = self.stream_started_at.take() {
-            let end_at = self.stream_last_delta_at.take().unwrap_or(now);
-            let ms = end_at.saturating_duration_since(started).as_millis() as u64;
-            let wall_ms = now.saturating_duration_since(started).as_millis() as u64;
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(wall_ms);
-            let chars = std::mem::take(&mut self.stream_chars);
-            if chars >= 8 && ms >= 250 {
-                self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
-            }
-        } else {
-            self.stream_last_delta_at = None;
-            self.stream_chars = 0;
-        }
-        if let Some(req_start) = self.llm_req_started_at.take() {
-            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
-            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
-            if !had_stream {
-                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
-            }
-        }
-        if active_tools_before == 0 && self.tool_phase_started_at.is_none() {
-            self.tool_phase_started_at = Some(now);
-        }
-    }
-
-    pub(super) fn on_tool_end(&mut self, active_tools_after: usize, now: Instant) {
-        if active_tools_after == 0 {
-            if let Some(phase_start) = self.tool_phase_started_at.take() {
-                self.cycle_tool_ms = self
-                    .cycle_tool_ms
-                    .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
-            }
-            self.turn_wait_since = Some(now);
-        }
-    }
-
-    pub(super) fn on_cycle_end(
-        &mut self,
-        cycle_elapsed: Option<Duration>,
-        cycle_usage: Option<&TokenUsage>,
-        now: Instant,
-    ) {
-        if let Some(phase_start) = self.tool_phase_started_at.take() {
-            self.cycle_tool_ms = self
-                .cycle_tool_ms
-                .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
-        }
-        let had_stream = self.stream_started_at.is_some();
-        if let Some(started) = self.stream_started_at.take() {
-            let ms = now.saturating_duration_since(started).as_millis() as u64;
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(ms);
-        }
-        if let Some(req_start) = self.llm_req_started_at.take() {
-            let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
-            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
-            if !had_stream {
-                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
-            }
-        }
-
-        let total_ms = cycle_elapsed.map(|d| d.as_millis() as u64);
-        let tool_ms = self.cycle_tool_ms;
-        let llm_ms = if self.cycle_llm_ms > 0 {
-            Some(self.cycle_llm_ms)
-        } else {
-            total_ms.map(|tot| tot.saturating_sub(tool_ms))
-        };
-
-        if let Some(tot) = total_ms {
-            self.last_elapsed_ms = Some(tot);
-        }
-        if let Some(llm) = llm_ms {
-            self.last_llm_ms = Some(llm);
-        }
-        self.last_tool_ms = Some(tool_ms);
-
-        if let Some(cu) = cycle_usage
-            && cu.output_tokens > 0
-        {
-            let denom_ms = if self.cycle_gen_ms >= 100 {
-                Some(self.cycle_gen_ms)
-            } else {
-                llm_ms
-                    .filter(|&ms| ms > 0)
-                    .or_else(|| (self.cycle_gen_ms > 0).then_some(self.cycle_gen_ms))
-            };
-            if let Some(ms) = denom_ms {
-                self.last_tps = Some(cu.output_tokens as f64 / (ms as f64 / 1000.0));
-            }
-        }
-
-        self.turn_wait_since = None;
-        self.stream_started_at = None;
-        self.stream_last_delta_at = None;
-        self.stream_chars = 0;
-        self.llm_req_started_at = None;
-        self.tool_phase_started_at = None;
-    }
-
-    pub(super) fn on_abort_or_idle(&mut self) {
-        self.turn_wait_since = None;
-        self.stream_started_at = None;
-        self.stream_last_delta_at = None;
-        self.stream_chars = 0;
-        self.llm_req_started_at = None;
-        self.tool_phase_started_at = None;
-    }
-
-    pub(super) fn live_tps(
-        &self,
-        busy: bool,
-        has_active_tools: bool,
-        awaiting_approval: bool,
-    ) -> Option<f64> {
-        if busy
-            && !has_active_tools
-            && !awaiting_approval
-            && let Some(since) = self.stream_started_at
-            && let Some(last_delta) = self.stream_last_delta_at
-            && self.stream_chars >= 8
-        {
-            let secs = last_delta.saturating_duration_since(since).as_secs_f64();
-            if secs >= 0.25 {
-                // Approximate ~3.5 chars/token over the exact [first_delta, last_delta] window
-                // until exact `llm_response` / `cycle_usage` arrives.
-                return Some((self.stream_chars as f64 / 3.5) / secs);
-            }
-        }
-        self.last_tps
-    }
-}
-
-struct WorkerUiState {
-    handle: WorkerHandle,
-    streaming_reasoning: String,
-    receiving_reasoning: bool,
-    compacting: bool,
-    text_streamer: MarkdownStreamer,
-    turn_reply_buf: String,
-    last_assistant_reply: String,
-    active_tools: Vec<ToolRunState>,
-    active_subagents: Vec<TrackedSubagent>,
-    plan_steps: Vec<PlanStep>,
-    isolation: WorkerIsolation,
-    awaiting_user_cycle: bool,
-    busy_since: Option<Instant>,
-    tps: TurnTpsTracker,
-    total_turns: u64,
-    /// Turns already counted live via `LlmResponse` within the active cycle (reconciled on `CycleEnd`).
-    cycle_turns_seen: u64,
-    total_tools: u64,
-    last_exit_code: Option<i32>,
-    queued_steering: Vec<String>,
-    detail_log: Vec<DetailEntry>,
-    /// Per-turn LLM usage records (with timestamps & model identity) for accurate tiered /
-    /// time-scheduled / expression billing across turns.
-    turn_usage_log: Vec<TurnUsageRecord>,
-}
-
-impl WorkerUiState {
-    fn new(mut handle: WorkerHandle) -> Self {
-        // Pre-seed resumed session stats directly from WAL so status bar & `/context` reflect
-        // prior usage immediately on frame 1 (overridden authoritatively once `RunStart` arrives).
-        let (wal_usage, wal_ctx) =
-            load_wal_usage_summary(&handle.spec.wal_path, handle.current_leaf);
-        if wal_usage.input_tokens > 0 || wal_usage.output_tokens > 0 {
-            handle.session_usage = wal_usage;
-        }
-        handle.session_cost_usd = load_wal_reported_cost(&handle.spec.wal_path);
-        let turn_usage_log = load_wal_turn_usages(
-            &handle.spec.wal_path,
-            handle.current_leaf,
-            handle.spec.provider.as_deref(),
-            handle.spec.model.as_deref().unwrap_or(""),
-        );
-        if let Some(tokens) = wal_ctx {
-            handle.context = Some(anix_proto::trace::ContextWatermark {
-                tokens,
-                max_tokens: handle.spec.max_tokens.unwrap_or(256_000),
-            });
-        }
-        Self {
-            handle,
-            streaming_reasoning: String::new(),
-            receiving_reasoning: false,
-            compacting: false,
-            text_streamer: MarkdownStreamer::new(),
-            turn_reply_buf: String::new(),
-            last_assistant_reply: String::new(),
-            active_tools: Vec::new(),
-            active_subagents: Vec::new(),
-            plan_steps: Vec::new(),
-            isolation: WorkerIsolation::Shared,
-            awaiting_user_cycle: false,
-            busy_since: None,
-            tps: TurnTpsTracker::default(),
-            total_turns: 0,
-            cycle_turns_seen: 0,
-            total_tools: 0,
-            last_exit_code: None,
-            queued_steering: Vec::new(),
-            detail_log: Vec::new(),
-            turn_usage_log,
-        }
-    }
-
-    fn push_detail(&mut self, entry: DetailEntry) {
-        self.detail_log.push(entry);
-        if self.detail_log.len() > 60 {
-            self.detail_log.drain(0..self.detail_log.len() - 60);
-        }
-    }
-}
-
-/// Apply per-turn `LlmResponse` telemetry live to the focused worker's session usage, context
-/// watermark, and turn counter so the status bar stays accurate throughout long multi-tool cycles
-/// before `CycleEnd` arrives with the kernel's authoritative snapshot.
-fn apply_live_llm_response_stats(
-    session_usage: &mut TokenUsage,
-    session_cost_usd: &mut Option<f64>,
-    context: &mut Option<anix_proto::trace::ContextWatermark>,
-    fallback_max_tokens: u32,
-    total_turns: &mut u64,
-    cycle_turns_seen: &mut u64,
-    usage: Option<&TokenUsage>,
-) {
-    *total_turns = total_turns.saturating_add(1);
-    *cycle_turns_seen = cycle_turns_seen.saturating_add(1);
-    if let Some(u) = usage {
-        session_usage.add_assign(u);
-        if let Some(c) = u.cost.filter(|v| v.is_finite() && *v >= 0.0) {
-            *session_cost_usd = Some(session_cost_usd.unwrap_or(0.0) + c);
-        }
-        let ctx_tokens = u.input_tokens.saturating_add(u.output_tokens);
-        if ctx_tokens > 0 {
-            let max_tokens = context
-                .as_ref()
-                .map(|c| c.max_tokens)
-                .filter(|&m| m > 0)
-                .unwrap_or(if fallback_max_tokens > 0 {
-                    fallback_max_tokens
-                } else {
-                    256_000
-                });
-            *context = Some(anix_proto::trace::ContextWatermark {
-                tokens: ctx_tokens,
-                max_tokens,
-            });
-        }
-    }
-}
-
-/// Reconcile `CycleEnd.turns` against turns already counted live on `LlmResponse` so turns are
-/// neither missed (when a trace omits `llm_response`) nor double-counted.
-fn reconcile_cycle_end_turns(
-    total_turns: &mut u64,
-    cycle_turns_seen: &mut u64,
-    reported_turns: u32,
-) {
-    let remaining = u64::from(reported_turns).saturating_sub(*cycle_turns_seen);
-    *total_turns = total_turns.saturating_add(remaining);
-    *cycle_turns_seen = 0;
+/// CLI options retained so [`ReconnectClient`] can lazily auto-start a fresh local
+/// `anix-agent daemon` if the daemon exits or upgrades.
+#[derive(Clone)]
+struct DaemonLaunchOpts {
+    cwd: PathBuf,
+    config: Option<PathBuf>,
+    shell: Option<String>,
+    mode: Option<ApprovalPolicy>,
+    anix_bin: Option<PathBuf>,
+    acp_bin: Option<PathBuf>,
+    sandbox: Option<String>,
 }
 
 enum ApprovalSubMode {
@@ -522,52 +140,47 @@ enum ApprovalSubMode {
     EditCmd { buf: String },
 }
 
-struct ActiveApproval {
-    pending: PendingApproval,
-    submode: ApprovalSubMode,
+fn severity_to_color(severity: NoticeSeverity) -> Color {
+    match severity {
+        NoticeSeverity::Info => Color::Cyan,
+        NoticeSeverity::Success => Color::Green,
+        NoticeSeverity::Muted => Color::DarkGray,
+        NoticeSeverity::Warning => Color::Yellow,
+        NoticeSeverity::Error => Color::Red,
+        NoticeSeverity::Accent => Color::Magenta,
+    }
 }
 
+/// Interactive Inline TUI frontend layered cleanly on top of [`WorkbenchHost`] and
+/// [`SessionRuntime`]. Only terminal-specific state (Ratatui streamers, input box, overlays,
+/// approval edit cursor, spinner) lives here.
 struct Workbench {
-    store: SessionStore,
-    anix_bin: PathBuf,
-    config_file: Option<PathBuf>,
-    base_shell: Option<String>,
-    sandbox: Option<String>,
-    approval_server: ApprovalServer,
+    host: WorkbenchHost,
+    /// TUI-only incremental Markdown streamers keyed by worker ID.
+    text_streamers: BTreeMap<String, MarkdownStreamer>,
+    /// TUI-only input cursor mode for the currently displayed front approval.
+    approval_submode: ApprovalSubMode,
+    /// TUI-only interactive form/URL state for the currently displayed front ACP elicitation.
+    elicitation_form: Option<ElicitationFormState>,
+
     worker_event_tx: mpsc::Sender<WorkerMessage>,
     app_tx: mpsc::Sender<AppEvent>,
 
-    agent_config_path: PathBuf,
-    agent_config: AgentConfig,
-    agent_state_path: PathBuf,
-    agent_state: AgentState,
-    models_file_path: PathBuf,
-    models_file: ModelsFile,
-    models_cache: ModelsCacheFile,
-    configured_providers: Vec<ConfiguredProvider>,
-    kernel_default_provider: Option<String>,
-    kernel_default_model: Option<String>,
-    models_refreshing: bool,
+    /// Auto-reconnecting thin client attached to the authoritative `anix-agent daemon` socket.
+    reconnect_client: ReconnectClient,
+    /// CLI options used to lazily auto-spawn a local daemon in default mode (when `allow_auto_spawn`).
+    daemon_opts: DaemonLaunchOpts,
+    /// Authoritative remote timeline items indexed by `TimelineItem.id` (drives incremental patch rendering).
+    remote_items: HashMap<String, TimelineItem>,
+    /// Timeline item IDs already committed to terminal scrollback (prevents duplicate prints on reconnect).
+    printed_items: HashSet<String>,
+    /// Prompts submitted by this TUI in attached mode, used to suppress printing our own
+    /// echoed `TimelineItem::UserMessage` while still printing prompts sent from WebUI/other TUIs.
+    local_submitted_prompts: VecDeque<(String, String)>,
 
-    session_dir: PathBuf,
-    meta: SessionMeta,
-    /// False for a fresh in-memory draft session until the user actually sends their first message.
-    session_persisted: bool,
-    /// One-shot `<system_notice type="conversation_rewind">` prepended to the next user prompt after
-    /// `/rewind` or switching to a historical `/tree` leaf (disk files are intentionally not reverted).
-    pending_rewind_notice: Option<String>,
     /// Last persisted session `(id, title)` cleared via `/clear` or `/new`, shown at the top as `/resume <id>`.
     last_cleared_session: Option<(String, String)>,
-    draft_model: String,
-    draft_provider: String,
-    draft_max_tokens: u32,
-    policy: ApprovalPolicy,
-    always_allowed: HashSet<String>,
     expand_details: bool,
-
-    workers: BTreeMap<String, WorkerUiState>,
-    focused_worker: String,
-    next_worker_seq: u32,
 
     input: InputBox,
     history_entries: Vec<HistoryEntry>,
@@ -578,8 +191,6 @@ struct Workbench {
     hint_line: Option<String>,
     running_bang_cmd: Option<String>,
     pending_bang_context: Vec<String>,
-    approval_queue: VecDeque<PendingApproval>,
-    active_approval: Option<ActiveApproval>,
     overlay: Overlay,
 
     spinner_idx: usize,
@@ -593,17 +204,21 @@ struct Workbench {
     should_quit: bool,
 }
 
-/// Check whether an OS PID is still alive without signaling it.
-pub(super) fn pid_is_alive(pid: u32) -> bool {
-    crate::platform::pid_is_alive(pid)
-}
-
-/// Boot and run the interactive `anix-tui` Inline TUI workbench.
+/// Boot and run the interactive `anix-agent` Inline TUI workbench.
 pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cwd = std::env::current_dir()?;
     let store = SessionStore::open(&cwd)?;
     let anix_bin = resolve_anix_bin(cli.anix_bin.as_deref())?;
-    let (agent_config_path, agent_config, config_warn) = AgentConfig::load_or_init();
+    let acp_bin_explicit = cli.acp_bin.clone();
+    let acp_bin = if cli.acp.is_some() || acp_bin_explicit.is_some() {
+        Some(resolve_anix_acp_bin(acp_bin_explicit.as_deref())?)
+    } else {
+        resolve_anix_acp_bin(None).ok()
+    };
+    let (agent_config_path, mut agent_config, config_warn) = AgentConfig::load_or_init();
+    if let Some(mt) = cli.max_turns {
+        agent_config.max_turns = Some(mt);
+    }
     let (agent_state_path, agent_state) = AgentState::load_default();
     let (models_file_path, models_file, models_warn) = ModelsFile::load_default();
     let models_cache = ModelsCacheFile::load_default();
@@ -647,7 +262,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     });
 
     let (session_dir, mut meta, is_resumed) = if let Some(ref query) = effective_resume {
-        match store.find_session(query) {
+        match store.find_session_for_acp(query, cli.acp.as_deref()) {
             Some((dir, mut m)) => {
                 if let Some(ref a) = cli.agent {
                     m.agent_path = store.resolve_agent_path(Some(a))?;
@@ -664,6 +279,15 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 (dir, m, true)
             }
             None => {
+                if cli.resume.is_some() && query != "latest" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "no session matching `{query}` found (checked session ID, acp_session_id, and external_session_id; run `/resume` to list sessions)"
+                        ),
+                    )
+                    .into());
+                }
                 let agent_path = store.resolve_agent_path(cli.agent.as_deref())?;
                 let (dir, m) = store.draft_session(
                     agent_path,
@@ -680,6 +304,17 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         (dir, m, false)
     };
 
+    if let Some(ref acp_prof) = cli.acp {
+        let trimmed = acp_prof.trim();
+        if !trimmed.is_empty() {
+            let changed = meta.acp_profile.as_deref() != Some(trimmed);
+            meta.acp_profile = Some(trimmed.to_owned());
+            meta.provider = Some(format!("acp:{trimmed}"));
+            if changed {
+                meta.acp_session_id = None;
+            }
+        }
+    }
     if effective_mode != meta.approval_policy && !is_resumed {
         meta.approval_policy = effective_mode;
     }
@@ -692,24 +327,55 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
-    let (worker_tx, worker_rx) = mpsc::channel::<WorkerMessage>();
+    let (worker_tx, _worker_rx) = mpsc::channel::<WorkerMessage>();
 
-    // Forward all worker trace/stderr events into the unified event loop.
-    let tx_w = app_tx.clone();
-    thread::spawn(move || {
-        while let Ok(ev) = worker_rx.recv() {
-            if tx_w.send(AppEvent::Worker(ev)).is_err() {
-                break;
-            }
-        }
+    let daemon_opts = DaemonLaunchOpts {
+        cwd: cwd.clone(),
+        config: cli.config.clone(),
+        shell: cli.shell.clone(),
+        mode: cli.mode,
+        anix_bin: cli.anix_bin.clone(),
+        acp_bin: cli.acp_bin.clone(),
+        sandbox: cli.sandbox.clone(),
+    };
+    let wake_tx = app_tx.clone();
+    let wake_cb: WakeCallback = Arc::new(move || {
+        let _ = wake_tx.send(AppEvent::HostWake);
     });
 
-    // Start session-scoped 0600 UDS approval server.
-    let tx_a = app_tx.clone();
-    let approval_server = ApprovalServer::start(&store.runtime_dir, move |pending| {
-        let _ = tx_a.send(AppEvent::Approval(pending));
-    })?;
+    // Resolve host daemon attachment BEFORE entering raw terminal mode.
+    // TUI is strictly a thin client: `--attach <path>` connects without auto-spawn; default mode
+    // connects to or auto-spawns the local `anix-agent daemon`.
+    let reconnect_client: ReconnectClient = if let Some(ref raw_path) = cli.attach {
+        let path = if raw_path.as_os_str().is_empty() {
+            HostClient::default_socket_path()
+        } else {
+            raw_path.clone()
+        };
+        let client = HostClient::connect_with_wake(&path, Some(Arc::clone(&wake_cb)))
+            .map_err(|err| format!("failed to attach to host socket {}: {err}", path.display()))?;
+        ReconnectClient::from_connected(client, false, Some(wake_cb))
+    } else {
+        let default_sock = HostClient::default_socket_path();
+        let client =
+            match HostClient::try_connect_with_wake(&default_sock, Some(Arc::clone(&wake_cb))) {
+                Some(client) => client,
+                None => spawn_detached_host_daemon(
+                    &daemon_opts,
+                    &default_sock,
+                    Some(Arc::clone(&wake_cb)),
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to connect or auto-start host daemon at {}: {err}",
+                        default_sock.display()
+                    )
+                })?,
+            };
+        ReconnectClient::from_connected(client, true, Some(wake_cb))
+    };
 
+    // Thin-client TUI relies on the host daemon's `ApprovalServer` (no local UDS socket needed).
     // Enter raw mode & initialize dynamic-height inline viewport (NO alternate screen hijack!).
     let _guard = TerminalGuard::enter()?;
     let mut terminal = DynamicInlineTerminal::enter()?;
@@ -798,15 +464,26 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let history_entries = store.load_input_history(500);
     let mut input = InputBox::new();
     input.load_history(history_entries.iter().map(|e| e.text.clone()).collect());
-    let mut app = Workbench {
+    let acp_replay_pending = is_resumed && meta.acp_profile.is_some();
+    let initial_session = SessionRuntime::new(
+        session_dir,
+        meta,
+        is_resumed,
+        draft_model,
+        draft_provider,
+        draft_max_tokens,
+        policy,
+        always_allowed,
+        acp_replay_pending,
+    );
+    let host = WorkbenchHost::new(
         store,
         anix_bin,
-        config_file: cli.config,
-        base_shell: cli.shell,
-        sandbox: cli.sandbox,
-        approval_server,
-        worker_event_tx: worker_tx,
-        app_tx,
+        acp_bin,
+        cli.config,
+        cli.shell,
+        cli.sandbox,
+        None,
         agent_config_path,
         agent_config,
         agent_state_path,
@@ -817,21 +494,22 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         configured_providers,
         kernel_default_provider,
         kernel_default_model,
-        models_refreshing: false,
-        session_dir,
-        meta,
-        session_persisted: is_resumed,
-        pending_rewind_notice: None,
+        initial_session,
+    );
+    let mut app = Workbench {
+        host,
+        text_streamers: BTreeMap::new(),
+        approval_submode: ApprovalSubMode::Choose,
+        elicitation_form: None,
+        worker_event_tx: worker_tx,
+        app_tx,
+        reconnect_client,
+        daemon_opts,
+        remote_items: HashMap::new(),
+        printed_items: HashSet::new(),
+        local_submitted_prompts: VecDeque::new(),
         last_cleared_session: None,
-        draft_model,
-        draft_provider,
-        draft_max_tokens,
-        policy,
-        always_allowed,
         expand_details,
-        workers: BTreeMap::new(),
-        focused_worker: "main".into(),
-        next_worker_seq: 1,
         input,
         history_entries,
         stashed_prompt: None,
@@ -841,8 +519,6 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         hint_line: None,
         running_bang_cmd: None,
         pending_bang_context: Vec::new(),
-        approval_queue: VecDeque::new(),
-        active_approval: None,
         overlay: Overlay::None,
         spinner_idx: 0,
         hostname,
@@ -856,8 +532,13 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
 
     app.print_banner(&mut terminal, is_resumed)?;
+    app.poll_host_client(&mut terminal)?;
     if is_resumed {
-        app.replay_active_wal(&mut terminal)?;
+        if app.session().meta.acp_profile.is_none() {
+            app.replay_active_wal(&mut terminal)?;
+        }
+        app.spawn_main_worker(&mut terminal)?;
+    } else if app.session().meta.acp_profile.is_some() {
         app.spawn_main_worker(&mut terminal)?;
     }
 
@@ -895,17 +576,14 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
             AppEvent::Tick => {
                 app.on_tick(&mut terminal)?;
             }
-            AppEvent::Worker(wev) => {
-                app.handle_worker_event(&mut terminal, wev)?;
-            }
-            AppEvent::Approval(pending) => {
-                app.handle_incoming_approval(&mut terminal, pending)?;
-            }
             AppEvent::BangDone(res) => {
                 app.handle_bang_done(&mut terminal, res)?;
             }
             AppEvent::ModelsSynced(res) => {
                 app.handle_models_synced(res);
+            }
+            AppEvent::HostWake => {
+                app.poll_host_client(&mut terminal)?;
             }
         }
         // Drain any immediately queued events before redrawing to keep streaming ultra-smooth.
@@ -915,10 +593,9 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(AppEvent::Paste(raw)) => app.handle_paste(&mut terminal, raw),
                 Ok(AppEvent::Resize) => terminal.on_resize(),
                 Ok(AppEvent::Tick) => app.on_tick(&mut terminal)?,
-                Ok(AppEvent::Worker(w)) => app.handle_worker_event(&mut terminal, w)?,
-                Ok(AppEvent::Approval(a)) => app.handle_incoming_approval(&mut terminal, a)?,
                 Ok(AppEvent::BangDone(r)) => app.handle_bang_done(&mut terminal, r)?,
                 Ok(AppEvent::ModelsSynced(r)) => app.handle_models_synced(r),
+                Ok(AppEvent::HostWake) => app.poll_host_client(&mut terminal)?,
                 Err(_) => break,
             }
         }
@@ -942,8 +619,1116 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
 }
 
 impl Workbench {
+    pub(super) fn session(&self) -> &SessionRuntime {
+        self.host.active_session()
+    }
+
+    pub(super) fn session_mut(&mut self) -> &mut SessionRuntime {
+        self.host.active_session_mut()
+    }
+
+    pub(super) fn streamer(&self, worker_id: &str) -> Option<&MarkdownStreamer> {
+        self.text_streamers.get(worker_id)
+    }
+
+    pub(super) fn streamer_mut(&mut self, worker_id: &str) -> &mut MarkdownStreamer {
+        self.text_streamers.entry(worker_id.to_owned()).or_default()
+    }
+
+    pub(super) fn reset_streamer(&mut self, worker_id: &str) {
+        if let Some(s) = self.text_streamers.get_mut(worker_id) {
+            s.reset();
+        }
+    }
+
+    pub(super) fn clear_streamers(&mut self) {
+        self.text_streamers.clear();
+    }
+
+    pub(super) fn active_approval(&self) -> Option<&QueuedApproval> {
+        self.session().approvals.front()
+    }
+
+    pub(super) fn has_active_approval(&self) -> bool {
+        !self.session().approvals.is_empty()
+    }
+
+    pub(super) fn has_active_elicitation(&self) -> bool {
+        !self.session().elicitations.is_empty()
+    }
+
+    pub(super) fn sync_elicitation_form(&mut self) {
+        let front = self.session().elicitations.front().map(|e| e.summary());
+        match front {
+            Some(summary) => {
+                if self
+                    .elicitation_form
+                    .as_ref()
+                    .is_none_or(|f| f.elicitation_id != summary.elicitation_id)
+                {
+                    self.elicitation_form = Some(ElicitationFormState::from_summary(&summary));
+                }
+            }
+            None => {
+                self.elicitation_form = None;
+            }
+        }
+    }
+
+    pub(super) fn resolve_front_elicitation(
+        &mut self,
+        terminal: &mut UiTerminal,
+        decision: workbench_proto::ElicitationDecision,
+    ) -> io::Result<()> {
+        let Some(front) = self.session().elicitations.front() else {
+            self.elicitation_form = None;
+            return Ok(());
+        };
+        let elicitation_id = front.elicitation_id.clone();
+        let session_id = self.session().meta.id.clone();
+        let is_remote = front.remote;
+
+        let summary_label = match &decision {
+            workbench_proto::ElicitationDecision::Accept { content } => {
+                if content.is_empty() {
+                    "accepted".to_owned()
+                } else {
+                    let pairs: Vec<String> =
+                        content.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("answered ({})", truncate_single_line(&pairs.join(", "), 64))
+                }
+            }
+            workbench_proto::ElicitationDecision::Decline => "declined".to_owned(),
+            workbench_proto::ElicitationDecision::Cancel => "cancelled".to_owned(),
+        };
+
+        if is_remote {
+            self.session_mut()
+                .elicitations
+                .dismiss_remote(&elicitation_id);
+            if let Err(err) = self.send_host_command(&ClientCommand::ResolveElicitation {
+                session_id,
+                elicitation_id: elicitation_id.clone(),
+                decision,
+            }) {
+                self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed sending elicitation answer to host: {err}"),
+                )?;
+            }
+        } else {
+            self.session_mut()
+                .elicitations
+                .resolve_by_id(&elicitation_id, decision);
+        }
+        self.sync_elicitation_form();
+        self.push_notice(
+            terminal,
+            Color::DarkGray,
+            format!("◈ question {elicitation_id}: {summary_label}"),
+        )
+    }
+
+    pub(super) fn live_host_client(&self) -> Option<HostClient> {
+        self.reconnect_client.raw_client()
+    }
+
+    pub(super) fn send_host_command(&self, cmd: &ClientCommand) -> io::Result<()> {
+        let Some(client) = self.live_host_client() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "not connected to host daemon (reconnecting…)",
+            ));
+        };
+        client.send(cmd)
+    }
+
+    pub(super) fn reconnect_host_now(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        self.reconnect_client.trigger_reconnect_now();
+        self.push_notice(
+            terminal,
+            Color::Cyan,
+            format!(
+                "◈ reconnecting to host daemon at {}…",
+                self.reconnect_client.socket_path().display()
+            ),
+        )?;
+        self.poll_host_client(terminal)
+    }
+
+    pub(super) fn poll_host_client(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        let opts = self.daemon_opts.clone();
+        let events = self
+            .reconnect_client
+            .poll(|sock, wake| spawn_detached_host_daemon(&opts, sock, wake));
+        for ev in events {
+            match ev {
+                ClientEvent::Connected {
+                    info,
+                    reconnected,
+                    pid_changed,
+                } => {
+                    let msg = if reconnected {
+                        if pid_changed {
+                            format!(
+                                "◈ reconnected to restarted host daemon (pid={}@{})",
+                                info.pid, info.hostname
+                            )
+                        } else {
+                            format!(
+                                "◈ reconnected to host daemon (pid={}@{})",
+                                info.pid, info.hostname
+                            )
+                        }
+                    } else {
+                        format!(
+                            "◈ attached to host daemon (pid={}@{})",
+                            info.pid, info.hostname
+                        )
+                    };
+                    self.push_notice(
+                        terminal,
+                        if reconnected {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        },
+                        msg,
+                    )?;
+                    if info.is_outdated() {
+                        self.push_notice(
+                            terminal,
+                            Color::Yellow,
+                            format!(
+                                "⚠ host daemon protocol v{} is older than this TUI (v{}); run `anix-agent daemon restart` when convenient",
+                                info.protocol_version,
+                                workbench_proto::PROTOCOL_VERSION,
+                            ),
+                        )?;
+                    }
+                    if self.session().persisted {
+                        let sid = self.session().meta.id.clone();
+                        let use_since_seq = reconnected && !pid_changed;
+                        let _ = self
+                            .reconnect_client
+                            .send_subscribe(sid, use_since_seq, Some(30));
+                        // Re-bind remote worker handles to the new live socket connection.
+                        if reconnected && let Some(client) = self.live_host_client() {
+                            let specs: Vec<(String, WorkerSpec)> = self
+                                .session()
+                                .workers
+                                .iter()
+                                .map(|(wid, st)| (wid.clone(), st.handle.spec.clone()))
+                                .collect();
+                            for (wid, spec) in specs {
+                                if let Ok(handle) = WorkerHandle::attach_existing(
+                                    spec,
+                                    self.worker_event_tx.clone(),
+                                    client.clone(),
+                                ) && let Some(st) = self.session_mut().workers.get_mut(&wid)
+                                {
+                                    st.handle = handle;
+                                }
+                            }
+                        }
+                    }
+                }
+                ClientEvent::Disconnected => {
+                    self.handle_host_disconnected(terminal)?;
+                }
+                ClientEvent::Server { event, .. } => {
+                    self.handle_server_event(terminal, event)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_session_policy(&mut self, policy: ApprovalPolicy) {
+        {
+            let sess = self.session_mut();
+            sess.approvals.policy = policy;
+            sess.meta.approval_policy = policy;
+        }
+        if let Some(client) = self.live_host_client()
+            && self.session().persisted
+        {
+            let _ = client.send(&ClientCommand::SetPolicy {
+                session_id: self.session().meta.id.clone(),
+                policy,
+            });
+        } else {
+            self.persist_meta_if_materialized();
+        }
+    }
+
+    pub(super) fn spawn_or_attach_worker(&mut self, spec: WorkerSpec) -> io::Result<WorkerHandle> {
+        let Some(client) = self.live_host_client() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "not connected to host daemon (reconnecting…)",
+            ));
+        };
+        WorkerHandle::attach(spec, self.worker_event_tx.clone(), client)
+    }
+
+    fn handle_host_disconnected(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        // Flush any partial streamed markdown cleanly before entering reconnecting state;
+        // preserve scrollback, input draft, and session metadata. Never spawn local workers!
+        let width = self.term_width(terminal);
+        let focused = self.session().focused_worker.clone();
+        let (tail_lines, _) = self.streamer_mut(&focused).finish(width);
+        if !tail_lines.is_empty() {
+            let _ = self.push_lines(terminal, tail_lines);
+        }
+        self.clear_streamers();
+        self.local_submitted_prompts.clear();
+        self.session_mut().approvals.clear_remote();
+        self.session_mut().elicitations.clear_remote();
+        self.elicitation_form = None;
+        if !self.has_active_approval() {
+            self.approval_submode = ApprovalSubMode::Choose;
+        }
+        for st in self.session_mut().workers.values_mut() {
+            st.handle.alive = false;
+            st.handle.busy = false;
+            st.busy_since = None;
+            st.active_tools.clear();
+            st.receiving_reasoning = false;
+        }
+        self.push_notice(
+            terminal,
+            Color::Yellow,
+            "⚠ disconnected from host daemon — reconnecting… (scrollback & draft preserved; run `/reconnect` to retry immediately)",
+        )
+    }
+
+    fn sync_remote_workers(
+        &mut self,
+        terminal: &mut UiTerminal,
+        workers: &[WorkerSnapshot],
+    ) -> io::Result<()> {
+        let Some(client) = self.live_host_client() else {
+            return Ok(());
+        };
+        let mut newly_attached: Vec<String> = Vec::new();
+        for ws in workers {
+            if !self.session().workers.contains_key(&ws.worker_id) {
+                let (agent_path, wal_path, inbox_dir, active_leaf, model, provider, effort) = {
+                    let sess = self.session();
+                    let (wal, inbox) = if ws.worker_id == "main" {
+                        (sess.meta.active_wal.clone(), sess.main_inbox_dir())
+                    } else {
+                        let wdir = sess.session_dir.join("workers").join(&ws.worker_id);
+                        (wdir.join("worker.wal.jsonl"), wdir.join("inbox"))
+                    };
+                    (
+                        sess.meta.agent_path.clone(),
+                        wal,
+                        inbox,
+                        ws.current_leaf.or(sess.meta.active_leaf),
+                        (!ws.model.is_empty())
+                            .then(|| ws.model.clone())
+                            .or_else(|| sess.meta.model.clone()),
+                        (!ws.provider.is_empty())
+                            .then(|| ws.provider.clone())
+                            .or_else(|| sess.meta.provider.clone()),
+                        sess.meta.reasoning_effort.clone(),
+                    )
+                };
+                let spec = self.build_worker_spec(
+                    ws.worker_id.clone(),
+                    agent_path,
+                    wal_path,
+                    inbox_dir,
+                    active_leaf,
+                    model,
+                    provider,
+                    effort,
+                    None,
+                    0,
+                );
+                if let Ok(handle) = WorkerHandle::attach_existing(
+                    spec,
+                    self.worker_event_tx.clone(),
+                    client.clone(),
+                ) {
+                    self.session_mut()
+                        .workers
+                        .insert(ws.worker_id.clone(), WorkerRuntime::new(handle));
+                    if ws.worker_id != "main" {
+                        newly_attached.push(ws.worker_id.clone());
+                    }
+                }
+            }
+            if let Some(st) = self.session_mut().workers.get_mut(&ws.worker_id) {
+                st.handle.alive = ws.alive;
+                st.handle.busy = ws.busy;
+                st.compacting = ws.compacting;
+                st.receiving_reasoning = ws.receiving_reasoning;
+                if !ws.model.is_empty() {
+                    st.handle.current_model = ws.model.clone();
+                }
+                if !ws.provider.is_empty() {
+                    st.handle.current_provider = ws.provider.clone();
+                }
+                if ws.current_leaf.is_some() {
+                    st.handle.current_leaf = ws.current_leaf;
+                }
+                if ws.context.is_some() {
+                    st.handle.context = ws.context;
+                }
+                st.handle.session_usage = ws.session_usage;
+                if ws.session_cost_usd.is_some() {
+                    st.handle.session_cost_usd = ws.session_cost_usd;
+                }
+                if ws.live_tps.is_some() {
+                    st.tps.last_tps = ws.live_tps;
+                }
+                if ws.last_ttft_ms.is_some() {
+                    st.tps.last_ttft_ms = ws.last_ttft_ms;
+                }
+                if ws.last_exit_code.is_some() {
+                    st.last_exit_code = ws.last_exit_code;
+                }
+                st.total_turns = st.total_turns.max(ws.total_turns);
+                st.total_tools = st.total_tools.max(ws.total_tools);
+                st.plan_steps = ws.plan_steps.clone();
+                if ws.active_tools.is_empty() {
+                    st.active_tools.clear();
+                } else {
+                    let now = Instant::now();
+                    let prev_starts: HashMap<String, Instant> = st
+                        .active_tools
+                        .iter()
+                        .map(|t| (t.id.clone(), t.started_at))
+                        .collect();
+                    st.active_tools = ws
+                        .active_tools
+                        .iter()
+                        .map(|t| ToolRunState {
+                            id: t.id.clone(),
+                            name: t.name.clone(),
+                            cmd: t.cmd.clone(),
+                            output: None,
+                            exit_code: None,
+                            turn_id: None,
+                            started_at: prev_starts.get(&t.id).copied().unwrap_or_else(|| {
+                                now.checked_sub(Duration::from_millis(t.elapsed_ms))
+                                    .unwrap_or(now)
+                            }),
+                            duration: None,
+                        })
+                        .collect();
+                }
+                if ws.busy && st.busy_since.is_none() {
+                    st.busy_since = Some(Instant::now());
+                } else if !ws.busy {
+                    st.busy_since = None;
+                    st.queued_steering.clear();
+                }
+            }
+        }
+        for wid in newly_attached {
+            self.push_notice(
+                terminal,
+                Color::Cyan,
+                format!("⚡ [synced] attached to worker `{wid}`"),
+            )?;
+        }
+        // Remove any non-`main` remote workers that were stopped on the host by another client.
+        if !workers.is_empty() {
+            let live_ids: HashSet<&str> = workers.iter().map(|w| w.worker_id.as_str()).collect();
+            let removed: Vec<String> = self
+                .session()
+                .workers
+                .iter()
+                .filter(|(wid, st)| {
+                    wid.as_str() != "main"
+                        && st.handle.is_remote()
+                        && !live_ids.contains(wid.as_str())
+                })
+                .map(|(wid, _)| wid.clone())
+                .collect();
+            for wid in removed {
+                if let Some(mut old) = self.session_mut().workers.remove(&wid) {
+                    old.handle.stop(crate::platform::StopSignal::Terminate);
+                }
+                self.text_streamers.remove(&wid);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_server_event(
+        &mut self,
+        terminal: &mut UiTerminal,
+        event: ServerEvent,
+    ) -> io::Result<()> {
+        match event {
+            ServerEvent::Snapshot { snapshot } => {
+                let active_sid = self.session().meta.id.clone();
+                if snapshot.session_id != active_sid {
+                    return Ok(());
+                }
+                let prev_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                {
+                    let sess = self.session_mut();
+                    sess.approvals.policy = snapshot.policy;
+                    sess.meta.approval_policy = snapshot.policy;
+                    sess.capabilities = snapshot.capabilities;
+                    sess.acp_replay_pending = snapshot.acp_replay_pending;
+                    if !snapshot.title.is_empty() {
+                        sess.meta.title = snapshot.title;
+                    }
+                    if !snapshot.focused_worker.is_empty() {
+                        sess.focused_worker = snapshot.focused_worker;
+                    }
+                    if !snapshot.draft_model.is_empty() {
+                        sess.draft_model = snapshot.draft_model;
+                    }
+                    if !snapshot.draft_provider.is_empty() {
+                        sess.draft_provider = snapshot.draft_provider;
+                    }
+                    if snapshot.draft_effort.is_some() {
+                        sess.meta.reasoning_effort = snapshot.draft_effort;
+                    }
+                    sess.approvals.clear_remote();
+                    for apr in snapshot.pending_approvals {
+                        sess.approvals.enqueue_remote(apr);
+                    }
+                    sess.elicitations.clear_remote();
+                    for elc in snapshot.pending_elicitations {
+                        sess.elicitations.enqueue_remote(elc);
+                    }
+                }
+                self.sync_elicitation_form();
+                // Record snapshot items in `remote_items` and mark historical completed items as
+                // already known so reconnects never re-dump scrollback.
+                self.remote_items.clear();
+                for item in snapshot.timeline.items {
+                    let is_completed = match &item.kind {
+                        TimelineItemKind::AssistantMessage { streaming, .. }
+                        | TimelineItemKind::Reasoning { streaming, .. } => !streaming,
+                        TimelineItemKind::ToolCall { running, .. } => !running,
+                        _ => true,
+                    };
+                    if is_completed {
+                        self.printed_items.insert(item.id.clone());
+                    }
+                    self.remote_items.insert(item.id.clone(), item);
+                }
+                let new_front_id = self.active_approval().map(|a| a.approval_id.clone());
+                if new_front_id != prev_front_id {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                }
+                self.sync_remote_workers(terminal, &snapshot.workers)?;
+            }
+            ServerEvent::WorkersUpdated {
+                session_id,
+                focused_worker,
+                policy,
+                capabilities,
+                acp_replay_pending,
+                workers,
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                {
+                    let sess = self.session_mut();
+                    sess.approvals.policy = policy;
+                    sess.meta.approval_policy = policy;
+                    sess.capabilities = capabilities;
+                    sess.acp_replay_pending = acp_replay_pending;
+                    if !focused_worker.is_empty() {
+                        sess.focused_worker = focused_worker;
+                    }
+                }
+                self.sync_remote_workers(terminal, &workers)?;
+            }
+            ServerEvent::TimelinePatches {
+                session_id,
+                patches,
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                for patch in patches {
+                    self.apply_timeline_patch(terminal, patch)?;
+                }
+            }
+            ServerEvent::ApprovalRequested {
+                session_id,
+                approval,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                let became_front = self
+                    .session_mut()
+                    .approvals
+                    .enqueue_remote(approval.clone());
+                if became_front {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                    if self.host.agent_config.notify_after_secs > 0 {
+                        let cmd_preview = truncate_single_line(&approval.cmd, 48);
+                        terminal
+                            .notify_user(&format!("anix-agent: approval required — {cmd_preview}"));
+                    }
+                }
+            }
+            ServerEvent::ApprovalResolved {
+                session_id,
+                approval_id,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                if self.session_mut().approvals.dismiss_remote(&approval_id) {
+                    self.approval_submode = ApprovalSubMode::Choose;
+                    self.push_notice(
+                        terminal,
+                        Color::DarkGray,
+                        format!("◈ approval {approval_id} resolved by another client"),
+                    )?;
+                }
+            }
+            ServerEvent::ElicitationRequested {
+                session_id,
+                elicitation,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                let became_front = self
+                    .session_mut()
+                    .elicitations
+                    .enqueue_remote(elicitation.clone());
+                self.sync_elicitation_form();
+                if became_front && self.host.agent_config.notify_after_secs > 0 {
+                    let preview = truncate_single_line(&elicitation.message, 48);
+                    terminal.notify_user(&format!("anix-agent: agent question — {preview}"));
+                }
+            }
+            ServerEvent::ElicitationResolved {
+                session_id,
+                elicitation_id,
+                ..
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                if self
+                    .session_mut()
+                    .elicitations
+                    .dismiss_remote(&elicitation_id)
+                {
+                    self.sync_elicitation_form();
+                    self.push_notice(
+                        terminal,
+                        Color::DarkGray,
+                        format!("◈ question {elicitation_id} resolved by another client"),
+                    )?;
+                }
+            }
+            ServerEvent::Error {
+                session_id,
+                message,
+            } => {
+                if session_id
+                    .as_deref()
+                    .is_none_or(|sid| sid == self.session().meta.id)
+                {
+                    self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
+                }
+            }
+            ServerEvent::SessionsChanged => {
+                if let Overlay::Sessions(ref mut picker) = self.overlay {
+                    picker.all_items = self.host.store.list_all_sessions();
+                    picker.clamp_selection();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_timeline_patch(
+        &mut self,
+        terminal: &mut UiTerminal,
+        patch: TimelinePatch,
+    ) -> io::Result<()> {
+        let width = self.term_width(terminal);
+        let focused = self.session().focused_worker.clone();
+        match patch {
+            TimelinePatch::Reset { items, .. } => {
+                let was_acp_replay = self.session().meta.acp_profile.is_some()
+                    && !items.is_empty()
+                    && self.remote_items.is_empty();
+                self.remote_items.clear();
+                self.printed_items.clear();
+                if was_acp_replay {
+                    let messages: Vec<(String, String)> = items
+                        .iter()
+                        .filter_map(|it| match &it.kind {
+                            TimelineItemKind::UserMessage { text, .. } => {
+                                Some(("user".to_owned(), text.clone()))
+                            }
+                            TimelineItemKind::AssistantMessage { text, .. } => {
+                                Some(("assistant".to_owned(), text.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !messages.is_empty() {
+                        let keep = self.host.agent_config.replay_turns.saturating_mul(2).max(2);
+                        let total_user_turns = messages.iter().filter(|(r, _)| r == "user").count();
+                        let slice = if messages.len() > keep {
+                            &messages[messages.len() - keep..]
+                        } else {
+                            &messages[..]
+                        };
+                        let user_turns = slice.iter().filter(|(r, _)| r == "user").count();
+                        let header = if slice.len() < messages.len()
+                            && total_user_turns > user_turns
+                        {
+                            format!(
+                                "─── resumed ACP session (last {user_turns} of {total_user_turns} turns · /config replay_turns) ───"
+                            )
+                        } else if user_turns > 0 {
+                            format!("─── resumed ACP session ({user_turns} turn(s)) ───")
+                        } else {
+                            format!("─── resumed ACP session ({} msg(s)) ───", slice.len())
+                        };
+                        let mut lines = vec![Line::from(Span::styled(
+                            header,
+                            Style::default().fg(Color::DarkGray),
+                        ))];
+                        for (role, text) in slice {
+                            if role == "user" {
+                                lines.extend(wrap_prefixed_lines(
+                                    text,
+                                    "❯ ",
+                                    Style::default()
+                                        .fg(Color::Cyan)
+                                        .add_modifier(Modifier::BOLD),
+                                    Style::default().fg(Color::White),
+                                    width,
+                                ));
+                                lines.push(Line::default());
+                            } else {
+                                lines.extend(render_markdown(text, width));
+                                lines.push(Line::default());
+                            }
+                        }
+                        self.push_lines(terminal, lines)?;
+                    }
+                }
+                for item in items {
+                    self.printed_items.insert(item.id.clone());
+                    self.remote_items.insert(item.id.clone(), item);
+                }
+            }
+            TimelinePatch::Append { item } => {
+                let item_id = item.id.clone();
+                self.remote_items.insert(item_id.clone(), item.clone());
+                match item.kind {
+                    TimelineItemKind::UserMessage {
+                        worker_id,
+                        text,
+                        steering,
+                    } => {
+                        if let Some(pos) = self
+                            .local_submitted_prompts
+                            .iter()
+                            .position(|(w, t)| w == &worker_id && t == &text)
+                        {
+                            self.local_submitted_prompts.remove(pos);
+                            self.printed_items.insert(item_id);
+                            return Ok(());
+                        }
+                        if !self.printed_items.insert(item_id) {
+                            return Ok(());
+                        }
+                        self.commit_ready_stream(terminal)?;
+                        let prefix = if worker_id == "main" {
+                            "❯ ".to_owned()
+                        } else {
+                            format!("❯ [{worker_id}] ")
+                        };
+                        let mut lines = wrap_prefixed_lines(
+                            &text,
+                            &prefix,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(Color::White),
+                            width,
+                        );
+                        lines.push(Line::default());
+                        self.push_lines(terminal, lines)?;
+                        let sess = self.session_mut();
+                        if let Some(st) = sess.workers.get_mut(&worker_id) {
+                            st.awaiting_user_cycle = true;
+                            st.handle.busy = true;
+                            if st.busy_since.is_none() {
+                                st.busy_since = Some(Instant::now());
+                            }
+                        }
+                        sess.timeline.push_user_message(&worker_id, text, steering);
+                    }
+                    TimelineItemKind::Reasoning {
+                        worker_id,
+                        text,
+                        streaming,
+                    } => {
+                        if streaming {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = true;
+                                st.streaming_reasoning.push_str(&text);
+                            }
+                        } else if !text.is_empty()
+                            && worker_id == focused
+                            && self.printed_items.insert(item_id)
+                        {
+                            let lines = self.format_reasoning_lines(&text, width);
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    TimelineItemKind::AssistantMessage {
+                        worker_id,
+                        text,
+                        streaming,
+                        ..
+                    } => {
+                        if streaming {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = false;
+                            }
+                            if !text.is_empty() {
+                                self.streamer_mut(&worker_id).push_delta(&text);
+                            }
+                        } else if !text.is_empty()
+                            && worker_id == focused
+                            && self.printed_items.insert(item_id)
+                        {
+                            let mut lines = render_markdown(&text, width);
+                            lines.push(Line::default());
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    TimelineItemKind::ToolCall {
+                        tool_call_id,
+                        worker_id,
+                        name,
+                        cmd,
+                        output,
+                        exit_code,
+                        turn_id,
+                        duration_ms,
+                        running,
+                        ..
+                    } => {
+                        if running {
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                if !st.active_tools.iter().any(|t| t.id == tool_call_id) {
+                                    st.active_tools.push(ToolRunState {
+                                        id: tool_call_id,
+                                        name,
+                                        cmd,
+                                        output,
+                                        exit_code,
+                                        turn_id,
+                                        started_at: Instant::now(),
+                                        duration: None,
+                                    });
+                                }
+                            }
+                        } else if worker_id == focused && self.printed_items.insert(item_id) {
+                            self.commit_ready_stream(terminal)?;
+                            let lines = self.format_tool_card_lines(
+                                &name,
+                                &cmd,
+                                exit_code.unwrap_or(0),
+                                duration_ms.map(Duration::from_millis),
+                                output.as_deref(),
+                                width,
+                            );
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    TimelineItemKind::Notice { severity, text, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(terminal, severity_to_color(severity), text)?;
+                        }
+                    }
+                    TimelineItemKind::Compact { reason, .. } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(terminal, Color::DarkGray, format!("🗜 {reason}"))?;
+                        }
+                    }
+                    TimelineItemKind::Fold {
+                        from_turn,
+                        to_turn,
+                        summary,
+                        ..
+                    } => {
+                        if self.printed_items.insert(item_id) {
+                            self.push_notice(
+                                terminal,
+                                Color::DarkGray,
+                                format!("⊟ folded turns {from_turn}..{to_turn}: {summary}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            TimelinePatch::AppendDelta {
+                id, field, delta, ..
+            } => {
+                if let Some(item) = self.remote_items.get_mut(&id) {
+                    match (&mut item.kind, field) {
+                        (
+                            TimelineItemKind::AssistantMessage {
+                                worker_id, text, ..
+                            },
+                            DeltaField::AssistantText,
+                        ) => {
+                            text.push_str(&delta);
+                            let wid = worker_id.clone();
+                            if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                                st.receiving_reasoning = false;
+                            }
+                            self.streamer_mut(&wid).push_delta(&delta);
+                        }
+                        (
+                            TimelineItemKind::Reasoning {
+                                worker_id, text, ..
+                            },
+                            DeltaField::Reasoning,
+                        ) => {
+                            text.push_str(&delta);
+                            let wid = worker_id.clone();
+                            if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                                st.receiving_reasoning = true;
+                                st.streaming_reasoning.push_str(&delta);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TimelinePatch::UpdateAssistantMeta {
+                id,
+                model,
+                provider,
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::AssistantMessage {
+                        model: m,
+                        provider: p,
+                        input_tokens: in_t,
+                        output_tokens: out_t,
+                        ..
+                    } = &mut item.kind
+                {
+                    if model.is_some() {
+                        *m = model;
+                    }
+                    if provider.is_some() {
+                        *p = provider;
+                    }
+                    if input_tokens.is_some() {
+                        *in_t = input_tokens;
+                    }
+                    if output_tokens.is_some() {
+                        *out_t = output_tokens;
+                    }
+                }
+            }
+            TimelinePatch::UpdateToolOutput { id, raw_output, .. } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall {
+                        output: slot,
+                        worker_id,
+                        tool_call_id,
+                        ..
+                    } = &mut item.kind
+                {
+                    *slot = Some(raw_output.clone());
+                    let wid = worker_id.clone();
+                    let tcid = tool_call_id.clone();
+                    if let Some(st) = self.session_mut().workers.get_mut(&wid)
+                        && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tcid)
+                    {
+                        t.output = Some(raw_output);
+                    }
+                }
+            }
+            TimelinePatch::SetToolWaiting { id, waiting, .. } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall { waiting: slot, .. } = &mut item.kind
+                {
+                    *slot = waiting;
+                }
+            }
+            TimelinePatch::FinishTool {
+                id,
+                exit_code,
+                turn_id,
+                duration_ms,
+                ..
+            } => {
+                let finished = if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall {
+                        tool_call_id,
+                        worker_id,
+                        name,
+                        cmd,
+                        output: slot_out,
+                        exit_code: slot_rc,
+                        turn_id: slot_turn,
+                        duration_ms: slot_dur,
+                        running,
+                        waiting,
+                        ..
+                    } = &mut item.kind
+                {
+                    *running = false;
+                    *waiting = false;
+                    *slot_rc = Some(exit_code);
+                    *slot_turn = Some(turn_id);
+                    *slot_dur = Some(duration_ms);
+                    Some((
+                        worker_id.clone(),
+                        tool_call_id.clone(),
+                        name.clone(),
+                        cmd.clone(),
+                        exit_code,
+                        duration_ms,
+                        slot_out.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((wid, tcid, name, cmd, rc, dur_ms, out)) = finished {
+                    if let Some(st) = self.session_mut().workers.get_mut(&wid) {
+                        st.active_tools.retain(|t| t.id != tcid);
+                    }
+                    if wid == focused && self.printed_items.insert(id) {
+                        self.commit_ready_stream(terminal)?;
+                        let lines = self.format_tool_card_lines(
+                            &name,
+                            &cmd,
+                            rc,
+                            Some(Duration::from_millis(dur_ms)),
+                            out.as_deref(),
+                            width,
+                        );
+                        self.push_lines(terminal, lines)?;
+                    }
+                }
+            }
+            TimelinePatch::Finalize { id, .. } => {
+                enum FinalizeAction {
+                    Reasoning { worker_id: String, text: String },
+                    Assistant { worker_id: String, text: String },
+                }
+                let action = if let Some(item) = self.remote_items.get_mut(&id) {
+                    match &mut item.kind {
+                        TimelineItemKind::Reasoning {
+                            worker_id,
+                            text,
+                            streaming,
+                        } => {
+                            *streaming = false;
+                            Some(FinalizeAction::Reasoning {
+                                worker_id: worker_id.clone(),
+                                text: text.clone(),
+                            })
+                        }
+                        TimelineItemKind::AssistantMessage {
+                            worker_id,
+                            text,
+                            streaming,
+                            ..
+                        } => {
+                            *streaming = false;
+                            Some(FinalizeAction::Assistant {
+                                worker_id: worker_id.clone(),
+                                text: text.clone(),
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                match action {
+                    Some(FinalizeAction::Reasoning { worker_id, text }) => {
+                        let pending_reason =
+                            if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
+                                st.receiving_reasoning = false;
+                                let taken = st.take_streaming_reasoning_to_detail();
+                                if taken.trim().is_empty() { text } else { taken }
+                            } else {
+                                text
+                            };
+                        if worker_id == focused
+                            && !pending_reason.trim().is_empty()
+                            && self.printed_items.insert(id)
+                        {
+                            let lines = self.format_reasoning_lines(&pending_reason, width);
+                            self.push_lines(terminal, lines)?;
+                        }
+                    }
+                    Some(FinalizeAction::Assistant { worker_id, text }) => {
+                        let reasoning = self
+                            .session_mut()
+                            .workers
+                            .get_mut(&worker_id)
+                            .map(WorkerRuntime::take_streaming_reasoning_to_detail)
+                            .unwrap_or_default();
+                        if worker_id == focused {
+                            if self.printed_items.insert(id) {
+                                let (tail_lines, emitted_text) =
+                                    self.streamer_mut(&worker_id).finish(width);
+                                let mut lines = self.format_reasoning_lines(&reasoning, width);
+                                if !emitted_text && !text.trim().is_empty() {
+                                    lines.extend(render_markdown(&text, width));
+                                    lines.push(Line::default());
+                                } else {
+                                    lines.extend(tail_lines);
+                                    if emitted_text {
+                                        lines.push(Line::default());
+                                    }
+                                }
+                                self.push_lines(terminal, lines)?;
+                            } else {
+                                self.reset_streamer(&worker_id);
+                            }
+                        } else {
+                            self.reset_streamer(&worker_id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync_window_title(&self, terminal: &mut UiTerminal) {
         let dir = self
+            .host
             .store
             .cwd
             .file_name()
@@ -951,16 +1736,15 @@ impl Workbench {
             .filter(|s| !s.is_empty())
             .unwrap_or("anix");
         let is_busy = self.running_bang_cmd.is_some()
-            || self
-                .workers
-                .get(&self.focused_worker)
-                .is_some_and(|w| w.handle.busy);
-        let title = if self.active_approval.is_some() {
-            format!("⚠ anix-tui [approve] — {dir}")
+            || self.session().focused().is_some_and(|w| w.handle.busy);
+        let title = if self.has_active_approval() {
+            format!("⚠ anix-agent [approve] — {dir}")
+        } else if self.has_active_elicitation() {
+            format!("❓ anix-agent [question] — {dir}")
         } else if is_busy {
-            format!("▶ anix-tui — {dir}")
+            format!("▶ anix-agent — {dir}")
         } else {
-            format!("anix-tui — {dir}")
+            format!("anix-agent — {dir}")
         };
         terminal.set_window_title(&title);
     }
@@ -1009,26 +1793,32 @@ impl Workbench {
     }
 
     fn print_banner(&self, terminal: &mut UiTerminal, resumed: bool) -> io::Result<()> {
-        let agent_name = self
+        let sess = self.session();
+        let agent_name = sess
             .meta
             .agent_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "default.agent".into());
         let tag = if resumed { "resumed" } else { "new" };
+        let attach_badge = if self.reconnect_client.is_connected() {
+            " · attached"
+        } else {
+            " · reconnecting"
+        };
         let header = Line::from(vec![
             Span::styled(
-                "◈ anix-tui ",
+                "◈ anix-agent ",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("v{} ", env!("CARGO_PKG_VERSION")),
+                format!("v{} ", workbench_proto::APP_VERSION),
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled(
-                format!("({tag} {}) ", self.meta.id),
+                format!("({tag} {}{attach_badge}) ", sess.meta.id),
                 Style::default().fg(Color::Green),
             ),
             Span::styled(
@@ -1036,22 +1826,28 @@ impl Workbench {
                 Style::default().fg(Color::White),
             ),
             Span::styled(
-                format!("cwd:{}", self.store.cwd.display()),
+                format!("cwd:{}", self.host.store.cwd.display()),
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
         self.push_lines(terminal, vec![header, Line::default()])
     }
 
-    fn replay_active_wal(&self, terminal: &mut UiTerminal) -> io::Result<()> {
-        let entries = load_recent_replay(
-            &self.meta.active_wal,
-            self.meta.active_leaf,
-            self.agent_config.replay_turns,
-        );
+    fn replay_active_wal(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
+        let entries = {
+            let sess = self.session();
+            load_recent_replay(
+                &sess.meta.active_wal,
+                sess.meta.active_leaf,
+                self.host.agent_config.replay_turns,
+            )
+        };
         if entries.is_empty() {
             return Ok(());
         }
+        self.session_mut()
+            .timeline
+            .seed_from_wal_replay("main", &entries);
         let user_turns = entries
             .iter()
             .filter(|e| matches!(e, ReplayEntry::User { .. }))
@@ -1098,7 +1894,7 @@ impl Workbench {
                         width,
                     ));
                 }
-                ReplayEntry::Assistant { text } => {
+                ReplayEntry::Assistant { text, .. } => {
                     lines.extend(render_markdown(&text, width));
                     lines.push(Line::default());
                 }
@@ -1115,16 +1911,21 @@ impl Workbench {
                         width,
                     ));
                 }
+                ReplayEntry::Compact { summary } => {
+                    lines.extend(wrap_prefixed_lines(
+                        &format!("🗜 {summary}"),
+                        "",
+                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
+                        width,
+                    ));
+                }
             }
         }
         if !lines.last().is_some_and(|l| l.spans.is_empty()) {
             lines.push(Line::default());
         }
         self.push_lines(terminal, lines)
-    }
-
-    fn main_inbox_dir(&self) -> PathBuf {
-        self.session_dir.join("inbox")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1141,106 +1942,46 @@ impl Workbench {
         notify_dir: Option<PathBuf>,
         idle_timeout_secs: u64,
     ) -> WorkerSpec {
-        let eff_model = model.as_deref().unwrap_or(&self.draft_model);
-        let eff_provider = provider.as_deref().or_else(|| {
-            let p = self.draft_provider.trim();
-            (!p.is_empty() && p != "-").then_some(p)
-        });
-        let eff_dialect = self.dialect_for_provider(eff_provider);
-        let max_tokens = resolve_context_window(
-            &self.models_file,
-            &self.models_cache,
-            eff_provider,
-            eff_model,
-        )
-        .map(|w| w.tokens);
-        let effort_params = Some(
-            self.models_file
-                .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
-                .resolve_params(reasoning_effort.as_deref()),
-        );
-        WorkerSpec {
+        self.host.build_active_worker_spec(
             id,
-            anix_bin: self.anix_bin.clone(),
             agent_path,
-            cwd: self.store.cwd.clone(),
             wal_path,
             inbox_dir,
             leaf,
-            config_file: self.config_file.clone(),
-            provider,
             model,
-            max_tokens,
+            provider,
             reasoning_effort,
-            effort_params,
-            base_shell: self.base_shell.clone(),
-            approve_sock: self.approval_server.socket_path().to_path_buf(),
-            sandbox: self.sandbox.clone(),
             notify_dir,
             idle_timeout_secs,
-            self_exe: None,
-        }
+        )
     }
 
     pub(super) fn reload_catalog_offline(&mut self) -> Option<String> {
-        let (mf, warn) = ModelsFile::load_at(&self.models_file_path);
-        self.models_file = mf;
-        if let Ok(cat) = query_anix_models(&self.anix_bin, self.config_file.as_deref(), None, true)
-        {
-            self.configured_providers = cat.to_configured_providers();
-            self.kernel_default_provider = cat.default_provider;
-            self.kernel_default_model = cat.default_model;
-        }
-        warn.or_else(|| {
-            self.models_file
-                .check_dangling_providers(&self.configured_providers)
-        })
+        self.host.reload_catalog_offline()
     }
 
     fn refresh_draft_defaults(&mut self) {
-        let (cfg_model, cfg_provider, max_tok) = self.store.preview_agent_defaults(
-            &self.meta.agent_path,
-            self.kernel_default_provider.as_deref(),
-            self.kernel_default_model.as_deref(),
-            &self.configured_providers,
-        );
-        self.draft_model = self
-            .meta
-            .model
-            .clone()
-            .or(cfg_model)
-            .unwrap_or_else(|| "default".into());
-        self.draft_provider = self
-            .meta
-            .provider
-            .clone()
-            .or(cfg_provider)
-            .unwrap_or_else(|| "-".into());
-        self.draft_max_tokens = resolve_context_window(
-            &self.models_file,
-            &self.models_cache,
-            Some(&self.draft_provider),
-            &self.draft_model,
-        )
-        .map(|w| w.tokens)
-        .unwrap_or(max_tok);
+        self.host.refresh_active_draft_defaults();
     }
 
     fn persist_meta_if_materialized(&self) {
-        if self.session_persisted {
-            let _ = save_session_meta(&self.session_dir, &self.meta);
-        }
+        self.session().persist_meta_if_materialized();
     }
 
     /// Materialize the draft session directory on disk (if not yet persisted) and ensure the
     /// `main` `anix` worker process is running.
     fn ensure_main_worker_ready(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if !self.session_persisted {
-            self.store
-                .materialize_session(&self.session_dir, &self.meta)?;
-            self.session_persisted = true;
+        if !self.session().persisted {
+            let dir = self.session().session_dir.clone();
+            let meta = self.session().meta.clone();
+            self.host.store.materialize_session(&dir, &meta)?;
+            self.session_mut().persisted = true;
         }
-        let needs_spawn = self.workers.get("main").is_none_or(|st| !st.handle.alive);
+        let needs_spawn = self
+            .session()
+            .workers
+            .get("main")
+            .is_none_or(|st| !st.handle.alive);
         if needs_spawn {
             self.spawn_main_worker(terminal)?;
         }
@@ -1248,64 +1989,68 @@ impl Workbench {
     }
 
     pub(super) fn dialect_for_provider(&self, provider: Option<&str>) -> Option<&str> {
-        let p = provider
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "-")?;
-        if let Some(cp) = self
-            .configured_providers
-            .iter()
-            .find(|cp| cp.name.eq_ignore_ascii_case(p))
-            && let Some(d) = cp.inferred_dialect()
-        {
-            return Some(d);
-        }
-        let low = p.to_ascii_lowercase();
-        if low.contains("anthropic") {
-            Some("anthropic")
-        } else if low.contains("responses") {
-            Some("openai-responses")
-        } else if low.contains("compat") {
-            Some("openai-compat")
-        } else {
-            None
-        }
+        self.host.dialect_for_provider(provider)
     }
 
     fn spawn_main_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if let Some(mut old) = self.workers.remove("main") {
+        if self.live_host_client().is_some() && !self.session().persisted {
+            let dir = self.session().session_dir.clone();
+            let meta = self.session().meta.clone();
+            self.host.store.materialize_session(&dir, &meta)?;
+            self.session_mut().persisted = true;
+        }
+        if let Some(mut old) = self.session_mut().workers.remove("main") {
             old.handle.stop(crate::platform::StopSignal::Terminate);
         }
-        let safe_leaf = resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
-        if safe_leaf != self.meta.active_leaf {
-            self.meta.active_leaf = safe_leaf;
+        self.reset_streamer("main");
+        let safe_leaf = {
+            let sess = self.session();
+            resolve_resumable_leaf(&sess.meta.active_wal, sess.meta.active_leaf)
+        };
+        if safe_leaf != self.session().meta.active_leaf {
+            self.session_mut().meta.active_leaf = safe_leaf;
             self.persist_meta_if_materialized();
         }
-        let eff_model = self.meta.model.as_deref().unwrap_or(&self.draft_model);
-        let eff_provider = self.meta.provider.as_deref().or_else(|| {
-            let p = self.draft_provider.trim();
-            (!p.is_empty() && p != "-").then_some(p)
-        });
-        let effort = self.meta.reasoning_effort.clone().or_else(|| {
-            self.agent_state
-                .effort_for_provider_model(eff_provider, eff_model)
-                .map(ToOwned::to_owned)
-        });
+        let (agent_path, active_wal, inbox_dir, active_leaf, meta_model, meta_provider, effort) = {
+            let sess = self.session();
+            let eff_model = sess.meta.model.as_deref().unwrap_or(&sess.draft_model);
+            let eff_provider = sess.meta.provider.as_deref().or_else(|| {
+                let p = sess.draft_provider.trim();
+                (!p.is_empty() && p != "-").then_some(p)
+            });
+            let effort = sess.meta.reasoning_effort.clone().or_else(|| {
+                self.host
+                    .agent_state
+                    .effort_for_provider_model(eff_provider, eff_model)
+                    .map(ToOwned::to_owned)
+            });
+            (
+                sess.meta.agent_path.clone(),
+                sess.meta.active_wal.clone(),
+                sess.main_inbox_dir(),
+                sess.meta.active_leaf,
+                sess.meta.model.clone(),
+                sess.meta.provider.clone(),
+                effort,
+            )
+        };
         let spec = self.build_worker_spec(
             "main".into(),
-            self.meta.agent_path.clone(),
-            self.meta.active_wal.clone(),
-            self.main_inbox_dir(),
-            self.meta.active_leaf,
-            self.meta.model.clone(),
-            self.meta.provider.clone(),
+            agent_path,
+            active_wal,
+            inbox_dir,
+            active_leaf,
+            meta_model,
+            meta_provider,
             effort,
             None,
             0,
         );
-        match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
+        match self.spawn_or_attach_worker(spec) {
             Ok(handle) => {
-                self.workers
-                    .insert("main".into(), WorkerUiState::new(handle));
+                self.session_mut()
+                    .workers
+                    .insert("main".into(), WorkerRuntime::new(handle));
                 Ok(())
             }
             Err(err) => {
@@ -1332,33 +2077,35 @@ impl Workbench {
         new_effort: Option<Option<String>>,
     ) -> io::Result<()> {
         let keep_plan = new_wal.is_none() && new_leaf.is_none();
-        let Some(mut old) = self.workers.remove(worker_id) else {
+        let Some(mut old) = self.session_mut().workers.remove(worker_id) else {
             // Still an unsaved draft session (no `anix` spawned yet): just update in-memory meta!
             if worker_id == "main" {
+                let sess = self.session_mut();
                 if let Some(w) = new_wal {
-                    self.meta.active_wal = w;
+                    sess.meta.active_wal = w;
                 }
                 if let Some(l) = new_leaf {
-                    self.meta.active_leaf = l;
+                    sess.meta.active_leaf = l;
                 }
                 if let Some(p) = new_provider {
-                    self.meta.provider = p;
+                    sess.meta.provider = p;
                 }
                 if let Some(m) = new_model {
-                    self.meta.model = m;
+                    sess.meta.model = m;
                 }
                 if let Some(a) = new_agent {
-                    self.meta.agent_path = a;
+                    sess.meta.agent_path = a;
                 }
                 if let Some(e) = new_effort {
-                    self.meta.reasoning_effort = e;
+                    sess.meta.reasoning_effort = e;
                 }
-                self.meta.updated_at = now_rfc3339();
+                sess.meta.updated_at = now_rfc3339();
                 self.refresh_draft_defaults();
                 self.persist_meta_if_materialized();
             }
             return Ok(());
         };
+        self.reset_streamer(worker_id);
         let prev_plan = if keep_plan {
             std::mem::take(&mut old.plan_steps)
         } else {
@@ -1390,45 +2137,63 @@ impl Workbench {
             spec.reasoning_effort = e;
         }
         spec.leaf = resolve_resumable_leaf(&spec.wal_path, spec.leaf);
-        let eff_model = spec.model.as_deref().unwrap_or(&self.draft_model);
-        let eff_provider = spec.provider.as_deref().or_else(|| {
-            let p = self.draft_provider.trim();
-            (!p.is_empty() && p != "-").then_some(p)
-        });
-        let eff_dialect = self.dialect_for_provider(eff_provider);
-        spec.max_tokens = resolve_context_window(
-            &self.models_file,
-            &self.models_cache,
-            eff_provider,
-            eff_model,
-        )
-        .map(|w| w.tokens);
-        spec.effort_params = Some(
-            self.models_file
-                .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
-                .resolve_params(spec.reasoning_effort.as_deref()),
-        );
+        {
+            let sess = self.session();
+            let eff_model = spec.model.as_deref().unwrap_or(&sess.draft_model);
+            let eff_provider = spec.provider.as_deref().or_else(|| {
+                let p = sess.draft_provider.trim();
+                (!p.is_empty() && p != "-").then_some(p)
+            });
+            let eff_dialect = self.dialect_for_provider(eff_provider);
+            spec.max_tokens = resolve_context_window(
+                &self.host.models_file,
+                &self.host.models_cache,
+                eff_provider,
+                eff_model,
+            )
+            .map(|w| w.tokens);
+            spec.effort_params = Some(
+                self.host
+                    .models_file
+                    .resolve_effort_profile(eff_provider, eff_dialect, eff_model)
+                    .resolve_params(spec.reasoning_effort.as_deref()),
+            );
+        }
 
         if worker_id == "main" {
-            self.meta.active_wal = spec.wal_path.clone();
-            self.meta.active_leaf = spec.leaf;
-            self.meta.provider = spec.provider.clone();
-            self.meta.model = spec.model.clone();
-            self.meta.agent_path = spec.agent_path.clone();
-            self.meta.reasoning_effort = spec.reasoning_effort.clone();
-            self.meta.updated_at = now_rfc3339();
+            let acp_bin = self.host.acp_bin.clone();
+            {
+                let sess = self.session_mut();
+                spec.acp_profile = sess.meta.acp_profile.clone();
+                spec.acp_bin = acp_bin;
+                spec.acp_resume_session = sess.meta.acp_session_id.clone();
+                spec.acp_log_path = sess
+                    .meta
+                    .acp_profile
+                    .as_ref()
+                    .map(|_| sess.session_dir.join("acp-bridge.jsonl"));
+                sess.meta.active_wal = spec.wal_path.clone();
+                sess.meta.active_leaf = spec.leaf;
+                sess.meta.provider = spec.provider.clone();
+                sess.meta.model = spec.model.clone();
+                sess.meta.agent_path = spec.agent_path.clone();
+                sess.meta.reasoning_effort = spec.reasoning_effort.clone();
+                sess.meta.updated_at = now_rfc3339();
+            }
             self.refresh_draft_defaults();
             self.persist_meta_if_materialized();
         }
 
-        match WorkerHandle::spawn(spec, self.worker_event_tx.clone()) {
+        match self.spawn_or_attach_worker(spec) {
             Ok(handle) => {
-                let mut ui_state = WorkerUiState::new(handle);
-                ui_state.plan_steps = prev_plan;
+                let mut runtime = WorkerRuntime::new(handle);
+                runtime.plan_steps = prev_plan;
                 if !prev_turn_log.is_empty() {
-                    ui_state.turn_usage_log = prev_turn_log;
+                    runtime.turn_usage_log = prev_turn_log;
                 }
-                self.workers.insert(worker_id.to_owned(), ui_state);
+                self.session_mut()
+                    .workers
+                    .insert(worker_id.to_owned(), runtime);
                 Ok(())
             }
             Err(err) => self.push_notice(
@@ -1445,7 +2210,8 @@ impl Workbench {
         to_leaf: u64,
         forked: bool,
     ) {
-        self.pending_rewind_notice = Some(format_rewind_notice(from_leaf, to_leaf, forked));
+        self.session_mut().pending_rewind_notice =
+            Some(format_rewind_notice(from_leaf, to_leaf, forked));
     }
 
     fn report_and_finalize_isolation(
@@ -1485,50 +2251,27 @@ impl Workbench {
     }
 
     fn shutdown_all_workers(&mut self) {
-        if let Some(active) = self.active_approval.take() {
-            active.pending.abort("workbench shutting down");
-        }
-        while let Some(p) = self.approval_queue.pop_front() {
-            p.abort("workbench shutting down");
-        }
-        for (_, mut w) in std::mem::take(&mut self.workers) {
-            for sub in &w.active_subagents {
-                if let Some(pid) = sub.pid
-                    && pid > 0
-                {
-                    crate::platform::signal_pid(pid, crate::platform::StopSignal::Terminate);
-                }
-            }
-            w.handle.stop(crate::platform::StopSignal::Terminate);
-            let _ = finalize_isolation(&w.isolation);
-        }
+        self.approval_submode = ApprovalSubMode::Choose;
+        self.clear_streamers();
+        self.host.shutdown_all_sessions();
     }
 
     fn on_tick(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         self.spinner_idx = (self.spinner_idx + 1) % SPINNER_FRAMES.len();
+        self.poll_host_client(terminal)?;
         if self.last_git_check.elapsed() >= Duration::from_secs(3) {
             self.last_git_check = Instant::now();
             self.sys_telemetry = sample_system_telemetry();
-            self.git_branch = detect_git_branch(&self.store.cwd);
-            let any_busy = self.workers.values().any(|w| w.handle.busy);
+            self.git_branch = detect_git_branch(&self.host.store.cwd);
+            let any_busy = self.session().any_worker_busy();
             if !any_busy {
                 self.git_dirty = self
                     .git_branch
                     .as_ref()
-                    .is_some_and(|_| detect_git_dirty(&self.store.cwd));
+                    .is_some_and(|_| detect_git_dirty(&self.host.store.cwd));
             }
         }
-        let mut exited: Vec<(String, i32, WorkerIsolation)> = Vec::new();
-        for (id, st) in &mut self.workers {
-            if let Some(code) = st.handle.poll_exit() {
-                let iso = std::mem::take(&mut st.isolation);
-                exited.push((id.clone(), code, iso));
-            }
-            let now = Instant::now();
-            st.handle.holds.retain(|h| h.deadline > now);
-            st.active_subagents
-                .retain(|s| s.pid.is_none_or(pid_is_alive));
-        }
+        let exited = self.session_mut().poll_tick(Instant::now());
         for (id, code, iso) in exited {
             self.push_notice(
                 terminal,
@@ -1541,665 +2284,8 @@ impl Workbench {
             )?;
             self.report_and_finalize_isolation(terminal, &id, &iso)?;
         }
-        self.promote_next_approval();
-        Ok(())
-    }
-
-    fn promote_next_approval(&mut self) {
-        if self.active_approval.is_some() {
-            return;
-        }
-        while let Some(pending) = self.approval_queue.pop_front() {
-            if let Some(decision) = try_auto_decide(self.policy, &self.always_allowed, &pending.cmd)
-            {
-                match decision {
-                    ApprovalResponseWire::Allow { cmd } => pending.allow(cmd),
-                    ApprovalResponseWire::Deny { reason } => pending.deny(reason),
-                    ApprovalResponseWire::Abort { reason } => pending.abort(reason),
-                }
-            } else {
-                self.active_approval = Some(ActiveApproval {
-                    pending,
-                    submode: ApprovalSubMode::Choose,
-                });
-                break;
-            }
-        }
-    }
-
-    fn handle_incoming_approval(
-        &mut self,
-        terminal: &mut UiTerminal,
-        pending: PendingApproval,
-    ) -> io::Result<()> {
-        if let Some(decision) = try_auto_decide(self.policy, &self.always_allowed, &pending.cmd) {
-            match decision {
-                ApprovalResponseWire::Allow { cmd } => pending.allow(cmd),
-                ApprovalResponseWire::Deny { reason } => {
-                    let wid = pending.worker_id.clone();
-                    let cmd = pending.cmd.clone();
-                    pending.deny(reason);
-                    self.push_notice(
-                        terminal,
-                        Color::Yellow,
-                        format!("⊘ [{wid}] plan-mode blocked: $ {cmd}"),
-                    )?;
-                }
-                ApprovalResponseWire::Abort { reason } => pending.abort(reason),
-            }
-            return Ok(());
-        }
-        let had_active = self.active_approval.is_some();
-        let cmd_preview = truncate_single_line(&pending.cmd, 48);
-        self.approval_queue.push_back(pending);
-        self.promote_next_approval();
-        if !had_active && self.active_approval.is_some() && self.agent_config.notify_after_secs > 0
-        {
-            terminal.notify_user(&format!("anix-tui: approval required — {cmd_preview}"));
-        }
-        Ok(())
-    }
-
-    fn handle_worker_event(
-        &mut self,
-        terminal: &mut UiTerminal,
-        msg: WorkerMessage,
-    ) -> io::Result<()> {
-        let wid = msg.event.worker_id();
-        match self.workers.get(wid) {
-            Some(st) if st.handle.instance_id == msg.instance_id => {}
-            _ => return Ok(()),
-        }
-        let ev = msg.event;
-        let width = self.term_width(terminal);
-        match ev {
-            WorkerEvent::RunStart {
-                worker_id,
-                model,
-                provider,
-                leaf_id,
-                session_usage,
-                session_cost_usd,
-                context,
-                ..
-            } => {
-                let canonical = format_provider_model(Some(&provider), &model);
-                if self.agent_state.recent_models.first().map(String::as_str)
-                    != Some(canonical.as_str())
-                {
-                    let c = canonical.clone();
-                    let _ = self
-                        .agent_state
-                        .update_and_save(&self.agent_state_path, |st| {
-                            st.record_recent_model(&c);
-                        });
-                }
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.current_model = model;
-                    st.handle.current_provider = provider;
-                    // Backfill pre-seeded WAL turn records that lacked explicit `spec.model/provider`.
-                    for rec in &mut st.turn_usage_log {
-                        if rec.provider.is_none() && !st.handle.current_provider.is_empty() {
-                            rec.provider = Some(st.handle.current_provider.clone());
-                        }
-                        if rec.model.is_empty() && !st.handle.current_model.is_empty() {
-                            rec.model = st.handle.current_model.clone();
-                        }
-                    }
-                    if let Some(lid) = leaf_id {
-                        st.handle.current_leaf =
-                            resolve_resumable_leaf(&st.handle.spec.wal_path, Some(lid));
-                    }
-                    if let Some(u) = session_usage {
-                        st.handle.session_usage = u;
-                    }
-                    if session_cost_usd.is_some() {
-                        st.handle.session_cost_usd = session_cost_usd;
-                    }
-                    if let Some(c) = context {
-                        st.handle.context = Some(c);
-                    }
-                }
-            }
-            WorkerEvent::CycleStart {
-                worker_id,
-                cycle_id,
-                source,
-            } => {
-                let mut woke_async = false;
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.busy = true;
-                    st.compacting = false;
-                    st.receiving_reasoning = false;
-                    st.streaming_reasoning.clear();
-                    st.text_streamer.reset();
-                    st.turn_reply_buf.clear();
-                    if !st.plan_steps.is_empty()
-                        && st.plan_steps.iter().all(|s| {
-                            matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped)
-                        })
-                    {
-                        st.plan_steps.clear();
-                    }
-                    if st.busy_since.is_none() {
-                        st.busy_since = Some(Instant::now());
-                    }
-                    st.cycle_turns_seen = 0;
-                    st.tps.on_cycle_start(Instant::now());
-                    if !st.awaiting_user_cycle {
-                        woke_async = true;
-                    }
-                    st.awaiting_user_cycle = false;
-                }
-                if woke_async && source == "inbox" {
-                    self.push_notice(
-                        terminal,
-                        Color::Cyan,
-                        format!("✉ [{worker_id}] woke from Maildir inbox (cycle #{cycle_id})"),
-                    )?;
-                }
-            }
-            WorkerEvent::InboxSteered { worker_id, count } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    let drop_n = (count as usize).min(st.queued_steering.len());
-                    st.queued_steering.drain(0..drop_n);
-                }
-                self.push_notice(
-                    terminal,
-                    Color::Cyan,
-                    format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle"),
-                )?;
-            }
-            WorkerEvent::LlmRequestStart { worker_id } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_llm_request_start(Instant::now());
-                }
-            }
-            WorkerEvent::LlmResponse {
-                worker_id,
-                ts,
-                usage,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_llm_response(usage.as_ref(), Instant::now());
-                    let fallback_max = st
-                        .handle
-                        .spec
-                        .max_tokens
-                        .filter(|&m| m > 0)
-                        .unwrap_or(self.draft_max_tokens);
-                    apply_live_llm_response_stats(
-                        &mut st.handle.session_usage,
-                        &mut st.handle.session_cost_usd,
-                        &mut st.handle.context,
-                        fallback_max,
-                        &mut st.total_turns,
-                        &mut st.cycle_turns_seen,
-                        usage.as_ref(),
-                    );
-                    if let Some(u) = usage {
-                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
-                        let prov = (!st.handle.current_provider.is_empty())
-                            .then(|| st.handle.current_provider.clone())
-                            .or_else(|| st.handle.spec.provider.clone());
-                        let model = if !st.handle.current_model.is_empty() {
-                            st.handle.current_model.clone()
-                        } else {
-                            st.handle.spec.model.clone().unwrap_or_default()
-                        };
-                        st.turn_usage_log.push(TurnUsageRecord {
-                            ts_unix,
-                            provider: prov,
-                            model,
-                            usage: u,
-                            is_aggregate_baseline: false,
-                        });
-                    }
-                }
-            }
-            WorkerEvent::ReasoningDelta { worker_id, text } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_stream_delta(text.chars().count(), Instant::now());
-                    st.receiving_reasoning = true;
-                    st.streaming_reasoning.push_str(&text);
-                }
-            }
-            WorkerEvent::TextDelta { worker_id, text } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_stream_delta(text.chars().count(), Instant::now());
-                    st.receiving_reasoning = false;
-                    st.turn_reply_buf.push_str(&text);
-                    st.text_streamer.push_delta(&text);
-                }
-            }
-            WorkerEvent::ToolStart {
-                worker_id,
-                tool_call_id,
-                tool_name,
-                cmd,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.receiving_reasoning = false;
-                }
-                // Flush any preliminary assistant text/thinking before tool execution.
-                if worker_id == self.focused_worker {
-                    self.flush_focused_buffers(terminal, false)?;
-                }
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    let now = Instant::now();
-                    st.tps.on_tool_start(st.active_tools.len(), now);
-                    st.total_tools = st.total_tools.saturating_add(1);
-                    if !st.turn_reply_buf.trim().is_empty() {
-                        st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
-                    } else {
-                        st.turn_reply_buf.clear();
-                    }
-                    st.active_tools.push(ToolRunState {
-                        id: tool_call_id,
-                        name: tool_name,
-                        cmd,
-                        output: None,
-                        exit_code: None,
-                        turn_id: None,
-                        started_at: now,
-                        duration: None,
-                    });
-                }
-            }
-            WorkerEvent::ToolOutput {
-                worker_id,
-                tool_call_id,
-                raw_output,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id)
-                    && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tool_call_id)
-                {
-                    t.output = Some(raw_output);
-                }
-            }
-            WorkerEvent::ToolEnd {
-                worker_id,
-                tool_call_id,
-                turn_id,
-                exit_code,
-                ..
-            } => {
-                let finished = self.workers.get_mut(&worker_id).and_then(|st| {
-                    // Clean up any sync sub-agent that may have exited abruptly before emitting `finished`.
-                    st.active_subagents
-                        .retain(|s| s.is_async || s.pid.is_some_and(pid_is_alive));
-                    st.active_tools
-                        .iter()
-                        .position(|t| t.id == tool_call_id)
-                        .map(|idx| {
-                            let mut t = st.active_tools.remove(idx);
-                            let now = Instant::now();
-                            let dur = now.saturating_duration_since(t.started_at);
-                            st.tps.on_tool_end(st.active_tools.len(), now);
-                            t.exit_code = Some(exit_code);
-                            t.turn_id = Some(turn_id);
-                            t.duration = Some(dur);
-                            st.push_detail(DetailEntry::Tool {
-                                ts: now_rfc3339(),
-                                name: t.name.clone(),
-                                cmd: t.cmd.clone(),
-                                exit_code: Some(exit_code),
-                                output: t.output.clone().unwrap_or_default(),
-                            });
-                            t
-                        })
-                });
-                if let Some(tool) = finished
-                    && worker_id == self.focused_worker
-                {
-                    self.print_tool_card(terminal, &tool, width)?;
-                }
-            }
-            WorkerEvent::HoldStarted {
-                worker_id,
-                id,
-                deadline_sec,
-                label,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.holds.retain(|h| h.id != id);
-                    st.handle.holds.push(TrackedHold {
-                        id: id.clone(),
-                        label: label.clone(),
-                        deadline: Instant::now() + Duration::from_secs(deadline_sec),
-                    });
-                }
-                let lbl = label.unwrap_or_else(|| id.clone());
-                self.push_notice(
-                    terminal,
-                    Color::Magenta,
-                    format!("⏳ [{worker_id}] hold started: {lbl} ({deadline_sec}s lease)"),
-                )?;
-            }
-            WorkerEvent::HoldReleased {
-                worker_id,
-                id,
-                reason,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.holds.retain(|h| h.id != id);
-                    st.active_subagents.retain(|s| s.id != id);
-                }
-                self.push_notice(
-                    terminal,
-                    Color::DarkGray,
-                    format!("✓ [{worker_id}] hold released: {id} ({reason})"),
-                )?;
-            }
-            WorkerEvent::HoldExpired {
-                worker_id,
-                id,
-                label,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.holds.retain(|h| h.id != id);
-                    st.active_subagents.retain(|s| s.id != id);
-                }
-                let lbl = label.unwrap_or(id);
-                self.push_notice(
-                    terminal,
-                    Color::Yellow,
-                    format!("⌛ [{worker_id}] hold expired: {lbl}"),
-                )?;
-            }
-            WorkerEvent::Compact {
-                worker_id,
-                ts,
-                reason,
-                checkpoint_turn,
-                leaf_id,
-                compact_usage,
-                cumulative_usage,
-                cumulative_cost_usd,
-                context,
-            } => {
-                let mut resolved_leaf = None;
-                let mut ctx_suffix = String::new();
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    // Always reset stream buffers on compaction so no internal summary delta
-                    // (including from older `anix` binaries) can leak into the next turn or
-                    // trigger premature per-token Thought flushing.
-                    st.text_streamer.reset();
-                    st.streaming_reasoning.clear();
-                    st.receiving_reasoning = false;
-                    st.turn_reply_buf.clear();
-                    st.compacting = false;
-                    if reason.eq_ignore_ascii_case("Anix-Control: compact") {
-                        st.handle.busy = false;
-                        st.busy_since = None;
-                        st.tps.on_abort_or_idle();
-                    }
-                    if let Some(u) = cumulative_usage {
-                        st.handle.session_usage = u;
-                    }
-                    if cumulative_cost_usd.is_some() {
-                        st.handle.session_cost_usd = cumulative_cost_usd;
-                    }
-                    if let Some(cu) = compact_usage {
-                        let ts_unix = parse_rfc3339_unix(&ts).unwrap_or_else(now_unix_secs);
-                        let prov = (!st.handle.current_provider.is_empty())
-                            .then(|| st.handle.current_provider.clone())
-                            .or_else(|| st.handle.spec.provider.clone());
-                        let model = if !st.handle.current_model.is_empty() {
-                            st.handle.current_model.clone()
-                        } else {
-                            st.handle.spec.model.clone().unwrap_or_default()
-                        };
-                        st.turn_usage_log.push(TurnUsageRecord {
-                            ts_unix,
-                            provider: prov,
-                            model,
-                            usage: cu,
-                            is_aggregate_baseline: false,
-                        });
-                    }
-                    if let Some(c) = context {
-                        let pct = if c.max_tokens > 0 {
-                            (c.tokens.saturating_mul(100) / u64::from(c.max_tokens)).min(100)
-                        } else {
-                            0
-                        };
-                        ctx_suffix = format!(" · ctx {pct}%");
-                        st.handle.context = Some(c);
-                    }
-                    if leaf_id.is_some() {
-                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
-                        st.handle.current_leaf = safe_leaf;
-                        resolved_leaf = safe_leaf;
-                    }
-                }
-                if worker_id == "main" && resolved_leaf.is_some() {
-                    self.meta.active_leaf = resolved_leaf;
-                    let _ = save_session_meta(&self.session_dir, &self.meta);
-                }
-                self.push_notice(
-                    terminal,
-                    Color::Cyan,
-                    format!(
-                        "🗜 [{worker_id}] compacted context ({reason}, checkpoint turn #{checkpoint_turn}{ctx_suffix})"
-                    ),
-                )?;
-            }
-            WorkerEvent::Fold {
-                worker_id,
-                from_turn,
-                to_turn,
-                summary,
-            } => {
-                self.push_notice(
-                    terminal,
-                    Color::DarkGray,
-                    format!("⊟ [{worker_id}] folded turns {from_turn}..{to_turn}: {summary}"),
-                )?;
-            }
-            WorkerEvent::PlanUpdate { worker_id, steps } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.plan_steps = steps;
-                }
-            }
-            WorkerEvent::SubagentUpdate {
-                worker_id,
-                id,
-                started,
-                pid,
-                agent,
-                model,
-                task,
-                is_async,
-                ..
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.active_subagents.retain(|s| s.id != id);
-                    if started {
-                        st.active_subagents.push(TrackedSubagent {
-                            id,
-                            pid,
-                            agent,
-                            model,
-                            task,
-                            is_async,
-                            started_at: Instant::now(),
-                        });
-                    }
-                }
-            }
-            WorkerEvent::CycleEnd {
-                worker_id,
-                reason,
-                exit_code,
-                turns,
-                cycle_usage,
-                session_usage,
-                session_cost_usd,
-                context,
-                leaf_id,
-                ..
-            } => {
-                let mut cycle_elapsed: Option<Duration> = None;
-                let mut resolved_leaf: Option<u64> = None;
-                let mut has_leaf_update = false;
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    let now = Instant::now();
-                    cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
-                    st.tps
-                        .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
-                    reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
-                    st.last_exit_code = Some(exit_code);
-                    st.handle.busy = false;
-                    st.busy_since = None;
-                    st.compacting = false;
-                    st.receiving_reasoning = false;
-                    st.active_tools.clear();
-                    st.queued_steering.clear();
-                    if !st.turn_reply_buf.trim().is_empty() {
-                        st.last_assistant_reply = std::mem::take(&mut st.turn_reply_buf);
-                    } else {
-                        st.turn_reply_buf.clear();
-                    }
-                    if let Some(u) = session_usage {
-                        st.handle.session_usage = u;
-                    }
-                    if session_cost_usd.is_some() {
-                        st.handle.session_cost_usd = session_cost_usd;
-                    }
-                    if context.is_some() {
-                        st.handle.context = context;
-                    }
-                    if leaf_id.is_some() {
-                        let safe_leaf = resolve_resumable_leaf(&st.handle.spec.wal_path, leaf_id);
-                        st.handle.current_leaf = safe_leaf;
-                        resolved_leaf = safe_leaf;
-                        has_leaf_update = true;
-                    }
-                }
-                if worker_id == "main" {
-                    if has_leaf_update {
-                        self.meta.active_leaf = resolved_leaf;
-                    }
-                    self.meta.updated_at = now_rfc3339();
-                    let _ = save_session_meta(&self.session_dir, &self.meta);
-                }
-
-                if worker_id == self.focused_worker {
-                    self.flush_focused_buffers(terminal, true)?;
-                } else if let Some(st) = self.workers.get_mut(&worker_id) {
-                    let preview =
-                        truncate_single_line(&st.text_streamer.first_nonempty_preview(), 64);
-                    st.streaming_reasoning.clear();
-                    st.text_streamer.reset();
-                    self.push_notice(
-                        terminal,
-                        Color::Cyan,
-                        format!(
-                            "✓ [worker:{worker_id}] cycle done ({reason}, {turns}t): {preview}"
-                        ),
-                    )?;
-                }
-
-                if self.agent_config.notify_after_secs > 0
-                    && let Some(elapsed) = cycle_elapsed
-                    && elapsed >= Duration::from_secs(self.agent_config.notify_after_secs)
-                {
-                    terminal.notify_user(&format!(
-                        "anix-tui: [{worker_id}] finished ({})",
-                        fmt_duration(elapsed)
-                    ));
-                }
-            }
-            WorkerEvent::Idle { worker_id, .. } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.busy = false;
-                    st.busy_since = None;
-                    st.cycle_turns_seen = 0;
-                    st.compacting = false;
-                    st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
-                }
-            }
-            WorkerEvent::ProviderError {
-                worker_id,
-                code,
-                message,
-            } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.busy = false;
-                    st.busy_since = None;
-                    st.cycle_turns_seen = 0;
-                    st.compacting = false;
-                    st.receiving_reasoning = false;
-                    st.streaming_reasoning.clear();
-                    st.text_streamer.reset();
-                    st.turn_reply_buf.clear();
-                    st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
-                }
-                self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("✗ [{worker_id}] provider error ({code}): {message}"),
-                )?;
-            }
-            WorkerEvent::Warning { worker_id, message } => {
-                self.push_notice(
-                    terminal,
-                    Color::Yellow,
-                    format!("⚠ [{worker_id}] {message}"),
-                )?;
-            }
-            WorkerEvent::StderrLine { worker_id, line } => {
-                self.push_notice(
-                    terminal,
-                    Color::DarkGray,
-                    format!("[{worker_id} stderr] {line}"),
-                )?;
-            }
-            WorkerEvent::Exited {
-                worker_id,
-                exit_code,
-            } => {
-                let mut iso = WorkerIsolation::Shared;
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.alive = false;
-                    st.handle.busy = false;
-                    st.busy_since = None;
-                    st.cycle_turns_seen = 0;
-                    st.compacting = false;
-                    st.receiving_reasoning = false;
-                    st.streaming_reasoning.clear();
-                    st.text_streamer.reset();
-                    st.turn_reply_buf.clear();
-                    st.active_tools.clear();
-                    st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
-                    iso = std::mem::take(&mut st.isolation);
-                }
-                if worker_id == "main" && exit_code != 0 {
-                    let safe_leaf =
-                        resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
-                    if safe_leaf != self.meta.active_leaf {
-                        self.meta.active_leaf = safe_leaf;
-                        if let Some(st) = self.workers.get_mut("main") {
-                            st.handle.current_leaf = safe_leaf;
-                        }
-                        self.persist_meta_if_materialized();
-                    }
-                }
-                self.push_notice(
-                    terminal,
-                    if exit_code == 0 {
-                        Color::DarkGray
-                    } else {
-                        Color::Yellow
-                    },
-                    format!("● [{worker_id}] finished (exit={exit_code})"),
-                )?;
-                self.report_and_finalize_isolation(terminal, &worker_id, &iso)?;
-            }
+        if !self.has_active_approval() {
+            self.approval_submode = ApprovalSubMode::Choose;
         }
         Ok(())
     }
@@ -2254,30 +2340,28 @@ impl Workbench {
     /// Incrementally commit completed Markdown lines/blocks from the focused worker straight into
     /// native terminal scrollback during streaming, eliminating 5-line truncation and final jumps.
     fn commit_ready_stream(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
-        if self.active_approval.is_some() || !matches!(self.overlay, Overlay::None) {
+        if self.has_active_approval()
+            || self.has_active_elicitation()
+            || !matches!(self.overlay, Overlay::None)
+        {
             return Ok(());
         }
         let width = self.term_width(terminal);
-        let (reasoning_to_flush, ready_text) = {
-            let Some(st) = self.workers.get_mut(&self.focused_worker) else {
+        let focused = self.session().focused_worker.clone();
+        let has_visible = self
+            .streamer(&focused)
+            .is_some_and(MarkdownStreamer::has_visible_content);
+        let reasoning_to_flush = {
+            let Some(st) = self.session_mut().workers.get_mut(&focused) else {
                 return Ok(());
             };
-            let reasoning = if !st.receiving_reasoning
-                && st.text_streamer.has_visible_content()
-                && !st.streaming_reasoning.trim().is_empty()
-            {
-                let r = std::mem::take(&mut st.streaming_reasoning);
-                st.push_detail(DetailEntry::Thought {
-                    ts: now_rfc3339(),
-                    text: r.clone(),
-                });
-                r
+            if !st.receiving_reasoning && has_visible && !st.streaming_reasoning.trim().is_empty() {
+                st.take_streaming_reasoning_to_detail()
             } else {
                 String::new()
-            };
-            let ready = st.text_streamer.take_ready_lines(width);
-            (reasoning, ready)
+            }
         };
+        let ready_text = self.streamer_mut(&focused).take_ready_lines(width);
 
         let mut lines = self.format_reasoning_lines(&reasoning_to_flush, width);
         lines.extend(ready_text);
@@ -2285,53 +2369,6 @@ impl Workbench {
             self.push_lines(terminal, lines)?;
         }
         Ok(())
-    }
-
-    fn flush_focused_buffers(
-        &mut self,
-        terminal: &mut UiTerminal,
-        add_trailing_blank: bool,
-    ) -> io::Result<()> {
-        let width = self.term_width(terminal);
-        let (reasoning, tail_lines, emitted_text) = {
-            let Some(st) = self.workers.get_mut(&self.focused_worker) else {
-                return Ok(());
-            };
-            let reasoning = std::mem::take(&mut st.streaming_reasoning);
-            if !reasoning.trim().is_empty() {
-                st.push_detail(DetailEntry::Thought {
-                    ts: now_rfc3339(),
-                    text: reasoning.clone(),
-                });
-            }
-            let (tail, had_text) = st.text_streamer.finish(width);
-            (reasoning, tail, had_text)
-        };
-
-        let mut lines = self.format_reasoning_lines(&reasoning, width);
-        lines.extend(tail_lines);
-        if add_trailing_blank && emitted_text {
-            lines.push(Line::default());
-        }
-
-        self.push_lines(terminal, lines)
-    }
-
-    fn print_tool_card(
-        &self,
-        terminal: &mut UiTerminal,
-        tool: &ToolRunState,
-        width: usize,
-    ) -> io::Result<()> {
-        let lines = self.format_tool_card_lines(
-            &tool.name,
-            &tool.cmd,
-            tool.exit_code.unwrap_or(0),
-            tool.duration,
-            tool.output.as_deref(),
-            width,
-        );
-        self.push_lines(terminal, lines)
     }
 
     fn format_tool_card_lines(
@@ -2443,17 +2480,27 @@ impl Workbench {
         if key.code == KeyCode::Char('d')
             && ctrl
             && self.input.is_empty()
-            && self.active_approval.is_none()
+            && !self.has_active_approval()
+            && !self.has_active_elicitation()
         {
             self.should_quit = true;
             return Ok(());
         }
         if key.code == KeyCode::Char('c') && ctrl {
-            if self.active_approval.is_some() {
-                if let Some(active) = self.active_approval.take() {
-                    active.pending.deny("Cancelled by user (Ctrl+C)");
-                }
-                self.promote_next_approval();
+            if self.has_active_approval() {
+                self.resolve_front_approval(
+                    terminal,
+                    ApprovalDecision::Deny {
+                        reason: Some("Cancelled by user (Ctrl+C)".into()),
+                    },
+                )?;
+                return Ok(());
+            }
+            if self.has_active_elicitation() {
+                self.resolve_front_elicitation(
+                    terminal,
+                    workbench_proto::ElicitationDecision::Cancel,
+                )?;
                 return Ok(());
             }
             if !matches!(self.overlay, Overlay::None) {
@@ -2478,20 +2525,30 @@ impl Workbench {
         }
 
         // Priority 1: Interactive Approval Card
-        if self.active_approval.is_some() {
+        if self.has_active_approval() {
             return self.handle_approval_key(terminal, key);
+        }
+
+        // Priority 1b: Interactive ACP Elicitation Card (`elicitation/create`)
+        if self.has_active_elicitation() {
+            self.sync_elicitation_form();
+            if let Some(ref mut form) = self.elicitation_form {
+                if let ElicitationKeyOutcome::Resolve(decision) = form.handle_key(key) {
+                    return self.resolve_front_elicitation(terminal, decision);
+                }
+            }
+            return Ok(());
         }
 
         // Global live toggles
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
-            self.policy = self.policy.cycle_next();
-            self.meta.approval_policy = self.policy;
-            self.persist_meta_if_materialized();
+            let next_policy = self.session().approvals.policy.cycle_next();
+            self.set_session_policy(next_policy);
             self.hint_line = Some(format!(
                 "approval mode switched -> {}",
-                self.policy.as_str()
+                next_policy.as_str()
             ));
             return Ok(());
         }
@@ -2591,16 +2648,18 @@ impl Workbench {
 
         // Priority 3: Multi-line input box with live `/command` & `@path` dropdown palette
         let agent_names: Vec<String> = self
+            .host
             .store
             .list_available_agents()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        let worker_names: Vec<String> = self.workers.keys().cloned().collect();
+        let worker_names: Vec<String> = self.session().workers.keys().cloned().collect();
         let session_pairs: Vec<(String, String)> = if self.input.text().starts_with("/resume")
             || self.input.text().starts_with("/sessions")
         {
-            self.store
+            self.host
+                .store
                 .list_sessions()
                 .into_iter()
                 .take(12)
@@ -2615,15 +2674,15 @@ impl Workbench {
             self.ensure_workspace_files_fresh();
         }
         let comp_ctx = CompletionContext {
-            cwd: &self.store.cwd,
+            cwd: &self.host.store.cwd,
             files: &self.workspace_files,
             agents: &agent_names,
             workers: &worker_names,
             sessions: &session_pairs,
             models: &models,
             provider: active_provider.as_deref(),
-            configured_providers: &self.configured_providers,
-            models_file: Some(&self.models_file),
+            configured_providers: &self.host.configured_providers,
+            models_file: Some(&self.host.models_file),
             custom_commands: &self.custom_commands,
         };
         match self.input.handle_key(key, comp_ctx) {
@@ -2662,19 +2721,33 @@ impl Workbench {
     }
 
     fn interrupt_focused_worker(&mut self, terminal: &mut UiTerminal) -> io::Result<bool> {
-        let wid = self.focused_worker.clone();
-        let pid = self
+        let wid = self.session().focused_worker.clone();
+        let target = self
+            .session()
             .workers
             .get(&wid)
             .filter(|st| st.handle.busy)
-            .map(|st| st.handle.pid);
-        let Some(pid) = pid else {
+            .map(|st| (st.handle.is_remote(), st.handle.pid));
+        let Some((is_remote, pid)) = target else {
             return Ok(false);
         };
-        if pid > 0 {
+        if is_remote {
+            let session_id = self.session().meta.id.clone();
+            if let Err(err) = self.send_host_command(&ClientCommand::Interrupt {
+                session_id,
+                worker_id: Some(wid.clone()),
+            }) {
+                self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed interrupting remote worker `{wid}`: {err}"),
+                )?;
+                return Ok(true);
+            }
+        } else if pid > 0 {
             crate::platform::signal_pid(pid, crate::platform::StopSignal::Interrupt);
         }
-        if let Some(st) = self.workers.get_mut(&wid) {
+        if let Some(st) = self.session_mut().workers.get_mut(&wid) {
             st.queued_steering.clear();
         }
         self.push_notice(
@@ -2699,7 +2772,7 @@ impl Workbench {
         }
         let entry = HistoryEntry {
             ts: now_rfc3339(),
-            cwd: self.store.cwd.display().to_string(),
+            cwd: self.host.store.cwd.display().to_string(),
             text: trimmed.to_owned(),
         };
         self.history_entries.push(entry);
@@ -2707,13 +2780,13 @@ impl Workbench {
             let excess = self.history_entries.len() - 500;
             self.history_entries.drain(0..excess);
         }
-        let _ = self.store.append_input_history(trimmed);
+        let _ = self.host.store.append_input_history(trimmed);
     }
 
     fn handle_paste(&mut self, _terminal: &mut UiTerminal, raw: String) {
         let single_line = raw.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        if let Some(ref mut active) = self.active_approval {
-            match &mut active.submode {
+        if self.has_active_approval() {
+            match &mut self.approval_submode {
                 ApprovalSubMode::EditCmd { buf } | ApprovalSubMode::DenyReason { buf } => {
                     buf.push_str(&single_line);
                 }
@@ -2765,12 +2838,13 @@ impl Workbench {
         }
 
         let agent_names: Vec<String> = self
+            .host
             .store
             .list_available_agents()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        let worker_names: Vec<String> = self.workers.keys().cloned().collect();
+        let worker_names: Vec<String> = self.session().workers.keys().cloned().collect();
         let session_pairs: Vec<(String, String)> = Vec::new();
         let models = self.known_models();
         let active_provider = self.focused_provider();
@@ -2778,15 +2852,15 @@ impl Workbench {
             self.ensure_workspace_files_fresh();
         }
         let comp_ctx = CompletionContext {
-            cwd: &self.store.cwd,
+            cwd: &self.host.store.cwd,
             files: &self.workspace_files,
             agents: &agent_names,
             workers: &worker_names,
             sessions: &session_pairs,
             models: &models,
             provider: active_provider.as_deref(),
-            configured_providers: &self.configured_providers,
-            models_file: Some(&self.models_file),
+            configured_providers: &self.host.configured_providers,
+            models_file: Some(&self.host.models_file),
             custom_commands: &self.custom_commands,
         };
         if let Some(fold_hint) = self.input.handle_paste(&raw, comp_ctx) {
@@ -2797,7 +2871,7 @@ impl Workbench {
     }
 
     fn handle_ctrl_v_paste(&mut self, terminal: &mut UiTerminal) {
-        match capture_clipboard_image(&self.store.runtime_dir) {
+        match capture_clipboard_image(&self.host.store.runtime_dir) {
             Ok(Some((mime, path))) => {
                 let tok = self.input.attach_image(mime, path);
                 self.hint_line = Some(format!("attached clipboard image {tok}"));
@@ -2820,172 +2894,313 @@ impl Workbench {
             .workspace_files_refreshed
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
         if stale {
-            self.workspace_files = scan_workspace_files(&self.store.cwd);
+            self.workspace_files = scan_workspace_files(&self.host.store.cwd);
             self.workspace_files_refreshed = Some(Instant::now());
         }
     }
 
-    fn handle_approval_key(&mut self, terminal: &mut UiTerminal, key: KeyEvent) -> io::Result<()> {
-        let Some(mut active) = self.active_approval.take() else {
+    fn resolve_front_approval(
+        &mut self,
+        terminal: &mut UiTerminal,
+        decision: ApprovalDecision,
+    ) -> io::Result<()> {
+        self.approval_submode = ApprovalSubMode::Choose;
+        if let Some((approval_id, session_id, wid, original_cmd)) = self
+            .session()
+            .approvals
+            .front()
+            .filter(|entry| entry.remote)
+            .map(|entry| {
+                (
+                    entry.approval_id.clone(),
+                    entry.session_id.clone(),
+                    entry.pending.worker_id.clone(),
+                    entry.pending.cmd.clone(),
+                )
+            })
+        {
+            self.session_mut().approvals.dismiss_remote(&approval_id);
+            if let Err(err) = self.send_host_command(&ClientCommand::ResolveApproval {
+                session_id,
+                approval_id,
+                decision: decision.clone(),
+            }) {
+                return self.push_notice(
+                    terminal,
+                    Color::Red,
+                    format!("failed sending approval decision to host: {err}"),
+                );
+            }
+            let (color, msg) = match decision {
+                ApprovalDecision::AllowOnce => (
+                    Color::Green,
+                    format!("✓ [{wid}] approved: $ {original_cmd}"),
+                ),
+                ApprovalDecision::AllowAlwaysSession => (
+                    Color::Green,
+                    format!(
+                        "✓ [{wid}] always-allowed `{}` for this session",
+                        extract_argv0(&original_cmd).unwrap_or_else(|| "cmd".into())
+                    ),
+                ),
+                ApprovalDecision::AllowAlwaysPersistent => (
+                    Color::Green,
+                    format!(
+                        "✓ [{wid}] permanently allowed `{}`",
+                        extract_argv0(&original_cmd).unwrap_or_else(|| "cmd".into())
+                    ),
+                ),
+                ApprovalDecision::Deny { ref reason } => (
+                    Color::Yellow,
+                    format!(
+                        "✗ [{wid}] {} ($ {original_cmd})",
+                        reason.as_deref().unwrap_or("Denied by user")
+                    ),
+                ),
+                ApprovalDecision::Edit { ref cmd } => (
+                    Color::Green,
+                    format!("✓ [{wid}] approved edited: $ {}", cmd.trim()),
+                ),
+                ApprovalDecision::Abort { .. } => (
+                    Color::Yellow,
+                    format!("✗ [{wid}] aborted: $ {original_cmd}"),
+                ),
+            };
+            return self.push_notice(terminal, color, msg);
+        }
+        let Some(resolved) = self.session_mut().approvals.resolve_front(decision) else {
             return Ok(());
         };
-        match active.submode {
-            ApprovalSubMode::Choose => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let wid = active.pending.worker_id.clone();
-                    let cmd = active.pending.cmd.clone();
-                    active.pending.allow(cmd.clone());
+        let wid = &resolved.worker_id;
+        match resolved.decision {
+            ApprovalDecision::AllowOnce => {
+                self.push_notice(
+                    terminal,
+                    Color::Green,
+                    format!("✓ [{wid}] approved: $ {}", resolved.original_cmd),
+                )?;
+            }
+            ApprovalDecision::AllowAlwaysSession => {
+                if let Some(ref bin) = resolved.added_always_allow_bin {
                     self.push_notice(
                         terminal,
                         Color::Green,
-                        format!("✓ [{wid}] approved: $ {cmd}"),
+                        format!("✓ [{wid}] always-allowed `{bin}` for this session"),
                     )?;
-                    self.promote_next_approval();
-                    return Ok(());
                 }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    let wid = active.pending.worker_id.clone();
-                    let cmd = active.pending.cmd.clone();
-                    if let Some(bin) = extract_argv0(&cmd) {
-                        self.always_allowed.insert(bin.clone());
-                        self.push_notice(
-                            terminal,
-                            Color::Green,
-                            format!("✓ [{wid}] always-allowed `{bin}` for this session"),
-                        )?;
-                    }
-                    active.pending.allow(cmd);
-                    self.promote_next_approval();
-                    return Ok(());
-                }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
-                    let wid = active.pending.worker_id.clone();
-                    let cmd = active.pending.cmd.clone();
-                    if let Some(bin) = extract_argv0(&cmd) {
-                        self.always_allowed.insert(bin.clone());
-                        let bin_save = bin.clone();
-                        match self
-                            .agent_config
-                            .update_and_save(&self.agent_config_path, |cfg| {
-                                if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
-                                    cfg.always_allowed_commands.push(bin_save.clone());
-                                }
-                            }) {
-                            Ok(()) => {
-                                self.push_notice(
-                                    terminal,
-                                    Color::Green,
-                                    format!(
-                                        "✓ [{wid}] permanently allowed `{bin}` (saved to {})",
-                                        self.agent_config_path.display()
-                                    ),
-                                )?;
-                            }
-                            Err(err) => {
-                                self.push_notice(
-                                    terminal,
-                                    Color::Yellow,
-                                    format!(
-                                        "✓ [{wid}] allowed `{bin}` for this session (save failed: {err})"
-                                    ),
-                                )?;
-                            }
+            }
+            ApprovalDecision::AllowAlwaysPersistent => {
+                if let Some(ref bin) = resolved.added_always_allow_bin {
+                    let bin_save = bin.clone();
+                    let cfg_path = self.host.agent_config_path.clone();
+                    match self.host.agent_config.update_and_save(&cfg_path, |cfg| {
+                        if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
+                            cfg.always_allowed_commands.push(bin_save.clone());
+                        }
+                    }) {
+                        Ok(()) => {
+                            self.push_notice(
+                                terminal,
+                                Color::Green,
+                                format!(
+                                    "✓ [{wid}] permanently allowed `{bin}` (saved to {})",
+                                    cfg_path.display()
+                                ),
+                            )?;
+                        }
+                        Err(err) => {
+                            self.push_notice(
+                                terminal,
+                                Color::Yellow,
+                                format!(
+                                    "✓ [{wid}] allowed `{bin}` for this session (save failed: {err})"
+                                ),
+                            )?;
                         }
                     }
-                    active.pending.allow(cmd);
-                    self.promote_next_approval();
-                    return Ok(());
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    active.submode = ApprovalSubMode::DenyReason { buf: String::new() };
-                }
-                KeyCode::Char('e') | KeyCode::Char('E') => {
-                    let cmd = active.pending.cmd.clone();
-                    active.submode = ApprovalSubMode::EditCmd { buf: cmd };
-                }
-                KeyCode::Esc => {
-                    let wid = active.pending.worker_id.clone();
-                    let cmd = active.pending.cmd.clone();
-                    active.pending.deny("Denied by user");
+            }
+            ApprovalDecision::Deny { .. } => {
+                let reason = resolved.deny_reason.as_deref().unwrap_or("Denied by user");
+                self.push_notice(
+                    terminal,
+                    Color::Yellow,
+                    format!("✗ [{wid}] {reason} ($ {})", resolved.original_cmd),
+                )?;
+            }
+            ApprovalDecision::Edit { .. } => {
+                if let Some(ref final_cmd) = resolved.final_cmd {
                     self.push_notice(
                         terminal,
-                        Color::Yellow,
-                        format!("✗ [{wid}] denied: $ {cmd}"),
+                        Color::Green,
+                        format!("✓ [{wid}] approved edited: $ {final_cmd}"),
                     )?;
-                    self.promote_next_approval();
-                    return Ok(());
+                }
+            }
+            ApprovalDecision::Abort { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn handle_approval_key(&mut self, terminal: &mut UiTerminal, key: KeyEvent) -> io::Result<()> {
+        let Some(front_cmd) = self.active_approval().map(|a| a.pending.cmd.clone()) else {
+            return Ok(());
+        };
+        let submode = std::mem::replace(&mut self.approval_submode, ApprovalSubMode::Choose);
+        match submode {
+            ApprovalSubMode::Choose => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    return self.resolve_front_approval(terminal, ApprovalDecision::AllowOnce);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    return self
+                        .resolve_front_approval(terminal, ApprovalDecision::AllowAlwaysSession);
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    return self
+                        .resolve_front_approval(terminal, ApprovalDecision::AllowAlwaysPersistent);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.approval_submode = ApprovalSubMode::DenyReason { buf: String::new() };
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    self.approval_submode = ApprovalSubMode::EditCmd { buf: front_cmd };
+                }
+                KeyCode::Esc => {
+                    return self
+                        .resolve_front_approval(terminal, ApprovalDecision::Deny { reason: None });
                 }
                 _ => {}
             },
             ApprovalSubMode::DenyReason { mut buf } => match key.code {
                 KeyCode::Enter => {
-                    let wid = active.pending.worker_id.clone();
-                    let cmd = active.pending.cmd.clone();
-                    let reason = if buf.trim().is_empty() {
-                        "Denied by user".to_owned()
-                    } else {
-                        format!("Denied by user: {}", buf.trim())
-                    };
-                    active.pending.deny(reason.clone());
-                    self.push_notice(
-                        terminal,
-                        Color::Yellow,
-                        format!("✗ [{wid}] {reason} ($ {cmd})"),
-                    )?;
-                    self.promote_next_approval();
-                    return Ok(());
+                    let reason = (!buf.trim().is_empty()).then(|| buf.trim().to_owned());
+                    return self
+                        .resolve_front_approval(terminal, ApprovalDecision::Deny { reason });
                 }
                 KeyCode::Esc => {
-                    active.submode = ApprovalSubMode::Choose;
+                    self.approval_submode = ApprovalSubMode::Choose;
                 }
                 KeyCode::Backspace => {
                     buf.pop();
-                    active.submode = ApprovalSubMode::DenyReason { buf };
+                    self.approval_submode = ApprovalSubMode::DenyReason { buf };
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     buf.push(c);
-                    active.submode = ApprovalSubMode::DenyReason { buf };
+                    self.approval_submode = ApprovalSubMode::DenyReason { buf };
                 }
                 _ => {
-                    active.submode = ApprovalSubMode::DenyReason { buf };
+                    self.approval_submode = ApprovalSubMode::DenyReason { buf };
                 }
             },
             ApprovalSubMode::EditCmd { mut buf } => match key.code {
                 KeyCode::Enter => {
-                    let wid = active.pending.worker_id.clone();
-                    let final_cmd = buf.trim().to_owned();
-                    if final_cmd.is_empty() {
-                        active.pending.deny("Edited command was empty");
-                    } else {
-                        active.pending.allow(final_cmd.clone());
-                        self.push_notice(
-                            terminal,
-                            Color::Green,
-                            format!("✓ [{wid}] approved edited: $ {final_cmd}"),
-                        )?;
-                    }
-                    self.promote_next_approval();
-                    return Ok(());
+                    return self
+                        .resolve_front_approval(terminal, ApprovalDecision::Edit { cmd: buf });
                 }
                 KeyCode::Esc => {
-                    active.submode = ApprovalSubMode::Choose;
+                    self.approval_submode = ApprovalSubMode::Choose;
                 }
                 KeyCode::Backspace => {
                     buf.pop();
-                    active.submode = ApprovalSubMode::EditCmd { buf };
+                    self.approval_submode = ApprovalSubMode::EditCmd { buf };
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     buf.push(c);
-                    active.submode = ApprovalSubMode::EditCmd { buf };
+                    self.approval_submode = ApprovalSubMode::EditCmd { buf };
                 }
                 _ => {
-                    active.submode = ApprovalSubMode::EditCmd { buf };
+                    self.approval_submode = ApprovalSubMode::EditCmd { buf };
                 }
             },
         }
-        self.active_approval = Some(active);
         Ok(())
     }
+}
+
+/// Spawn a detached background `anix-agent daemon` owning `sock_path` (tmux-style auto-host)
+/// and wait briefly until it accepts connections.
+fn spawn_detached_host_daemon(
+    opts: &DaemonLaunchOpts,
+    sock_path: &std::path::Path,
+    wake: Option<WakeCallback>,
+) -> io::Result<HostClient> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon")
+        .arg("--socket")
+        .arg(sock_path)
+        .arg("--cwd")
+        .arg(&opts.cwd);
+    if let Some(ref cfg) = opts.config {
+        cmd.arg("--config").arg(cfg);
+    }
+    if let Some(ref shell) = opts.shell {
+        cmd.arg("--shell").arg(shell);
+    }
+    if let Some(mode) = opts.mode {
+        cmd.arg("--mode").arg(mode.as_str());
+    }
+    if let Some(ref anix_bin) = opts.anix_bin {
+        cmd.arg("--anix-bin").arg(anix_bin);
+    }
+    if let Some(ref acp_bin) = opts.acp_bin {
+        cmd.arg("--acp-bin").arg(acp_bin);
+    }
+    if let Some(ref sandbox) = opts.sandbox {
+        cmd.arg(format!("--sandbox={sandbox}"));
+    }
+
+    let stderr_io = sock_path
+        .parent()
+        .and_then(|dir| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("daemon.log"))
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_io);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session
+        // so terminal close / `SIGHUP` / `Ctrl+C` in the TUI never kills background workers.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let _child = cmd.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Some(client) = HostClient::try_connect_with_wake(sock_path, wake.clone()) {
+            return Ok(client);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting for auto-started daemon at {}",
+            sock_path.display()
+        ),
+    ))
 }
 
 fn format_rewind_notice(from_leaf: Option<u64>, to_leaf: u64, forked: bool) -> String {
@@ -3009,6 +3224,7 @@ fn format_rewind_notice(from_leaf: Option<u64>, to_leaf: u64, forked: bool) -> S
 #[cfg(test)]
 mod tps_tests {
     use super::*;
+    use anix_proto::provider::TokenUsage;
 
     fn usage_out(output_tokens: u64) -> TokenUsage {
         TokenUsage {

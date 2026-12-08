@@ -1,0 +1,525 @@
+export type ApprovalPolicy = 'ask' | 'auto' | 'plan';
+
+export type NoticeSeverity = 'info' | 'success' | 'muted' | 'warning' | 'error' | 'accent';
+
+export type DeltaField = 'reasoning' | 'assistant_text';
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cost?: number | null;
+}
+
+export interface ContextWatermark {
+  tokens: number;
+  max_tokens: number;
+}
+
+export type BackendKind =
+  | { type: 'native_anix' }
+  | { type: 'acp'; profile: string };
+
+export interface EffortControlSpec {
+  config_id?: string | null;
+  current?: string | null;
+  available: string[];
+}
+
+export interface BackendCapabilities {
+  kind: BackendKind;
+  supports_wal_tree: boolean;
+  supports_rewind: boolean;
+  supports_fork: boolean;
+  supports_compact: boolean;
+  supports_worktree_isolation: boolean;
+  available_models: string[];
+  effort?: EffortControlSpec | null;
+  external_session_id?: string | null;
+}
+
+export interface PlanStep {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped';
+}
+
+export interface ActiveToolSnapshot {
+  id: string;
+  name: string;
+  cmd: string;
+  elapsed_ms: number;
+}
+
+export interface WorkerSnapshot {
+  worker_id: string;
+  alive: boolean;
+  busy: boolean;
+  compacting: boolean;
+  receiving_reasoning: boolean;
+  provider: string;
+  model: string;
+  current_leaf?: number | null;
+  session_usage: TokenUsage;
+  session_cost_usd?: number | null;
+  context?: ContextWatermark | null;
+  total_turns: number;
+  total_tools: number;
+  last_exit_code?: number | null;
+  live_tps?: number | null;
+  last_ttft_ms?: number | null;
+  active_tools: ActiveToolSnapshot[];
+  plan_steps: PlanStep[];
+  queued_steering_count: number;
+  active_holds_count: number;
+  active_subagents_count: number;
+}
+
+export interface ApprovalSummary {
+  approval_id: string;
+  session_id: string;
+  worker_id: string;
+  cmd: string;
+  cwd: string;
+  always_allow_bin?: string | null;
+}
+
+export type ApprovalDecision =
+  | { action: 'allow_once' }
+  | { action: 'allow_always_session' }
+  | { action: 'allow_always_persistent' }
+  | { action: 'deny'; reason: string }
+  | { action: 'edit'; cmd: string }
+  | { action: 'abort'; reason: string };
+
+export interface TimelineItemBase {
+  seq: number;
+  id: string;
+  ts: string;
+}
+
+export type TimelineItem =
+  | (TimelineItemBase & {
+      kind: 'user_message';
+      worker_id: string;
+      text: string;
+      steering?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'reasoning';
+      worker_id: string;
+      text: string;
+      streaming?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'assistant_message';
+      worker_id: string;
+      text: string;
+      streaming?: boolean;
+      model?: string | null;
+      provider?: string | null;
+      input_tokens?: number | null;
+      output_tokens?: number | null;
+    })
+  | (TimelineItemBase & {
+      kind: 'tool_call';
+      tool_call_id: string;
+      worker_id: string;
+      name: string;
+      cmd: string;
+      output?: string | null;
+      exit_code?: number | null;
+      turn_id?: number | null;
+      duration_ms?: number | null;
+      running?: boolean;
+      waiting?: boolean;
+    })
+  | (TimelineItemBase & {
+      kind: 'notice';
+      severity: NoticeSeverity;
+      worker_id?: string | null;
+      text: string;
+    })
+  | (TimelineItemBase & {
+      kind: 'compact';
+      worker_id: string;
+      reason: string;
+      checkpoint_turn: number;
+      ctx_pct?: number | null;
+    })
+  | (TimelineItemBase & {
+      kind: 'fold';
+      worker_id: string;
+      from_turn: number;
+      to_turn: number;
+      summary: string;
+    });
+
+export type TimelinePatch =
+  | { op: 'append'; item: TimelineItem }
+  | { op: 'append_delta'; seq: number; id: string; field: DeltaField; delta: string }
+  | { op: 'finalize'; seq: number; id: string }
+  | {
+      op: 'update_assistant_meta';
+      seq: number;
+      id: string;
+      model?: string | null;
+      provider?: string | null;
+      input_tokens?: number | null;
+      output_tokens?: number | null;
+    }
+  | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
+  | { op: 'set_tool_waiting'; seq: number; id: string; waiting: boolean }
+  | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }
+  | { op: 'reset'; seq: number; items: TimelineItem[] };
+
+export type ElicitationMode = 'form' | 'url';
+
+export interface ElicitationSummary {
+  elicitation_id: string;
+  session_id: string;
+  worker_id: string;
+  tool_call_id?: string | null;
+  mode: ElicitationMode;
+  message: string;
+  url?: string | null;
+  requested_schema?: Record<string, unknown> | null;
+}
+
+export type ElicitationDecision =
+  | { action: 'accept'; content: Record<string, unknown> }
+  | { action: 'decline' }
+  | { action: 'cancel' };
+
+export interface TimelineSnapshot {
+  seq: number;
+  items: TimelineItem[];
+}
+
+export interface SessionSnapshot {
+  session_id: string;
+  title: string;
+  cwd: string;
+  persisted: boolean;
+  focused_worker: string;
+  policy: ApprovalPolicy;
+  capabilities: BackendCapabilities;
+  acp_replay_pending: boolean;
+  draft_model?: string;
+  draft_provider?: string;
+  draft_effort?: string | null;
+  import_source?: string | null;
+  workers: WorkerSnapshot[];
+  pending_approvals: ApprovalSummary[];
+  pending_elicitations?: ElicitationSummary[];
+  timeline: TimelineSnapshot;
+}
+
+export interface SessionListItem {
+  id: string;
+  title: string;
+  cwd: string;
+  is_current_project: boolean;
+  updated_at: string;
+  model?: string | null;
+  provider?: string | null;
+  acp_profile?: string | null;
+  acp_session_id?: string | null;
+  import_source?: string | null;
+  turn_count: number;
+  is_open: boolean;
+  is_busy: boolean;
+  has_pending_approval: boolean;
+  has_pending_elicitation?: boolean;
+}
+
+export interface CustomSlashCommandDto {
+  name: string;
+  description: string;
+  source: string;
+}
+
+export interface HostInfo {
+  version: string;
+  cwd: string;
+  hostname: string;
+  git_branch?: string | null;
+  git_dirty: boolean;
+  acp_available: boolean;
+  open_sessions: string[];
+  active_session_id: string;
+  known_models: string[];
+  recent_models?: string[];
+  model_efforts?: Record<string, string>;
+  configured_providers: string[];
+  custom_commands?: CustomSlashCommandDto[];
+}
+
+export interface CreateSessionRequest {
+  model?: string;
+  provider?: string;
+  acp_profile?: string;
+  acp_resume_session?: string;
+  cwd?: string;
+  policy?: ApprovalPolicy;
+  title?: string;
+}
+
+export interface ExternalSessionDto {
+  source: string;
+  acp_profile: string;
+  id: string;
+  title: string;
+  cwd?: string | null;
+  updated_at?: string | null;
+  model?: string | null;
+  message_count: number;
+}
+
+export interface WalTreeNodeDto {
+  id: number;
+  parent_id?: number | null;
+  kind: string;
+  ts: string;
+  preview: string;
+  full_text: string;
+  depth: number;
+  lane: number;
+  prefix: string;
+  on_active_lineage: boolean;
+  is_head: boolean;
+  is_branch_point: boolean;
+}
+
+export interface WalTreeResponse {
+  session_id: string;
+  supported: boolean;
+  active_leaf?: number | null;
+  total_nodes: number;
+  branch_count: number;
+  nodes: WalTreeNodeDto[];
+}
+
+export interface ContextBreakdownDto {
+  supported: boolean;
+  context_known?: boolean;
+  is_estimated?: boolean;
+  active_tokens: number;
+  max_tokens: number;
+  system_tokens: number;
+  user_tokens: number;
+  assistant_tokens: number;
+  thinking_tokens: number;
+  tool_call_tokens: number;
+  tool_output_tokens: number;
+  turns: number;
+  cache_read_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_display?: string | null;
+}
+
+export interface DiffFileDto {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface DiffResponse {
+  cwd: string;
+  branch?: string | null;
+  is_git_repo: boolean;
+  files: DiffFileDto[];
+  raw_diff: string;
+}
+
+export interface UploadedMediaDto {
+  id: string;
+  mime: string;
+  filename: string;
+  bytes: number;
+  url: string;
+}
+
+export type ClientCommand =
+  | { type: 'subscribe'; session_id: string; since_seq?: number; limit_turns?: number }
+  | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
+  | { type: 'interrupt'; session_id: string; worker_id?: string }
+  | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
+  | {
+      type: 'resolve_elicitation';
+      session_id: string;
+      elicitation_id: string;
+      decision: ElicitationDecision;
+    }
+  | { type: 'set_policy'; session_id: string; policy: ApprovalPolicy }
+  | { type: 'set_model'; session_id: string; model: string; effort?: string }
+  | { type: 'focus_worker'; session_id: string; worker_id: string }
+  | { type: 'compact'; session_id: string; worker_id?: string }
+  | { type: 'rewind_leaf'; session_id: string; leaf_id: number }
+  | { type: 'fork_leaf'; session_id: string; leaf_id?: number; name?: string }
+  | { type: 'spawn_worker'; session_id: string; prompt?: string; worktree?: boolean; fork?: boolean }
+  | { type: 'rename_session'; session_id: string; title: string };
+
+export type ServerEvent = (
+  | { type: 'snapshot'; snapshot: SessionSnapshot }
+  | { type: 'timeline_patches'; session_id: string; patches: TimelinePatch[] }
+  | {
+      type: 'workers_updated';
+      session_id: string;
+      focused_worker: string;
+      policy: ApprovalPolicy;
+      capabilities: BackendCapabilities;
+      acp_replay_pending: boolean;
+      workers: WorkerSnapshot[];
+    }
+  | { type: 'approval_requested'; session_id: string; approval: ApprovalSummary; pending_count: number }
+  | { type: 'approval_resolved'; session_id: string; approval_id: string; remaining_count: number }
+  | {
+      type: 'elicitation_requested';
+      session_id: string;
+      elicitation: ElicitationSummary;
+      pending_count: number;
+    }
+  | {
+      type: 'elicitation_resolved';
+      session_id: string;
+      elicitation_id: string;
+      remaining_count: number;
+    }
+  | { type: 'sessions_changed' }
+  | { type: 'error'; session_id?: string | null; message: string }
+) & { _seq?: number };
+
+export interface HivePeerView {
+  id: string;
+  endpoint: string;
+  scheme: string;
+  capabilities: string[];
+  is_relay: boolean;
+  dynamic: boolean;
+  enabled: boolean;
+  cost_tier: number;
+  max_concurrency: number;
+  inflight: number;
+  ewma_latency_ms: number;
+  successes: number;
+  failures: number;
+}
+
+export interface HiveRouteEvent {
+  seq: number;
+  ts_ms: number;
+  kind: string;
+  node_id: string;
+  target: string;
+  peer_id?: string | null;
+  exit_code?: number | null;
+  detail: string;
+}
+
+export interface HiveTopologySnapshot {
+  ok: boolean;
+  node_id: string;
+  advertise: string;
+  os: string;
+  arch: string;
+  uptime_ms: number;
+  inflight: number;
+  capabilities: string[];
+  peers: HivePeerView[];
+  recent_events: HiveRouteEvent[];
+}
+
+export interface HiveStatusResponse {
+  enabled: boolean;
+  hint?: string;
+  node_id?: string;
+  advertise?: string;
+  gateway_inbox?: string;
+  topology?: HiveTopologySnapshot;
+}
+
+export interface HiveSendResponse {
+  ok: boolean;
+  exit_code?: number;
+  reply?: string;
+  error?: string;
+}
+
+export interface GlobalMeshNode {
+  id: string;
+  kind: 'gateway' | 'channel' | 'spawner' | 'agent' | string;
+  online: boolean;
+  is_local?: boolean;
+  workbench_available?: boolean;
+  relay_connected?: boolean;
+  legacy_health_only: boolean;
+  host_gateway?: string | null;
+  advertise?: string | null;
+  endpoint?: string | null;
+  os?: string | null;
+  arch?: string | null;
+  uptime_ms?: number | null;
+  inflight: number;
+  capabilities: string[];
+  labels?: Record<string, string>;
+  taints?: string[];
+  cost_tier?: number | null;
+  successes: number;
+  failures: number;
+  ewma_latency_ms?: number | null;
+  pheromones: Record<string, number>;
+}
+
+export interface GlobalMeshEdge {
+  from: string;
+  to: string;
+  kind: 'mesh' | 'local' | string;
+  scheme: string;
+  is_relay?: boolean;
+  dynamic: boolean;
+  enabled: boolean;
+  inflight: number;
+  ewma_latency_ms: number;
+  successes: number;
+  failures: number;
+  pheromone_avg: number;
+}
+
+export interface GlobalMeshEvent {
+  seq: number;
+  ts_ms: number;
+  kind: string;
+  node_id: string;
+  target: string;
+  peer_id?: string | null;
+  exit_code?: number | null;
+  detail: string;
+}
+
+export interface GlobalMeshView {
+  ok: boolean;
+  entry: string;
+  local_node_id?: string | null;
+  crawled_at_ms: number;
+  gateways_crawled: number;
+  errors: string[];
+  nodes: GlobalMeshNode[];
+  edges: GlobalMeshEdge[];
+  events: GlobalMeshEvent[];
+}
+
+export interface HiveInviteResponse {
+  ok: boolean;
+  node_id?: string;
+  advertise?: string;
+  direct_uri?: string;
+  relay_url?: string | null;
+  relay_connected?: boolean;
+  token_configured?: boolean;
+  join_cmd?: string;
+  error?: string;
+}

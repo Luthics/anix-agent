@@ -1156,7 +1156,7 @@ diff --git a/foo.rs b/foo.rs
 
     #[test]
     fn renders_no_left_sidebar_so_wrapped_urls_copy_cleanly() {
-        let url = "https://github.com/Luthics/anix-tui/issues/2?param_one=abcdef1234567890&param_two=xyz9876543210";
+        let url = "https://github.com/Luthics/anix-agent/issues/2?param_one=abcdef1234567890&param_two=xyz9876543210";
         let width = 40;
 
         // 1. Fenced code block: concatenating content lines reproduces the exact URL.

@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! End-to-end integration tests for `anix-tui` (Layer 3):
+//! End-to-end integration tests for `anix-agent` (Layer 3):
 //! 1. Always-on `approve-wrap` + 0600 UDS `ApprovalServer` IPC tests (Allow, Edit, Deny exit 126,
 //!    Fail-Closed exit 75).
 //! 2. Full Layer 1 `anix` v0.4.0 integration test (streaming Trace over `--trace-fd 9`,
@@ -15,15 +15,15 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anix_tui::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval, try_auto_decide};
-use anix_tui::cli::ApprovalPolicy;
-use anix_tui::wal_view::{WalGraph, load_recent_replay};
-use anix_tui::worker::{
+use anix_agent::approve::{ApprovalResponseWire, ApprovalServer, PendingApproval, try_auto_decide};
+use anix_agent::cli::ApprovalPolicy;
+use anix_agent::wal_view::{WalGraph, load_recent_replay};
+use anix_agent::worker::{
     WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
 };
 
-fn anix_tui_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anix-tui"))
+fn anix_agent_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_anix-agent"))
 }
 
 fn find_real_anix_bin() -> Option<PathBuf> {
@@ -45,7 +45,7 @@ fn find_real_anix_bin() -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    anix_tui::session::resolve_anix_bin(None).ok()
+    anix_agent::session::resolve_anix_bin(None).ok()
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -82,7 +82,7 @@ fn approve_wrap_ipc_allow_edit_deny_and_fail_closed() {
         "approval UDS must be chmod 0600"
     );
 
-    let bin = anix_tui_bin();
+    let bin = anix_agent_bin();
     let sock = server.socket_path().to_path_buf();
 
     // 1. Allow unchanged
@@ -328,6 +328,7 @@ for line in sys.stdin:
             provider: Some("mock".into()),
             model: Some("mock-v1".into()),
             max_tokens: None,
+            max_turns: None,
             reasoning_effort: None,
             effort_params: None,
             base_shell: Some("/bin/sh".into()),
@@ -335,7 +336,12 @@ for line in sys.stdin:
             sandbox: None,
             notify_dir: None,
             idle_timeout_secs: 0,
-            self_exe: Some(anix_tui_bin()),
+            self_exe: Some(anix_agent_bin()),
+            acp_profile: None,
+            acp_bin: None,
+            acp_resume_session: None,
+            acp_log_path: None,
+            hive_inbox: None,
         },
         ev_tx.clone(),
     )
@@ -480,6 +486,7 @@ for line in sys.stdin:
             provider: Some("mock".into()),
             model: Some("mock-v1".into()),
             max_tokens: None,
+            max_turns: None,
             reasoning_effort: Some("xhigh".into()),
             effort_params: Some(vec![
                 ("reasoning_effort".into(), serde_json::json!("xhigh")),
@@ -490,7 +497,12 @@ for line in sys.stdin:
             sandbox: None,
             notify_dir: Some(main_inbox.clone()),
             idle_timeout_secs: 1,
-            self_exe: Some(anix_tui_bin()),
+            self_exe: Some(anix_agent_bin()),
+            acp_profile: None,
+            acp_bin: None,
+            acp_resume_session: None,
+            acp_log_path: None,
+            hive_inbox: None,
         },
         ev_tx.clone(),
     )
@@ -541,8 +553,8 @@ for line in sys.stdin:
 
     // Drain any buffered events before intentional stop, then verify stop(SIGTERM) emits no exit=143.
     while ev_rx.try_recv().is_ok() {}
-    w1.stop(anix_tui::platform::StopSignal::Terminate);
-    main_worker.stop(anix_tui::platform::StopSignal::Terminate);
+    w1.stop(anix_agent::platform::StopSignal::Terminate);
+    main_worker.stop(anix_agent::platform::StopSignal::Terminate);
     let drain_deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < drain_deadline {
         if let Ok(msg) = ev_rx.recv_timeout(Duration::from_millis(50)) {

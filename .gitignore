@@ -3,4 +3,5 @@
 *.swp
 *.swo
 .DS_Store
-dist/
+/dist/
+node_modules/

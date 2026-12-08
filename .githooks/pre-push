@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Git pre-push hook: blocks pushing any `v*` release tag if Cargo.toml still contains `-dev`
+# or does not match the tag version.
+#
+# Activate once per clone:
+#   git config core.hooksPath .githooks
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CHECK_SCRIPT="${REPO_ROOT}/scripts/check-release-version.sh"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+if [[ ! -x "$CHECK_SCRIPT" ]]; then
+  exit 0
+fi
+
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+  [[ -z "${local_ref:-}" ]] && continue
+  if [[ "$local_ref" == refs/tags/v* ]] && [[ "$local_sha" != "$ZERO_SHA" ]]; then
+    tag_name="${local_ref#refs/tags/}"
+    # Resolve annotated tag objects to their target commit SHA.
+    target_commit="$(git rev-parse "${local_sha}^{commit}")"
+    if ! "$CHECK_SCRIPT" --rev "$target_commit" "$tag_name"; then
+      echo "pre-push: blocked pushing tag '${tag_name}'." >&2
+      exit 1
+    fi
+  fi
+done

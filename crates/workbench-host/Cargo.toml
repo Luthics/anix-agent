@@ -1,0 +1,26 @@
+[package]
+name = "workbench-host"
+version.workspace = true
+edition = "2024"
+rust-version = "1.85"
+description = "Single-source-of-truth headless workbench host daemon engine and UDS attach server for Anix"
+license = "Apache-2.0"
+
+[dependencies]
+anix-hive = { path = "../anix-hive" }
+anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+workbench-core = { path = "../workbench-core" }
+workbench-proto = { path = "../workbench-proto" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

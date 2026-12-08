@@ -1,0 +1,488 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  buildWsUrl,
+  createSession as apiCreateSession,
+  deleteSession as apiDeleteSession,
+  fetchHost,
+  fetchSessions,
+  setActiveApiNode,
+} from '../api';
+import type {
+  ClientCommand,
+  CreateSessionRequest,
+  HostInfo,
+  ServerEvent,
+  SessionListItem,
+  SessionSnapshot,
+  TimelineItem,
+  TimelinePatch,
+} from '../types';
+
+export interface ToastMessage {
+  id: number;
+  kind: 'info' | 'error' | 'success';
+  text: string;
+}
+
+export type WsStatus = 'connecting' | 'connected' | 'reconnecting';
+
+function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): TimelineItem[] {
+  if (patches.length === 0) return items;
+  let next = items.slice();
+  const idxById = new Map<string, number>();
+  for (let i = 0; i < next.length; i++) {
+    idxById.set(next[i].id, i);
+  }
+
+  for (const p of patches) {
+    switch (p.op) {
+      case 'reset': {
+        next = p.items.slice();
+        idxById.clear();
+        for (let i = 0; i < next.length; i++) {
+          idxById.set(next[i].id, i);
+        }
+        break;
+      }
+      case 'append': {
+        const existing = idxById.get(p.item.id);
+        if (existing !== undefined) {
+          next[existing] = p.item;
+        } else {
+          idxById.set(p.item.id, next.length);
+          next.push(p.item);
+        }
+        break;
+      }
+      case 'append_delta': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'reasoning' || item.kind === 'assistant_message') {
+            next[idx] = { ...item, seq: p.seq, text: item.text + p.delta, streaming: true };
+          }
+        }
+        break;
+      }
+      case 'finalize': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'reasoning' || item.kind === 'assistant_message') {
+            next[idx] = { ...item, seq: p.seq, streaming: false };
+          }
+        }
+        break;
+      }
+      case 'update_assistant_meta': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'assistant_message') {
+            next[idx] = {
+              ...item,
+              seq: p.seq,
+              model: p.model ?? item.model,
+              provider: p.provider ?? item.provider,
+              input_tokens: p.input_tokens ?? item.input_tokens,
+              output_tokens: p.output_tokens ?? item.output_tokens,
+            };
+          }
+        }
+        break;
+      }
+      case 'update_tool_output': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'tool_call') {
+            next[idx] = { ...item, seq: p.seq, output: p.raw_output };
+          }
+        }
+        break;
+      }
+      case 'set_tool_waiting': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'tool_call') {
+            next[idx] = { ...item, seq: p.seq, waiting: p.waiting };
+          }
+        }
+        break;
+      }
+      case 'finish_tool': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (item.kind === 'tool_call') {
+            next[idx] = {
+              ...item,
+              seq: p.seq,
+              exit_code: p.exit_code,
+              turn_id: p.turn_id,
+              duration_ms: p.duration_ms,
+              running: false,
+              waiting: false,
+            };
+          }
+        }
+        break;
+      }
+    }
+  }
+  return next;
+}
+
+export function useWorkbench(activeNodeId: string | null = null) {
+  const [host, setHost] = useState<HostInfo | null>(null);
+  const [sessions, setSessions] = useState<SessionListItem[]>([]);
+  const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
+  const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const lastSeqRef = useRef<number>(0);
+  const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
+  const rafRef = useRef<number | null>(null);
+  const toastSeqRef = useRef(1);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  // Keep global api.ts prefix synchronized before any requests fire
+  setActiveApiNode(activeNodeId);
+
+  const pushToast = useCallback((text: string, kind: ToastMessage['kind'] = 'info') => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const [list, info] = await Promise.all([
+        fetchSessions(activeNodeId),
+        fetchHost(activeNodeId),
+      ]);
+      setSessions(list);
+      setHost(info);
+    } catch {
+      // Ignore transient refresh errors during reconnect
+    }
+  }, [activeNodeId]);
+
+  const scheduleRefreshSessions = useCallback(() => {
+    if (refreshTimerRef.current !== null) return;
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void refreshSessions();
+    }, 180);
+  }, [refreshSessions]);
+
+  const flushPendingPatches = useCallback(() => {
+    rafRef.current = null;
+    const sid = activeSessionIdRef.current;
+    if (!sid) {
+      pendingPatchesRef.current.clear();
+      return;
+    }
+    const batch = pendingPatchesRef.current.get(sid);
+    pendingPatchesRef.current.clear();
+    if (!batch || batch.length === 0) return;
+
+    setSnapshot((prev) => {
+      if (!prev || prev.session_id !== sid) return prev;
+      const items = applyTimelinePatches(prev.timeline.items, batch);
+      const lastSeq = batch[batch.length - 1];
+      const seq = 'seq' in lastSeq ? lastSeq.seq : lastSeq.item.seq;
+      return {
+        ...prev,
+        timeline: { seq, items },
+      };
+    });
+  }, []);
+
+  const queuePatches = useCallback(
+    (sessionId: string, patches: TimelinePatch[]) => {
+      if (sessionId !== activeSessionIdRef.current) return;
+      const existing = pendingPatchesRef.current.get(sessionId);
+      if (existing) {
+        existing.push(...patches);
+      } else {
+        pendingPatchesRef.current.set(sessionId, patches.slice());
+      }
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(flushPendingPatches);
+      }
+    },
+    [flushPendingPatches],
+  );
+
+  const sendCommand = useCallback(
+    (cmd: ClientCommand): boolean => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        pushToast('Not connected to server — retrying…', 'error');
+        return false;
+      }
+      ws.send(JSON.stringify(cmd));
+      return true;
+    },
+    [pushToast],
+  );
+
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      if (activeSessionIdRef.current === sessionId && snapshot?.session_id === sessionId) {
+        return;
+      }
+      activeSessionIdRef.current = sessionId;
+      lastSeqRef.current = 0;
+      pendingPatchesRef.current.clear();
+      setSwitchingSessionId(sessionId);
+      sendCommand({ type: 'subscribe', session_id: sessionId });
+    },
+    [sendCommand, snapshot?.session_id],
+  );
+
+  const createNewSession = useCallback(
+    async (req: CreateSessionRequest) => {
+      const created = await apiCreateSession(req);
+      activeSessionIdRef.current = created.session_id;
+      lastSeqRef.current = 0;
+      pendingPatchesRef.current.clear();
+      setSwitchingSessionId(null);
+      setSnapshot(created);
+      // Subscribe via WS so live ACP RunStart / SessionReplay / streaming patches arrive.
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'subscribe', session_id: created.session_id }));
+      }
+      scheduleRefreshSessions();
+      return created;
+    },
+    [scheduleRefreshSessions],
+  );
+
+  const removeSession = useCallback(
+    async (sessionId: string) => {
+      await apiDeleteSession(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      pushToast('Session deleted', 'info');
+    },
+    [pushToast],
+  );
+
+  // Reset state & reload metadata when target device changes
+  useEffect(() => {
+    setActiveApiNode(activeNodeId);
+    activeSessionIdRef.current = null;
+    lastSeqRef.current = 0;
+    pendingPatchesRef.current.clear();
+    setSwitchingSessionId(null);
+    setSnapshot(null);
+    setSessions([]);
+    setHost(null);
+
+    let cancelled = false;
+    void fetchHost(activeNodeId)
+      .then((info) => {
+        if (!cancelled) setHost(info);
+      })
+      .catch(() => {});
+    void fetchSessions(activeNodeId)
+      .then((list) => {
+        if (!cancelled) setSessions(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNodeId]);
+
+  // Persistent auto-reconnecting WebSocket (re-opens whenever activeNodeId changes)
+  useEffect(() => {
+    let closed = false;
+    let attempt = 0;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+      const ws = new WebSocket(buildWsUrl(activeNodeId));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attempt = 0;
+        setWsStatus('connected');
+        const wanted = activeSessionIdRef.current;
+        if (wanted) {
+          const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
+          ws.send(JSON.stringify({ type: 'subscribe', session_id: wanted, since_seq: since }));
+        }
+        void fetchHost(activeNodeId)
+          .then((info) => {
+            if (!closed) setHost(info);
+          })
+          .catch(() => {});
+        void refreshSessions();
+      };
+
+      ws.onmessage = (ev) => {
+        let msg: ServerEvent;
+        try {
+          msg = JSON.parse(ev.data as string) as ServerEvent;
+        } catch {
+          return;
+        }
+        if (typeof msg._seq === 'number' && msg._seq > lastSeqRef.current) {
+          const sid =
+            msg.type === 'snapshot'
+              ? msg.snapshot.session_id
+              : 'session_id' in msg
+                ? msg.session_id
+                : null;
+          if (!sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null) {
+            lastSeqRef.current = msg._seq;
+          }
+        }
+        switch (msg.type) {
+          case 'snapshot': {
+            const snap = msg.snapshot;
+            if (
+              activeSessionIdRef.current === null ||
+              activeSessionIdRef.current === snap.session_id
+            ) {
+              activeSessionIdRef.current = snap.session_id;
+              pendingPatchesRef.current.clear();
+              setSwitchingSessionId(null);
+              setSnapshot(snap);
+            }
+            break;
+          }
+          case 'timeline_patches': {
+            queuePatches(msg.session_id, msg.patches);
+            break;
+          }
+          case 'workers_updated': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              return {
+                ...prev,
+                focused_worker: msg.focused_worker,
+                policy: msg.policy,
+                capabilities: msg.capabilities,
+                acp_replay_pending: msg.acp_replay_pending,
+                workers: msg.workers,
+              };
+            });
+            break;
+          }
+          case 'approval_requested': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              const exists = prev.pending_approvals.some(
+                (a) => a.approval_id === msg.approval.approval_id,
+              );
+              const pending_approvals = exists
+                ? prev.pending_approvals
+                : [...prev.pending_approvals, msg.approval];
+              return { ...prev, pending_approvals };
+            });
+            break;
+          }
+          case 'approval_resolved': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              return {
+                ...prev,
+                pending_approvals: prev.pending_approvals.filter(
+                  (a) => a.approval_id !== msg.approval_id,
+                ),
+              };
+            });
+            break;
+          }
+          case 'elicitation_requested': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              const existing = prev.pending_elicitations ?? [];
+              const exists = existing.some(
+                (e) => e.elicitation_id === msg.elicitation.elicitation_id,
+              );
+              const pending_elicitations = exists ? existing : [...existing, msg.elicitation];
+              return { ...prev, pending_elicitations };
+            });
+            break;
+          }
+          case 'elicitation_resolved': {
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              return {
+                ...prev,
+                pending_elicitations: (prev.pending_elicitations ?? []).filter(
+                  (e) => e.elicitation_id !== msg.elicitation_id,
+                ),
+              };
+            });
+            break;
+          }
+          case 'sessions_changed': {
+            scheduleRefreshSessions();
+            break;
+          }
+          case 'error': {
+            setSwitchingSessionId(null);
+            pushToast(msg.message, 'error');
+            break;
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        wsRef.current = null;
+        if (closed) return;
+        attempt += 1;
+        setWsStatus('reconnecting');
+        const delay = Math.min(8000, 400 * Math.pow(1.6, Math.min(attempt, 7)));
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+
+      ws.onerror = () => {
+        // onclose will trigger reconnect
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+      wsRef.current?.close();
+    };
+  }, [activeNodeId, pushToast, queuePatches, refreshSessions, scheduleRefreshSessions]);
+
+  return {
+    host,
+    sessions,
+    snapshot,
+    wsStatus,
+    toasts,
+    switchingSessionId,
+    sendCommand,
+    selectSession,
+    createNewSession,
+    removeSession,
+    refreshSessions,
+    pushToast,
+    dismissToast,
+  };
+}

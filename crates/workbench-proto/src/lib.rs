@@ -1,0 +1,157 @@
+//! `workbench-proto` — UI-agnostic Layer 3 wire protocol and serializable DTOs for Anix Workbench.
+//!
+//! Shared by `workbench-core`, `anix-agent`, `anix-web`, and future Tauri Desktop clients.
+
+pub mod capabilities;
+pub mod protocol;
+pub mod timeline;
+
+use serde::{Deserialize, Serialize};
+
+pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
+pub use protocol::{
+    ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
+    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,
+    HostFrame, HostInfo, PROTOCOL_VERSION, ServerEvent, SessionListItem, SessionSnapshot,
+    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
+};
+pub use timeline::{
+    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
+};
+
+/// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.
+///
+/// - Development builds (`Cargo.toml` version contains `-dev`): `<pkg_version>.<7-char-git-hash>`
+///   (e.g. `0.0.6-dev.ba1d07b`).
+/// - Release builds (`Cargo.toml` version has no `-dev`): exact `<pkg_version>` (e.g. `0.0.6`).
+pub const APP_VERSION: &str = env!("ANIX_APP_VERSION");
+
+/// Live approval policy enforced by Layer 3 `approve-wrap` + IPC server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalPolicy {
+    /// Auto-allow safe read-only pipelines & session `always` commands; prompt interactively for others.
+    #[default]
+    Ask,
+    /// Automatically approve all shell commands without prompting.
+    Auto,
+    /// Read-only planning mode: auto-allow safe read-only commands, deny mutating commands to model.
+    Plan,
+}
+
+impl ApprovalPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Ask => Self::Auto,
+            Self::Auto => Self::Plan,
+            Self::Plan => Self::Ask,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            "plan" => Ok(Self::Plan),
+            other => Err(format!("invalid mode `{other}` (expected ask|auto|plan)")),
+        }
+    }
+}
+
+/// Status of an ephemeral live progress checklist step published via `aplan` / `plan_update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// Single checklist item emitted by `anix-core` on `--trace-fd` as a `plan_update` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStepStatus,
+}
+
+/// Serializable summary of a pending approval (safe to broadcast to WebUI / Desktop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalSummary {
+    pub approval_id: String,
+    pub session_id: String,
+    pub worker_id: String,
+    pub cmd: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_allow_bin: Option<String>,
+}
+
+/// Decision submitted by any UI client (TUI key, WebUI button, Desktop notification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowAlwaysSession,
+    AllowAlwaysPersistent,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Edit {
+        cmd: String,
+    },
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Presentation mode for a standard ACP `elicitation/create` interactive request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationMode {
+    #[default]
+    Form,
+    Url,
+}
+
+/// Serializable summary of a pending ACP `elicitation/create` question/form waiting for user input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationSummary {
+    pub elicitation_id: String,
+    pub session_id: String,
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub mode: ElicitationMode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// JSON Schema (`type: "object"`, `properties`, `required`, `oneOf`, `enum`, `items`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<serde_json::Value>,
+}
+
+/// User response to an interactive ACP `elicitation/create` request (maps directly to ACP wire spec).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ElicitationDecision {
+    Accept {
+        #[serde(default)]
+        content: serde_json::Map<String, serde_json::Value>,
+    },
+    Decline,
+    Cancel,
+}

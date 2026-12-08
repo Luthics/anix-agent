@@ -20,7 +20,8 @@ impl Workbench {
     }
 
     pub(super) fn total_active_subagents(&self) -> usize {
-        self.workers
+        self.session()
+            .workers
             .values()
             .map(|w| w.active_subagents.len())
             .sum()
@@ -28,7 +29,7 @@ impl Workbench {
 
     pub(super) fn all_active_subagents(&self) -> Vec<(String, TrackedSubagent)> {
         let mut out = Vec::new();
-        for (wid, st) in &self.workers {
+        for (wid, st) in &self.session().workers {
             for sub in &st.active_subagents {
                 out.push((wid.clone(), sub.clone()));
             }
@@ -40,11 +41,18 @@ impl Workbench {
         let stream_w = (width as usize).saturating_sub(1).max(30);
         let mut status_count = 0u16;
         let mut preview_count = 0u16;
+        if !self.reconnect_client.is_connected() {
+            status_count += 1;
+        }
         if self.running_bang_cmd.is_some() {
             status_count += 1;
         }
-        if let Some(st) = self.workers.get(&self.focused_worker) {
-            let preview = st.text_streamer.preview_lines(stream_w);
+        if let Some(st) = self.session().focused() {
+            let streamer = self.streamer(&self.session().focused_worker);
+            let has_visible = streamer.is_some_and(MarkdownStreamer::has_visible_content);
+            let preview = streamer
+                .map(|s| s.preview_lines(stream_w))
+                .unwrap_or_default();
             preview_count = preview.len().min(max_h as usize) as u16;
             if !st.plan_steps.is_empty() {
                 status_count += 1 + st.plan_steps.len().min(5) as u16;
@@ -62,8 +70,7 @@ impl Workbench {
                     status_count += 1;
                 }
             }
-            if !st.streaming_reasoning.trim().is_empty()
-                && (st.receiving_reasoning || !st.text_streamer.has_visible_content())
+            if !st.streaming_reasoning.trim().is_empty() && (st.receiving_reasoning || !has_visible)
             {
                 status_count += 1;
             }
@@ -76,7 +83,7 @@ impl Workbench {
     }
 
     pub(super) fn status_bar_height(&self) -> u16 {
-        status_bar_line_count(&self.agent_config.status_bar)
+        status_bar_line_count(&self.host.agent_config.status_bar)
     }
 
     pub(super) fn desired_viewport_height(&self, size: Size) -> u16 {
@@ -84,8 +91,13 @@ impl Workbench {
         let input_h = self.input_box_height(width);
         let sb_h = self.status_bar_height();
         let extra_sb = sb_h.saturating_sub(1);
-        if self.active_approval.is_some() {
+        if self.has_active_approval() {
             return 5 + input_h + sb_h;
+        }
+        if let Some(ref form) = self.elicitation_form
+            && self.has_active_elicitation()
+        {
+            return form.desired_height() + input_h + sb_h;
         }
         match &self.overlay {
             Overlay::Sessions(_) => 14 + extra_sb,
@@ -134,7 +146,7 @@ impl Workbench {
         let sb_h = self.status_bar_height();
 
         // When `/resume` or `/config` full-width picker is active, give it the viewport above status bar.
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Sessions(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -145,7 +157,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Config(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -156,7 +168,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Rewind(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -167,7 +179,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Transcript(ref viewer) = self.overlay
         {
             let chunks = Layout::default()
@@ -178,7 +190,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Diff(ref viewer) = self.overlay
         {
             let chunks = Layout::default()
@@ -189,7 +201,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Memory(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -200,7 +212,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Import(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -211,7 +223,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::HistorySearch(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -222,7 +234,7 @@ impl Workbench {
             self.render_status_bar(f, chunks[1]);
             return;
         }
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
             && let Overlay::Models(ref picker) = self.overlay
         {
             let chunks = Layout::default()
@@ -235,7 +247,7 @@ impl Workbench {
         }
 
         // When `?` shortcuts panel is open, show sleek prompt + 3-col shortcuts below it + status bar.
-        if self.active_approval.is_none() && matches!(self.overlay, Overlay::Shortcuts) {
+        if !self.has_active_approval() && matches!(self.overlay, Overlay::Shortcuts) {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
@@ -252,7 +264,8 @@ impl Workbench {
 
         // When the live slash / `@path` completion palette is open, dock the sleek prompt
         // directly above the live dropdown.
-        if self.active_approval.is_none()
+        if !self.has_active_approval()
+            && !self.has_active_elicitation()
             && matches!(self.overlay, Overlay::None)
             && let Some(menu) = self.input.completion()
         {
@@ -270,8 +283,11 @@ impl Workbench {
             return;
         }
 
-        // Active approval card or `/tree` / `/workers` overlay
-        if self.active_approval.is_some() || !matches!(self.overlay, Overlay::None) {
+        // Active approval card, ACP elicitation card, or `/tree` / `/workers` overlay
+        if self.has_active_approval()
+            || self.has_active_elicitation()
+            || !matches!(self.overlay, Overlay::None)
+        {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
@@ -280,8 +296,13 @@ impl Workbench {
                     Constraint::Length(sb_h),
                 ])
                 .split(area);
-            if let Some(ref active) = self.active_approval {
+            if let Some(active) = self.active_approval() {
                 self.render_approval_card(f, active, chunks[0]);
+            } else if let Some(ref form) = self.elicitation_form
+                && self.has_active_elicitation()
+            {
+                let behind = self.session().elicitations.len().saturating_sub(1);
+                form.render(f, chunks[0], behind);
             } else {
                 match &self.overlay {
                     Overlay::Tree {
@@ -500,12 +521,21 @@ impl Workbench {
             ConfigTab::Status => {
                 let vars = self.build_status_vars();
                 let rows = [
-                    ("Session", format!("{} ({})", self.meta.id, self.meta.title)),
-                    ("Agent", self.meta.agent_path.display().to_string()),
+                    (
+                        "Session",
+                        format!("{} ({})", self.session().meta.id, self.session().meta.title),
+                    ),
+                    (
+                        "Agent",
+                        self.session().meta.agent_path.display().to_string(),
+                    ),
                     ("Model", vars.model.clone()),
-                    ("WAL", self.meta.active_wal.display().to_string()),
-                    ("Config JSON", self.agent_config_path.display().to_string()),
-                    ("Layer 1 anix", self.anix_bin.display().to_string()),
+                    ("WAL", self.session().meta.active_wal.display().to_string()),
+                    (
+                        "Config JSON",
+                        self.host.agent_config_path.display().to_string(),
+                    ),
+                    ("Layer 1 anix", self.host.anix_bin.display().to_string()),
                     (
                         "Custom cmds/skills",
                         format!("{} discovered", self.custom_commands.len()),
@@ -524,7 +554,7 @@ impl Workbench {
             }
             ConfigTab::Usage => {
                 let vars = self.build_status_vars();
-                let st = self.workers.get(&self.focused_worker);
+                let st = self.session().workers.get(&self.session().focused_worker);
                 let (in_t, out_t, cache_t, reason_t) = match st {
                     Some(w) => (
                         w.handle.session_usage.input_tokens,
@@ -556,7 +586,7 @@ impl Workbench {
                     ("  ├─ Cached", cached_label),
                     ("Output tokens", fmt_k(out_t)),
                     ("  └─ Reasoning", fmt_k(reason_t)),
-                    ("Active workers", self.workers.len().to_string()),
+                    ("Active workers", self.session().workers.len().to_string()),
                 ];
                 for (k, v) in rows {
                     lines.push(Line::from(vec![
@@ -1296,15 +1326,20 @@ impl Workbench {
         while lines.len() + 1 < inner.height as usize {
             lines.push(Line::default());
         }
+        let (enter_label, alt_key, alt_label) = if picker.acp_load_mode {
+            ("Load(ACP)  ", "^I ", "Import(WAL)  ")
+        } else {
+            ("Import(WAL)  ", "^L ", "Load(ACP)  ")
+        };
         lines.push(Line::from(vec![
             Span::styled("  ↑/↓ ", Style::default().fg(Color::Cyan)),
             Span::styled("Select  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("←/→ ", Style::default().fg(Color::Cyan)),
-            Span::styled("Page  ", Style::default().fg(Color::DarkGray)),
             Span::styled("tab ", Style::default().fg(Color::Cyan)),
             Span::styled("Source  ", Style::default().fg(Color::DarkGray)),
             Span::styled("enter ", Style::default().fg(Color::Cyan)),
-            Span::styled("Import & open  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(enter_label, Style::default().fg(Color::DarkGray)),
+            Span::styled(alt_key, Style::default().fg(Color::Magenta)),
+            Span::styled(alt_label, Style::default().fg(Color::DarkGray)),
             Span::styled("esc ", Style::default().fg(Color::Cyan)),
             Span::styled("Cancel", Style::default().fg(Color::DarkGray)),
         ]));
@@ -1469,7 +1504,7 @@ impl Workbench {
                 },
             ),
         ];
-        if self.models_refreshing {
+        if self.host.models_refreshing {
             let spin = SPINNER_FRAMES[self.spinner_idx];
             hdr.push(Span::styled(
                 format!(" · {spin} refreshing…"),
@@ -1595,7 +1630,7 @@ impl Workbench {
                 };
                 let (parsed_prov, parsed_model) = parse_provider_model_spec(
                     m,
-                    &self.configured_providers,
+                    &self.host.configured_providers,
                     active_prov.as_deref(),
                 );
                 let mut row_spans = vec![Span::styled(pfx, ps)];
@@ -1621,20 +1656,20 @@ impl Workbench {
                 }
                 let mut meta_parts: Vec<String> = Vec::new();
                 if let Some(win) = resolve_context_window(
-                    &self.models_file,
-                    &self.models_cache,
+                    &self.host.models_file,
+                    &self.host.models_cache,
                     parsed_prov.as_deref(),
                     &parsed_model,
                 ) {
                     meta_parts.push(fmt_k(u64::from(win.tokens)));
                 }
                 if let Some(hint) = resolve_model_price_hint(
-                    &self.models_file,
-                    &self.models_cache,
+                    &self.host.models_file,
+                    &self.host.models_cache,
                     parsed_prov.as_deref(),
                     &parsed_model,
-                    &self.agent_config.currency,
-                    &self.agent_config.fx_rates,
+                    &self.host.agent_config.currency,
+                    &self.host.agent_config.fx_rates,
                     now_unix_secs(),
                 ) {
                     let tilde = if hint.estimated { "~" } else { "" };
@@ -1814,16 +1849,17 @@ impl Workbench {
         let mut preview_lines: Vec<Line<'static>> = Vec::new();
         let mut status_lines: Vec<Line<'static>> = Vec::new();
 
-        if let Some(st) = self.workers.get(&self.focused_worker) {
+        if let Some(st) = self.session().focused() {
+            let streamer = self.streamer(&self.session().focused_worker);
+            let has_visible = streamer.is_some_and(MarkdownStreamer::has_visible_content);
             // Render in-progress text/table AT THE VERY TOP so it seamlessly continues the
             // incrementally committed scrollback above with zero spinner gap between them.
-            preview_lines = st.text_streamer.preview_lines(width);
+            preview_lines = streamer.map(|s| s.preview_lines(width)).unwrap_or_default();
 
             if !st.plan_steps.is_empty() {
                 status_lines.extend(plan_checklist_lines(&st.plan_steps, width));
             }
-            if !st.streaming_reasoning.trim().is_empty()
-                && (st.receiving_reasoning || !st.text_streamer.has_visible_content())
+            if !st.streaming_reasoning.trim().is_empty() && (st.receiving_reasoning || !has_visible)
             {
                 let tail = tail_preview(&st.streaming_reasoning, width.saturating_sub(14));
                 status_lines.push(Line::from(vec![
@@ -1923,7 +1959,7 @@ impl Workbench {
                 status_lines.push(Line::from(vec![
                     Span::styled(format!("{spin} "), Style::default().fg(Color::Cyan)),
                     Span::styled(
-                        format!("[{}] {phase} ", self.focused_worker),
+                        format!("[{}] {phase} ", self.session().focused_worker),
                         Style::default().fg(Color::Cyan),
                     ),
                     Span::styled(
@@ -1932,6 +1968,28 @@ impl Workbench {
                     ),
                 ]));
             }
+        }
+        if !self.reconnect_client.is_connected() {
+            let spin = SPINNER_FRAMES[self.spinner_idx];
+            let attempt = match self.reconnect_client.state() {
+                ClientLinkState::Reconnecting { attempt, .. } => *attempt,
+                _ => 0,
+            };
+            let suffix = if attempt > 0 {
+                format!(" (attempt {attempt} · /reconnect to retry now)")
+            } else {
+                " (/reconnect to retry now)".to_owned()
+            };
+            status_lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    "reconnecting to host daemon…",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(suffix, Style::default().fg(Color::DarkGray)),
+            ]));
         }
         if let Some(ref bang_cmd) = self.running_bang_cmd {
             let spin = SPINNER_FRAMES[self.spinner_idx];
@@ -1970,10 +2028,10 @@ impl Workbench {
     pub(super) fn render_approval_card(
         &self,
         f: &mut RenderTarget<'_>,
-        active: &ActiveApproval,
+        active: &QueuedApproval,
         area: Rect,
     ) {
-        let queued = self.approval_queue.len();
+        let queued = self.session().approvals.waiting_behind_front();
         let title = if queued > 0 {
             format!(
                 " ⚠ Approve Shell Command [{}] (+{queued} queued) ",
@@ -2018,7 +2076,7 @@ impl Workbench {
             )),
         ];
 
-        match &active.submode {
+        match &self.approval_submode {
             ApprovalSubMode::Choose => {
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -2147,8 +2205,8 @@ impl Workbench {
 
         let mut lines = Vec::new();
         let now = Instant::now();
-        for (idx, (id, st)) in self.workers.iter().enumerate() {
-            let focus = if *id == self.focused_worker {
+        for (idx, (id, st)) in self.session().workers.iter().enumerate() {
+            let focus = if *id == self.session().focused_worker {
                 "▶"
             } else {
                 " "
@@ -2197,7 +2255,7 @@ impl Workbench {
             };
             lines.push(Line::from(Span::styled(row, style)));
         }
-        let worker_count = self.workers.len();
+        let worker_count = self.session().workers.len();
         let inner_w = area.width.saturating_sub(4) as usize;
         for (sub_idx, (parent_wid, sub)) in self.all_active_subagents().into_iter().enumerate() {
             let row_idx = worker_count + sub_idx;
@@ -2361,7 +2419,7 @@ impl Workbench {
                 let abs_pos = page_start + rel_idx;
                 let item = &picker.all_items[raw_idx];
                 let is_sel = abs_pos == picker.selected;
-                let is_cur = item.meta.id == self.meta.id;
+                let is_cur = item.meta.id == self.session().meta.id;
 
                 let prefix = if is_sel { "> " } else { "  " };
                 let mut label = String::new();
@@ -2370,6 +2428,20 @@ impl Workbench {
                 } else if picker.tab == ResumeTab::All && !item.is_current_project {
                     label.push_str(&format!("[{}] ", item.project_label));
                 }
+                // Q11: Always show explicit backend badge + short session ID to distinguish real ACP
+                // sessions (`acp:agy`) from static WAL imports (`import:agy`) and native `anix`.
+                let backend_badge = if let Some(ref prof) = item.meta.acp_profile {
+                    format!("[acp:{prof}] ")
+                } else if let Some(src) =
+                    workbench_core::session::effective_import_source(&item.meta)
+                {
+                    format!("[import:{src}] ")
+                } else {
+                    "[anix] ".to_owned()
+                };
+                label.push_str(&backend_badge);
+                let short_id: String = item.meta.id.chars().take(10).collect();
+                label.push_str(&format!("{short_id} · "));
                 label.push_str(&item.meta.title);
 
                 let left_text = pad_display_width(&label, title_budget);
@@ -2451,16 +2523,16 @@ impl Workbench {
             let mode_label = if self.input.text().starts_with("!!") {
                 "trigger"
             } else {
-                self.agent_config.bang_mode.as_str()
+                self.host.agent_config.bang_mode.as_str()
             };
             format!("! ({mode_label}) ")
-        } else if self.focused_worker == "main" {
+        } else if self.session().focused_worker == "main" {
             "> ".to_owned()
         } else {
-            format!("> [{}] ", self.focused_worker)
+            format!("> [{}] ", self.session().focused_worker)
         };
         let prefix_w = prefix.width();
-        let is_focused = self.active_approval.is_none() && matches!(self.overlay, Overlay::None);
+        let is_focused = !self.has_active_approval() && matches!(self.overlay, Overlay::None);
         let prefix_color = if !is_focused {
             Color::DarkGray
         } else if is_bang {
@@ -2535,20 +2607,22 @@ impl Workbench {
     }
 
     pub(super) fn build_status_vars(&self) -> StatusVars {
-        let st = self.workers.get(&self.focused_worker);
+        let st = self.session().workers.get(&self.session().focused_worker);
         let agent = self
+            .session()
             .meta
             .agent_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "default.agent".into());
         let dir = self
+            .host
             .store
             .cwd
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.store.cwd.display().to_string());
+            .unwrap_or_else(|| self.host.store.cwd.display().to_string());
 
         let (
             busy,
@@ -2576,6 +2650,7 @@ impl Workbench {
                         .spec
                         .model
                         .as_deref()
+                        .or(w.handle.spec.acp_profile.as_deref())
                         .unwrap_or("default")
                         .to_owned()
                 } else {
@@ -2643,19 +2718,26 @@ impl Workbench {
                 )
             }
             None => {
-                let draft_effort = self.meta.reasoning_effort.clone().or_else(|| {
-                    self.agent_state
-                        .effort_for_provider_model(Some(&self.draft_provider), &self.draft_model)
+                let draft_effort = self.session().meta.reasoning_effort.clone().or_else(|| {
+                    self.host
+                        .agent_state
+                        .effort_for_provider_model(
+                            Some(&self.session().draft_provider),
+                            &self.session().draft_model,
+                        )
                         .map(ToOwned::to_owned)
                 });
-                let max_u64 = u64::from(self.draft_max_tokens);
+                let max_u64 = u64::from(self.session().draft_max_tokens);
                 (
                     self.running_bang_cmd.is_some(),
-                    self.draft_model.clone(),
-                    format_provider_model(Some(&self.draft_provider), &self.draft_model),
+                    self.session().draft_model.clone(),
+                    format_provider_model(
+                        Some(&self.session().draft_provider),
+                        &self.session().draft_model,
+                    ),
                     draft_effort,
-                    self.draft_provider.clone(),
-                    self.meta.active_leaf,
+                    self.session().draft_provider.clone(),
+                    self.session().meta.active_leaf,
                     Some(0),
                     "0".into(),
                     fmt_k(max_u64),
@@ -2672,8 +2754,15 @@ impl Workbench {
             }
         };
 
-        let state_label: &'static str = if self.active_approval.is_some() {
+        let focused_has_visible = self
+            .streamer(&self.session().focused_worker)
+            .is_some_and(MarkdownStreamer::has_visible_content);
+        let state_label: &'static str = if !self.reconnect_client.is_connected() {
+            "reconnecting"
+        } else if self.has_active_approval() {
             "approve"
+        } else if self.has_active_elicitation() {
+            "question"
         } else if let Some(w) = st
             && w.handle.busy
         {
@@ -2681,8 +2770,14 @@ impl Workbench {
                 "compact"
             } else if !w.active_tools.is_empty() {
                 "tool"
+            } else if w.handle.current_model.is_empty() && w.handle.spec.acp_profile.is_some() {
+                if self.session().acp_replay_pending {
+                    "loading"
+                } else {
+                    "booting"
+                }
             } else if !w.streaming_reasoning.trim().is_empty()
-                && (w.receiving_reasoning || !w.text_streamer.has_visible_content())
+                && (w.receiving_reasoning || !focused_has_visible)
             {
                 "thinking"
             } else {
@@ -2710,7 +2805,7 @@ impl Workbench {
                 let live_tps = w.tps.live_tps(
                     w.handle.busy,
                     !w.active_tools.is_empty(),
-                    self.active_approval.is_some(),
+                    self.has_active_approval(),
                 );
                 let active_tool = w
                     .active_tools
@@ -2748,13 +2843,13 @@ impl Workbench {
         let cost_est = resolve_session_cost(
             turns_slice,
             reported_cost,
-            &self.models_file,
-            &self.models_cache,
+            &self.host.models_file,
+            &self.host.models_cache,
             Some(&provider),
             &raw_model,
             session_usage_ref,
-            &self.agent_config.currency,
-            &self.agent_config.fx_rates,
+            &self.host.agent_config.currency,
+            &self.host.agent_config.fx_rates,
         );
         let (cost_amount, cost_currency, cost_estimated) = match cost_est {
             Some(est) => (Some(est.amount), est.currency, est.estimated),
@@ -2772,15 +2867,15 @@ impl Workbench {
             busy,
             state_label,
             spinner: SPINNER_FRAMES[self.spinner_idx],
-            mode: self.policy,
-            bang_mode: self.agent_config.bang_mode,
-            worker: self.focused_worker.clone(),
+            mode: self.session().approvals.policy,
+            bang_mode: self.host.agent_config.bang_mode,
+            worker: self.session().focused_worker.clone(),
             agent,
             model,
             model_short: raw_model,
             effort,
             provider,
-            cwd: self.store.cwd.display().to_string(),
+            cwd: self.host.store.cwd.display().to_string(),
             dir,
             git_branch: self.git_branch.clone(),
             git_dirty: self.git_dirty,
@@ -2811,21 +2906,24 @@ impl Workbench {
             subagents: all_subs.len(),
             sub_list,
             holds,
-            workers: self.workers.len(),
+            workers: self.session().workers.len(),
             host: self.hostname.clone(),
             load_1m: self.sys_telemetry.load_1m,
             cpu_pct: self.sys_telemetry.cpu_pct,
             mem_pct: self.sys_telemetry.mem_pct,
             time_hm,
             time_hms,
-            session_id: self.meta.id.clone(),
+            session_id: self.session().meta.id.clone(),
         }
     }
 
     pub(super) fn render_status_bar(&self, f: &mut RenderTarget<'_>, area: Rect) {
         let vars = self.build_status_vars();
-        let lines =
-            render_status_bar_lines(&self.agent_config.status_bar, &vars, area.width as usize);
+        let lines = render_status_bar_lines(
+            &self.host.agent_config.status_bar,
+            &vars,
+            area.width as usize,
+        );
         f.render_widget(Paragraph::new(lines), area);
     }
 }

@@ -1,0 +1,38 @@
+[package]
+name = "anix-web"
+version.workspace = true
+edition = "2024"
+rust-version = "1.85"
+description = "Unified WebUI + Hive Mesh Axum server crate for anix-agent"
+license = "Apache-2.0"
+
+[dependencies]
+anix-hive = { path = "../anix-hive" }
+anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+mime_guess = "2"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net"] }
+tokio-tungstenite = "0.29"
+uuid = { version = "1", features = ["v4"] }
+workbench-core = { path = "../workbench-core" }
+workbench-host = { path = "../workbench-host" }
+workbench-proto = { path = "../workbench-proto", features = ["clap"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

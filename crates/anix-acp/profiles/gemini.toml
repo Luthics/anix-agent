@@ -1,0 +1,6 @@
+name = "gemini"
+command = "gemini"
+args = ["--experimental-acp"]
+default_permission = "readonly"
+notes = "Google Gemini CLI ACP mode. Authenticate beforehand via `gemini`."
+install_hint = "npm i -g @google/gemini-cli@latest"
