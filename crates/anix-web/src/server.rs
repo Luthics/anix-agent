@@ -168,8 +168,8 @@ fn serve_embedded_file(path: &str, immutable: bool) -> Option<Response> {
     )
 }
 
-async fn serve_index(State(state): State<AppState>) -> Response {
-    if let Some(ref dir) = state.dev_ui_dir
+pub(crate) fn serve_ui_index(dev_ui_dir: Option<&std::path::Path>) -> Response {
+    if let Some(dir) = dev_ui_dir
         && let Ok(bytes) = std::fs::read(dir.join("index.html"))
     {
         return (
@@ -185,12 +185,12 @@ async fn serve_index(State(state): State<AppState>) -> Response {
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "missing web/dist/index.html").into_response())
 }
 
-async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+pub(crate) fn serve_ui_asset(dev_ui_dir: Option<&std::path::Path>, path: &str) -> Response {
     if path.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
     let rel = format!("assets/{path}");
-    if let Some(ref dir) = state.dev_ui_dir
+    if let Some(dir) = dev_ui_dir
         && let Ok(bytes) = std::fs::read(dir.join(&rel))
     {
         let mime = mime_guess::from_path(&rel).first_or_octet_stream();
@@ -198,6 +198,14 @@ async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) ->
     }
     serve_embedded_file(&rel, true)
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
+}
+
+async fn serve_index(State(state): State<AppState>) -> Response {
+    serve_ui_index(state.dev_ui_dir.as_deref())
+}
+
+async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
 }
 
 async fn serve_spa_fallback(State(state): State<AppState>) -> Response {

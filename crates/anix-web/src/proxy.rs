@@ -107,50 +107,24 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 pub fn build_proxy_router(state: ProxyState) -> Router {
-    let mut base = Router::new()
+    Router::new()
+        .route("/", get(proxy_ui_index))
+        .route("/assets/{*path}", get(proxy_ui_asset))
         .route("/ws", get(ws_proxy_handler))
-        .route("/ws/nodes/{node_id}", get(ws_proxy_handler));
-
-    if state.dev_ui_dir.is_some() {
-        base = base
-            .route("/", get(proxy_dev_index))
-            .route("/assets/{*path}", get(proxy_dev_asset));
-    }
-
-    base.fallback(http_proxy_handler).with_state(state)
+        .route("/ws/nodes/{node_id}", get(ws_proxy_handler))
+        .fallback(http_proxy_handler)
+        .with_state(state)
 }
 
-async fn proxy_dev_index(State(state): State<ProxyState>) -> Response {
-    if let Some(ref dir) = state.dev_ui_dir
-        && let Ok(bytes) = std::fs::read(dir.join("index.html"))
-    {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            bytes,
-        )
-            .into_response();
-    }
-    (StatusCode::NOT_FOUND, "missing dev-ui index.html").into_response()
+async fn proxy_ui_index(State(state): State<ProxyState>) -> Response {
+    crate::server::serve_ui_index(state.dev_ui_dir.as_deref())
 }
 
-async fn proxy_dev_asset(
+async fn proxy_ui_asset(
     State(state): State<ProxyState>,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    if path.contains("..") {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-    }
-    let rel = format!("assets/{path}");
-    if let Some(ref dir) = state.dev_ui_dir
-        && let Ok(bytes) = std::fs::read(dir.join(&rel))
-    {
-        let mime = mime_guess::from_path(&rel).first_or_octet_stream();
-        return ([(header::CONTENT_TYPE, mime.as_ref().to_owned())], bytes).into_response();
-    }
-    (StatusCode::NOT_FOUND, "asset not found").into_response()
+    crate::server::serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
 }
 
 async fn ws_proxy_handler(
@@ -235,6 +209,14 @@ async fn bridge_websocket(client_ws: WebSocket, upstream_stream: UnixStream, tar
 
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path();
+    if req.method() == axum::http::Method::GET
+        && !path.starts_with("/api/")
+        && !path.starts_with("/v1/")
+        && !path.starts_with("/ws")
+        && path != "/join.md"
+    {
+        return crate::server::serve_ui_index(state.dev_ui_dir.as_deref());
+    }
     if path.starts_with("/api/")
         && let Err(resp) = check_proxy_auth(
             state.auth_token.as_deref(),
