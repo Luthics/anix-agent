@@ -410,9 +410,13 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
     }
 }
 
-/// CLI arguments for `anix-agent session` (inspect & message local workbench sessions).
+/// CLI arguments for `anix-agent session` (inspect & message local or remote workbench sessions).
 #[derive(Debug, Clone, Args)]
 pub struct SessionCliArgs {
+    /// Target a remote Hive node instead of the local daemon (e.g. `--node luthics-yii`).
+    #[arg(long = "node", value_name = "NODE", global = true)]
+    pub node: Option<String>,
+
     /// Custom host daemon attach socket path (defaults to `~/.local/state/anix-agent/host.sock`).
     #[arg(long = "socket", value_name = "PATH", global = true)]
     pub socket: Option<PathBuf>,
@@ -469,9 +473,16 @@ pub enum SessionAction {
 pub fn run_session(args: SessionCliArgs) -> ExitCode {
     let sock_path = args.socket.unwrap_or_else(HostClient::default_socket_path);
     let web_sock = HostClient::web_socket_path(&sock_path);
+    let node = args
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match args.action {
-        SessionAction::List { limit, json } => run_session_list(&web_sock, limit, json),
-        SessionAction::Read { id, tail, json } => run_session_read(&web_sock, &id, tail, json),
+        SessionAction::List { limit, json } => run_session_list(&web_sock, node, limit, json),
+        SessionAction::Read { id, tail, json } => {
+            run_session_read(&web_sock, node, &id, tail, json)
+        }
         SessionAction::Send {
             id,
             notify,
@@ -481,6 +492,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             message,
         } => run_session_send(
             &web_sock,
+            node,
             &id,
             notify,
             title.as_deref(),
@@ -491,14 +503,26 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
     }
 }
 
-fn resolve_session_id_prefix(web_sock: &Path, raw_id: &str) -> Result<String, String> {
+fn session_api_prefix(node: Option<&str>) -> String {
+    match node {
+        Some(n) if !n.trim().is_empty() => format!("/api/nodes/{}", n.trim()),
+        _ => String::new(),
+    }
+}
+
+fn resolve_session_id_prefix(
+    web_sock: &Path,
+    node: Option<&str>,
+    raw_id: &str,
+) -> Result<String, String> {
     let needle = raw_id.trim();
     if needle.is_empty() {
         return Err("session ID must not be empty".to_owned());
     }
-    let (status, body) = local_web_ipc_json(web_sock, "GET", "/api/sessions", None)?;
+    let path = format!("{}/api/sessions", session_api_prefix(node));
+    let (status, body) = local_web_ipc_json(web_sock, "GET", &path, None)?;
     if status != 200 {
-        return Err(format!("GET /api/sessions failed (HTTP {status}): {body}"));
+        return Err(format!("GET {path} failed (HTTP {status}): {body}"));
     }
     let list: Vec<serde_json::Value> =
         serde_json::from_str(&body).map_err(|e| format!("invalid sessions JSON: {e}"))?;
@@ -525,8 +549,9 @@ fn resolve_session_id_prefix(web_sock: &Path, raw_id: &str) -> Result<String, St
     }
 }
 
-fn run_session_list(web_sock: &Path, limit: usize, as_json: bool) -> ExitCode {
-    match local_web_ipc_json(web_sock, "GET", "/api/sessions", None) {
+fn run_session_list(web_sock: &Path, node: Option<&str>, limit: usize, as_json: bool) -> ExitCode {
+    let path = format!("{}/api/sessions", session_api_prefix(node));
+    match local_web_ipc_json(web_sock, "GET", &path, None) {
         Ok((200, body)) => {
             if as_json {
                 println!("{body}");
@@ -536,13 +561,22 @@ fn run_session_list(web_sock: &Path, limit: usize, as_json: bool) -> ExitCode {
                 eprintln!("anix-agent session list: invalid JSON");
                 return ExitCode::FAILURE;
             };
-            let current_sid = std::env::var("ANIX_SESSION_ID").ok();
+            let current_sid = if node.is_none() {
+                std::env::var("ANIX_SESSION_ID").ok()
+            } else {
+                None
+            };
             let shown = if limit > 0 && list.len() > limit {
                 &list[..limit]
             } else {
                 &list[..]
             };
-            println!("◈ sessions ({} shown / {} total):", shown.len(), list.len());
+            let node_tag = node.map(|n| format!(" on {n}")).unwrap_or_default();
+            println!(
+                "◈ sessions{node_tag} ({} shown / {} total):",
+                shown.len(),
+                list.len()
+            );
             for s in shown {
                 let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let is_self = current_sid.as_deref() == Some(id);
@@ -590,18 +624,25 @@ fn truncate_display(s: &str, max_chars: usize) -> String {
     format!("{prefix}… (+{} chars)", count - max_chars)
 }
 
-fn run_session_read(web_sock: &Path, raw_id: &str, tail: usize, as_json: bool) -> ExitCode {
-    let sid = match resolve_session_id_prefix(web_sock, raw_id) {
+fn run_session_read(
+    web_sock: &Path,
+    node: Option<&str>,
+    raw_id: &str,
+    tail: usize,
+    as_json: bool,
+) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
         Ok(id) => id,
         Err(err) => {
             eprintln!("anix-agent session read: {err}");
             return ExitCode::FAILURE;
         }
     };
+    let prefix = session_api_prefix(node);
     let path = if tail > 0 {
-        format!("/api/sessions/{sid}?limit_turns={tail}")
+        format!("{prefix}/api/sessions/{sid}?limit_turns={tail}")
     } else {
-        format!("/api/sessions/{sid}")
+        format!("{prefix}/api/sessions/{sid}")
     };
     match local_web_ipc_json(web_sock, "GET", &path, None) {
         Ok((200, body)) => {
@@ -626,8 +667,9 @@ fn run_session_read(web_sock: &Path, raw_id: &str, tail: usize, as_json: bool) -
                 .and_then(|t| t.get("total_items"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(items.len() as u64);
+            let node_tag = node.map(|n| format!("@{n}")).unwrap_or_default();
             println!(
-                "◈ session {sid} — {title} ({cwd}) [{}/{} items]",
+                "◈ session {sid}{node_tag} — {title} ({cwd}) [{}/{} items]",
                 items.len(),
                 total
             );
@@ -679,8 +721,10 @@ fn run_session_read(web_sock: &Path, raw_id: &str, tail: usize, as_json: bool) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session_send(
     web_sock: &Path,
+    node: Option<&str>,
     raw_id: &str,
     notify: bool,
     title: Option<&str>,
@@ -688,7 +732,7 @@ fn run_session_send(
     hop: u8,
     message: &str,
 ) -> ExitCode {
-    let sid = match resolve_session_id_prefix(web_sock, raw_id) {
+    let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
         Ok(id) => id,
         Err(err) => {
             eprintln!("anix-agent session send: {err}");
@@ -699,7 +743,7 @@ fn run_session_send(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    if !notify && env_self.as_deref() == Some(sid.as_str()) {
+    if node.is_none() && !notify && env_self.as_deref() == Some(sid.as_str()) {
         eprintln!(
             "anix-agent session send: refusing to send a prompt to own session `{sid}` (use `--notify` to post a notification)"
         );
@@ -718,7 +762,7 @@ fn run_session_send(
         "hop": hop,
     })
     .to_string();
-    let path = format!("/api/sessions/{sid}/send");
+    let path = format!("{}/api/sessions/{sid}/send", session_api_prefix(node));
     match local_web_ipc_json(web_sock, "POST", &path, Some(&payload)) {
         Ok((200, body)) => {
             println!("{body}");

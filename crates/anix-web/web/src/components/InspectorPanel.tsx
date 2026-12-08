@@ -754,7 +754,7 @@ export function InspectorPanel({
                   </div>
                   <div>
                     {hiveStatus?.hint ||
-                      'Run `anix-agent hive invite` (or `anix-agent daemon restart`) to expose Mesh routing and peers on this host.'}
+                      'Run `anix-agent hive auth invite` (or `anix-agent daemon restart`) to expose Mesh routing and peers on this host.'}
                   </div>
                 </div>
               ) : (

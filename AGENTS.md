@@ -23,8 +23,10 @@ Root binary crate (`anix-agent`, `src/`) orchestrates 9 internal crates under `c
 | `crates/anix-hive` | Hive gateway, builtin agent spawner, federated topology crawler, remote Workbench proxy |
 | `crates/anix-web` | Embedded React/Vite WebUI (`crates/anix-web/web`) + HTTP/WS/SSE server |
 
-## Versioning & Release Guards
+## Versioning, Compatibility & Release Guards
 
+* **0.0.x Breaking-Clean Rule**: While on `0.0.x`, **DO NOT** preserve backward compatibility shims, legacy command aliases, or transition switches. Prefer clean, minimal breaking refactors directly.
+* **Branch / PR Discipline**: Do NOT automatically open PRs or merge into `main`; keep work on local feature/refactor branches until the user explicitly asks to open a PR or merge.
 * All workspace crates share `[workspace.package] version` in root `Cargo.toml`.
 * Development builds use `-dev` (e.g. `0.0.6-dev`); `crates/workbench-proto/build.rs` injects the 7-char git hash into `APP_VERSION` (`0.0.6-dev.<hash>`).
 * Release tags (`vX.Y.Z`) are blocked if `Cargo.toml` still has a `-dev` suffix or mismatches the tag via:
