@@ -641,6 +641,7 @@ fn start_embedded_daemon_hive(
             let hive_root = state_dir.join("hive");
             let inbox_dir = hive_root.join("inbox");
             let node_id = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| {

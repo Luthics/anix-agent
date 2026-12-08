@@ -343,6 +343,8 @@ impl HiveGateway {
             .as_ref()
             .ok_or_else(|| "cannot attach builtin spawner without mesh_shared".to_string())?;
         let sp = AgentSpawner::open_embedded(cfg, Arc::clone(shared))?;
+        let legacy_spawner_id = format!("spawner-{}", self.cfg.node_id);
+        self.router.remove_peer(&legacy_spawner_id);
         self.spawner = Some(sp);
         self.self_revision = self.self_revision.saturating_add(1);
         self.refresh_self_announcement();
@@ -1276,6 +1278,14 @@ impl HiveGateway {
         ) else {
             return false;
         };
+        let legacy_spawner_id = self
+            .spawner
+            .as_ref()
+            .map(|_| format!("spawner-{}", self.cfg.node_id));
+        let cards: Vec<_> = cards
+            .into_iter()
+            .filter(|c| legacy_spawner_id.as_deref() != Some(c.id.as_str()))
+            .collect();
         let mut changed = false;
         let fresh_ids: BTreeSet<String> = cards.iter().map(|c| c.id.clone()).collect();
         let existing_cards: Vec<_> = self
