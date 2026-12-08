@@ -1896,38 +1896,30 @@ impl Workbench {
                 }
             }
         }
-        if let Some(ref acp_bin) = self.host.acp_bin {
-            let is_standalone_anix_acp = acp_bin
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| stem.eq_ignore_ascii_case("anix-acp"));
-            let mut cmd = std::process::Command::new(acp_bin);
-            if is_standalone_anix_acp {
-                cmd.args(["check", profile]);
-            } else {
-                cmd.args(["acp", "check", profile]);
+        // Validate the requested ACP profile and its external CLI directly in-process via
+        // `anix_acp::profiles` (zero subprocess overhead and never drifts from CLI subcommands).
+        let spec = match anix_acp::profiles::load_profile(profile) {
+            Ok(p) => p,
+            Err(err) => {
+                self.push_notice(terminal, Color::Red, format!("✗ {err}"))?;
+                return Ok(false);
             }
-            match cmd.output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    let msg = if detail.is_empty() {
-                        format!("✗ ACP profile `{profile}` is not available on $PATH")
-                    } else {
-                        format!("✗ {detail}")
-                    };
-                    self.push_notice(terminal, Color::Red, msg)?;
-                    return Ok(false);
-                }
-                Err(err) => {
-                    self.push_notice(
-                        terminal,
-                        Color::Red,
-                        format!("✗ failed running `anix-agent acp check {profile}`: {err}"),
-                    )?;
-                    return Ok(false);
-                }
-            }
+        };
+        if anix_acp::profiles::resolve_command_on_path(&spec.command).is_none() {
+            let hint = spec
+                .install_hint
+                .as_deref()
+                .map(|h| format!(" (install: {h})"))
+                .unwrap_or_default();
+            self.push_notice(
+                terminal,
+                Color::Red,
+                format!(
+                    "✗ ACP profile `{}` requires `{}` on $PATH{hint}",
+                    spec.name, spec.command
+                ),
+            )?;
+            return Ok(false);
         }
         Ok(true)
     }
@@ -2015,7 +2007,7 @@ impl Workbench {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            "host daemon Hive unavailable (run `anix-agent daemon status` or `anix-agent hive doctor`)",
+                            "host daemon Hive unavailable (run `anix-agent daemon status` or `anix-agent hive debug doctor`)",
                             Style::default().fg(Color::DarkGray),
                         ),
                     ]));
