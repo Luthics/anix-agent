@@ -1,6 +1,6 @@
 //! `workbench-proto` — UI-agnostic Layer 3 wire protocol and serializable DTOs for Anix Workbench.
 //!
-//! Shared by `workbench-core`, `anix-tui`, `anix-web`, and future Tauri Desktop clients.
+//! Shared by `workbench-core`, `anix-agent`, `anix-web`, and future Tauri Desktop clients.
 
 pub mod capabilities;
 pub mod protocol;

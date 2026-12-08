@@ -109,10 +109,10 @@ pub struct BridgeCliArgs {
     /// Optional JSONL observation log file path.
     #[arg(long = "log")]
     log_path: Option<PathBuf>,
-    /// Optional inherited writable FD (e.g. `9`) for streaming `TraceEnvelope` JSONL to `anix-tui`.
+    /// Optional inherited writable FD (e.g. `9`) for streaming `TraceEnvelope` JSONL to `anix-agent`.
     #[arg(long = "trace-fd")]
     trace_fd: Option<i32>,
-    /// Optional Unix domain socket path for live approval brokering (compatible with `anix-tui`).
+    /// Optional Unix domain socket path for live approval brokering (compatible with `anix-agent`).
     #[arg(long = "approve-ipc")]
     approve_ipc: Option<PathBuf>,
     /// Worker ID tag sent in approval IPC requests (defaults to `main`).

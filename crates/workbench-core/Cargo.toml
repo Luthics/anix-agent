@@ -3,7 +3,7 @@ name = "workbench-core"
 version.workspace = true
 edition = "2024"
 rust-version = "1.85"
-description = "UI-agnostic Layer 3 headless workbench engine for Anix (shared by anix-tui, anix-web, and Desktop)"
+description = "UI-agnostic Layer 3 headless workbench engine for Anix (shared by anix-agent TUI, WebUI, and Desktop)"
 license = "Apache-2.0"
 
 [dependencies]

@@ -10,19 +10,19 @@
 #   --version vX.Y.Z          / ANIX_AGENT_VERSION=v0.0.6   Pin anix-agent release tag (default: latest)
 #   --anix-version vX.Y.Z     / ANIX_VERSION=v0.0.14        Pin anix runtime release tag when bootstrapping anix
 #   --prefix DIR              / ANIX_PREFIX=$HOME/.local    Install prefix (default: ~/.local)
-#   --agent-only              / ANIX_AGENT_ONLY=1           Install anix-agent only (alias: --tui-only / ANIX_TUI_ONLY=1)
+#   --agent-only              / ANIX_AGENT_ONLY=1           Install anix-agent only (do not bootstrap anix)
 #   --with-anix               / ANIX_WITH_ANIX=1            Install/upgrade anix even if already present
-#   ANIX_AGENT_REPO=Luthics/anix-tui                        (legacy alias: ANIX_TUI_REPO)
+#   ANIX_AGENT_REPO=Luthics/anix-tui
 #   ANIX_REPO=Luthics/anix
 #   GITHUB_TOKEN / GH_TOKEN   Optional GitHub token (needed if repo is private and `gh` is absent)
 set -eu
 
-REPO="${ANIX_AGENT_REPO:-${ANIX_TUI_REPO:-Luthics/anix-tui}}"
+REPO="${ANIX_AGENT_REPO:-Luthics/anix-tui}"
 ANIX_REPO="${ANIX_REPO:-Luthics/anix}"
 PREFIX="${ANIX_PREFIX:-$HOME/.local}"
-VERSION="${ANIX_AGENT_VERSION:-${ANIX_TUI_VERSION:-}}"
+VERSION="${ANIX_AGENT_VERSION:-}"
 ANIX_VERSION="${ANIX_VERSION:-}"
-AGENT_ONLY="${ANIX_AGENT_ONLY:-${ANIX_TUI_ONLY:-0}}"
+AGENT_ONLY="${ANIX_AGENT_ONLY:-0}"
 WITH_ANIX="${ANIX_WITH_ANIX:-0}"
 TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
@@ -44,7 +44,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 0 ] || { echo "install.sh: --prefix requires an argument" >&2; exit 2; }
       PREFIX="$1"
       ;;
-    --agent-only|--tui-only)
+    --agent-only)
       AGENT_ONLY=1
       ;;
     --with-anix)
@@ -140,7 +140,7 @@ resolve_latest_version() {
   die "failed to resolve latest release tag for ${REPO}; pass --version vX.Y.Z or log in with 'gh auth login'"
 }
 
-try_download_release_assets() {
+download_release_assets() {
   dest_dir="$1"
   archive_name="$2"
   base_url="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -156,39 +156,38 @@ try_download_release_assets() {
 
   # Private repo fallback 1: authenticated `gh` CLI
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if gh release download "$VERSION" -R "$REPO" \
+    say "    Direct download unavailable (private repo?); downloading via gh CLI ..."
+    gh release download "$VERSION" -R "$REPO" \
       -p "$archive_name" \
       -p "SHA256SUMS.txt" \
-      -D "$dest_dir" --clobber >/dev/null 2>&1 \
-      && [ -f "${dest_dir}/${archive_name}" ] && [ -f "${dest_dir}/SHA256SUMS.txt" ]; then
-      return 0
-    fi
+      -D "$dest_dir" --clobber
+    return 0
   fi
 
   # Private repo fallback 2: GitHub API with GITHUB_TOKEN / GH_TOKEN
   if [ -n "$TOKEN" ] && command -v curl >/dev/null 2>&1; then
+    say "    Direct download unavailable; downloading via GitHub API token ..."
     rel_json="${dest_dir}/release.json"
-    if curl -fsSL -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/${REPO}/releases/tags/${VERSION}" -o "$rel_json" 2>/dev/null; then
-      for asset in "$archive_name" "SHA256SUMS.txt"; do
-        asset_url="$(awk -v name="$asset" '
-          /"url":/ { last_url = $0 }
-          index($0, "\"name\": \"" name "\"") > 0 {
-            sub(/.*"url":[[:space:]]*"/, "", last_url)
-            sub(/".*/, "", last_url)
-            print last_url
-            exit
-          }
-        ' "$rel_json")"
-        [ -n "$asset_url" ] || return 1
-        curl -fsSL -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/octet-stream" \
-          -o "${dest_dir}/${asset}" "$asset_url" 2>/dev/null || return 1
-      done
-      return 0
-    fi
+    curl -fsSL -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${REPO}/releases/tags/${VERSION}" -o "$rel_json"
+    for asset in "$archive_name" "SHA256SUMS.txt"; do
+      asset_url="$(awk -v name="$asset" '
+        /"url":/ { last_url = $0 }
+        index($0, "\"name\": \"" name "\"") > 0 {
+          sub(/.*"url":[[:space:]]*"/, "", last_url)
+          sub(/".*/, "", last_url)
+          print last_url
+          exit
+        }
+      ' "$rel_json")"
+      [ -n "$asset_url" ] || die "asset ${asset} not found in release ${VERSION}"
+      curl -fsSL -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/octet-stream" \
+        -o "${dest_dir}/${asset}" "$asset_url"
+    done
+    return 0
   fi
 
-  return 1
+  die "failed to download ${archive_name} from ${REPO} (${VERSION}). If the repo is private, log in with 'gh auth login' or export GITHUB_TOKEN."
 }
 
 verify_sha256() {
@@ -221,22 +220,13 @@ case "$VERSION" in
   *) VERSION="v${VERSION}" ;;
 esac
 
+STEM="anix-agent-${VERSION}-${TARGET}"
+ARCHIVE="${STEM}.tar.gz"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/anix-agent-install.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 say "==> Installing anix-agent ${VERSION} (${TARGET})"
-STEM="anix-agent-${VERSION}-${TARGET}"
-ARCHIVE="${STEM}.tar.gz"
-if ! try_download_release_assets "${TMP_DIR}" "${ARCHIVE}"; then
-  LEGACY_STEM="anix-tui-${VERSION}-${TARGET}"
-  LEGACY_ARCHIVE="${LEGACY_STEM}.tar.gz"
-  if try_download_release_assets "${TMP_DIR}" "${LEGACY_ARCHIVE}"; then
-    STEM="${LEGACY_STEM}"
-    ARCHIVE="${LEGACY_ARCHIVE}"
-  else
-    die "failed to download ${ARCHIVE} from ${REPO} (${VERSION}). If the repo is private, log in with 'gh auth login' or export GITHUB_TOKEN."
-  fi
-fi
+download_release_assets "${TMP_DIR}" "${ARCHIVE}"
 
 say "==> Verifying SHA-256 checksum ..."
 verify_sha256 "${TMP_DIR}/${ARCHIVE}" "${TMP_DIR}/SHA256SUMS.txt"
@@ -244,19 +234,13 @@ verify_sha256 "${TMP_DIR}/${ARCHIVE}" "${TMP_DIR}/SHA256SUMS.txt"
 say "==> Extracting and installing into ${PREFIX}/bin ..."
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 STAGE="${TMP_DIR}/${STEM}"
-if [ -f "${STAGE}/bin/anix-agent" ]; then
-  BIN_NAME="anix-agent"
-elif [ -f "${STAGE}/bin/anix-tui" ]; then
-  BIN_NAME="anix-tui"
-else
-  die "unexpected archive layout: missing ${STAGE}/bin/anix-agent"
-fi
+[ -f "${STAGE}/bin/anix-agent" ] || die "unexpected archive layout: missing ${STAGE}/bin/anix-agent"
 
 mkdir -p "${PREFIX}/bin"
-TMP_BIN="${PREFIX}/bin/.${BIN_NAME}.new.$$"
-install -m 0755 "${STAGE}/bin/${BIN_NAME}" "${TMP_BIN}"
-mv -f "${TMP_BIN}" "${PREFIX}/bin/${BIN_NAME}"
-INSTALLED_BIN="${PREFIX}/bin/${BIN_NAME}"
+TMP_BIN="${PREFIX}/bin/.anix-agent.new.$$"
+install -m 0755 "${STAGE}/bin/anix-agent" "${TMP_BIN}"
+mv -f "${TMP_BIN}" "${PREFIX}/bin/anix-agent"
+INSTALLED_BIN="${PREFIX}/bin/anix-agent"
 
 # Bootstrap underlying `anix` runtime via `anix-agent update --anix-only` (unified Rust installer).
 if [ "$AGENT_ONLY" != "1" ]; then
@@ -266,7 +250,7 @@ if [ "$AGENT_ONLY" != "1" ]; then
   fi
   if [ "$HAS_ANIX" = "0" ] || [ "$WITH_ANIX" = "1" ]; then
     say ""
-    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) via ${BIN_NAME} update ..."
+    say "==> Bootstrapping Anix runtime (${ANIX_REPO}) via anix-agent update ..."
     if [ -n "$ANIX_VERSION" ]; then
       ANIX_REPO="${ANIX_REPO}" "${INSTALLED_BIN}" update --anix-only --prefix "${PREFIX}" --anix-version "${ANIX_VERSION}"
     elif [ "$WITH_ANIX" = "1" ]; then
@@ -278,7 +262,7 @@ if [ "$AGENT_ONLY" != "1" ]; then
 fi
 
 say ""
-say "Installed ${BIN_NAME} successfully:"
+say "Installed anix-agent successfully:"
 say "  $("${INSTALLED_BIN}" --version)"
 if [ -x "${PREFIX}/bin/anix" ]; then
   say "  $("${PREFIX}/bin/anix" --version)"
@@ -299,10 +283,6 @@ esac
 say ""
 say "Next steps:"
 say "  1. Verify runtime: anix --doctor"
-say "  2. Launch TUI:     ${BIN_NAME}"
-if [ "${BIN_NAME}" = "anix-agent" ]; then
-  say "  3. Launch WebUI:   anix-agent web"
-  say "  4. Future updates: anix-agent update"
-else
-  say "  3. Future updates: ${BIN_NAME} update"
-fi
+say "  2. Launch TUI:     anix-agent"
+say "  3. Launch WebUI:   anix-agent web"
+say "  4. Future updates: anix-agent update"

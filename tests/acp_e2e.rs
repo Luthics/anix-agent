@@ -514,7 +514,7 @@ fn bridge_streams_trace_fd_and_delegates_approvals_over_uds() {
     ));
     let _ = fs::remove_file(&sock_path);
 
-    // Start a mock approval UDS broker mimicking `anix-tui`'s ApprovalServer.
+    // Start a mock approval UDS broker mimicking `anix-agent`'s ApprovalServer.
     let listener = UnixListener::bind(&sock_path).expect("bind uds");
     let approve_handle = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept approval conn");
@@ -531,7 +531,7 @@ fn bridge_streams_trace_fd_and_delegates_approvals_over_uds() {
         writer.flush().expect("flush");
     });
 
-    // Create pipe and wire write end onto child FD 9 (identical to `anix-tui`'s PreparedTrace).
+    // Create pipe and wire write end onto child FD 9 (identical to `anix-agent`'s PreparedTrace).
     let mut fds = [0 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let (read_fd, write_fd) = (fds[0], fds[1]);

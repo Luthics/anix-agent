@@ -1,5 +1,5 @@
 //! Maildir Peer Bridge (`anix-acp bridge`) connecting any ACP-compliant local agent into Anix
-//! and Layer 3 frontends (`anix-tui`, future `anix-web` / `anix-gui`).
+//! and Layer 3 frontends (`anix-agent`, `anix-web`).
 //!
 //! Speaks the external POSIX Anix worker contract:
 //! - Polls `<inbox>/new/`, batches concurrent deliveries at turn boundaries, and claims into `cur/`.
@@ -571,9 +571,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             if !body.is_empty() {
                 let is_interactive_user = trace.is_attached()
                     && env.headers.from.as_deref().is_some_and(|f| {
-                        f.eq_ignore_ascii_case("user")
-                            || f.eq_ignore_ascii_case("anix-tui")
-                            || f.eq_ignore_ascii_case("anix-agent")
+                        f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-agent")
                     });
                 if let Some(ref from) = env.headers.from
                     && !is_interactive_user

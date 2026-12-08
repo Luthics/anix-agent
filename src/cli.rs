@@ -126,10 +126,10 @@ pub enum SubCommand {
         #[arg(long = "anix-version", value_name = "TAG")]
         anix_version: Option<String>,
         /// Only update `anix-agent` (skip updating the `anix` kernel/tools).
-        #[arg(long = "agent-only", alias = "tui-only", conflicts_with = "anix_only")]
-        tui_only: bool,
+        #[arg(long = "agent-only", conflicts_with = "anix_only")]
+        agent_only: bool,
         /// Only update the `anix` kernel/tools (skip updating `anix-agent`).
-        #[arg(long = "anix-only", conflicts_with = "tui_only")]
+        #[arg(long = "anix-only", conflicts_with = "agent_only")]
         anix_only: bool,
         /// Install prefix (defaults to parent of current `anix-agent` binary, or `~/.local`).
         #[arg(long = "prefix", value_name = "DIR")]

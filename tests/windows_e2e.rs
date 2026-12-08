@@ -1,6 +1,6 @@
 #![cfg(windows)]
-//! Native Windows end-to-end tests for `anix-tui` (Layer 3):
-//! 1. Loopback token-authenticated `ApprovalServer` + `anix-tui approve-wrap`
+//! Native Windows end-to-end tests for `anix-agent` (Layer 3):
+//! 1. Loopback token-authenticated `ApprovalServer` + `anix-agent approve-wrap`
 //!    (Allow, Edit, Deny exit 126, Fail-Closed exit 75, and unauthenticated peer rejection)
 //! 2. `WorkerHandle::spawn` streaming live `anix.exe` trace events over overlapped `ANIX_TRACE_PIPE`
 //! 3. Windows platform helpers (`canonicalize_display` verbatim prefix stripping & telemetry)
@@ -20,13 +20,13 @@ use anix_agent::platform::{
 };
 use anix_agent::worker::{WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec};
 
-fn anix_tui_bin() -> PathBuf {
+fn anix_agent_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_anix-agent"))
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "anix-tui-win-{tag}-{}-{}",
+        "anix-agent-win-{tag}-{}-{}",
         std::process::id(),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
@@ -43,7 +43,7 @@ fn approve_wrap_loopback_ipc_allow_edit_deny_fail_closed_and_auth() {
     })
     .expect("start Windows loopback approval server");
 
-    let bin = anix_tui_bin();
+    let bin = anix_agent_bin();
     let ipc = server.socket_path().to_path_buf();
 
     // 0. Unauthenticated loopback peer with invalid token must be dropped before reaching `on_request`.
@@ -214,7 +214,7 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
     let spec = WorkerSpec {
         id: "main".into(),
         anix_bin,
-        self_exe: Some(anix_tui_bin()),
+        self_exe: Some(anix_agent_bin()),
         agent_path: agent,
         wal_path: wal,
         inbox_dir: inbox,

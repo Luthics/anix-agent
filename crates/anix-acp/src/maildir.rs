@@ -1,7 +1,7 @@
 //! Minimal POSIX Maildir reader/writer speaking `anix_proto::maildir::MaildirEnvelope`.
 //!
 //! Guarantees atomic delivery (`tmp/` -> `new/`) and atomic claim (`new/` -> `cur/`) so
-//! `anix-acp bridge` interoperates seamlessly with `anix send --wait`, `--notify`, and `anix-tui`.
+//! `anix-acp bridge` interoperates seamlessly with `anix send --wait`, `--notify`, and `anix-agent`.
 
 use std::fs;
 use std::io;

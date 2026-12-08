@@ -83,7 +83,7 @@ impl PermissionPolicy {
     }
 }
 
-/// Optional live approval broker (e.g. `anix-tui`'s `approve.sock` Unix domain socket).
+/// Optional live approval broker (e.g. `anix-agent`'s `approve.sock` Unix domain socket).
 #[derive(Debug, Clone)]
 pub struct ApprovalBroker {
     pub ipc_path: PathBuf,
@@ -315,7 +315,7 @@ fn format_permission_cmd(req: &PermissionRequest) -> String {
         .unwrap_or("tool")
         .to_ascii_lowercase();
 
-    // For shell command executions, extract the raw command string so `anix-tui`'s
+    // For shell command executions, extract the raw command string so `anix-agent`'s
     // safe-command matcher and session allowlist work naturally.
     if kind == "execute" {
         for container in [tc.get("rawInput"), tc.get("args")] {
@@ -667,7 +667,7 @@ impl AcpProcess {
         })
     }
 
-    /// Attach a live external approval broker (e.g. `anix-tui`'s `approve.sock`).
+    /// Attach a live external approval broker (e.g. `anix-agent`'s `approve.sock`).
     pub fn set_approval_broker(&mut self, broker: Option<ApprovalBroker>) {
         self.approval_broker = broker;
     }

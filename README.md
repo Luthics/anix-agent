@@ -93,7 +93,7 @@ anix-agent update                             # Self-update both anix-agent and 
 
 Installer flags (Unix: `sh -s -- ...`; Windows: `.\install.ps1 -AgentOnly` or `$env:ANIX_*`):
 
-- `--agent-only` / `-AgentOnly` (legacy alias: `--tui-only` / `-TuiOnly`): install `anix-agent` without bootstrapping `anix`
+- `--agent-only` / `-AgentOnly`: install `anix-agent` without bootstrapping `anix`
 - `--with-anix` / `-WithAnix`: install or upgrade `anix` even if already present
 - `--version v0.0.6` / `--anix-version v0.0.14`: pin specific release tags
 - `--prefix ~/.local` / `-Prefix $HOME\.local`: set a custom install prefix

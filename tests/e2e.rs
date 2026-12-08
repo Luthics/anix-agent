@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! End-to-end integration tests for `anix-tui` (Layer 3):
+//! End-to-end integration tests for `anix-agent` (Layer 3):
 //! 1. Always-on `approve-wrap` + 0600 UDS `ApprovalServer` IPC tests (Allow, Edit, Deny exit 126,
 //!    Fail-Closed exit 75).
 //! 2. Full Layer 1 `anix` v0.4.0 integration test (streaming Trace over `--trace-fd 9`,
@@ -22,7 +22,7 @@ use anix_agent::worker::{
     WorkerEvent, WorkerHandle, WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
 };
 
-fn anix_tui_bin() -> PathBuf {
+fn anix_agent_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_anix-agent"))
 }
 
@@ -82,7 +82,7 @@ fn approve_wrap_ipc_allow_edit_deny_and_fail_closed() {
         "approval UDS must be chmod 0600"
     );
 
-    let bin = anix_tui_bin();
+    let bin = anix_agent_bin();
     let sock = server.socket_path().to_path_buf();
 
     // 1. Allow unchanged
@@ -336,7 +336,7 @@ for line in sys.stdin:
             sandbox: None,
             notify_dir: None,
             idle_timeout_secs: 0,
-            self_exe: Some(anix_tui_bin()),
+            self_exe: Some(anix_agent_bin()),
             acp_profile: None,
             acp_bin: None,
             acp_resume_session: None,
@@ -497,7 +497,7 @@ for line in sys.stdin:
             sandbox: None,
             notify_dir: Some(main_inbox.clone()),
             idle_timeout_secs: 1,
-            self_exe: Some(anix_tui_bin()),
+            self_exe: Some(anix_agent_bin()),
             acp_profile: None,
             acp_bin: None,
             acp_resume_session: None,

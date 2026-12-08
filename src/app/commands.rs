@@ -93,7 +93,7 @@ impl Workbench {
         }
         push_unique(format_provider_model(draft_prov, &sess.draft_model));
 
-        // 4. Recently used models from `$XDG_STATE_HOME/anix-tui/state.json`.
+        // 4. Recently used models from `$XDG_STATE_HOME/anix-agent/state.json`.
         for raw in &self.host.agent_state.recent_models {
             let r = raw.trim();
             if r.is_empty() || r == "default" || r == "-" || r.starts_with("acp:") {
@@ -143,7 +143,7 @@ impl Workbench {
             }
         }
 
-        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-tui/models-cache.json`.
+        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
         for cp in &self.host.configured_providers {
             if let Some(models) = self.host.models_cache.providers.get(&cp.name) {
                 for m in models {
@@ -2253,7 +2253,7 @@ impl Workbench {
         )
     }
 
-    /// Create a persisted `anix-tui` session backed by `anix-acp bridge --resume-session <sid>`
+    /// Create a persisted `anix-agent` session backed by `anix-agent acp bridge --resume-session <sid>`
     /// so the target ACP server natively loads & replays the existing conversation (`session/load`).
     pub(super) fn open_acp_resumed_session(
         &mut self,

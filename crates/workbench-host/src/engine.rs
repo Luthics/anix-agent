@@ -1623,7 +1623,7 @@ impl WorkbenchEngine {
                     };
 
                     // Expand custom slash commands (`commands/*.md`) and skills (`skills/*/SKILL.md`)
-                    // identically to `anix-tui`.
+                    // identically to `anix-agent`.
                     let mut custom_notice: Option<String> = None;
                     let trimmed_in = payload_text.trim();
                     if trimmed_in.starts_with('/') {

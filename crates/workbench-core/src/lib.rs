@@ -1,7 +1,7 @@
 //! `workbench-core` — Pure-`std` Layer 3 headless workbench engine for Anix.
 //!
 //! Strictly free of terminal (`ratatui`/`crossterm`) and async web (`tokio`/`axum`) dependencies
-//! so `anix-tui`, `anix-web`, and Tauri Desktop share one runtime, WAL reader, pricing engine,
+//! so `anix-agent`, `anix-web`, and Tauri Desktop share one runtime, WAL reader, pricing engine,
 //! session store, worktree manager, and approval protocol.
 
 pub mod approve;

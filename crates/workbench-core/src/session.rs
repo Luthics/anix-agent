@@ -193,7 +193,7 @@ pub struct CustomSlashEntry {
     pub kind: CustomSlashKind,
 }
 
-/// Persistent cross-session prompt history entry (`~/.local/share/anix-tui/history.jsonl`).
+/// Persistent cross-session prompt history entry (`~/.local/share/anix-agent/history.jsonl`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub ts: String,
@@ -213,7 +213,7 @@ pub struct SessionSummary {
 }
 
 /// Manages shared Anix session storage (`${XDG_DATA_HOME:-~/.local/share}/anix/sessions/`)
-/// and TUI-local runtime data (`${XDG_DATA_HOME:-~/.local/share}/anix-tui/`).
+/// and local runtime data (`${XDG_DATA_HOME:-~/.local/share}/anix-agent/`).
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     pub home_dir: PathBuf,
@@ -540,7 +540,7 @@ impl SessionStore {
         fs::remove_dir_all(&target)
     }
 
-    /// Path to persistent cross-session input history (`${XDG_DATA_HOME}/anix-tui/history.jsonl`).
+    /// Path to persistent cross-session input history (`${XDG_DATA_HOME}/anix-agent/history.jsonl`).
     pub fn history_path(&self) -> PathBuf {
         self.data_dir.join("history.jsonl")
     }

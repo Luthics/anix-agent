@@ -194,21 +194,19 @@ fn resolve_anix_binary() -> Option<PathBuf> {
     None
 }
 
-fn resolve_anix_tui_binary() -> Option<PathBuf> {
+fn resolve_anix_agent_binary() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && exe.is_file()
     {
         return Some(exe);
     }
-    for name in ["anix-agent", "anix-tui"] {
-        if let Some(found) = resolve_command_on_path(name) {
-            return Some(found);
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let cand = PathBuf::from(home).join(".local/bin").join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
+    if let Some(found) = resolve_command_on_path("anix-agent") {
+        return Some(found);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(home).join(".local/bin/anix-agent");
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
@@ -1376,11 +1374,11 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
     }
 
     if params.workspace == WorkspaceMode::Worktree
-        && let (Some(ipc), Some(tui_bin)) = (params.approve_ipc, resolve_anix_tui_binary())
+        && let (Some(ipc), Some(agent_bin)) = (params.approve_ipc, resolve_anix_agent_binary())
     {
         let shell_chain = format!(
             "{} approve-wrap --ipc {} --worker-id {} -- msh",
-            shell_quote(&tui_bin.display().to_string()),
+            shell_quote(&agent_bin.display().to_string()),
             shell_quote(&ipc.display().to_string()),
             shell_quote(params.child_id)
         );

@@ -56,7 +56,7 @@ pub struct WorkerSpec {
     pub notify_dir: Option<PathBuf>,
     /// Idle timeout in seconds (`0` = stay alive indefinitely; `>0` = exit & fire `--notify` when idle).
     pub idle_timeout_secs: u64,
-    /// Optional explicit path to `anix-tui` binary for `approve-wrap` (defaults to `current_exe()`).
+    /// Optional explicit path to `anix-agent` binary for `approve-wrap` (defaults to `current_exe()`).
     pub self_exe: Option<PathBuf>,
     /// Optional ACP profile (`agy`, `claude`, `codex`, `gemini`, or `.toml` path). When set,
     /// `WorkerHandle::spawn` launches `anix-acp bridge` instead of `anix`.
@@ -293,7 +293,7 @@ pub struct RemoteWorker {
     pub session_id: String,
 }
 
-/// Running `anix --inbox` process handle owned by `anix-tui` (local) or by a host daemon (remote).
+/// Running `anix --inbox` process handle owned by `anix-agent` (local) or by a host daemon (remote).
 #[derive(Debug)]
 pub struct WorkerHandle {
     pub instance_id: u64,
@@ -785,7 +785,7 @@ impl WorkerHandle {
         let env = MaildirEnvelope {
             headers: MaildirHeaders {
                 message_id: Some(format!("ctl_{}", Uuid::new_v4().simple())),
-                from: Some("anix-tui".into()),
+                from: Some("anix-agent".into()),
                 control: Some("compact".into()),
                 ..Default::default()
             },
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn parses_ephemeral_plan_update_trace_event() {
-        let raw = r#"{"v":1,"ts":"2026-11-28T00:00:00Z","pid":123,"ppid":100,"agent":"anix-tui","type":"plan_update","steps":[{"title":"Inspect","status":"done"},{"title":"Implement","status":"in_progress"},{"title":"Verify","status":"pending"}]}"#;
+        let raw = r#"{"v":1,"ts":"2026-11-28T00:00:00Z","pid":123,"ppid":100,"agent":"anix-agent","type":"plan_update","steps":[{"title":"Inspect","status":"done"},{"title":"Implement","status":"in_progress"},{"title":"Verify","status":"pending"}]}"#;
         let ev = parse_trace_line("main", raw).expect("parse plan_update");
         match ev {
             WorkerEvent::PlanUpdate { worker_id, steps } => {
@@ -1228,7 +1228,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        let sub_raw = r#"{"v":1,"ts":"2026-11-28T00:00:00Z","pid":123,"ppid":100,"agent":"anix-tui","type":"subagent_update","id":"sub-1a2b","status":"started","child_pid":4242,"child_agent":"default.agent","model":"ds/deepseek-v4.1","task":"check time","is_async":true}"#;
+        let sub_raw = r#"{"v":1,"ts":"2026-11-28T00:00:00Z","pid":123,"ppid":100,"agent":"anix-agent","type":"subagent_update","id":"sub-1a2b","status":"started","child_pid":4242,"child_agent":"default.agent","model":"ds/deepseek-v4.1","task":"check time","is_async":true}"#;
         let sub_ev = parse_trace_line("main", sub_raw).expect("parse subagent_update");
         match sub_ev {
             WorkerEvent::SubagentUpdate {

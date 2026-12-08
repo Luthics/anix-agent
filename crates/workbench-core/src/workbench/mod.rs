@@ -39,7 +39,7 @@ pub use workbench_proto::capabilities::{BackendCapabilities, BackendKind, Effort
 /// Process-wide Layer 3 workbench host owning global configuration, model catalogs, the
 /// `ApprovalServer`, and one or more live [`SessionRuntime`] instances.
 ///
-/// - Single-session frontends (like `anix-tui`) focus one active session in `sessions`.
+/// - Single-session frontends (like `anix-agent` TUI) focus one active session in `sessions`.
 /// - Multi-session frontends (WebUI / Desktop) can hold many concurrent `SessionRuntime`s across
 ///   projects inside the same host.
 #[derive(Debug)]

@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn project_memory_key_shares_across_worktrees() {
-        let root = std::env::temp_dir().join(format!("anix-tui-mem-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("anix-agent-mem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let main_repo = root.join("demo-proj");
         let wt = root.join("demo-proj-wt");

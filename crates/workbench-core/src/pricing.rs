@@ -218,7 +218,7 @@ fn default_utc_tz() -> String {
     "UTC".to_owned()
 }
 
-/// Flexible per-model pricing declaration in `~/.config/anix-tui/models.toml`.
+/// Flexible per-model pricing declaration in `~/.config/anix-agent/models.toml`.
 ///
 /// Supports four composable mechanisms (100% backwards-compatible with flat `input`/`output`):
 /// 1. Flat rates per 1M tokens (`input`, `output`, `cache_read`, `cache_write`, `reasoning`) & `per_call`

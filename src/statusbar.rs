@@ -1,6 +1,6 @@
-//! DIY variable-interpolated status bar renderer for `anix-tui`.
+//! DIY variable-interpolated status bar renderer for `anix-agent`.
 //!
-//! Template syntax (configured via `status_bar` in `~/.config/anix-tui/config.json` or `/statusbar`):
+//! Template syntax (configured via `status_bar` in `~/.config/anix-agent/config.json` or `/statusbar`):
 //! - `{var}` — insert variable with smart semantic default color
 //! - `{var:color}` or `{var:color+bold}` — override color/style (`cyan`, `green`, `yellow`,
 //!   `magenta`, `red`, `blue`, `white`, `gray`, `dim`, `bold`, `italic`, `underline`)

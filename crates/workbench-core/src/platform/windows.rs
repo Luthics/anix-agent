@@ -1,4 +1,4 @@
-//! Windows (Win10 1809+ / Win11) implementation of the `anix-tui` platform boundary.
+//! Windows (Win10 1809+ / Win11) implementation of the `anix-agent` platform boundary.
 
 use std::env;
 use std::ffi::OsStr;
@@ -75,7 +75,7 @@ pub fn default_runtime_dir() -> PathBuf {
     if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(local).join("anix").join("agent-run");
     }
-    env::temp_dir().join("anix-tui-run")
+    env::temp_dir().join("anix-agent-run")
 }
 
 pub fn default_shell() -> String {
@@ -299,7 +299,7 @@ pub fn exec_or_run_command(program: &Path, args: &[String]) -> ExitCode {
         Ok(st) => ExitCode::from((st.code().unwrap_or(1) & 0xFF) as u8),
         Err(err) => {
             eprintln!(
-                "anix-tui approve-wrap: failed executing `{}`: {err}",
+                "anix-agent approve-wrap: failed executing `{}`: {err}",
                 program.display()
             );
             ExitCode::from(1)

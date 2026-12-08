@@ -204,7 +204,7 @@ struct Workbench {
     should_quit: bool,
 }
 
-/// Boot and run the interactive `anix-tui` Inline TUI workbench.
+/// Boot and run the interactive `anix-agent` Inline TUI workbench.
 pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cwd = std::env::current_dir()?;
     let store = SessionStore::open(&cwd)?;

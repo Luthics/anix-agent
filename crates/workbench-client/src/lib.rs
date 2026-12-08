@@ -1,4 +1,4 @@
-//! `workbench-client` — Pure stdlib + serde thin-client SDK shared by `anix-tui` and future
+//! `workbench-client` — Pure stdlib + serde thin-client SDK shared by `anix-agent` and future
 //! native Desktop clients (GPUI / Slint / Tauri).
 //!
 //! Zero Tokio / Axum / Hyper dependencies. Implements the RFC Section 5 reconnect state machine:
