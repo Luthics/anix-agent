@@ -90,12 +90,38 @@ pub struct ApprovalBroker {
     pub worker_id: String,
 }
 
+#[cfg(unix)]
+type BrokerStream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type BrokerStream = std::net::TcpStream;
+
+#[cfg(unix)]
+fn connect_broker_stream(ipc_path: &Path) -> io::Result<BrokerStream> {
+    std::os::unix::net::UnixStream::connect(ipc_path)
+}
+
+#[cfg(not(unix))]
+fn connect_broker_stream(ipc_path: &Path) -> io::Result<BrokerStream> {
+    let raw = std::fs::read_to_string(ipc_path)?;
+    let mut parts = raw.split_whitespace();
+    let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed broker loopback descriptor",
+        ));
+    };
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    let _ = stream.set_nodelay(true);
+    writeln!(stream, "AUTH {token}")?;
+    stream.flush()?;
+    Ok(stream)
+}
+
 impl ApprovalBroker {
     /// Read one NDJSON response line from `stream` while periodically polling `cancel_flag` so
     /// pressing `Esc` immediately interrupts blocked approval/elicitation waits without deadlocking.
-    #[cfg(unix)]
     fn read_response_cancellable(
-        stream: std::os::unix::net::UnixStream,
+        stream: BrokerStream,
         cancel_flag: Option<&AtomicBool>,
     ) -> Option<String> {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -124,15 +150,12 @@ impl ApprovalBroker {
     }
 
     /// Query the external approval broker for a `session/request_permission` prompt.
-    #[cfg(unix)]
     pub fn decide(
         &self,
         req: &PermissionRequest,
         cwd: &Path,
         cancel_flag: Option<&AtomicBool>,
     ) -> PermissionOutcome {
-        use std::os::unix::net::UnixStream;
-
         let cmd_label = format_permission_cmd(req);
         let session_id = std::env::var("ANIX_SESSION_ID")
             .ok()
@@ -144,7 +167,7 @@ impl ApprovalBroker {
             "cmd": cmd_label,
             "cwd": cwd.display().to_string(),
         });
-        let Ok(mut stream) = UnixStream::connect(&self.ipc_path) else {
+        let Ok(mut stream) = connect_broker_stream(&self.ipc_path) else {
             return select_reject(req);
         };
         let Ok(encoded) = serde_json::to_string(&wire) else {
@@ -173,25 +196,12 @@ impl ApprovalBroker {
         }
     }
 
-    #[cfg(not(unix))]
-    pub fn decide(
-        &self,
-        req: &PermissionRequest,
-        _cwd: &Path,
-        _cancel_flag: Option<&AtomicBool>,
-    ) -> PermissionOutcome {
-        select_reject(req)
-    }
-
-    /// Forward an interactive ACP `elicitation/create` form/URL prompt over the same UDS broker.
-    #[cfg(unix)]
+    /// Forward an interactive ACP `elicitation/create` form/URL prompt over the same IPC broker.
     pub fn elicit(
         &self,
         req: &ElicitationRequest,
         cancel_flag: Option<&AtomicBool>,
     ) -> ElicitationOutcome {
-        use std::os::unix::net::UnixStream;
-
         let session_id = std::env::var("ANIX_SESSION_ID")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -205,7 +215,7 @@ impl ApprovalBroker {
             "url": req.url,
             "requested_schema": req.requested_schema,
         });
-        let Ok(mut stream) = UnixStream::connect(&self.ipc_path) else {
+        let Ok(mut stream) = connect_broker_stream(&self.ipc_path) else {
             return ElicitationOutcome::Cancel;
         };
         let Ok(encoded) = serde_json::to_string(&wire) else {
@@ -236,15 +246,6 @@ impl ApprovalBroker {
             Some("decline") => ElicitationOutcome::Decline,
             _ => ElicitationOutcome::Cancel,
         }
-    }
-
-    #[cfg(not(unix))]
-    pub fn elicit(
-        &self,
-        _req: &ElicitationRequest,
-        _cancel_flag: Option<&AtomicBool>,
-    ) -> ElicitationOutcome {
-        ElicitationOutcome::Cancel
     }
 }
 
@@ -307,7 +308,6 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
     false
 }
 
-#[cfg(unix)]
 fn format_permission_cmd(req: &PermissionRequest) -> String {
     let tc = &req.tool_call;
     let kind = tc

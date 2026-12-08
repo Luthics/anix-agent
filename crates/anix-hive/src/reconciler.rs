@@ -603,10 +603,15 @@ fn spawn_deployment_worker(
 }
 
 fn resolve_exec_bin(raw: &str, self_exe: Option<&Path>) -> PathBuf {
+    let home_dir = || {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    };
     let p = Path::new(raw);
     if p.is_absolute() || raw.contains('/') || raw.contains('\\') {
         if let Some(rest) = raw.strip_prefix("~/")
-            && let Some(home) = std::env::var_os("HOME")
+            && let Some(home) = home_dir()
         {
             return PathBuf::from(home).join(rest);
         }
@@ -618,7 +623,7 @@ fn resolve_exec_bin(raw: &str, self_exe: Option<&Path>) -> PathBuf {
             return candidate;
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let local_bin = PathBuf::from(home).join(".local").join("bin").join(raw);
         if local_bin.is_file() {
             return local_bin;

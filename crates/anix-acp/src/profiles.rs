@@ -26,13 +26,39 @@ pub struct AgentProfile {
 pub fn resolve_command_on_path(command: &str) -> Option<PathBuf> {
     let direct = PathBuf::from(command);
     if direct.components().count() > 1 {
-        return is_executable(&direct).then_some(direct);
+        return resolve_exe_candidate(&direct);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(command);
-        if is_executable(&cand) {
-            return Some(cand);
+        if let Some(found) = resolve_exe_candidate(&dir.join(command)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_exe_candidate(base: &Path) -> Option<PathBuf> {
+    if is_executable(base) {
+        return Some(base.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if base.extension().is_none() {
+            let exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+            for raw_ext in exts.split(';') {
+                let ext = raw_ext.trim().trim_start_matches('.');
+                if ext.is_empty() {
+                    continue;
+                }
+                let mut cand = base.as_os_str().to_os_string();
+                cand.push(".");
+                cand.push(ext.to_ascii_lowercase());
+                let p = PathBuf::from(cand);
+                if is_executable(&p) {
+                    return Some(p);
+                }
+            }
         }
     }
     None
@@ -72,10 +98,23 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     let filename = format!("{short}.toml");
 
     let mut candidates = vec![PathBuf::from("profiles").join(&filename)];
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
         let home = PathBuf::from(home);
-        candidates.push(home.join(".config/anix-agent/profiles").join(&filename));
-        candidates.push(home.join(".config/anix-acp/profiles").join(&filename));
+        candidates.push(
+            home.join(".config")
+                .join("anix-agent")
+                .join("profiles")
+                .join(&filename),
+        );
+        candidates.push(
+            home.join(".config")
+                .join("anix-acp")
+                .join("profiles")
+                .join(&filename),
+        );
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

@@ -13,9 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-#[cfg(unix)]
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -187,8 +185,12 @@ fn resolve_anix_binary() -> Option<PathBuf> {
     if let Some(found) = resolve_command_on_path("anix") {
         return Some(found);
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/bin/anix");
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        let bin = format!("anix{}", std::env::consts::EXE_SUFFIX);
+        let cand = PathBuf::from(home).join(".local").join("bin").join(bin);
         if cand.is_file() {
             return Some(cand);
         }
@@ -205,8 +207,12 @@ fn resolve_anix_agent_binary() -> Option<PathBuf> {
     if let Some(found) = resolve_command_on_path("anix-agent") {
         return Some(found);
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/bin/anix-agent");
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        let bin = format!("anix-agent{}", std::env::consts::EXE_SUFFIX);
+        let cand = PathBuf::from(home).join(".local").join("bin").join(bin);
         if cand.is_file() {
             return Some(cand);
         }
@@ -377,8 +383,75 @@ impl Supervisor {
     }
 
     #[cfg(not(unix))]
-    pub fn start(_cfg: SupervisorConfig) -> Result<Arc<Self>, String> {
-        Err("Supervisor UDS control plane is only supported on Unix targets".to_owned())
+    pub fn start(cfg: SupervisorConfig) -> Result<Arc<Self>, String> {
+        use std::net::TcpListener;
+
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        let ctl_sock_path =
+            std::env::temp_dir().join(format!("anix-ctl-{}-{short}.sock", std::process::id()));
+        let _ = fs::remove_file(&ctl_sock_path);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("failed binding supervisor loopback socket: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed querying supervisor loopback addr: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed configuring supervisor socket nonblocking: {e}"))?;
+
+        let token = Uuid::new_v4().simple().to_string();
+        fs::write(&ctl_sock_path, format!("{addr} {token}\n")).map_err(|e| {
+            format!(
+                "failed writing supervisor descriptor `{}`: {e}",
+                ctl_sock_path.display()
+            )
+        })?;
+
+        let runs_dir =
+            std::env::temp_dir().join(format!("anix-acp-runs-{}-{short}", std::process::id()));
+        let _ = fs::create_dir_all(&runs_dir);
+
+        let sup = Arc::new(Self {
+            cfg,
+            state: Arc::new((
+                Mutex::new(SupervisorState {
+                    children: BTreeMap::new(),
+                    next_seq: 1,
+                    turn_spawned: 0,
+                }),
+                Condvar::new(),
+            )),
+            ctl_sock_path,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            runs_dir,
+        });
+
+        let sup_srv = Arc::clone(&sup);
+        let expected_tok = Arc::new(token);
+        thread::spawn(move || {
+            while !sup_srv.shutdown.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let sup_conn = Arc::clone(&sup_srv);
+                        let tok = Arc::clone(&expected_tok);
+                        thread::spawn(move || {
+                            if verify_loopback_ctl_auth(&mut stream, &tok) {
+                                sup_conn.handle_ctl_client(stream);
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(sup)
     }
 
     pub fn ctl_socket_path(&self) -> &Path {
@@ -393,7 +466,14 @@ impl Supervisor {
 
     #[cfg(unix)]
     fn handle_uds_client(self: &Arc<Self>, stream: std::os::unix::net::UnixStream) {
-        let Ok(cloned) = stream.try_clone() else {
+        self.handle_ctl_client(stream);
+    }
+
+    fn handle_ctl_client<S>(self: &Arc<Self>, stream: S)
+    where
+        S: std::io::Read + std::io::Write + CloneStream,
+    {
+        let Ok(cloned) = stream.try_clone_stream() else {
             return;
         };
         let mut reader = BufReader::new(cloned);
@@ -427,7 +507,6 @@ impl Supervisor {
         }
     }
 
-    #[cfg(unix)]
     fn dispatch_ctl_request(self: &Arc<Self>, req: &Value) -> Value {
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1514,7 +1593,57 @@ fn signal_process_term(pid: u32) {
 }
 
 #[cfg(not(unix))]
-fn signal_process_term(_pid: u32) {}
+fn signal_process_term(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+trait CloneStream: Sized {
+    fn try_clone_stream(&self) -> std::io::Result<Self>;
+}
+
+#[cfg(unix)]
+impl CloneStream for std::os::unix::net::UnixStream {
+    fn try_clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+#[cfg(not(unix))]
+impl CloneStream for std::net::TcpStream {
+    fn try_clone_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+#[cfg(not(unix))]
+fn verify_loopback_ctl_auth(stream: &mut std::net::TcpStream, expected_token: &str) -> bool {
+    use std::io::Read;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while line.len() < 128 {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+        }
+    }
+    let _ = stream.set_read_timeout(None);
+    let Ok(text) = std::str::from_utf8(&line) else {
+        return false;
+    };
+    text.trim().strip_prefix("AUTH ") == Some(expected_token)
+}
 
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()

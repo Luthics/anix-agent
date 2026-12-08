@@ -1070,6 +1070,7 @@ fn default_host_socket(socket_override: Option<PathBuf>) -> PathBuf {
             .or_else(|| {
                 std::env::var_os("HOME")
                     .filter(|v| !v.is_empty())
+                    .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
                     .map(|h| PathBuf::from(h).join(".local").join("state"))
             })
             .unwrap_or_else(std::env::temp_dir);
@@ -1088,35 +1089,62 @@ fn default_host_web_socket(socket_override: Option<PathBuf>) -> PathBuf {
     }
 }
 
-#[cfg(unix)]
 fn uds_http_json(
     web_sock: &Path,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
+    let (mut stream, auth_header) = {
+        use std::os::unix::net::UnixStream;
+        let s = UnixStream::connect(web_sock).map_err(|e| {
+            format!(
+                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
+                web_sock.display()
+            )
+        })?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        (s, String::new())
+    };
+    #[cfg(not(unix))]
+    let (mut stream, auth_header) = {
+        let raw = fs::read_to_string(web_sock).map_err(|e| {
+            format!(
+                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
+                web_sock.display()
+            )
+        })?;
+        let mut parts = raw.split_whitespace();
+        let (Some(addr), Some(tok)) = (parts.next(), parts.next()) else {
+            return Err(format!(
+                "malformed loopback descriptor at `{}`",
+                web_sock.display()
+            ));
+        };
+        let s = std::net::TcpStream::connect(addr).map_err(|e| {
+            format!(
+                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
+                web_sock.display()
+            )
+        })?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        (s, format!("Authorization: Bearer {tok}\r\n"))
+    };
 
-    let mut stream = UnixStream::connect(web_sock).map_err(|e| {
-        format!(
-            "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
-            web_sock.display()
-        )
-    })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let payload = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream
         .write_all(req.as_bytes())
         .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed writing UDS request: {e}"))?;
+        .map_err(|e| format!("failed writing daemon request: {e}"))?;
     let mut raw = String::new();
     stream
         .read_to_string(&mut raw)
-        .map_err(|e| format!("failed reading UDS response: {e}"))?;
+        .map_err(|e| format!("failed reading daemon response: {e}"))?;
     let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
         return Err("malformed HTTP response from daemon".into());
     };
@@ -1127,16 +1155,6 @@ fn uds_http_json(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
     Ok((status, resp_body.to_owned()))
-}
-
-#[cfg(not(unix))]
-fn uds_http_json(
-    _web_sock: &Path,
-    _method: &str,
-    _path: &str,
-    _body: Option<&str>,
-) -> Result<(u16, String), String> {
-    Err("local daemon UDS control requires Unix".into())
 }
 
 /// Live Hive topology & paths retrieved from the running `anix-agent daemon`.
@@ -1248,12 +1266,16 @@ fn sync_or_start_daemon(cfg_path: &Path, socket_override: Option<PathBuf>) -> Da
         Ok((code, _)) => DaemonSyncOutcome::OutdatedDaemon(code),
         Err(_) => {
             // If `host.sock` itself is live (e.g. an older daemon without `host.web.sock`), report outdated.
+            let hsock = default_host_socket(socket_override.clone());
             #[cfg(unix)]
-            {
-                let hsock = default_host_socket(socket_override.clone());
-                if std::os::unix::net::UnixStream::connect(&hsock).is_ok() {
-                    return DaemonSyncOutcome::OutdatedDaemon(404);
-                }
+            let host_live = std::os::unix::net::UnixStream::connect(&hsock).is_ok();
+            #[cfg(not(unix))]
+            let host_live = fs::read_to_string(&hsock)
+                .ok()
+                .and_then(|raw| raw.split_whitespace().next().map(str::to_owned))
+                .is_some_and(|addr| std::net::TcpStream::connect(&addr).is_ok());
+            if host_live {
+                return DaemonSyncOutcome::OutdatedDaemon(404);
             }
             match auto_start_daemon_via_cli(socket_override.as_ref()) {
                 Ok(()) => DaemonSyncOutcome::AutoStarted,

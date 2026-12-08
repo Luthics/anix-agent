@@ -1063,10 +1063,7 @@ fn run_daemon_status(path: &Path) -> ExitCode {
     };
 
     if let Some((pid, version, hostname)) = probe_host_hello(path) {
-        #[cfg(unix)]
-        let web_ready = std::os::unix::net::UnixStream::connect(&web_sock).is_ok();
-        #[cfg(not(unix))]
-        let web_ready = false;
+        let web_ready = crate::proxy::is_web_socket_alive_blocking(&web_sock);
         println!("◈ anix-agent daemon: running");
         println!("  pid:     {pid} ({hostname}, v{version})");
         println!("  service: {svc_line}");

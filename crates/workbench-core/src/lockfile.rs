@@ -161,8 +161,62 @@ fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // SAFETY: `file` is an open Win32 file handle and `overlapped` is zero-initialized.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as HANDLE,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
-    // Windows: rely on the directory-scoped convention only (no portable advisory lock here).
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_lock_enforces_mutual_exclusion_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-lock-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("host.lock");
+
+        let lock1 = HostLock::acquire(&lock_path, "host").expect("first lock succeeds");
+        let err = HostLock::acquire(&lock_path, "host").expect_err("second lock must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        drop(lock1);
+        let _lock2 = HostLock::acquire(&lock_path, "host").expect("re-acquire after drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

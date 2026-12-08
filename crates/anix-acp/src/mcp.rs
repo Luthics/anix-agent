@@ -284,12 +284,30 @@ fn handle_tool_call(ctl_sock: Option<&Path>, name: &str, args: Value) -> (String
     }
 }
 
-#[cfg(unix)]
 fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, String> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(sock)
+    #[cfg(unix)]
+    let mut stream = std::os::unix::net::UnixStream::connect(sock)
         .map_err(|e| format!("connect `{}` failed: {e}", sock.display()))?;
+    #[cfg(not(unix))]
+    let mut stream = {
+        let raw = std::fs::read_to_string(sock)
+            .map_err(|e| format!("read `{}` failed: {e}", sock.display()))?;
+        let mut parts = raw.split_whitespace();
+        let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
+            return Err(format!(
+                "malformed supervisor descriptor `{}`",
+                sock.display()
+            ));
+        };
+        let mut s = std::net::TcpStream::connect(addr)
+            .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
+        let _ = s.set_nodelay(true);
+        writeln!(s, "AUTH {token}")
+            .and_then(|_| s.flush())
+            .map_err(|e| format!("supervisor auth handshake failed: {e}"))?;
+        s
+    };
+
     let payload = json!({ "op": op, "params": params });
     let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     stream
@@ -306,9 +324,4 @@ fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, S
         return Err("supervisor closed connection".to_owned());
     }
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid supervisor response: {e}"))
-}
-
-#[cfg(not(unix))]
-fn query_supervisor_uds(_sock: &Path, _op: &str, _params: Value) -> Result<Value, String> {
-    Err("supervisor UDS is only supported on Unix targets".to_owned())
 }
