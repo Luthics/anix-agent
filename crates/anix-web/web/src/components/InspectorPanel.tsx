@@ -30,6 +30,7 @@ import type { InspectorTab } from './Header';
 interface InspectorPanelProps {
   tab: InspectorTab | null;
   width: number;
+  isMobile: boolean;
   onResize: (nextWidth: number) => void;
   onChangeTab: (tab: InspectorTab) => void;
   onClose: () => void;
@@ -52,6 +53,7 @@ const LANE_COLORS = [
 export function InspectorPanel({
   tab,
   width,
+  isMobile,
   onResize,
   onChangeTab,
   onClose,
@@ -179,11 +181,23 @@ export function InspectorPanel({
 
   return (
     <>
-      <div
-        className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
-        onMouseDown={() => setDragging(true)}
-      />
-      <aside className="dsh-right-panel" style={{ width }}>
+      {isMobile ? (
+        <div className="dsh-mobile-backdrop" onClick={onClose} aria-hidden="true" />
+      ) : (
+        <div
+          className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
+          onMouseDown={() => setDragging(true)}
+        />
+      )}
+      <aside
+        className={`dsh-right-panel${isMobile ? ' mobile-sheet' : ''}`}
+        style={isMobile ? undefined : { width }}
+      >
+        {isMobile && (
+          <div className="dsh-sheet-handle-row" onClick={onClose}>
+            <span className="dsh-sheet-handle" />
+          </div>
+        )}
         <div className="dsh-dock-strip">
           <div className="dsh-dock-tabs">
             {snapshot?.capabilities.supports_wal_tree && (

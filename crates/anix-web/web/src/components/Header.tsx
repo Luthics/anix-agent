@@ -3,6 +3,7 @@ import {
   Activity,
   FileDiff,
   GitBranch,
+  Menu,
   Network,
   PanelRight,
   WifiOff,
@@ -14,6 +15,8 @@ export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive';
 
 interface HeaderProps {
   isHero: boolean;
+  isMobile: boolean;
+  onOpenMobileMenu: () => void;
   snapshot: SessionSnapshot | null;
   wsStatus: WsStatus;
   inspectorTab: InspectorTab | null;
@@ -30,6 +33,8 @@ function folderBaseName(path: string | undefined): string {
 
 export function Header({
   isHero,
+  isMobile,
+  onOpenMobileMenu,
   snapshot,
   wsStatus,
   inspectorTab,
@@ -67,6 +72,17 @@ export function Header({
   return (
     <header className={`dsh-header${isHero ? ' blank' : ''}`}>
       <div className="dsh-crumbs">
+        {isMobile && (
+          <button
+            type="button"
+            className="dsh-icon-btn dsh-mobile-menu-btn"
+            onClick={onOpenMobileMenu}
+            aria-label="Open menu"
+            title="Sessions & Views"
+          >
+            <Menu size={18} />
+          </button>
+        )}
         {!isHero && snapshot && (
           <>
             <span className="dsh-crumb-ws" title={snapshot.cwd}>
@@ -131,7 +147,7 @@ export function Header({
       </div>
 
       <div className="dsh-header-utils">
-        {snapshot?.capabilities.supports_wal_tree && (
+        {!isMobile && snapshot?.capabilities.supports_wal_tree && (
           <button
             type="button"
             className={`dsh-icon-btn${inspectorTab === 'tree' ? ' active' : ''}`}
@@ -141,30 +157,34 @@ export function Header({
             <GitBranch size={15} />
           </button>
         )}
-        <button
-          type="button"
-          className={`dsh-icon-btn${inspectorTab === 'diff' ? ' active' : ''}`}
-          onClick={() => onToggleInspector('diff')}
-          title="Git Diff"
-        >
-          <FileDiff size={15} />
-        </button>
-        <button
-          type="button"
-          className={`dsh-icon-btn${inspectorTab === 'info' ? ' active' : ''}`}
-          onClick={() => onToggleInspector('info')}
-          title="Telemetry & Workers"
-        >
-          <Activity size={15} />
-        </button>
-        <button
-          type="button"
-          className={`dsh-icon-btn${inspectorTab === 'hive' ? ' active' : ''}`}
-          onClick={() => onToggleInspector('hive')}
-          title="Hive Mesh"
-        >
-          <Network size={15} />
-        </button>
+        {!isMobile && (
+          <>
+            <button
+              type="button"
+              className={`dsh-icon-btn${inspectorTab === 'diff' ? ' active' : ''}`}
+              onClick={() => onToggleInspector('diff')}
+              title="Git Diff"
+            >
+              <FileDiff size={15} />
+            </button>
+            <button
+              type="button"
+              className={`dsh-icon-btn${inspectorTab === 'info' ? ' active' : ''}`}
+              onClick={() => onToggleInspector('info')}
+              title="Telemetry & Workers"
+            >
+              <Activity size={15} />
+            </button>
+            <button
+              type="button"
+              className={`dsh-icon-btn${inspectorTab === 'hive' ? ' active' : ''}`}
+              onClick={() => onToggleInspector('hive')}
+              title="Hive Mesh"
+            >
+              <Network size={15} />
+            </button>
+          </>
+        )}
         <button
           type="button"
           className={`dsh-icon-btn${inspectorTab !== null ? ' active' : ''}`}
@@ -173,9 +193,9 @@ export function Header({
               inspectorTab ?? (snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff'),
             )
           }
-          title="Toggle Right Sidebar (⌘J)"
+          title={isMobile ? 'Inspect Tree / Diff / Info / Hive' : 'Toggle Right Sidebar (⌘J)'}
         >
-          <PanelRight size={15} />
+          <PanelRight size={isMobile ? 18 : 15} />
         </button>
       </div>
     </header>

@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, Send, Square } from 'lucide-react';
+import { MessageSquare, Send, Square, X } from 'lucide-react';
 import { sendHiveMessage } from '../api';
 import type { GlobalMeshEvent, GlobalMeshNode, GlobalMeshView } from '../types';
 
 interface HiveInspectorProps {
   width: number;
+  isMobile: boolean;
+  open: boolean;
+  onClose: () => void;
   onResize: (w: number) => void;
   mesh: GlobalMeshView | null;
   selectedNodeId: string | null;
@@ -34,6 +37,9 @@ function fmtTime(tsMs: number): string {
 
 export function HiveInspector({
   width,
+  isMobile,
+  open,
+  onClose,
   onResize,
   mesh,
   selectedNodeId,
@@ -141,23 +147,45 @@ export function HiveInspector({
 
   const pheromones = selectedNode ? Object.entries(selectedNode.pheromones ?? {}) : [];
 
-  return (
-    <aside className="dsh-inspector dsh-hive-inspector" style={{ width }}>
-      <div
-        className={`dsh-inspector-sash${dragging ? ' dragging' : ''}`}
-        onMouseDown={() => setDragging(true)}
-      />
+  if (isMobile && !open) return null;
 
-      {/* Section 1: Node Inspector */}
-      <div className="dsh-hive-sec dsh-hive-sec-node">
-        <div className="dsh-hive-sec-head">
-          <span>Node Inspector</span>
-          {selectedNode && (
-            <span className={`dsh-hive-badge ${selectedNode.online ? 'ok' : 'err'}`}>
-              {selectedNode.kind.toUpperCase()} · {selectedNode.online ? 'ONLINE' : 'OFFLINE'}
+  return (
+    <>
+      {isMobile ? (
+        <div className="dsh-mobile-backdrop" onClick={onClose} aria-hidden="true" />
+      ) : (
+        <div
+          className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
+          onMouseDown={() => setDragging(true)}
+        />
+      )}
+      <aside
+        className={`dsh-right-panel dsh-hive-inspector${isMobile ? ' mobile-sheet' : ''}`}
+        style={isMobile ? undefined : { width }}
+      >
+        {isMobile && (
+          <div className="dsh-sheet-handle-row" onClick={onClose}>
+            <span className="dsh-sheet-handle" />
+          </div>
+        )}
+
+        {/* Section 1: Node Inspector */}
+        <div className="dsh-hive-sec dsh-hive-sec-node">
+          <div className="dsh-hive-sec-head">
+            <span>Node Inspector</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {selectedNode && (
+                <span className={`dsh-hive-badge ${selectedNode.online ? 'ok' : 'err'}`}>
+                  {selectedNode.kind.toUpperCase()} · {selectedNode.online ? 'ONLINE' : 'OFFLINE'}
+                </span>
+              )}
+              {isMobile && (
+                <button type="button" className="dsh-icon-btn" onClick={onClose} title="Close">
+                  <X size={15} />
+                </button>
+              )}
             </span>
-          )}
-        </div>
+          </div>
 
         {!selectedNode ? (
           <div className="dsh-hive-muted">Click any node in the honeycomb graph to inspect.</div>
@@ -351,5 +379,6 @@ export function HiveInspector({
         )}
       </div>
     </aside>
+    </>
   );
 }

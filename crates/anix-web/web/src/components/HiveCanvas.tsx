@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  Info,
   Link2,
   Maximize2,
+  Menu,
   MessageSquare,
   Minus,
   Plus,
@@ -16,6 +18,9 @@ import type { EdgePulse, HiveSseStatus } from '../hooks/useHiveMesh';
 import type { GlobalMeshNode, GlobalMeshView, HiveInviteResponse } from '../types';
 
 interface HiveCanvasProps {
+  isMobile: boolean;
+  onOpenMobileMenu: () => void;
+  onOpenInspector: () => void;
   mesh: GlobalMeshView | null;
   gateways: GlobalMeshNode[];
   spawnerHosts: Array<{ host: string; cap: string; online: boolean }>;
@@ -115,6 +120,9 @@ function computeAutoLayout(mesh: GlobalMeshView, w: number, h: number): Record<s
 }
 
 export function HiveCanvas({
+  isMobile,
+  onOpenMobileMenu,
+  onOpenInspector,
   mesh,
   gateways,
   spawnerHosts,
@@ -146,6 +154,8 @@ export function HiveCanvas({
 
   const dragNodeRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
   const panRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ dist: number; scale: number; midX: number; midY: number; origX: number; origY: number } | null>(null);
 
   // Fill in positions for any newly discovered nodes without disturbing dragged nodes
   useEffect(() => {
@@ -230,20 +240,59 @@ export function HiveCanvas({
 
   const handleBgPointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
-      if (e.button !== 0) return;
-      panRef.current = {
-        startX: e.clientX,
-        startY: e.clientY,
-        origX: viewport.x,
-        origY: viewport.y,
-      };
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       e.currentTarget.setPointerCapture(e.pointerId);
+
+      if (activePointersRef.current.size === 2) {
+        dragNodeRef.current = null;
+        panRef.current = null;
+        const pts = Array.from(activePointersRef.current.values());
+        const rect = svgRef.current?.getBoundingClientRect();
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0);
+        const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0);
+        pinchRef.current = {
+          dist,
+          scale: viewport.scale,
+          midX,
+          midY,
+          origX: viewport.x,
+          origY: viewport.y,
+        };
+      } else if (activePointersRef.current.size === 1) {
+        panRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: viewport.x,
+          origY: viewport.y,
+        };
+      }
     },
-    [viewport.x, viewport.y],
+    [viewport.scale, viewport.x, viewport.y],
   );
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
+      if (activePointersRef.current.has(e.pointerId)) {
+        activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (pinchRef.current && activePointersRef.current.size === 2) {
+        const pts = Array.from(activePointersRef.current.values());
+        const rect = svgRef.current?.getBoundingClientRect();
+        const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const curMidX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0);
+        const curMidY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0);
+        const p = pinchRef.current;
+        const nextScale = Math.max(0.45, Math.min(2.2, p.scale * (curDist / p.dist)));
+        const ratio = nextScale / p.scale;
+        setViewport({
+          scale: nextScale,
+          x: curMidX - (p.midX - p.origX) * ratio,
+          y: curMidY - (p.midY - p.origY) * ratio,
+        });
+        return;
+      }
       if (dragNodeRef.current) {
         const d = dragNodeRef.current;
         const dx = (e.clientX - d.startX) / viewport.scale;
@@ -264,7 +313,11 @@ export function HiveCanvas({
     [viewport.scale],
   );
 
-  const handlePointerUp = useCallback(() => {
+  const handlePointerUp = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
     if (dragNodeRef.current) {
       dragNodeRef.current = null;
       setPositions((curr) => {
@@ -272,7 +325,9 @@ export function HiveCanvas({
         return curr;
       });
     }
-    panRef.current = null;
+    if (activePointersRef.current.size === 0) {
+      panRef.current = null;
+    }
   }, []);
 
   const stats = useMemo(() => {
@@ -372,6 +427,17 @@ export function HiveCanvas({
       {/* Top Toolbar */}
       <div className="dsh-hive-toolbar">
         <div className="dsh-hive-toolbar-left">
+          {isMobile && (
+            <button
+              type="button"
+              className="dsh-icon-btn dsh-mobile-menu-btn"
+              onClick={onOpenMobileMenu}
+              aria-label="Open menu"
+              title="Sessions & Views"
+            >
+              <Menu size={18} />
+            </button>
+          )}
           <div className="dsh-hive-title-group">
             <span className="dsh-hive-hex-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
@@ -421,7 +487,7 @@ export function HiveCanvas({
             onClick={onOpenSpawnModal}
           >
             <Plus size={13} />
-            <span>Spawn Agent</span>
+            <span className="dsh-hide-xs">Spawn Agent</span>
           </button>
 
           <div style={{ position: 'relative' }}>
@@ -432,7 +498,7 @@ export function HiveCanvas({
               title="Invite another machine into this Hive mesh"
             >
               <Link2 size={13} />
-              <span>Invite</span>
+              <span className="dsh-hide-xs">Invite</span>
             </button>
 
             {inviteOpen && (
@@ -499,9 +565,20 @@ export function HiveCanvas({
             <Maximize2 size={13} />
           </button>
 
+          {isMobile && (
+            <button
+              type="button"
+              className="dsh-hive-btn"
+              onClick={onOpenInspector}
+              title="Open Node Inspector & Events"
+            >
+              <Info size={13} />
+            </button>
+          )}
+
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="dsh-hive-btn dsh-hide-xs"
             onClick={handleResetLayout}
             title="Reset honeycomb layout"
           >
@@ -871,6 +948,17 @@ export function HiveCanvas({
 
         {/* Bottom-right Zoom & Quick Chat on Selected Node */}
         <div className="dsh-hive-bottom-right">
+          {isMobile && selectedNode && (
+            <button
+              type="button"
+              className="dsh-hive-btn"
+              style={{ height: 30, borderRadius: 999 }}
+              onClick={onOpenInspector}
+            >
+              <Info size={13} />
+              <span>Inspect</span>
+            </button>
+          )}
           {selectedNode && selectedNode.kind === 'gateway' && selectedNode.online && (
             <button
               type="button"

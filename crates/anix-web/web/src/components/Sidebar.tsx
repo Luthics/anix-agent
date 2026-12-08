@@ -13,6 +13,7 @@ import {
   SquarePen,
   Sun,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { ThemePref } from '../hooks/useTheme';
 import { fmtRelativeTime } from '../lib/format';
@@ -22,6 +23,9 @@ interface SidebarProps {
   width: number;
   dragging: boolean;
   collapsed: boolean;
+  isMobile: boolean;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
   onToggleCollapse: () => void;
   activeView: 'chat' | 'hive';
   onChangeView: (view: 'chat' | 'hive') => void;
@@ -60,6 +64,9 @@ export function Sidebar({
   width,
   dragging,
   collapsed,
+  isMobile,
+  mobileOpen,
+  onCloseMobile,
   onToggleCollapse,
   activeView,
   onChangeView,
@@ -121,7 +128,7 @@ export function Sidebar({
     onChangeTheme(next);
   };
 
-  if (collapsed) {
+  if (collapsed && !isMobile) {
     return (
       <aside className="dsh-sidebar collapsed">
         <div className="dsh-logo-row">
@@ -167,6 +174,7 @@ export function Sidebar({
           onClick={() => {
             onChangeView('chat');
             onOpenNewModal();
+            if (isMobile) onCloseMobile();
           }}
         >
           <SquarePen size={17} />
@@ -206,25 +214,31 @@ export function Sidebar({
   }
 
   return (
-    <aside
-      className={`dsh-sidebar${dragging ? ' dragging' : ''}`}
-      style={{ width }}
-    >
-      <div className="dsh-logo-row">
-        <div className="dsh-brand">
-          <AnixMark size={21} />
-          <span className="dsh-brand-name">Anix</span>
-          {host && <span className="dsh-brand-ver">v{host.version}</span>}
+    <>
+      {isMobile && mobileOpen && (
+        <div className="dsh-mobile-backdrop" onClick={onCloseMobile} aria-hidden="true" />
+      )}
+      <aside
+        className={`dsh-sidebar${dragging ? ' dragging' : ''}${
+          isMobile ? ` mobile-drawer${mobileOpen ? ' open' : ''}` : ''
+        }`}
+        style={isMobile ? undefined : { width }}
+      >
+        <div className="dsh-logo-row">
+          <div className="dsh-brand">
+            <AnixMark size={21} />
+            <span className="dsh-brand-name">Anix</span>
+            {host && <span className="dsh-brand-ver">v{host.version}</span>}
+          </div>
+          <button
+            type="button"
+            className="dsh-icon-btn"
+            title={isMobile ? 'Close menu' : 'Collapse sidebar (⌘B)'}
+            onClick={isMobile ? onCloseMobile : onToggleCollapse}
+          >
+            {isMobile ? <X size={17} /> : <PanelLeft size={16} />}
+          </button>
         </div>
-        <button
-          type="button"
-          className="dsh-icon-btn"
-          title="Collapse sidebar (⌘B)"
-          onClick={onToggleCollapse}
-        >
-          <PanelLeft size={16} />
-        </button>
-      </div>
 
       <div className="dsh-mode-switch" role="tablist" aria-label="Workspace View">
         <button
@@ -232,7 +246,10 @@ export function Sidebar({
           role="tab"
           aria-selected={activeView === 'chat'}
           className={`dsh-mode-tab${activeView === 'chat' ? ' active' : ''}`}
-          onClick={() => onChangeView('chat')}
+          onClick={() => {
+            onChangeView('chat');
+            if (isMobile) onCloseMobile();
+          }}
           title="Chat Workbench (⌘1)"
         >
           <MessageSquare size={13} />
@@ -243,7 +260,10 @@ export function Sidebar({
           role="tab"
           aria-selected={activeView === 'hive'}
           className={`dsh-mode-tab${activeView === 'hive' ? ' active' : ''}`}
-          onClick={() => onChangeView('hive')}
+          onClick={() => {
+            onChangeView('hive');
+            if (isMobile) onCloseMobile();
+          }}
           title="Hive Mesh Topology (⌘2)"
         >
           <Network size={13} />
@@ -278,6 +298,7 @@ export function Sidebar({
           onClick={() => {
             onChangeView('chat');
             onOpenNewModal();
+            if (isMobile) onCloseMobile();
           }}
         >
           <Plus size={16} strokeWidth={2} />
@@ -355,6 +376,7 @@ export function Sidebar({
                         onClick={() => {
                           onChangeView('chat');
                           onSelectSession(s.id);
+                          if (isMobile) onCloseMobile();
                         }}
                         title={tooltipLines.join('\n')}
                       >
@@ -448,5 +470,6 @@ export function Sidebar({
         </div>
       </div>
     </aside>
+    </>
   );
 }

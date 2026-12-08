@@ -12,6 +12,7 @@ import { Sidebar } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
 import { useHiveMesh } from './hooks/useHiveMesh';
+import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
 
@@ -36,6 +37,9 @@ function HeroBrandMark() {
 
 export function App() {
   const { pref: themePref, setPref: setThemePref } = useTheme();
+  const isMobile = useIsMobile(768);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
   const [activeView, setActiveView] = useState<'chat' | 'hive'>(() =>
     window.location.hash === '#/hive' ? 'hive' : 'chat',
   );
@@ -510,6 +514,9 @@ export function App() {
         width={sidebarWidth}
         dragging={sidebarDragging}
         collapsed={sidebarCollapsed}
+        isMobile={isMobile}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         activeView={activeView}
         onChangeView={handleChangeView}
@@ -532,7 +539,7 @@ export function App() {
         onChangeTheme={setThemePref}
       />
 
-      {!sidebarCollapsed && (
+      {!sidebarCollapsed && !isMobile && (
         <div
           className={`dsh-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
           onMouseDown={() => setSidebarDragging(true)}
@@ -543,6 +550,9 @@ export function App() {
         <>
           <main className="dsh-center">
             <HiveCanvas
+              isMobile={isMobile}
+              onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+              onOpenInspector={() => setMobileHiveInspectorOpen(true)}
               mesh={hiveMesh.mesh}
               gateways={hiveMesh.gateways}
               spawnerHosts={hiveMesh.spawnerHosts}
@@ -564,6 +574,9 @@ export function App() {
 
           <HiveInspector
             width={inspectorWidth}
+            isMobile={isMobile}
+            open={mobileHiveInspectorOpen}
+            onClose={() => setMobileHiveInspectorOpen(false)}
             onResize={setInspectorWidth}
             mesh={hiveMesh.mesh}
             selectedNodeId={selectedHiveNodeId}
@@ -580,6 +593,8 @@ export function App() {
           <main className="dsh-center">
             <Header
               isHero={isHero}
+              isMobile={isMobile}
+              onOpenMobileMenu={() => setMobileSidebarOpen(true)}
               snapshot={snapshot}
               wsStatus={wsStatus}
               inspectorTab={inspectorTab}
@@ -684,6 +699,7 @@ export function App() {
           <InspectorPanel
             tab={inspectorTab}
             width={inspectorWidth}
+            isMobile={isMobile}
             onResize={setInspectorWidth}
             onChangeTab={setInspectorTab}
             onClose={() => setInspectorTab(null)}
