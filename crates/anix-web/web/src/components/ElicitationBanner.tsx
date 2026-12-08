@@ -148,7 +148,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
 
   return (
     <div className="dsh-approval-outer">
-      <div className="dsh-approval-card">
+      <div className="dsh-approval-card is-elicitation">
         <div className="dsh-approval-strip">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <HelpCircle size={15} />

@@ -1390,9 +1390,11 @@ a:hover {
 }
 
 /* ============================================================================
-   Approval Panel (ui-approval ApprovalPanel.module.css: 20px radius, amber strip)
+   Approval & Elicitation Panel (20px radius, amber strip, bounded scroll)
    ============================================================================ */
 .dsh-approval-outer {
+  flex: none;
+  min-height: 0;
   padding: 6px calc(var(--dsh-composer-side-clearance) + 16px) 10px;
   display: flex;
   justify-content: center;
@@ -1401,6 +1403,10 @@ a:hover {
 .dsh-approval-card {
   width: 100%;
   max-width: var(--dsh-chat-content-width);
+  max-height: min(55vh, 520px);
+  max-height: min(55dvh, 520px);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--dsw-alias-state-warn-secondary);
   border-radius: var(--dsw-radius-xl);
@@ -1408,7 +1414,18 @@ a:hover {
   box-shadow: var(--dsw-shadow-lv2);
 }
 
+.dsh-approval-card.is-elicitation {
+  max-height: min(65vh, 600px);
+  max-height: min(65dvh, 600px);
+}
+
+.dsh-approval-card.is-expanded {
+  max-height: min(76vh, 720px);
+  max-height: min(76dvh, 720px);
+}
+
 .dsh-approval-strip {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1421,8 +1438,53 @@ a:hover {
   line-height: 18px;
 }
 
+.dsh-approval-strip-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.dsh-approval-cwd {
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  font-weight: 400;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.dsh-approval-expand-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.dsh-approval-expand-btn:hover {
+  opacity: 1;
+}
+
 .dsh-approval-body {
-  padding: 12px 16px 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 16px 6px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1431,6 +1493,9 @@ a:hover {
 .dsh-approval-cmd {
   margin: 0;
   padding: 8px 12px;
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-markdown-code-block);
   color: var(--dsw-alias-label-primary);
@@ -1441,12 +1506,47 @@ a:hover {
   word-break: break-all;
 }
 
+.dsh-approval-card.is-expanded .dsh-approval-cmd {
+  max-height: none;
+}
+
+.dsh-approval-editor {
+  width: 100%;
+  min-height: 96px;
+  max-height: 240px;
+  padding: 8px 12px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--ds-font-family-code);
+  font-size: 12.5px;
+  line-height: 19px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  resize: vertical;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.dsh-approval-editor:focus {
+  outline: none;
+  border-color: var(--dsw-alias-brand-primary);
+}
+
+.dsh-approval-editor-hint {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .dsh-approval-actions {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 16px 14px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
 }
 
 /* ============================================================================
@@ -3583,11 +3683,44 @@ body[data-ds-dark-theme] {
 
   .dsh-approval-card {
     border-radius: 16px;
+    max-height: min(50dvh, 440px);
+  }
+
+  .dsh-approval-card.is-elicitation {
+    max-height: min(58dvh, 520px);
+  }
+
+  .dsh-approval-card.is-expanded {
+    max-height: min(72dvh, 640px);
+  }
+
+  .dsh-approval-strip {
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+
+  .dsh-approval-cwd {
+    max-width: 120px;
+  }
+
+  .dsh-approval-body {
+    padding: 10px 12px 6px;
+  }
+
+  .dsh-approval-cmd {
+    max-height: 200px;
+  }
+
+  .dsh-approval-editor {
+    font-size: 16px;
+    line-height: 22px;
+    max-height: 180px;
   }
 
   .dsh-approval-actions {
     flex-wrap: wrap;
     gap: 6px;
+    padding: 8px 12px 10px;
   }
 
   .dsh-approval-actions button {

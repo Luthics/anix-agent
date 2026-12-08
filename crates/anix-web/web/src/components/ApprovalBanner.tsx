@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ShieldAlert } from 'lucide-react';
+import { Maximize2, Minimize2, ShieldAlert } from 'lucide-react';
 import type { ApprovalDecision, ApprovalSummary } from '../types';
 
 interface ApprovalBannerProps {
@@ -10,51 +10,75 @@ interface ApprovalBannerProps {
 export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editedCmd, setEditedCmd] = useState('');
+  const [expandedId, setExpandedId] = useState<string | null>(null);
 
   if (approvals.length === 0) return null;
   const front = approvals[0];
   const isEditing = editingId === front.approval_id;
+  const isExpanded = expandedId === front.approval_id;
+  const lineCount = front.cmd.split('\n').length;
+  const isLongCmd = lineCount > 10 || front.cmd.length > 600;
+  const editorRows = Math.min(10, Math.max(4, editedCmd.split('\n').length + 1));
+
+  const submitEdited = () => {
+    const trimmed = editedCmd.trim();
+    if (!trimmed) return;
+    onResolve(front.approval_id, { action: 'edit', cmd: trimmed });
+    setEditingId(null);
+  };
 
   return (
     <div className="dsh-approval-outer">
-      <div className="dsh-approval-card">
+      <div className={`dsh-approval-card${isExpanded ? ' is-expanded' : ''}`}>
         <div className="dsh-approval-strip">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-            <ShieldAlert size={15} />
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <ShieldAlert size={15} style={{ flex: 'none' }} />
             <span>
               Command approval required [{front.worker_id}]
               {approvals.length > 1 ? ` · +${approvals.length - 1} queued` : ''}
             </span>
           </span>
-          <span
-            style={{
-              fontFamily: 'var(--ds-font-family-code)',
-              fontSize: 11.5,
-              fontWeight: 400,
-              opacity: 0.85,
-            }}
-          >
-            {front.cwd}
+          <span className="dsh-approval-strip-meta">
+            <span className="dsh-approval-cwd" title={front.cwd}>
+              {front.cwd}
+            </span>
+            {isLongCmd && !isEditing && (
+              <button
+                type="button"
+                className="dsh-approval-expand-btn"
+                onClick={() => setExpandedId(isExpanded ? null : front.approval_id)}
+              >
+                {isExpanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                <span>{isExpanded ? 'Collapse' : `Expand (${lineCount}L)`}</span>
+              </button>
+            )}
           </span>
         </div>
 
         <div className="dsh-approval-body">
           {isEditing ? (
-            <input
-              type="text"
-              className="dsh-modal-input"
-              style={{ height: 38, fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
-              value={editedCmd}
-              autoFocus
-              onChange={(e) => setEditedCmd(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && editedCmd.trim()) {
-                  onResolve(front.approval_id, { action: 'edit', cmd: editedCmd.trim() });
-                  setEditingId(null);
-                }
-                if (e.key === 'Escape') setEditingId(null);
-              }}
-            />
+            <>
+              <textarea
+                className="dsh-approval-editor"
+                rows={editorRows}
+                value={editedCmd}
+                autoFocus
+                spellCheck={false}
+                onChange={(e) => setEditedCmd(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    submitEdited();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingId(null);
+                  }
+                }}
+              />
+              <span className="dsh-approval-editor-hint">
+                Cmd/Ctrl+Enter to run · Esc to cancel
+              </span>
+            </>
           ) : (
             <pre className="dsh-approval-cmd">$ {front.cmd}</pre>
           )}
@@ -73,11 +97,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               <button
                 type="button"
                 className="dsh-btn-primary"
-                onClick={() => {
-                  if (!editedCmd.trim()) return;
-                  onResolve(front.approval_id, { action: 'edit', cmd: editedCmd.trim() });
-                  setEditingId(null);
-                }}
+                onClick={submitEdited}
               >
                 Run edited
               </button>
