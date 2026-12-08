@@ -103,14 +103,14 @@ pub enum SubCommand {
     #[command(name = "hive")]
     Hive {
         #[command(subcommand)]
-        command: HiveCommand,
+        command: Box<HiveCommand>,
     },
 
     /// Agent Client Protocol (ACP) peer bridge, capability probe, orchestrator MCP, and one-shot runner.
     #[command(name = "acp")]
     Acp {
         #[command(subcommand)]
-        command: AcpCommand,
+        command: Box<AcpCommand>,
     },
 
     /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.

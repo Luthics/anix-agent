@@ -1050,6 +1050,7 @@ for raw in sys.stdin:
     proc.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn elicitation_end_to_end_same_turn_cancel_and_headless_gating() {
     use std::sync::Arc;
