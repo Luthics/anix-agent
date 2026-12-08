@@ -29,8 +29,13 @@ use crate::server::{AppState, HiveWebState, build_router};
 
 #[derive(Debug, Args)]
 pub struct WebCliArgs {
+    /// Optional lifecycle action (`status`, `start`, `stop`, `restart`, `install`, `uninstall`).
+    /// Omit to run the WebUI server in the foreground.
+    #[command(subcommand)]
+    pub action: Option<WebAction>,
+
     /// Listen address (`127.0.0.1:3777` by default; pass `0.0.0.0:3777` for LAN/Tailscale access).
-    #[arg(long = "bind", default_value = "127.0.0.1:3777")]
+    #[arg(long = "bind", default_value = "127.0.0.1:3777", global = true)]
     pub bind: SocketAddr,
 
     /// Workspace directory (defaults to current directory).
@@ -67,15 +72,15 @@ pub struct WebCliArgs {
     pub sandbox: Option<String>,
 
     /// Optional Bearer / `?token=` auth secret (auto-generated when binding non-loopback).
-    #[arg(long = "token", env = "ANIX_WEB_TOKEN")]
+    #[arg(long = "token", env = "ANIX_WEB_TOKEN", global = true)]
     pub token: Option<String>,
 
     /// Disable token auth even on non-loopback addresses (not recommended on untrusted networks).
-    #[arg(long = "no-auth")]
+    #[arg(long = "no-auth", global = true)]
     pub no_auth: bool,
 
     /// Serve UI assets directly from a local directory instead of embedded assets (live dev mode).
-    #[arg(long = "dev-ui", value_name = "DIR")]
+    #[arg(long = "dev-ui", value_name = "DIR", global = true)]
     pub dev_ui: Option<PathBuf>,
 
     /// Enable embedded Hive Mesh router mounted on the same HTTP server (`/v1/*`, `/join.md`, `/api/hive/*`).
@@ -119,12 +124,39 @@ pub struct WebCliArgs {
     pub hive_spawner: bool,
 
     /// Path of the local host socket that TUIs (`anix-agent --attach`) can attach to.
-    #[arg(long = "socket", env = "ANIX_AGENT_SOCKET", value_name = "PATH")]
+    #[arg(
+        long = "socket",
+        env = "ANIX_AGENT_SOCKET",
+        value_name = "PATH",
+        global = true
+    )]
     pub socket: Option<PathBuf>,
 
     /// Do not expose the local host socket (web-only mode).
     #[arg(long = "no-socket")]
     pub no_socket: bool,
+
+    /// Internal flag used by `anix-agent web install/start` to always proxy to `anix-agent daemon`
+    /// (ensuring the daemon stays the sole owner of `host.sock` and workers across OS reboots).
+    #[arg(long = "proxy-only", hide = true)]
+    pub proxy_only: bool,
+}
+
+/// Lifecycle subcommands for `anix-agent web`.
+#[derive(Debug, Subcommand)]
+pub enum WebAction {
+    /// Show live WebUI status, PID, URL, OS login service state, and upstream daemon status.
+    Status,
+    /// Start `anix-agent web` in the background (uses installed OS service if present, else detached).
+    Start,
+    /// Gracefully stop `anix-agent web` (never stops `anix-agent daemon` or running workers).
+    Stop,
+    /// Cleanly restart (or upgrade) `anix-agent web` without interrupting `anix-agent daemon`.
+    Restart,
+    /// Register `anix-agent web` as a user-level OS login service (launchd / systemd --user / Task Scheduler; no sudo).
+    Install,
+    /// Stop and remove the `anix-agent web` user-level OS login service.
+    Uninstall,
 }
 
 /// Arguments for `anix-agent daemon` (headless host: owns all workers, no HTTP server).
@@ -195,6 +227,10 @@ pub enum DaemonAction {
 }
 
 pub fn run(args: WebCliArgs) -> ExitCode {
+    if let Some(ref action) = args.action {
+        return run_web_action(action, &args);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -205,6 +241,194 @@ pub fn run(args: WebCliArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn build_web_service_spec(
+    cli: &WebCliArgs,
+    generate_persistent_token: bool,
+) -> service::WebServiceSpec {
+    let sock_path = cli
+        .socket
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
+    let token = if cli.no_auth {
+        None
+    } else if let Some(t) = cli.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(t.to_owned())
+    } else if generate_persistent_token && !cli.bind.ip().is_loopback() {
+        Some(Uuid::new_v4().simple().to_string())
+    } else {
+        None
+    };
+    service::WebServiceSpec {
+        bind: cli.bind,
+        sock_path,
+        token,
+        no_auth: cli.no_auth,
+        dev_ui: cli.dev_ui.clone(),
+    }
+}
+
+fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
+    let sock_path = cli
+        .socket
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
+    match action {
+        WebAction::Status => {
+            let svc = service::web_service_info();
+            let svc_desc = if svc.installed {
+                match svc.path {
+                    Some(ref p) => format!("installed ({} · {})", svc.backend, p.display()),
+                    None => format!("installed ({})", svc.backend),
+                }
+            } else {
+                format!(
+                    "not installed (run `anix-agent web install --bind {}` for {} autostart)",
+                    cli.bind, svc.backend
+                )
+            };
+            let daemon_live = HostClient::try_connect(&sock_path).is_some();
+            if let Some(st) = service::read_live_web_state(&sock_path) {
+                println!("◈ anix-agent web: running");
+                println!(
+                    "  pid:     {} ({})",
+                    st.pid,
+                    if st.proxy_mode { "proxy" } else { "standalone" }
+                );
+                println!("  url:     {}", st.url);
+                println!("  bind:    {}", st.bind);
+                println!(
+                    "  auth:    {}",
+                    if st.auth_enabled { "token" } else { "disabled" }
+                );
+                println!("  service: {svc_desc}");
+                println!(
+                    "  daemon:  {} ({})",
+                    if daemon_live { "connected" } else { "offline" },
+                    sock_path.display()
+                );
+                println!("  log:     {}", service::web_log_path(&sock_path).display());
+                ExitCode::SUCCESS
+            } else {
+                println!("◈ anix-agent web: not running");
+                println!("  service: {svc_desc}");
+                println!(
+                    "  daemon:  {} ({})",
+                    if daemon_live {
+                        "running"
+                    } else {
+                        "not running"
+                    },
+                    sock_path.display()
+                );
+                println!("  log:     {}", service::web_log_path(&sock_path).display());
+                ExitCode::from(1)
+            }
+        }
+        WebAction::Start => {
+            let spec = build_web_service_spec(cli, false);
+            match service::start_web(&spec) {
+                Ok(("already running", st)) => {
+                    println!(
+                        "◈ anix-agent web already running (pid={} · {})",
+                        st.pid, st.url
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok((mode, st)) => {
+                    println!(
+                        "◈ started anix-agent web ({mode} · pid={} · {})",
+                        st.pid, st.url
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent web start: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        WebAction::Stop => match service::stop_web(&sock_path) {
+            Ok(Some(pid)) => {
+                println!("◈ stopped anix-agent web (pid={pid}; daemon & workers untouched)");
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                println!("◈ anix-agent web is not running");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("anix-agent web stop: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        WebAction::Restart => {
+            let spec = build_web_service_spec(cli, false);
+            match service::restart_web(&spec) {
+                Ok((mode, st)) => {
+                    println!(
+                        "◈ restarted anix-agent web ({mode} · pid={} · {}; daemon untouched)",
+                        st.pid, st.url
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent web restart: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        WebAction::Install => {
+            let spec = build_web_service_spec(cli, true);
+            match service::install_web_os_service(&spec) {
+                Ok((svc, st)) => {
+                    println!(
+                        "◈ installed & started anix-agent web OS login service ({})",
+                        svc.backend
+                    );
+                    if let Some(p) = svc.path {
+                        println!("  unit:   {}", p.display());
+                    }
+                    println!("  pid:    {}", st.pid);
+                    println!("  url:    {}", st.url);
+                    println!("  bind:   {}", st.bind);
+                    println!("  log:    {}", service::web_log_path(&sock_path).display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent web install: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        WebAction::Uninstall => match service::uninstall_web_os_service(&sock_path) {
+            Ok(true) => {
+                println!("◈ uninstalled anix-agent web OS login service");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("◈ anix-agent web OS login service is not installed");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("anix-agent web uninstall: {err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn format_web_url(local_addr: SocketAddr, auth_token: Option<&String>) -> String {
+    let display_host = if local_addr.ip().is_unspecified() {
+        "127.0.0.1".to_owned()
+    } else {
+        local_addr.ip().to_string()
+    };
+    match auth_token {
+        Some(tok) => format!("http://{display_host}:{}/?token={tok}", local_addr.port()),
+        None => format!("http://{display_host}:{}/", local_addr.port()),
+    }
 }
 
 async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -233,9 +457,16 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
     // If a live `anix-agent daemon` (or primary `anix-agent web`) is already hosting `web.sock`,
     // attach as a lightweight HTTP/WS proxy so TUI and WebUI share the exact same live workers
     // regardless of which was started first.
+    // When launched with `--proxy-only` (via `anix-agent web install/start`), ensure the host
+    // daemon is running first so `daemon` always remains the sole owner of `host.sock` & workers.
     if let Some(ref host_path) = host_sock_path {
         let web_sock = HostClient::web_socket_path(host_path);
         if is_web_socket_alive(&web_sock).await {
+            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_token).await;
+        }
+        if cli.proxy_only {
+            let hp = host_path.clone();
+            let _ = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await;
             return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_token).await;
         }
     }
@@ -321,6 +552,21 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         cli.dev_ui.as_deref(),
     );
 
+    let state_sock = host_sock_path
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
+    service::write_web_runtime_state(
+        &state_sock,
+        &service::WebRuntimeState {
+            pid: std::process::id(),
+            bind: local_addr.to_string(),
+            url: format_web_url(local_addr, auth_token.as_deref()),
+            auth_enabled: auth_token.is_some(),
+            proxy_mode: false,
+            socket: host_socket.as_ref().map(|s| s.path().display().to_string()),
+        },
+    );
+
     let shutdown_engine = engine.clone();
     let shutdown_hive = Arc::clone(&hive_shutdown);
     axum::serve(listener, app)
@@ -331,6 +577,8 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
             shutdown_engine.shutdown();
         })
         .await?;
+
+    service::clear_web_runtime_state_if_owned(&state_sock);
 
     hive_shutdown.store(true, Ordering::SeqCst);
     for h in hive_threads {
@@ -376,6 +624,18 @@ async fn run_web_proxy(
         cli.dev_ui.as_deref(),
     );
 
+    service::write_web_runtime_state(
+        host_sock,
+        &service::WebRuntimeState {
+            pid: std::process::id(),
+            bind: local_addr.to_string(),
+            url: format_web_url(local_addr, auth_token.as_deref()),
+            auth_enabled: auth_token.is_some(),
+            proxy_mode: true,
+            socket: Some(host_sock.display().to_string()),
+        },
+    );
+
     let shutdown_hive = Arc::clone(&hive_shutdown);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -384,6 +644,8 @@ async fn run_web_proxy(
             shutdown_hive.store(true, Ordering::SeqCst);
         })
         .await?;
+
+    service::clear_web_runtime_state_if_owned(host_sock);
 
     hive_shutdown.store(true, Ordering::SeqCst);
     for h in hive_threads {
