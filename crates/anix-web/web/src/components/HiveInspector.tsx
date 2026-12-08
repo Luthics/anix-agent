@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, Send, Square, X } from 'lucide-react';
-import { sendHiveMessage } from '../api';
+import { MessageSquare, Play, Send, Square, Terminal, X } from 'lucide-react';
+import { execHiveCommand, sendHiveMessage, type HiveExecResponseDto } from '../api';
 import type { GlobalMeshEvent, GlobalMeshNode, GlobalMeshView } from '../types';
 
 interface HiveInspectorProps {
@@ -56,6 +56,11 @@ export function HiveInspector({
   const [sending, setSending] = useState(false);
   const [sendResult, setSendResult] = useState<string | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
+  const [toolMode, setToolMode] = useState<'exec' | 'route'>('exec');
+  const [execCmd, setExecCmd] = useState('');
+  const [execCwd, setExecCwd] = useState('');
+  const [execRunning, setExecRunning] = useState(false);
+  const [execResult, setExecResult] = useState<HiveExecResponseDto | null>(null);
 
   useEffect(() => {
     if (!dragging) return;
@@ -111,6 +116,33 @@ export function HiveInspector({
       onToast((err as Error).message, 'error');
     } finally {
       setStoppingId(null);
+    }
+  };
+
+  const handleExec = async () => {
+    const targetNode =
+      selectedNode?.kind === 'gateway'
+        ? selectedNode.id
+        : selectedNode?.host_gateway ?? mesh?.local_node_id;
+    if (!targetNode || !execCmd.trim()) return;
+    setExecRunning(true);
+    setExecResult(null);
+    try {
+      const res = await execHiveCommand({
+        target: targetNode,
+        cmd: execCmd.trim(),
+        cwd: execCwd.trim() || undefined,
+        timeout_sec: 120,
+      });
+      setExecResult(res);
+      if (mesh?.local_node_id && targetNode !== mesh.local_node_id) {
+        onTriggerPulse(mesh.local_node_id, targetNode, res.ok ? 'complete' : 'reject');
+      }
+      onRefreshMesh();
+    } catch (err) {
+      setExecResult({ ok: false, error: (err as Error).message });
+    } finally {
+      setExecRunning(false);
     }
   };
 
@@ -308,39 +340,130 @@ export function HiveInspector({
         )}
       </div>
 
-      {/* Section 2: Quick Route / Ping Tester */}
+      {/* Section 2: Quick Remote Exec / Route Tester */}
       <div className="dsh-hive-sec">
-        <div className="dsh-hive-sec-head">
-          <span>Route / Ping Tester</span>
+        <div className="dsh-hive-sec-head" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`dsh-hive-btn${toolMode === 'exec' ? ' primary' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => setToolMode('exec')}
+            >
+              <Terminal size={11} />
+              <span>Remote Exec</span>
+            </button>
+            <button
+              type="button"
+              className={`dsh-hive-btn${toolMode === 'route' ? ' primary' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => setToolMode('route')}
+            >
+              <Send size={11} />
+              <span>Route / Ping</span>
+            </button>
+          </div>
+          {toolMode === 'exec' && selectedNode && (
+            <span style={{ fontSize: 10.5, fontFamily: 'var(--ds-font-family-code)', opacity: 0.75 }}>
+              {selectedNode.kind === 'gateway' ? selectedNode.id : selectedNode.host_gateway}
+            </span>
+          )}
         </div>
-        <div className="dsh-hive-send-form">
-          <div className="dsh-hive-send-row">
+
+        {toolMode === 'exec' ? (
+          <div className="dsh-hive-send-form">
+            <div className="dsh-hive-send-row">
+              <input
+                type="text"
+                className="dsh-modal-input dsh-hive-input"
+                placeholder="Command (e.g. cargo test --workspace)"
+                value={execCmd}
+                onChange={(e) => setExecCmd(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !execRunning) void handleExec();
+                }}
+              />
+              <button
+                type="button"
+                className="dsh-hive-btn primary"
+                disabled={execRunning || !execCmd.trim() || !selectedNode}
+                onClick={() => void handleExec()}
+              >
+                <Play size={11} />
+                <span>{execRunning ? '…' : 'Run'}</span>
+              </button>
+            </div>
             <input
               type="text"
               className="dsh-modal-input dsh-hive-input"
-              placeholder="peer://<node> or cap://..."
-              value={sendTarget}
-              onChange={(e) => setSendTarget(e.target.value)}
+              placeholder="Optional working dir (cwd)…"
+              value={execCwd}
+              onChange={(e) => setExecCwd(e.target.value)}
             />
-            <button
-              type="button"
-              className="dsh-hive-btn primary"
-              disabled={sending || !sendTarget.trim() || !sendBody.trim()}
-              onClick={() => void handleSend()}
-            >
-              <Send size={12} />
-              <span>{sending ? '…' : 'Send'}</span>
-            </button>
+            {execResult && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 11,
+                    fontFamily: 'var(--ds-font-family-code)',
+                  }}
+                >
+                  <span
+                    style={{
+                      color: execResult.ok
+                        ? 'var(--dsw-alias-state-success-primary, #16a34a)'
+                        : 'var(--dsw-alias-state-error-primary)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    exit {execResult.exit_code ?? (execResult.ok ? 0 : 1)}
+                    {execResult.timed_out ? ' (timeout)' : ''}
+                  </span>
+                  {execResult.duration_ms != null && (
+                    <span style={{ opacity: 0.7 }}>{execResult.duration_ms}ms</span>
+                  )}
+                </div>
+                <pre className="dsh-hive-send-result" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                  {[execResult.stdout, execResult.stderr, execResult.error]
+                    .filter((s) => s && s.length > 0)
+                    .join('\n') || '(no output)'}
+                </pre>
+              </div>
+            )}
           </div>
-          <textarea
-            rows={2}
-            className="dsh-modal-input dsh-hive-textarea"
-            placeholder="Message payload…"
-            value={sendBody}
-            onChange={(e) => setSendBody(e.target.value)}
-          />
-          {sendResult !== null && <pre className="dsh-hive-send-result">{sendResult}</pre>}
-        </div>
+        ) : (
+          <div className="dsh-hive-send-form">
+            <div className="dsh-hive-send-row">
+              <input
+                type="text"
+                className="dsh-modal-input dsh-hive-input"
+                placeholder="peer://<node> or cap://..."
+                value={sendTarget}
+                onChange={(e) => setSendTarget(e.target.value)}
+              />
+              <button
+                type="button"
+                className="dsh-hive-btn primary"
+                disabled={sending || !sendTarget.trim() || !sendBody.trim()}
+                onClick={() => void handleSend()}
+              >
+                <Send size={12} />
+                <span>{sending ? '…' : 'Send'}</span>
+              </button>
+            </div>
+            <textarea
+              rows={2}
+              className="dsh-modal-input dsh-hive-textarea"
+              placeholder="Message payload…"
+              value={sendBody}
+              onChange={(e) => setSendBody(e.target.value)}
+            />
+            {sendResult !== null && <pre className="dsh-hive-send-result">{sendResult}</pre>}
+          </div>
+        )}
       </div>
 
       {/* Section 3: Live Mesh Events */}

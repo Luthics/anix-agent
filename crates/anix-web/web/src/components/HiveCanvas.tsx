@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  Copy,
+  Bell,
   Info,
   Link2,
   Maximize2,
@@ -11,11 +10,11 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
-  X,
 } from 'lucide-react';
 import type { EdgePulse, HiveSseStatus } from '../hooks/useHiveMesh';
-import type { GlobalMeshNode, GlobalMeshView, HiveInviteResponse } from '../types';
+import type { GlobalMeshNode, GlobalMeshView } from '../types';
 
 interface HiveCanvasProps {
   isMobile: boolean;
@@ -33,9 +32,10 @@ interface HiveCanvasProps {
   onSelectNode: (id: string) => void;
   highlightedEdge: { from: string; to: string } | null;
   pulses: EdgePulse[];
-  invite: HiveInviteResponse | null;
-  onLoadInvite: () => Promise<HiveInviteResponse | null>;
   onOpenSpawnModal: () => void;
+  onOpenSecurity: (tab?: 'nodes' | 'policy' | 'sessions') => void;
+  unreadNotifications: number;
+  onOpenNotifications: () => void;
   onChatOnNode: (nodeId: string | null) => void;
 }
 
@@ -135,9 +135,10 @@ export function HiveCanvas({
   onSelectNode,
   highlightedEdge,
   pulses,
-  invite,
-  onLoadInvite,
   onOpenSpawnModal,
+  onOpenSecurity,
+  unreadNotifications,
+  onOpenNotifications,
   onChatOnNode,
 }: HiveCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -149,8 +150,6 @@ export function HiveCanvas({
     y: 0,
     scale: 1,
   });
-  const [inviteOpen, setInviteOpen] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const dragNodeRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
   const panRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -416,12 +415,6 @@ export function HiveCanvas({
     return m;
   }, [computedEdges]);
 
-  const toggleInvite = () => {
-    const next = !inviteOpen;
-    setInviteOpen(next);
-    if (next) void onLoadInvite();
-  };
-
   return (
     <div className="dsh-hive-stage">
       {/* Top Toolbar */}
@@ -490,62 +483,60 @@ export function HiveCanvas({
             <span className="dsh-hide-xs">Spawn Agent</span>
           </button>
 
-          <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              className={`dsh-hive-btn${inviteOpen ? ' active' : ''}`}
-              onClick={toggleInvite}
-              title="Invite another machine into this Hive mesh"
-            >
-              <Link2 size={13} />
-              <span className="dsh-hide-xs">Invite</span>
-            </button>
+          <button
+            type="button"
+            className="dsh-hive-btn"
+            onClick={() => onOpenSecurity('nodes')}
+            title="Issue Post-Quantum invite ticket & manage node certificates"
+          >
+            <Link2 size={13} />
+            <span className="dsh-hide-xs">Invite</span>
+          </button>
 
-            {inviteOpen && (
-              <div className="dsh-hive-popover">
-                <div className="dsh-hive-popover-head">
-                  <span>Connect Another Device</span>
-                  <button type="button" className="dsh-icon-btn" onClick={() => setInviteOpen(false)}>
-                    <X size={13} />
-                  </button>
-                </div>
-                {!invite || !invite.ok ? (
-                  <div className="dsh-hive-popover-muted">
-                    {invite?.error || 'Loading invite details…'}
-                  </div>
-                ) : (
-                  <>
-                    <div className="dsh-hive-popover-muted">
-                      Run on another Mac / Linux / Windows machine with <code>anix-agent</code>:
-                    </div>
-                    <div className="dsh-hive-invite-box">
-                      <code>{invite.join_cmd}</code>
-                      <button
-                        type="button"
-                        className="dsh-icon-btn"
-                        title="Copy command"
-                        onClick={() => {
-                          if (!invite.join_cmd) return;
-                          void navigator.clipboard.writeText(invite.join_cmd).then(() => {
-                            setCopiedCmd(true);
-                            window.setTimeout(() => setCopiedCmd(false), 1600);
-                          });
-                        }}
-                      >
-                        {copiedCmd ? <Check size={13} /> : <Copy size={13} />}
-                      </button>
-                    </div>
-                    <div className="dsh-hive-popover-meta">
-                      <span>URI: {invite.direct_uri}</span>
-                      <span>
-                        Auth: {invite.token_configured ? 'Shared token' : 'Open (set ANIX_HIVE_TOKEN for LAN/WAN)'}
-                      </span>
-                    </div>
-                  </>
-                )}
-              </div>
+          <button
+            type="button"
+            className="dsh-hive-btn"
+            onClick={() => onOpenSecurity('policy')}
+            title="Cluster ACL Policy, Certificates & Browser Sessions"
+          >
+            <ShieldCheck size={13} />
+            <span className="dsh-hide-xs">ACL &amp; Security</span>
+          </button>
+
+          <button
+            type="button"
+            className="dsh-hive-btn"
+            onClick={onOpenNotifications}
+            title={
+              unreadNotifications > 0
+                ? `Hive Reports (${unreadNotifications} unread)`
+                : 'Hive Reports & Notifications'
+            }
+            style={{ position: 'relative' }}
+          >
+            <Bell size={13} />
+            {unreadNotifications > 0 && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: -3,
+                  right: -3,
+                  minWidth: 14,
+                  height: 14,
+                  padding: '0 3px',
+                  borderRadius: 999,
+                  background: 'var(--dsw-alias-state-error-primary)',
+                  color: '#fff',
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: '14px',
+                  textAlign: 'center',
+                }}
+              >
+                {unreadNotifications > 9 ? '9+' : unreadNotifications}
+              </span>
             )}
-          </div>
+          </button>
 
           <button
             type="button"

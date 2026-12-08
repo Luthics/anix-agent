@@ -1,0 +1,846 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  Laptop,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Trash2,
+  UserX,
+  X,
+} from 'lucide-react';
+import {
+  applyHivePolicy,
+  createHiveInvite,
+  fetchAuthSessions,
+  fetchHiveCerts,
+  fetchHivePolicy,
+  revokeAuthSession,
+  revokeHiveNode,
+  type AclRuleDto,
+  type CreateInviteResponseDto,
+  type HiveCertsResponseDto,
+  type HivePolicyResponseDto,
+  type WebSessionRecordDto,
+} from '../api';
+
+export type SecurityTab = 'nodes' | 'policy' | 'sessions';
+
+interface SecurityModalProps {
+  open: boolean;
+  initialTab?: SecurityTab;
+  onClose: () => void;
+  onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
+}
+
+interface EditableRule {
+  src: string;
+  dst: string;
+  allow: string;
+  deny: string;
+}
+
+function toEditable(r: AclRuleDto): EditableRule {
+  return {
+    src: (r.src ?? []).join(', '),
+    dst: (r.dst ?? []).join(', '),
+    allow: (r.allow ?? []).join(', '),
+    deny: (r.deny ?? []).join(', '),
+  };
+}
+
+function splitCsv(s: string): string[] {
+  return s
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function fromEditable(e: EditableRule): AclRuleDto {
+  return {
+    src: splitCsv(e.src),
+    dst: splitCsv(e.dst),
+    allow: splitCsv(e.allow),
+    deny: splitCsv(e.deny),
+  };
+}
+
+function fmtDate(sec: number): string {
+  if (!sec) return '-';
+  try {
+    return new Date(sec * 1000).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '-';
+  }
+}
+
+const THREE_TIER_PRESET: EditableRule[] = [
+  {
+    src: 'tag:dev',
+    dst: 'tag:dev, tag:builder',
+    allow: 'cap:*, workbench:read, workbench:write',
+    deny: '',
+  },
+  {
+    src: 'tag:debug',
+    dst: 'tag:dev',
+    allow: 'cap:notify*',
+    deny: '',
+  },
+];
+
+export function SecurityModal({
+  open,
+  initialTab = 'nodes',
+  onClose,
+  onToast,
+}: SecurityModalProps) {
+  const [tab, setTab] = useState<SecurityTab>(initialTab);
+  const [loading, setLoading] = useState(false);
+
+  // Tab 1: Nodes, Certs & PQ Invite
+  const [certs, setCerts] = useState<HiveCertsResponseDto | null>(null);
+  const [inviteRole, setInviteRole] = useState<'admin' | 'worker' | 'readonly'>('worker');
+  const [inviteTags, setInviteTags] = useState('builder');
+  const [inviteUses, setInviteUses] = useState(1);
+  const [minting, setMinting] = useState(false);
+  const [minted, setMinted] = useState<CreateInviteResponseDto | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [revokingNode, setRevokingNode] = useState<string | null>(null);
+
+  // Tab 2: Cluster ACL Policy
+  const [policyMeta, setPolicyMeta] = useState<HivePolicyResponseDto | null>(null);
+  const [rules, setRules] = useState<EditableRule[]>([]);
+  const [applyingPolicy, setApplyingPolicy] = useState(false);
+
+  // Tab 3: Paired Browser Sessions
+  const [sessions, setSessions] = useState<WebSessionRecordDto[]>([]);
+  const [revokingSess, setRevokingSess] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [c, p, s] = await Promise.all([
+        fetchHiveCerts().catch(() => null),
+        fetchHivePolicy().catch(() => null),
+        fetchAuthSessions().catch(() => null),
+      ]);
+      if (c) setCerts(c);
+      if (p) {
+        setPolicyMeta(p);
+        setRules((p.rules ?? []).map(toEditable));
+      }
+      if (s) setSessions(s.sessions ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    setMinted(null);
+    void loadAll();
+  }, [open, initialTab, loadAll]);
+
+  if (!open) return null;
+
+  const handlePresetInvite = (role: 'admin' | 'worker' | 'readonly', tags: string) => {
+    setInviteRole(role);
+    setInviteTags(tags);
+  };
+
+  const handleMintTicket = async () => {
+    setMinting(true);
+    setMinted(null);
+    try {
+      const res = await createHiveInvite({
+        role: inviteRole,
+        tags: splitCsv(inviteTags),
+        ttl_secs: 600,
+        uses: Math.max(1, Math.min(100, inviteUses)),
+      });
+      setMinted(res);
+      if (res.ok) {
+        onToast(`Issued single-use PQ ticket (${inviteRole})`, 'success');
+      } else {
+        onToast(res.error || 'Failed creating invite ticket', 'error');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setMinting(false);
+    }
+  };
+
+  const handleCopyTicket = () => {
+    if (!minted?.join_cmd) return;
+    void navigator.clipboard?.writeText(minted.join_cmd);
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1600);
+  };
+
+  const handleRevokeNode = async (nodeId: string) => {
+    if (!window.confirm(`Revoke Post-Quantum certificate for "${nodeId}"? This immediately blocks the node across the cluster.`)) {
+      return;
+    }
+    setRevokingNode(nodeId);
+    try {
+      const res = await revokeHiveNode(nodeId);
+      if (res.ok) {
+        onToast(`Revoked ${nodeId} (CRL rev=${res.crl_rev})`, 'success');
+        await loadAll();
+      } else {
+        onToast(res.error || 'Revoke failed', 'error');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setRevokingNode(null);
+    }
+  };
+
+  const handleApplyPolicy = async () => {
+    setApplyingPolicy(true);
+    try {
+      const payload = rules
+        .map(fromEditable)
+        .filter((r) => r.src.length > 0 && (r.allow.length > 0 || (r.deny?.length ?? 0) > 0));
+      const res = await applyHivePolicy(payload);
+      if (res.ok) {
+        setPolicyMeta(res);
+        setRules((res.rules ?? []).map(toEditable));
+        const pushed = res.pushed_peers?.length ?? 0;
+        onToast(`Signed cluster policy rev=${res.policy_rev} · pushed to ${pushed} peer(s)`, 'success');
+      } else {
+        onToast(res.error || 'Failed applying policy', 'error');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setApplyingPolicy(false);
+    }
+  };
+
+  const handleRevokeSession = async (id: string) => {
+    setRevokingSess(id);
+    try {
+      const res = await revokeAuthSession(id);
+      if (res.ok) {
+        onToast(id === 'all' ? 'Revoked all browser sessions' : `Revoked session ${id}`, 'success');
+        const next = await fetchAuthSessions().catch(() => null);
+        if (next) setSessions(next.sessions ?? []);
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setRevokingSess(null);
+    }
+  };
+
+  const isCa = Boolean(certs?.is_ca);
+
+  return (
+    <div
+      className="dsh-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Cluster Security & Access"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="dsh-modal" style={{ maxWidth: 740, width: '94vw' }}>
+        <div className="dsh-modal-header" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ShieldCheck size={16} />
+            <span style={{ fontWeight: 600, fontSize: 14.5 }}>Cluster Security &amp; ACL</span>
+            {certs?.cluster_fp && (
+              <span
+                style={{
+                  fontFamily: 'var(--ds-font-family-code)',
+                  fontSize: 11,
+                  padding: '1px 6px',
+                  borderRadius: 6,
+                  background: 'var(--dsw-alias-bg-secondary)',
+                  color: 'var(--dsw-alias-label-tertiary)',
+                }}
+              >
+                {certs.cluster_fp}
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="dsh-icon-btn"
+              onClick={() => void loadAll()}
+              title="Refresh"
+              aria-label="Refresh"
+            >
+              <RefreshCw size={14} className={loading ? 'spin' : undefined} />
+            </button>
+            <button type="button" className="dsh-icon-btn" onClick={onClose} aria-label="Close">
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+
+        {/* Clean 3-tab bar */}
+        <div
+          style={{
+            display: 'flex',
+            gap: 6,
+            padding: '8px 16px',
+            borderBottom: '1px solid var(--dsw-alias-border-primary)',
+          }}
+        >
+          <button
+            type="button"
+            className={`dsh-btn${tab === 'nodes' ? ' primary' : ''}`}
+            onClick={() => setTab('nodes')}
+            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <KeyRound size={13} />
+            Nodes &amp; Invite
+          </button>
+          <button
+            type="button"
+            className={`dsh-btn${tab === 'policy' ? ' primary' : ''}`}
+            onClick={() => setTab('policy')}
+            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <Shield size={13} />
+            Cluster ACL{policyMeta?.policy_rev ? ` (rev ${policyMeta.policy_rev})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`dsh-btn${tab === 'sessions' ? ' primary' : ''}`}
+            onClick={() => setTab('sessions')}
+            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <Laptop size={13} />
+            Browser Sessions ({sessions.length})
+          </button>
+        </div>
+
+        <div
+          className="dsh-modal-body"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+            maxHeight: '68vh',
+            overflowY: 'auto',
+          }}
+        >
+          {/* TAB 1: Nodes, Certs & PQ Invite */}
+          {tab === 'nodes' && (
+            <>
+              {isCa ? (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    border: '1px solid var(--dsw-alias-border-primary)',
+                    background: 'var(--dsw-alias-bg-secondary)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    Issue Single-Use Post-Quantum Invite Ticket (ML-DSA-65 + ML-KEM-768)
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className={`dsh-btn${inviteRole === 'admin' && inviteTags === 'dev' ? ' primary' : ''}`}
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => handlePresetInvite('admin', 'dev')}
+                    >
+                      Dev Agent (admin · tag:dev)
+                    </button>
+                    <button
+                      type="button"
+                      className={`dsh-btn${inviteRole === 'worker' && inviteTags === 'builder' ? ' primary' : ''}`}
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => handlePresetInvite('worker', 'builder')}
+                    >
+                      Builder (worker · tag:builder)
+                    </button>
+                    <button
+                      type="button"
+                      className={`dsh-btn${inviteRole === 'worker' && inviteTags === 'debug' ? ' primary' : ''}`}
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => handlePresetInvite('worker', 'debug')}
+                    >
+                      Debug / Feishu (worker · tag:debug)
+                    </button>
+                    <button
+                      type="button"
+                      className={`dsh-btn${inviteRole === 'readonly' ? ' primary' : ''}`}
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => handlePresetInvite('readonly', '')}
+                    >
+                      Readonly Viewer
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <select
+                      className="dsh-modal-input"
+                      style={{ width: 120, height: 32, fontSize: 12.5 }}
+                      value={inviteRole}
+                      onChange={(e) =>
+                        setInviteRole(e.target.value as 'admin' | 'worker' | 'readonly')
+                      }
+                    >
+                      <option value="admin">admin</option>
+                      <option value="worker">worker</option>
+                      <option value="readonly">readonly</option>
+                    </select>
+                    <input
+                      type="text"
+                      className="dsh-modal-input"
+                      style={{ flex: 1, minWidth: 160, height: 32, fontSize: 12.5 }}
+                      placeholder="Tags (comma-separated, e.g. builder, gpu)"
+                      value={inviteTags}
+                      onChange={(e) => setInviteTags(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      className="dsh-modal-input"
+                      style={{ width: 72, height: 32, fontSize: 12.5 }}
+                      title="Max uses"
+                      value={inviteUses}
+                      onChange={(e) => setInviteUses(Number(e.target.value) || 1)}
+                    />
+                    <button
+                      type="button"
+                      className="dsh-btn primary"
+                      disabled={minting}
+                      onClick={() => void handleMintTicket()}
+                      style={{ height: 32, fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    >
+                      {minting ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
+                      Generate Ticket
+                    </button>
+                  </div>
+
+                  {minted?.ok && minted.join_cmd && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--dsw-alias-bg-primary)',
+                        border: '1px solid var(--dsw-alias-border-primary)',
+                      }}
+                    >
+                      <code
+                        style={{
+                          fontFamily: 'var(--ds-font-family-code)',
+                          fontSize: 11.5,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {minted.join_cmd}
+                      </code>
+                      <button
+                        type="button"
+                        className="dsh-btn"
+                        onClick={handleCopyTicket}
+                        style={{ padding: '4px 8px', fontSize: 12, flexShrink: 0 }}
+                      >
+                        {copiedCmd ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedCmd ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                  This node is a member node (not the primary Cluster CA). Open the primary CA
+                  host&apos;s WebUI to issue invite tickets or revoke certificates.
+                </div>
+              )}
+
+              {/* Issued Certificates List */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                  }}
+                >
+                  <span>
+                    Cluster Certificates ({certs?.issued?.length ?? (certs?.local_cert ? 1 : 0)})
+                  </span>
+                  {certs?.crl_rev != null && (
+                    <span style={{ fontWeight: 400, fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                      CRL rev={certs.crl_rev} · revoked={certs.revoked_nodes?.length ?? 0}
+                    </span>
+                  )}
+                </div>
+
+                {(certs?.issued ?? []).length === 0 && certs?.local_cert && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--dsw-alias-border-primary)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <b>{certs.local_cert.node_id}</b> ({certs.local_cert.role}) ·{' '}
+                    <code>{certs.local_cert.key_fp}</code>
+                  </div>
+                )}
+
+                {(certs?.issued ?? []).map((rec) => {
+                  const isSelf = rec.node_id === certs?.local_cert?.node_id;
+                  return (
+                    <div
+                      key={rec.serial}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        border: '1px solid var(--dsw-alias-border-primary)',
+                        opacity: rec.revoked ? 0.55 : 1,
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 600, fontSize: 13 }}>
+                            #{rec.serial} {rec.node_id}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              padding: '1px 6px',
+                              borderRadius: 6,
+                              background: 'var(--dsw-alias-bg-secondary)',
+                            }}
+                          >
+                            {rec.role}
+                          </span>
+                          {rec.tags.map((t) => (
+                            <span
+                              key={t}
+                              style={{
+                                fontSize: 11,
+                                padding: '1px 6px',
+                                borderRadius: 6,
+                                background: 'var(--dsw-alias-bg-tertiary)',
+                              }}
+                            >
+                              tag:{t}
+                            </span>
+                          ))}
+                          {rec.revoked && (
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: 'var(--dsw-alias-state-error-primary)',
+                                fontWeight: 600,
+                              }}
+                            >
+                              REVOKED
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontFamily: 'var(--ds-font-family-code)',
+                            fontSize: 11,
+                            color: 'var(--dsw-alias-label-tertiary)',
+                          }}
+                        >
+                          {rec.key_fp} · issued {fmtDate(rec.issued_at)}
+                        </div>
+                      </div>
+
+                      {isCa && !rec.revoked && !isSelf && (
+                        <button
+                          type="button"
+                          className="dsh-btn"
+                          disabled={revokingNode === rec.node_id}
+                          onClick={() => void handleRevokeNode(rec.node_id)}
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--dsw-alias-state-error-primary)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                          }}
+                        >
+                          <UserX size={12} />
+                          {revokingNode === rec.node_id ? 'Revoking…' : 'Revoke'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* TAB 2: Cluster-Wide Signed ACL Policy */}
+          {tab === 'policy' && (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                  Default-Deny rules signed by Cluster CA (<code>SignedPolicy</code>) and synced over APQT/1.
+                </span>
+                {isCa && (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="dsh-btn"
+                      style={{ fontSize: 12 }}
+                      onClick={() => setRules(THREE_TIER_PRESET.map((r) => ({ ...r })))}
+                    >
+                      Load 3-Tier Preset
+                    </button>
+                    <button
+                      type="button"
+                      className="dsh-btn"
+                      style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      onClick={() =>
+                        setRules((prev) => [...prev, { src: '', dst: '', allow: '', deny: '' }])
+                      }
+                    >
+                      <Plus size={12} />
+                      Add Rule
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {rules.length === 0 ? (
+                <div
+                  style={{
+                    padding: '20px 12px',
+                    textAlign: 'center',
+                    fontSize: 12.5,
+                    color: 'var(--dsw-alias-label-tertiary)',
+                    border: '1px dashed var(--dsw-alias-border-primary)',
+                    borderRadius: 10,
+                  }}
+                >
+                  No custom ACL rules configured (built-in role baseline active).
+                </div>
+              ) : (
+                rules.map((r, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      border: '1px solid var(--dsw-alias-border-primary)',
+                      background: 'var(--dsw-alias-bg-secondary)',
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr auto',
+                      gap: 8,
+                      alignItems: 'center',
+                    }}
+                  >
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+                      <span>src (role:/tag:/node:/*)</span>
+                      <input
+                        type="text"
+                        className="dsh-modal-input"
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        disabled={!isCa}
+                        placeholder="tag:dev"
+                        value={r.src}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, src: e.target.value } : x)),
+                          )
+                        }
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+                      <span>dst (empty = any target)</span>
+                      <input
+                        type="text"
+                        className="dsh-modal-input"
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        disabled={!isCa}
+                        placeholder="tag:dev, tag:builder"
+                        value={r.dst}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, dst: e.target.value } : x)),
+                          )
+                        }
+                      />
+                    </label>
+                    {isCa ? (
+                      <button
+                        type="button"
+                        className="dsh-icon-btn"
+                        style={{ alignSelf: 'end', marginBottom: 2 }}
+                        onClick={() => setRules((prev) => prev.filter((_, i) => i !== idx))}
+                        title="Remove rule"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    ) : (
+                      <div />
+                    )}
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+                      <span>allow (cap:exec*, cap:notify*, workbench:*)</span>
+                      <input
+                        type="text"
+                        className="dsh-modal-input"
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        disabled={!isCa}
+                        placeholder="cap:*, workbench:read, workbench:write"
+                        value={r.allow}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, allow: e.target.value } : x)),
+                          )
+                        }
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+                      <span>deny (always overrides allow)</span>
+                      <input
+                        type="text"
+                        className="dsh-modal-input"
+                        style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
+                        disabled={!isCa}
+                        placeholder="cap:spawn.*"
+                        value={r.deny}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, deny: e.target.value } : x)),
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
+                ))
+              )}
+
+              {isCa && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="dsh-btn primary"
+                    disabled={applyingPolicy}
+                    onClick={() => void handleApplyPolicy()}
+                    style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    {applyingPolicy ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
+                    Sign &amp; Push Policy to Cluster
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* TAB 3: Paired Browser Sessions */}
+          {tab === 'sessions' && (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                  Active <code>HttpOnly; SameSite=Strict</code> browser sessions paired with this host.
+                </span>
+                {sessions.length > 0 && (
+                  <button
+                    type="button"
+                    className="dsh-btn"
+                    style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
+                    disabled={revokingSess === 'all'}
+                    onClick={() => void handleRevokeSession('all')}
+                  >
+                    Revoke All
+                  </button>
+                )}
+              </div>
+
+              {sessions.length === 0 ? (
+                <div
+                  style={{
+                    padding: '20px 12px',
+                    textAlign: 'center',
+                    fontSize: 12.5,
+                    color: 'var(--dsw-alias-label-tertiary)',
+                  }}
+                >
+                  No paired remote browser sessions (loopback localhost access requires no session).
+                </div>
+              ) : (
+                sessions.map((s) => (
+                  <div
+                    key={s.session_id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--dsw-alias-border-primary)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontWeight: 600, fontSize: 13 }}>{s.label}</span>
+                      <span
+                        style={{
+                          fontFamily: 'var(--ds-font-family-code)',
+                          fontSize: 11,
+                          color: 'var(--dsw-alias-label-tertiary)',
+                        }}
+                      >
+                        {s.session_id} · created {fmtDate(s.created_at)} · expires{' '}
+                        {fmtDate(s.expires_at)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="dsh-btn"
+                      disabled={revokingSess === s.session_id}
+                      onClick={() => void handleRevokeSession(s.session_id)}
+                      style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
+                    >
+                      {revokingSess === s.session_id ? 'Revoking…' : 'Revoke'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -77,13 +77,19 @@ impl Action {
     /// Classify a Workbench HTTP request (`method`, `path`) into the required [`Action`].
     pub fn for_workbench_http(method: &str, raw_path: &str) -> Self {
         let clean = raw_path.trim_start_matches('/');
-        // Hard-lock `/api/internal/*` and `/api/auth/approve` / `/api/hive/register` to LocalAdmin!
+        // Hard-lock internal, Cluster CA, and session-management endpoints to LocalAdmin!
         if clean.starts_with("api/internal/")
             || clean == "api/internal"
             || clean.starts_with("api/hive/register")
             || clean == "api/hive/reconcile"
             || clean == "api/hive/reload"
+            || clean == "api/hive/revoke"
+            || clean.starts_with("api/hive/certs")
+            || (clean == "api/hive/invite" && !method.eq_ignore_ascii_case("GET"))
+            || (clean == "api/hive/policy" && !method.eq_ignore_ascii_case("GET"))
             || clean.starts_with("api/auth/approve")
+            || clean.starts_with("api/auth/login-ticket")
+            || clean.starts_with("api/auth/sessions")
         {
             return Self::InternalAdmin;
         }
