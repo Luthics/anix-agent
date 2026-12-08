@@ -126,7 +126,7 @@ pub enum SubCommand {
         #[arg(long = "anix-version", value_name = "TAG")]
         anix_version: Option<String>,
         /// Only update `anix-agent` (skip updating the `anix` kernel/tools).
-        #[arg(long = "tui-only", conflicts_with = "anix_only")]
+        #[arg(long = "agent-only", alias = "tui-only", conflicts_with = "anix_only")]
         tui_only: bool,
         /// Only update the `anix` kernel/tools (skip updating `anix-agent`).
         #[arg(long = "anix-only", conflicts_with = "tui_only")]

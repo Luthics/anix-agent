@@ -19,8 +19,27 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --lib
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  webui:
+    name: WebUI Typecheck & Build (ubuntu-latest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/anix-web/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: crates/anix-web/web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
 
   windows:
     name: Clippy & Test (windows-latest)
@@ -32,8 +51,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
-      # Runs unit tests plus tests/windows_e2e.rs (approve-wrap loopback IPC, platform helpers;
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # Runs unit & workspace tests plus tests/windows_e2e.rs (approve-wrap loopback IPC, platform helpers;
       # the real-`anix.exe` trace test self-skips when Layer 1 is not installed).
       - name: Test
-        run: cargo test
+        run: cargo test --workspace
