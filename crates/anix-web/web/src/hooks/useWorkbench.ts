@@ -146,6 +146,8 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const [authEpoch, setAuthEpoch] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
+  const [nodeError, setNodeError] = useState<{ status: number; message: string } | null>(null);
+  const [retryEpoch, setRetryEpoch] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -173,7 +175,13 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
   const markPaired = useCallback(() => {
     setAuthRequired(false);
+    setNodeError(null);
     setAuthEpoch((n) => n + 1);
+  }, []);
+
+  const retryNode = useCallback(() => {
+    setNodeError(null);
+    setRetryEpoch((n) => n + 1);
   }, []);
 
   const refreshSessions = useCallback(async () => {
@@ -185,9 +193,12 @@ export function useWorkbench(activeNodeId: string | null = null) {
       setSessions(list);
       setHost(info);
       setAuthRequired(false);
+      setNodeError(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
+      } else if (err instanceof ApiError) {
+        setNodeError({ status: err.status, message: err.message });
       }
     }
   }, [activeNodeId]);
@@ -324,33 +335,40 @@ export function useWorkbench(activeNodeId: string | null = null) {
     setSnapshot(null);
     setSessions([]);
     setHost(null);
+    setNodeError(null);
 
     let cancelled = false;
+    const handleNodeFetchError = (err: unknown) => {
+      if (cancelled) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true);
+      } else if (err instanceof ApiError) {
+        setNodeError({ status: err.status, message: err.message });
+      } else if (err instanceof Error) {
+        setNodeError({ status: 0, message: err.message });
+      }
+    };
     void fetchHost(activeNodeId)
       .then((info) => {
         if (!cancelled) {
           setHost(info);
           setAuthRequired(false);
+          setNodeError(null);
         }
       })
-      .catch((err) => {
-        if (!cancelled && err instanceof ApiError && err.status === 401) {
-          setAuthRequired(true);
-        }
-      });
+      .catch(handleNodeFetchError);
     void fetchSessions(activeNodeId)
       .then((list) => {
-        if (!cancelled) setSessions(list);
-      })
-      .catch((err) => {
-        if (!cancelled && err instanceof ApiError && err.status === 401) {
-          setAuthRequired(true);
+        if (!cancelled) {
+          setSessions(list);
+          setNodeError(null);
         }
-      });
+      })
+      .catch(handleNodeFetchError);
     return () => {
       cancelled = true;
     };
-  }, [activeNodeId, authEpoch]);
+  }, [activeNodeId, authEpoch, retryEpoch]);
 
   // Persistent auto-reconnecting WebSocket (re-opens whenever activeNodeId or authEpoch changes)
   useEffect(() => {
@@ -457,6 +475,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
               activeSessionIdRef.current = snap.session_id;
               pendingPatchesRef.current.clear();
               setSwitchingSessionId(null);
+              setNodeError(null);
               setSnapshot(snap);
             }
             break;
@@ -574,6 +593,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
   }, [
     activeNodeId,
     authEpoch,
+    retryEpoch,
     authRequired,
     pushToast,
     queuePatches,
@@ -587,7 +607,9 @@ export function useWorkbench(activeNodeId: string | null = null) {
     snapshot,
     wsStatus,
     authRequired,
+    nodeError,
     markPaired,
+    retryNode,
     toasts,
     switchingSessionId,
     sendCommand,

@@ -574,7 +574,9 @@ fn bridge_streams_trace_fd_and_delegates_approvals_over_uds() {
                 }
                 libc::close(write_fd);
             }
-            libc::close(read_fd);
+            if read_fd != 9 {
+                libc::close(read_fd);
+            }
             Ok(())
         });
     }
@@ -841,7 +843,9 @@ fn bridge_closes_single_frame_terminal_tool_call_immediately() {
                 }
                 libc::close(write_fd);
             }
-            libc::close(read_fd);
+            if read_fd != 9 {
+                libc::close(read_fd);
+            }
             Ok(())
         });
     }

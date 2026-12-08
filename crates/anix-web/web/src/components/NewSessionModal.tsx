@@ -12,6 +12,7 @@ import type {
 interface NewSessionModalProps {
   open: boolean;
   initialTab?: 'new' | 'external';
+  initialCwd?: string | null;
   host: HostInfo | null;
   onClose: () => void;
   onCreate: (req: CreateSessionRequest) => Promise<unknown>;
@@ -31,6 +32,7 @@ const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: 
 export function NewSessionModal({
   open,
   initialTab = 'new',
+  initialCwd = null,
   host,
   onClose,
   onCreate,
@@ -54,8 +56,8 @@ export function NewSessionModal({
     setError(null);
     setSubmitting(false);
     setResumeId('');
-    setCwd(host?.cwd || '');
-  }, [open, initialTab, host?.cwd]);
+    setCwd(initialCwd || host?.cwd || '');
+  }, [open, initialTab, initialCwd, host?.cwd]);
 
   useEffect(() => {
     if (!open || tab !== 'external') return;

@@ -71,7 +71,9 @@ export function App() {
     snapshot,
     wsStatus,
     authRequired,
+    nodeError,
     markPaired,
+    retryNode,
     toasts,
     switchingSessionId,
     sendCommand,
@@ -165,6 +167,7 @@ export function App() {
   const [inspectorWidth, setInspectorWidth] = useState(390);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalTab, setNewModalTab] = useState<'new' | 'external'>('new');
+  const [newModalCwd, setNewModalCwd] = useState<string | null>(null);
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
     setInspectorTab((prev) => (prev === tab ? null : tab));
@@ -565,13 +568,15 @@ export function App() {
         activeSessionId={snapshot?.session_id ?? null}
         switchingSessionId={switchingSessionId}
         onSelectSession={selectSession}
-        onOpenNewModal={() => {
+        onOpenNewModal={(cwd) => {
           setNewModalTab('new');
+          setNewModalCwd(cwd ?? null);
           setNewModalOpen(true);
         }}
         onDeleteSession={(id) => {
           void removeSession(id).catch((e: Error) => pushToast(e.message, 'error'));
         }}
+        onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
       />
@@ -672,14 +677,95 @@ export function App() {
 
             {!snapshot ? (
               <div className="dsh-hero-root">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
-                  <Loader2 size={16} className="dsh-spin" />
-                  <span>
-                    {activeNodeId
-                      ? `Connecting to ${activeNodeId}…`
-                      : 'Connecting to Anix Workbench…'}
-                  </span>
-                </div>
+                {nodeError ? (
+                  <div
+                    style={{
+                      maxWidth: 460,
+                      padding: '20px 24px',
+                      borderRadius: 14,
+                      border: '1px solid var(--dsw-alias-border-l2)',
+                      background: 'var(--dsw-alias-bg-surface)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 15,
+                        color: 'var(--dsw-alias-state-error-primary)',
+                      }}
+                    >
+                      {nodeError.status === 403
+                        ? `Access denied on ${activeNodeId ?? 'node'} (403)`
+                        : `Cannot reach ${activeNodeId ?? 'Workbench'}${nodeError.status ? ` (${nodeError.status})` : ''}`}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        color: 'var(--dsw-alias-label-secondary)',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {nodeError.message}
+                    </div>
+                    {nodeError.status === 403 && activeNodeId && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--dsw-alias-label-tertiary)',
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        This node&apos;s certificate role/ACL does not permit{' '}
+                        <code>workbench:read</code>. Re-enroll with{' '}
+                        <code>anix-agent hive auth invite --role admin</code> on{' '}
+                        <code>{activeNodeId}</code>, or grant <code>workbench:read</code> in Cluster
+                        Security → ACL Policy.
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="dsh-starter-pill"
+                        onClick={retryNode}
+                      >
+                        Retry
+                      </button>
+                      {activeNodeId && (
+                        <button
+                          type="button"
+                          className="dsh-starter-pill"
+                          onClick={() => handleSwitchNode(null)}
+                        >
+                          Back to Local
+                        </button>
+                      )}
+                      {nodeError.status === 403 && (
+                        <button
+                          type="button"
+                          className="dsh-starter-pill"
+                          onClick={() => {
+                            setSecurityInitialTab('nodes');
+                            setSecurityModalOpen(true);
+                          }}
+                        >
+                          Cluster Security
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
+                    <Loader2 size={16} className="dsh-spin" />
+                    <span>
+                      {activeNodeId
+                        ? `Connecting to ${activeNodeId}…`
+                        : 'Connecting to Anix Workbench…'}
+                    </span>
+                  </div>
+                )}
               </div>
             ) : isHero ? (
               <div className="dsh-hero-root">
@@ -802,8 +888,12 @@ export function App() {
       <NewSessionModal
         open={newModalOpen}
         initialTab={newModalTab}
+        initialCwd={newModalCwd}
         host={host}
-        onClose={() => setNewModalOpen(false)}
+        onClose={() => {
+          setNewModalOpen(false);
+          setNewModalCwd(null);
+        }}
         onCreate={createNewSession}
       />
 
