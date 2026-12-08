@@ -65,7 +65,7 @@ export function SpawnAgentModal({
         .map((c) => c.trim())
         .filter(Boolean);
       const payload: Record<string, unknown> = {
-        action: 'spawn',
+        op: 'spawn',
         id: cleanId,
         backend,
         capabilities: capList,

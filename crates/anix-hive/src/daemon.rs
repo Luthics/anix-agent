@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_router::{
     Endpoint, HiveRouter, KEY_CANCEL_TARGET, KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_TRACE_ID,
-    MaildirEnvelope, MaildirHeaders, MessageKind, ReplyAction, RouteAction, RouterConfig,
+    LogicalTarget, MaildirEnvelope, MaildirHeaders, MessageKind, ReplyAction, RouteAction,
+    RouterConfig, RoutingMeta,
 };
 use uuid::Uuid;
 
@@ -22,6 +23,7 @@ use crate::mesh_http::{
     PeerAnnouncement, RouteEventRecord, TopologyPeerView, TopologySnapshot, WakeSignal,
 };
 use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client};
+use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
 use crate::{maildir, mesh_http, registry};
 
@@ -75,7 +77,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             node_id: "local-hive".into(),
-            inbox_dir: PathBuf::from("/tmp/anix-hive/gateway"),
+            inbox_dir: crate::stack::default_hive_state_dir().join("inbox"),
             peers_file: None,
             peers_dir: None,
             plugins_dir: None,
@@ -132,6 +134,8 @@ pub struct HiveGateway {
     idempotency_cache: BTreeMap<String, (Instant, i32, String)>,
     /// Active requests carrying an idempotency key (`orig_msg_id -> idempotency_key`).
     inflight_idempotency: BTreeMap<String, String>,
+    /// Optional builtin Agent Spawner capability (`cap://spawn.<node_id>` / `cap://spawn.agent`).
+    spawner: Option<AgentSpawner>,
     self_revision: u64,
     recent_events: VecDeque<RouteEventRecord>,
     event_seq: u64,
@@ -313,6 +317,7 @@ impl HiveGateway {
             registered_local_peer_deadlines: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
             inflight_idempotency: BTreeMap::new(),
+            spawner: None,
             self_revision: 1,
             recent_events: VecDeque::new(),
             event_seq: 0,
@@ -328,6 +333,21 @@ impl HiveGateway {
 
     pub fn mesh_shared(&self) -> Option<Arc<MeshSharedState>> {
         self.mesh_shared.clone()
+    }
+
+    /// Attach an in-process [`AgentSpawner`] as a builtin capability of this gateway
+    /// (`cap://spawn.<node_id>` and `cap://spawn.agent`) with no separate `spawner-*` peer node.
+    pub fn attach_spawner(&mut self, cfg: SpawnerConfig) -> Result<(), String> {
+        let shared = self
+            .mesh_shared
+            .as_ref()
+            .ok_or_else(|| "cannot attach builtin spawner without mesh_shared".to_string())?;
+        let sp = AgentSpawner::open_embedded(cfg, Arc::clone(shared))?;
+        self.spawner = Some(sp);
+        self.self_revision = self.self_revision.saturating_add(1);
+        self.refresh_self_announcement();
+        self.publish_topology();
+        Ok(())
     }
 
     pub fn router(&self) -> &HiveRouter {
@@ -361,6 +381,13 @@ impl HiveGateway {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
     fn next_hop_id() -> String {
         format!("hop_{}", Uuid::new_v4().simple())
     }
@@ -369,6 +396,15 @@ impl HiveGateway {
     pub fn step_once(&mut self) -> usize {
         let mut processed = 0usize;
         let mut topology_changed = false;
+
+        // 0. Drive builtin spawner (reap dead child agents & tick in-process echo peers).
+        if let Some(ref mut sp) = self.spawner {
+            let sp_events = sp.step_embedded();
+            if sp_events > 0 {
+                processed += sp_events;
+                topology_changed = true;
+            }
+        }
 
         // 0a. Ingest inbound gossip announcements (silent on unchanged keepalives).
         let mut transitive_discovered = false;
@@ -636,6 +672,55 @@ impl HiveGateway {
                         .insert(envelope.message_id().to_string(), idem_key);
                 }
 
+                // Handle builtin spawner capability (`cap://spawn.<self>` or `cap://spawn.agent`)
+                // directly in memory without routing through a virtual `spawner-*` Maildir peer.
+                if self.spawner.is_some()
+                    && let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
+                    && let LogicalTarget::Capability(ref cap) = meta.target
+                {
+                    let cap_lower = cap.to_ascii_lowercase();
+                    let self_spawn = format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase());
+                    let is_self_excluded = meta
+                        .exclude
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&self.cfg.node_id));
+                    if !is_self_excluded && (cap_lower == self_spawn || cap_lower == "spawn.agent")
+                    {
+                        let orig_id = envelope.message_id().to_string();
+                        let reply_to = envelope.headers.reply_to.clone();
+                        let (exit_code, reply_body) = self
+                            .spawner
+                            .as_mut()
+                            .expect("checked is_some")
+                            .handle_control_json(&envelope.body);
+                        self.record_event(
+                            "local_self",
+                            meta.target.to_uri(),
+                            Some(self.cfg.node_id.clone()),
+                            Some(exit_code),
+                            format!("builtin=spawner msg={orig_id} trace={trace_id}"),
+                        );
+                        if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
+                            self.idempotency_cache
+                                .insert(idem_key, (Instant::now(), exit_code, reply_body.clone()));
+                        }
+                        if let Some(ref rt) = reply_to {
+                            self.deliver_reply_to(
+                                rt,
+                                &orig_id,
+                                &self.cfg.node_id,
+                                exit_code,
+                                &reply_body,
+                                Some(&trace_id),
+                                MessageKind::Reply,
+                            );
+                        }
+                        topology_changed = true;
+                        maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
+                        continue;
+                    }
+                }
+
                 let now_ms = self.now_ms();
                 let orig_copy = envelope.clone();
                 let action =
@@ -682,6 +767,9 @@ impl HiveGateway {
         }
         #[cfg(unix)]
         self.wakeup.set_wake_fd(-1);
+        if let Some(ref mut sp) = self.spawner {
+            sp.stop_all();
+        }
         if let Some(ref relay) = self.relay_client {
             relay.shutdown();
         }
@@ -837,6 +925,10 @@ impl HiveGateway {
     fn current_announcement(&self) -> PeerAnnouncement {
         let mut caps: BTreeSet<String> = BTreeSet::new();
         caps.insert(format!("ping.{}", self.cfg.node_id.to_ascii_lowercase()));
+        if self.spawner.is_some() {
+            caps.insert("spawn.agent".into());
+            caps.insert(format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase()));
+        }
         let mut known_peers: Vec<KnownPeerHint> = Vec::new();
         for st in self.router.peer_states() {
             if !st.card.enabled {
@@ -889,7 +981,7 @@ impl HiveGateway {
         }
         self.recent_events.push_back(RouteEventRecord {
             seq: self.event_seq,
-            ts_ms: self.now_ms(),
+            ts_ms: Self::epoch_ms(),
             kind: kind.to_string(),
             node_id: self.cfg.node_id.clone(),
             target: target.into(),

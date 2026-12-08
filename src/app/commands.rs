@@ -1940,7 +1940,7 @@ impl Workbench {
                     .filter(|v| !v.trim().is_empty())
                     .map(PathBuf::from)
             })
-            .unwrap_or_else(|| PathBuf::from("/tmp/anix-hive/gateway"));
+            .unwrap_or_else(|| anix_hive::stack::default_hive_state_dir().join("inbox"));
 
         match sub.as_str() {
             "" | "peers" | "status" => {

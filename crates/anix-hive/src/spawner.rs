@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::maildir;
+use crate::mesh_http::MeshSharedState;
 
 /// Configuration for running an `anix-hive spawner` peer on a host machine.
 #[derive(Debug, Clone)]
@@ -52,10 +53,11 @@ pub struct SpawnerConfig {
 
 impl Default for SpawnerConfig {
     fn default() -> Self {
+        let base = crate::stack::default_hive_state_dir();
         Self {
             node_id: "local-hive".into(),
-            state_dir: PathBuf::from("/tmp/anix-hive/spawner"),
-            peers_dir: PathBuf::from("/tmp/anix-hive/peers"),
+            state_dir: base.join("spawner"),
+            peers_dir: base.join("peers"),
             agents_dir: default_agents_dir(),
             anix_bin: resolve_bin("anix"),
             acp_bin: std::env::current_exe().ok(),
@@ -133,21 +135,56 @@ enum ManagedRuntime {
 #[derive(Debug)]
 struct ManagedAgent {
     info: ManagedAgentInfo,
-    peer_card_path: PathBuf,
+    peer_card_path: Option<PathBuf>,
     runtime: ManagedRuntime,
 }
 
-/// Stateful resident-agent spawner peer.
+/// Stateful resident-agent spawner (either embedded as a builtin `HiveGateway` capability
+/// or run standalone via legacy `anix-agent hive spawner`).
 #[derive(Debug)]
 pub struct AgentSpawner {
     cfg: SpawnerConfig,
     peer_id: String,
     inbox_dir: PathBuf,
-    peer_card_path: PathBuf,
+    peer_card_path: Option<PathBuf>,
+    mesh_shared: Option<Arc<MeshSharedState>>,
     managed: BTreeMap<String, ManagedAgent>,
 }
 
 impl AgentSpawner {
+    /// Open an in-process embedded spawner attached to a [`HiveGateway`].
+    ///
+    /// Does NOT write a fake `spawner-<node>.toml` peer card or poll a separate spawner inbox:
+    /// control requests (`cap://spawn.<node>` / `cap://spawn.agent`) are dispatched directly in
+    /// memory by [`crate::HiveGateway`], and spawned agents are registered in-memory via
+    /// [`MeshSharedState::register_local_peer`].
+    pub fn open_embedded(
+        cfg: SpawnerConfig,
+        mesh_shared: Arc<MeshSharedState>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(&cfg.state_dir).map_err(|e| {
+            format!(
+                "failed creating spawner state_dir `{}`: {e}",
+                cfg.state_dir.display()
+            )
+        })?;
+        let peer_id = format!("spawner-{}", cfg.node_id);
+        // Clean up any leftover legacy `spawner-<node>.toml` from pre-builtin daemon versions.
+        let legacy_card = cfg.peers_dir.join(format!("{peer_id}.toml"));
+        if legacy_card.is_file() {
+            let _ = fs::remove_file(&legacy_card);
+        }
+        let inbox_dir = cfg.state_dir.join("inbox");
+        Ok(Self {
+            cfg,
+            peer_id,
+            inbox_dir,
+            peer_card_path: None,
+            mesh_shared: Some(mesh_shared),
+            managed: BTreeMap::new(),
+        })
+    }
+
     pub fn open(cfg: SpawnerConfig) -> Result<Self, String> {
         let inbox_dir = cfg.state_dir.join("inbox");
         maildir::ensure_maildir(&inbox_dir)
@@ -183,7 +220,8 @@ impl AgentSpawner {
             cfg,
             peer_id,
             inbox_dir,
-            peer_card_path,
+            peer_card_path: Some(peer_card_path),
+            mesh_shared: None,
             managed: BTreeMap::new(),
         })
     }
@@ -192,15 +230,16 @@ impl AgentSpawner {
         &self.inbox_dir
     }
 
-    pub fn peer_card_path(&self) -> &Path {
-        &self.peer_card_path
+    pub fn peer_card_path(&self) -> Option<&Path> {
+        self.peer_card_path.as_deref()
     }
 
-    /// Execute one poll/reap/echo tick. Returns number of events processed.
-    pub fn step_once(&mut self) -> usize {
+    /// Reap exited child processes and drive any in-process echo agents (used by embedded
+    /// [`crate::HiveGateway`] ticks without polling a spawner Maildir).
+    pub fn step_embedded(&mut self) -> usize {
         let mut processed = 0usize;
 
-        // 1. Reap exited child processes and remove stale peer cards automatically.
+        // 1. Reap exited child processes and remove stale peer registrations automatically.
         let mut dead_ids = Vec::new();
         for (id, agent) in &mut self.managed {
             if let ManagedRuntime::Process(ref mut child) = agent.runtime
@@ -217,7 +256,12 @@ impl AgentSpawner {
         }
         for id in dead_ids {
             if let Some(agent) = self.managed.remove(&id) {
-                let _ = fs::remove_file(&agent.peer_card_path);
+                if let Some(ref shared) = self.mesh_shared {
+                    shared.unregister_local_peer(id);
+                }
+                if let Some(ref p) = agent.peer_card_path {
+                    let _ = fs::remove_file(p);
+                }
                 processed += 1;
             }
         }
@@ -255,6 +299,13 @@ impl AgentSpawner {
             }
         }
 
+        processed
+    }
+
+    /// Execute one poll/reap/echo tick (standalone Maildir mode). Returns number of events processed.
+    pub fn step_once(&mut self) -> usize {
+        let mut processed = self.step_embedded();
+
         // 3. Process inbound control requests (`spawn` / `stop` / `list` / `catalog`).
         if let Ok(reqs) = maildir::claim_new(&self.inbox_dir) {
             for claimed in reqs {
@@ -283,14 +334,29 @@ impl AgentSpawner {
         for id in ids {
             let _ = self.stop_agent(&id);
         }
-        let _ = fs::remove_file(&self.peer_card_path);
+        if let Some(ref p) = self.peer_card_path {
+            let _ = fs::remove_file(p);
+        }
     }
 
-    fn handle_envelope(&mut self, env: MaildirEnvelope) {
-        let msg_id = env.message_id().to_string();
-        let reply_to = env.headers.reply_to.clone();
+    /// Execute a JSON spawner control payload in-memory and return `(exit_code, pretty_json)`.
+    pub fn handle_control_json(&mut self, body: &str) -> (i32, String) {
+        // Normalize optional `"action"` alias to `"op"` for ergonomic callers.
+        let parsed: Result<SpawnerRequest, serde_json::Error> =
+            match serde_json::from_str::<serde_json::Value>(body.trim()) {
+                Ok(mut val) => {
+                    if let Some(obj) = val.as_object_mut()
+                        && !obj.contains_key("op")
+                        && let Some(act) = obj.remove("action")
+                    {
+                        obj.insert("op".into(), act);
+                    }
+                    serde_json::from_value(val)
+                }
+                Err(err) => Err(err),
+            };
 
-        let (exit_code, payload) = match serde_json::from_str::<SpawnerRequest>(env.body.trim()) {
+        let (exit_code, payload) = match parsed {
             Ok(SpawnerRequest::Catalog) => (0, self.build_catalog()),
             Ok(SpawnerRequest::List) => {
                 let items: Vec<&ManagedAgentInfo> =
@@ -346,9 +412,15 @@ impl AgentSpawner {
                 }),
             ),
         };
+        let rendered = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+        (exit_code, rendered)
+    }
 
+    fn handle_envelope(&mut self, env: MaildirEnvelope) {
+        let msg_id = env.message_id().to_string();
+        let reply_to = env.headers.reply_to.clone();
+        let (exit_code, body) = self.handle_control_json(&env.body);
         if let Some(ref rt) = reply_to {
-            let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
             let _ = maildir::deliver_reply(Path::new(rt), &msg_id, &self.peer_id, exit_code, &body);
         }
     }
@@ -550,8 +622,14 @@ impl AgentSpawner {
             timeout_ms: timeout_ms.max(5_000),
             enabled: true,
         };
-        let card_path = self.cfg.peers_dir.join(format!("{id}.toml"));
-        write_peer_card_file(&card_path, &card)?;
+        let card_path = if let Some(ref shared) = self.mesh_shared {
+            shared.register_local_peer(card);
+            None
+        } else {
+            let p = self.cfg.peers_dir.join(format!("{id}.toml"));
+            write_peer_card_file(&p, &card)?;
+            Some(p)
+        };
 
         let started_at_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -592,7 +670,12 @@ impl AgentSpawner {
                 self.cfg.node_id
             ));
         };
-        let _ = fs::remove_file(&agent.peer_card_path);
+        if let Some(ref shared) = self.mesh_shared {
+            shared.unregister_local_peer(id.to_owned());
+        }
+        if let Some(ref p) = agent.peer_card_path {
+            let _ = fs::remove_file(p);
+        }
         if let ManagedRuntime::Process(ref mut child) = agent.runtime {
             let _ = child.kill();
             let _ = child.wait();

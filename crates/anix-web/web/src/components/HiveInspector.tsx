@@ -91,7 +91,7 @@ export function HiveInspector({
       const target = `cap://spawn.${selectedNode.host_gateway}`;
       const res = await sendHiveMessage(
         target,
-        JSON.stringify({ action: 'stop', id: selectedNode.id }),
+        JSON.stringify({ op: 'stop', id: selectedNode.id }),
         true,
         15,
       );

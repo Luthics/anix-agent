@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use anix_hive::{
-    AgentSpawner, DaemonConfig, HiveGateway, HiveReconciler, HiveStackConfig, NetworkReloadConfig,
-    SpawnerConfig, resolve_default_config_path,
+    DaemonConfig, HiveGateway, HiveReconciler, HiveStackConfig, NetworkReloadConfig, SpawnerConfig,
+    resolve_default_config_path,
 };
 use clap::{Args, Subcommand};
 use uuid::Uuid;
@@ -82,46 +82,6 @@ pub struct WebCliArgs {
     /// Serve UI assets directly from a local directory instead of embedded assets (live dev mode).
     #[arg(long = "dev-ui", value_name = "DIR", global = true)]
     pub dev_ui: Option<PathBuf>,
-
-    /// Enable embedded Hive Mesh router mounted on the same HTTP server (`/v1/*`, `/join.md`, `/api/hive/*`).
-    #[arg(long = "hive")]
-    pub hive: bool,
-
-    /// Logical Hive node ID when `--hive` is active.
-    #[arg(long = "hive-node-id", default_value = "local-hive")]
-    pub hive_node_id: String,
-
-    /// Gateway Maildir inbox path for embedded Hive router.
-    #[arg(
-        long = "hive-inbox",
-        env = "ANIX_HIVE",
-        default_value = "/tmp/anix-hive/gateway"
-    )]
-    pub hive_inbox: PathBuf,
-
-    /// Optional static peers TOML registry for embedded Hive router.
-    #[arg(long = "hive-peers")]
-    pub hive_peers: Option<PathBuf>,
-
-    /// Optional hot-reloaded `*.toml` peer cards directory for embedded Hive router.
-    #[arg(long = "hive-peers-dir")]
-    pub hive_peers_dir: Option<PathBuf>,
-
-    /// Public/Tailscale `host:port` advertised to remote Hive peers (defaults to `--bind`).
-    #[arg(long = "hive-advertise")]
-    pub hive_advertise: Option<String>,
-
-    /// Seed gateway URI (`anixh://host:port`, repeatable) for bidirectional Gossip.
-    #[arg(long = "hive-seed")]
-    pub hive_seeds: Vec<String>,
-
-    /// Optional shared Mesh auth token for `/v1/*` Hive endpoints.
-    #[arg(long = "hive-token", env = "ANIX_HIVE_TOKEN")]
-    pub hive_token: Option<String>,
-
-    /// Also run the in-process Hive Agent Spawner peer when `--hive` is enabled.
-    #[arg(long = "hive-spawner")]
-    pub hive_spawner: bool,
 
     /// Path of the local host socket that TUIs (`anix-agent --attach`) can attach to.
     #[arg(
@@ -485,21 +445,16 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
     let local_addr = listener.local_addr()?;
 
     let hive_shutdown = Arc::new(AtomicBool::new(false));
-    let (mut hive_state, mut hive_threads) =
-        start_hive_if_enabled(&cli, local_addr, &hive_shutdown)?;
-    if let Some(ref hs) = hive_state {
-        engine.attach_hive(Arc::clone(&hs.mesh_shared), hs.gateway_inbox.clone());
-    } else if let Some(ref host_path) = host_sock_path {
-        let state_dir = host_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        if let Some((hs, threads)) = start_embedded_daemon_hive(&engine, &state_dir, &hive_shutdown)
-        {
-            hive_state = Some(hs);
-            hive_threads.extend(threads);
-        }
-    }
+    let state_dir = host_sock_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let (hive_state, hive_threads) =
+        match start_embedded_daemon_hive(&engine, &state_dir, &hive_shutdown) {
+            Some((hs, threads)) => (Some(hs), threads),
+            None => (None, Vec::new()),
+        };
 
     let mut internal_web_sock_path: Option<PathBuf> = None;
     let host_socket = if let Some(ref path) = host_sock_path {
@@ -607,21 +562,17 @@ async fn run_web_proxy(
     let listener = tokio::net::TcpListener::bind(cli.bind).await?;
     let local_addr = listener.local_addr()?;
 
-    let hive_shutdown = Arc::new(AtomicBool::new(false));
-    let (hive_state, hive_threads) = start_hive_if_enabled(cli, local_addr, &hive_shutdown)?;
-
     let app = build_proxy_router(ProxyState {
         web_sock: web_sock.to_path_buf(),
         auth_token: auth_token.clone(),
         dev_ui_dir: cli.dev_ui.clone(),
-        hive: hive_state.clone(),
     });
 
     print_web_banner(
         local_addr,
         auth_token.as_deref(),
         cwd,
-        hive_state.as_ref(),
+        None,
         Some(host_sock),
         true,
         cli.dev_ui.as_deref(),
@@ -639,100 +590,15 @@ async fn run_web_proxy(
         },
     );
 
-    let shutdown_hive = Arc::clone(&hive_shutdown);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eprintln!("\n◈ anix-agent web detaching from host daemon...");
-            shutdown_hive.store(true, Ordering::SeqCst);
         })
         .await?;
 
     service::clear_web_runtime_state_if_owned(host_sock);
-
-    hive_shutdown.store(true, Ordering::SeqCst);
-    for h in hive_threads {
-        let _ = h.join();
-    }
     Ok(())
-}
-
-type HiveStartup = (Option<HiveWebState>, Vec<thread::JoinHandle<()>>);
-
-fn start_hive_if_enabled(
-    cli: &WebCliArgs,
-    local_addr: SocketAddr,
-    hive_shutdown: &Arc<AtomicBool>,
-) -> Result<HiveStartup, Box<dyn std::error::Error>> {
-    let hive_enabled = cli.hive
-        || cli.hive_spawner
-        || !cli.hive_seeds.is_empty()
-        || cli.hive_peers.is_some()
-        || cli.hive_peers_dir.is_some();
-
-    let mut hive_threads: Vec<thread::JoinHandle<()>> = Vec::new();
-    if !hive_enabled {
-        return Ok((None, hive_threads));
-    }
-
-    let advertise = cli
-        .hive_advertise
-        .clone()
-        .unwrap_or_else(|| local_addr.to_string());
-    let peers_dir = cli.hive_peers_dir.clone().or_else(|| {
-        cli.hive_spawner.then(|| {
-            cli.hive_inbox
-                .parent()
-                .unwrap_or(&cli.hive_inbox)
-                .join("peers")
-        })
-    });
-
-    let daemon_cfg = DaemonConfig {
-        node_id: cli.hive_node_id.clone(),
-        inbox_dir: cli.hive_inbox.clone(),
-        peers_file: cli.hive_peers.clone(),
-        peers_dir: peers_dir.clone(),
-        advertise_addr: Some(advertise.clone()),
-        token: cli.hive_token.clone(),
-        seeds: cli.hive_seeds.clone(),
-        ..Default::default()
-    };
-    let mut gw = HiveGateway::open_embedded(daemon_cfg, advertise)
-        .map_err(|e| format!("failed starting embedded Hive gateway: {e}"))?;
-    let mesh_shared = gw
-        .mesh_shared()
-        .ok_or("embedded Hive gateway missing shared mesh state")?;
-
-    if cli.hive_spawner {
-        let state_dir = cli
-            .hive_inbox
-            .parent()
-            .unwrap_or(&cli.hive_inbox)
-            .join("spawner");
-        let sp_cfg = SpawnerConfig {
-            node_id: cli.hive_node_id.clone(),
-            state_dir,
-            peers_dir: peers_dir.unwrap_or_else(|| PathBuf::from("/tmp/anix-hive/peers")),
-            ..Default::default()
-        };
-        let mut sp = AgentSpawner::open(sp_cfg)
-            .map_err(|e| format!("failed starting embedded Hive spawner: {e}"))?;
-        let stop_sp = Arc::clone(hive_shutdown);
-        hive_threads.push(thread::spawn(move || sp.run_until(stop_sp)));
-    }
-
-    let stop_gw = Arc::clone(hive_shutdown);
-    hive_threads.push(thread::spawn(move || gw.run_until(stop_gw)));
-
-    Ok((
-        Some(HiveWebState {
-            mesh_shared,
-            gateway_inbox: cli.hive_inbox.clone(),
-            reconcile_tx: None,
-        }),
-        hive_threads,
-    ))
 }
 
 /// Start the embedded node-local Hive gateway + declarative `HiveReconciler` inside `anix-agent daemon`.
@@ -798,6 +664,7 @@ fn start_embedded_daemon_hive(
         };
 
     let gateway_inbox = daemon_cfg.inbox_dir.clone();
+    let gw_node_id = daemon_cfg.node_id.clone();
     let mut gw = match HiveGateway::open(daemon_cfg) {
         Ok(gw) => gw,
         Err(err) => {
@@ -808,33 +675,32 @@ fn start_embedded_daemon_hive(
     let mesh_shared = gw.mesh_shared()?;
     engine.attach_hive(Arc::clone(&mesh_shared), gateway_inbox.clone());
 
+    // Builtin spawner capability (`cap://spawn.<node_id>` / `cap://spawn.agent`) is enabled by
+    // default inside `anix-agent daemon` even without `hive.toml` (disable via `[spawner] enabled = false`).
+    let spawner_enabled = loaded_cfg.as_ref().is_none_or(|c| c.spawner.enabled);
+    if spawner_enabled {
+        let sp_cfg = SpawnerConfig {
+            node_id: gw_node_id,
+            state_dir: hive_state_root.join("spawner"),
+            peers_dir: hive_state_root.join("peers"),
+            agents_dir: loaded_cfg
+                .as_ref()
+                .and_then(|c| c.spawner.agents_dir.clone()),
+            anix_bin: Some(engine.anix_bin()),
+            acp_bin: std::env::current_exe().ok(),
+            max_agents: loaded_cfg
+                .as_ref()
+                .map_or(8, |c| c.spawner.max_agents.max(1)),
+            ..Default::default()
+        };
+        if let Err(err) = gw.attach_spawner(sp_cfg) {
+            eprintln!("  warn: builtin Hive spawner unavailable ({err})");
+        }
+    }
+
     let mut threads = Vec::new();
     let stop_gw = Arc::clone(shutdown);
     threads.push(thread::spawn(move || gw.run_until(stop_gw)));
-
-    if let Some(ref cfg) = loaded_cfg
-        && cfg.spawner.enabled
-    {
-        let sp_cfg = SpawnerConfig {
-            node_id: cfg.node_id.clone(),
-            state_dir: hive_state_root.join("spawner"),
-            peers_dir: hive_state_root.join("peers"),
-            agents_dir: cfg.spawner.agents_dir.clone(),
-            anix_bin: Some(engine.anix_bin()),
-            acp_bin: std::env::current_exe().ok(),
-            max_agents: cfg.spawner.max_agents.max(1),
-            ..Default::default()
-        };
-        match AgentSpawner::open(sp_cfg) {
-            Ok(mut sp) => {
-                let stop_sp = Arc::clone(shutdown);
-                threads.push(thread::spawn(move || sp.run_until(stop_sp)));
-            }
-            Err(err) => {
-                eprintln!("  warn: embedded Hive spawner unavailable ({err})");
-            }
-        }
-    }
 
     // Declarative Reconciler + Live Network Hot-Reload loop (`[[deployment]]` Scale-to-Zero +
     // self-healing + `hive apply` / `hive join` / `hive invite` zero-downtime hot-reload).

@@ -95,11 +95,11 @@ pub enum SubCommand {
     #[command(name = "daemon")]
     Daemon(Box<DaemonCliArgs>),
 
-    /// Start the unified WebUI workbench server (optionally with `--hive` Mesh on the same port).
+    /// Start or manage the unified WebUI workbench server (attaches to `anix-agent daemon`).
     #[command(name = "web")]
     Web(Box<WebCliArgs>),
 
-    /// Hive Agent Mesh router, spawner, stack supervisor, and logical addressing CLI.
+    /// Hive Agent Mesh management, invitations, routing, and declarative deployments.
     #[command(name = "hive")]
     Hive {
         #[command(subcommand)]

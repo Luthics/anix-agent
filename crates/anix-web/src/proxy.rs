@@ -9,28 +9,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anix_hive::build_mesh_router;
+use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::{UnixListener, UnixStream};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
-use crate::server::{HiveSendRequest, HiveWebState, hive_send_response, hive_status_response};
-
 #[derive(Clone, Debug)]
 pub struct ProxyState {
     pub web_sock: PathBuf,
     pub auth_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
-    pub hive: Option<HiveWebState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,19 +107,9 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 pub fn build_proxy_router(state: ProxyState) -> Router {
-    let mesh_router = state
-        .hive
-        .as_ref()
-        .map(|h| build_mesh_router(Arc::clone(&h.mesh_shared)));
-
     let mut base = Router::new()
         .route("/ws", get(ws_proxy_handler))
         .route("/ws/nodes/{node_id}", get(ws_proxy_handler));
-    if state.hive.is_some() {
-        base = base
-            .route("/api/hive/status", get(proxy_hive_status))
-            .route("/api/hive/send", post(proxy_hive_send));
-    }
 
     if state.dev_ui_dir.is_some() {
         base = base
@@ -131,35 +117,7 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
             .route("/assets/{*path}", get(proxy_dev_asset));
     }
 
-    let app = base.fallback(http_proxy_handler).with_state(state);
-
-    match mesh_router {
-        Some(mesh) => app.merge(mesh),
-        None => app,
-    }
-}
-
-async fn proxy_hive_status(
-    State(state): State<ProxyState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    if let Err(resp) = check_proxy_auth(state.auth_token.as_deref(), &headers, q.token.as_deref()) {
-        return resp;
-    }
-    hive_status_response(state.hive.as_ref())
-}
-
-async fn proxy_hive_send(
-    State(state): State<ProxyState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<HiveSendRequest>,
-) -> Response {
-    if let Err(resp) = check_proxy_auth(state.auth_token.as_deref(), &headers, q.token.as_deref()) {
-        return resp;
-    }
-    hive_send_response(state.hive.as_ref(), req).await
+    base.fallback(http_proxy_handler).with_state(state)
 }
 
 async fn proxy_dev_index(State(state): State<ProxyState>) -> Response {

@@ -791,6 +791,17 @@ export function HiveCanvas({
                         <text y="19" textAnchor="middle" className="dsh-hive-node-sub">
                           {node.is_local ? 'this host' : node.advertise || ''}
                         </text>
+                        {node.capabilities.some((c) => c.startsWith('spawn.')) && (
+                          <text
+                            y="33"
+                            textAnchor="middle"
+                            className="dsh-hive-node-kicker"
+                            fill="var(--dsh-hive-violet)"
+                            style={{ fontSize: '8.5px' }}
+                          >
+                            SPAWN
+                          </text>
+                        )}
                         <circle
                           cx="28"
                           cy="-28"
@@ -851,10 +862,6 @@ export function HiveCanvas({
           <span className="dsh-hive-legend-item">
             <span className="dsh-hive-dot" style={{ background: 'var(--dsh-hive-emerald)' }} />
             Channel
-          </span>
-          <span className="dsh-hive-legend-item">
-            <span className="dsh-hive-dot" style={{ background: 'var(--dsh-hive-violet)' }} />
-            Spawner
           </span>
           <span className="dsh-hive-legend-item">
             <span className="dsh-hive-dot" style={{ background: 'var(--dsh-hive-cyan)' }} />

@@ -284,18 +284,20 @@ pub(crate) async fn hive_send_response(
             .into_response();
     };
     let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
     let target = req.target;
     let message = req.message;
     let wait = req.wait;
     let timeout_sec = req.timeout_sec.clamp(1, 120);
     match tokio::task::spawn_blocking(move || {
-        anix_hive::cli::send_via_gateway(
+        anix_hive::cli::send_via_gateway_with_wakeup(
             &gateway,
             &target,
             &message,
             wait,
             timeout_sec,
             Some("anix-web"),
+            Some(wakeup.as_ref()),
         )
     })
     .await

@@ -199,8 +199,22 @@ pub struct ServiceSection {
 fn default_node_id() -> String {
     "local-hive".into()
 }
-fn default_state_dir() -> PathBuf {
+
+/// Default Hive runtime state directory (`${XDG_STATE_HOME:-~/.local/state}/anix-agent/hive`).
+pub fn default_hive_state_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("anix-agent/hive");
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".local/state/anix-agent/hive");
+    }
     PathBuf::from("/tmp/anix-hive")
+}
+
+fn default_state_dir() -> PathBuf {
+    default_hive_state_dir()
 }
 const fn default_poll_ms() -> u64 {
     50
@@ -349,7 +363,8 @@ impl HiveStackConfig {
     }
 }
 
-/// Locate the default `hive.toml` path (`./hive.toml` if present, else `~/.config/anix-hive/hive.toml`).
+/// Locate the default `hive.toml` path (`$ANIX_HIVE_CONFIG`, `./hive.toml`,
+/// `~/.config/anix-agent/hive.toml`, or legacy `~/.config/anix-hive/hive.toml` if present).
 pub fn resolve_default_config_path() -> PathBuf {
     if let Ok(p) = env::var("ANIX_HIVE_CONFIG")
         && !p.trim().is_empty()
@@ -363,15 +378,27 @@ pub fn resolve_default_config_path() -> PathBuf {
     user_config_path()
 }
 
-/// Default user-level config location (`${XDG_CONFIG_HOME:-~/.config}/anix-hive/hive.toml`).
+/// Default user-level config location (`${XDG_CONFIG_HOME:-~/.config}/anix-agent/hive.toml`),
+/// transparently preserving an existing legacy `~/.config/anix-hive/hive.toml` if the new path
+/// has not been created yet.
 pub fn user_config_path() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+    let config_root = if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("anix-hive/hive.toml");
-    }
-    if let Some(home) = home_dir() {
-        return home.join(".config/anix-hive/hive.toml");
+        Some(PathBuf::from(xdg))
+    } else {
+        home_dir().map(|h| h.join(".config"))
+    };
+    if let Some(root) = config_root {
+        let primary = root.join("anix-agent/hive.toml");
+        if primary.is_file() {
+            return primary;
+        }
+        let legacy = root.join("anix-hive/hive.toml");
+        if legacy.is_file() {
+            return legacy;
+        }
+        return primary;
     }
     PathBuf::from("hive.toml")
 }
@@ -379,9 +406,9 @@ pub fn user_config_path() -> PathBuf {
 /// Generate a minimal, commented starter `hive.toml` for `anix-agent hive init`.
 pub fn starter_config_toml(node_id: &str) -> String {
     format!(
-        r#"# anix-agent Hive configuration (`anix-agent daemon` / `anix-agent hive up`)
+        r#"# anix-agent Hive configuration (loaded automatically by `anix-agent daemon`)
 node_id = "{node_id}"
-state_dir = "/tmp/anix-hive"
+# state_dir = "~/.local/state/anix-agent/hive"
 listen = "0.0.0.0:19001"
 # advertise = "100.64.0.1:19001"
 # lan_hint = "192.168.1.10:19001"
@@ -393,26 +420,13 @@ verbose = false
 enabled = true
 max_agents = 8
 
-[webui]
-enabled = false
-listen = "0.0.0.0:19080"
-# entry = "http://127.0.0.1:19001" # auto-derived from advertise/listen when omitted
-
-# Optional generic Layer 4 sidecars (e.g., anix-channel-feishu).
-# Supports {{inbox}}, {{peers_dir}}, {{state_dir}}, {{node_id}}, {{listen}}, {{advertise}}.
-# [[service]]
-# name = "feishu"
-# command = "anix-channel-feishu"
-# args = [
-#   "run",
-#   "--gateway", "{{inbox}}",
-#   "--peers-dir", "{{peers_dir}}",
-#   "--ingress-mode", "poll",
-#   "--poll-chat", "oc_xxx",
-#   "--default-target", "peer://{node_id}",
-# ]
-# enabled = true
-# restart = false
+# Optional declarative deployments (`anix-agent hive plan` / `anix-agent hive apply`).
+# [[deployment]]
+# name = "reviewer"
+# backend = "anix" # or "acp:claude" / "acp:codex" / "exec"
+# agent = "review"
+# capabilities = ["code.review"]
+# min_replicas = 0 # 0 = Scale-to-Zero, >= 1 = resident
 "#
     )
 }

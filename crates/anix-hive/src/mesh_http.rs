@@ -1413,23 +1413,16 @@ pub fn default_join_markdown(
 
 ---
 
-## 1. 启动远端节点并自动加入蜂巢
+## 1. 一键加入蜂巢（macOS / Linux / Windows 通用）
 
-```powershell
-$PC_IP = (tailscale ip -4 | Select-Object -First 1).Trim()
-anix-agent hive daemon `
-  --node-id win-pc `
-  --inbox "$env:TEMP\anix-hive\gateway" `
-  --listen 0.0.0.0:19001 `
-  --advertise "${{PC_IP}}:19001" `
-  --seed "anixh://{advertise}"{token_arg_ps} `
-  --verbose
+```sh
+anix-agent hive join "anixh://{advertise}"{token_arg_ps}
 ```
 
 ## 2. 双向连通性实测
 
 ```sh
-anix-agent hive send --gateway /tmp/anix-hive/gateway --wait --timeout 15 peer://win-pc "hello from {node_id}"
+anix-agent hive send --wait --timeout 15 peer://{node_id} "hello from remote"
 ```
 "#,
         token_note = if token.is_some() {

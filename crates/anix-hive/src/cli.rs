@@ -22,9 +22,10 @@ use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCa
 
 #[derive(Debug, Subcommand)]
 pub enum HiveCommand {
-    /// Start the unified Hive stack from a single `hive.toml` (daemon + optional spawner, webui, and sidecars).
+    /// [Legacy] Start the standalone Hive stack from `hive.toml` (superseded by `anix-agent daemon`).
+    #[command(hide = true)]
     Up {
-        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-hive/hive.toml`).
+        /// Path to `hive.toml` (defaults to `./hive.toml` or `~/.config/anix-agent/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
         /// Force-enable the in-process Agent Spawner (overrides `[spawner].enabled`).
@@ -33,19 +34,19 @@ pub enum HiveCommand {
         /// Force-disable the in-process Agent Spawner (overrides `[spawner].enabled`).
         #[arg(long)]
         no_spawner: bool,
-        /// Force-enable `anix-hive-webui` (overrides `[webui].enabled`).
-        #[arg(long, conflicts_with = "no_webui")]
+        /// Force-enable external webui (deprecated: use `anix-agent web`).
+        #[arg(long, conflicts_with = "no_webui", hide = true)]
         webui: bool,
-        /// Force-disable `anix-hive-webui` (overrides `[webui].enabled`).
-        #[arg(long)]
+        /// Force-disable external webui.
+        #[arg(long, hide = true)]
         no_webui: bool,
         /// Enable verbose routing/spawner logs (overrides `verbose` in config).
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Generate a starter `hive.toml` configuration file for `anix-agent hive up`.
+    /// Generate a starter `hive.toml` configuration file for `anix-agent daemon`.
     Init {
-        /// Destination file path (defaults to `~/.config/anix-hive/hive.toml`).
+        /// Destination file path (defaults to `~/.config/anix-agent/hive.toml`).
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Node ID written into the starter config.
@@ -55,7 +56,8 @@ pub enum HiveCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Run a local Hive gateway Maildir daemon (with optional HTTP Mesh listener & gossip).
+    /// [Legacy] Run a standalone Hive gateway Maildir daemon (superseded by `anix-agent daemon`).
+    #[command(hide = true)]
     Daemon {
         /// Unique logical node ID of this gateway (recorded in Anix-X-Route-Path).
         #[arg(long, default_value = "local-hive")]
@@ -103,7 +105,8 @@ pub enum HiveCommand {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Run an opt-in Agent Spawner Peer advertising `cap://spawn.<node_id>` & `cap://spawn.agent`.
+    /// [Legacy] Run a standalone Agent Spawner Peer (superseded by builtin spawner in `anix-agent daemon`).
+    #[command(hide = true)]
     Spawner {
         /// Host gateway node ID (advertises `spawn.<node_id>` and `spawn.agent`).
         #[arg(long, default_value = "local-hive")]
@@ -523,9 +526,11 @@ pub fn run(command: HiveCommand) -> ExitCode {
             match AgentSpawner::open(cfg) {
                 Ok(mut sp) => {
                     eprintln!(
-                        "anix-hive spawner ready (inbox={}, peer_card={})",
+                        "anix-agent hive spawner ready (inbox={}, peer_card={})",
                         sp.inbox_dir().display(),
-                        sp.peer_card_path().display()
+                        sp.peer_card_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "in-memory".into())
                     );
                     let shutdown = install_shutdown_handler();
                     sp.run_until(shutdown);
@@ -822,6 +827,20 @@ pub fn send_via_gateway(
     timeout_sec: u64,
     from: Option<&str>,
 ) -> Result<(i32, String), String> {
+    send_via_gateway_with_wakeup(gateway, target, body, wait, timeout_sec, from, None)
+}
+
+/// Same as [`send_via_gateway`], but immediately wakes an in-process [`crate::WakeSignal`]
+/// after delivering to the gateway Maildir so there is zero poll latency.
+pub fn send_via_gateway_with_wakeup(
+    gateway: &Path,
+    target: &str,
+    body: &str,
+    wait: bool,
+    timeout_sec: u64,
+    from: Option<&str>,
+    wakeup: Option<&crate::WakeSignal>,
+) -> Result<(i32, String), String> {
     let parsed_target = LogicalTarget::parse(target).map_err(|e| e.to_string())?;
     let reply_dir = if wait {
         Some(
@@ -866,6 +885,9 @@ pub fn send_via_gateway(
             "failed delivering to gateway `{}`: {err}",
             gateway.display()
         ));
+    }
+    if let Some(w) = wakeup {
+        w.notify();
     }
 
     let Some(ref rdir) = reply_dir else {
