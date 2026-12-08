@@ -1,0 +1,34 @@
+[package]
+name = "hive-auth"
+version.workspace = true
+edition = "2024"
+rust-version = "1.85"
+description = "Pure-Rust post-quantum identity (ML-DSA-65), key exchange (ML-KEM-768), capability ACL, APQT/1 transport, blind Relay E2E, and WebUI session auth for Anix"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.11", features = ["getrandom", "zeroize"] }
+getrandom = "0.3"
+hkdf = "0.13"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

@@ -60,6 +60,7 @@ export function App() {
     snapshot,
     wsStatus,
     authRequired,
+    markPaired,
     unlockWithToken,
     toasts,
     switchingSessionId,
@@ -758,6 +759,10 @@ export function App() {
 
       <AuthTokenModal
         open={authRequired}
+        onPaired={() => {
+          markPaired();
+          void hiveMesh.refresh();
+        }}
         onUnlock={async (token) => {
           const ok = await unlockWithToken(token);
           if (ok) {

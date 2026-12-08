@@ -24,17 +24,32 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use futures_util::{SinkExt, StreamExt, stream};
+use hive_auth::{
+    APQT_PREFACE, AclEngine, AclRule, Action, ClusterCa, EnrollRequest, IdentityStore,
+    PqClientPool, PqServerConfig, SignedCrl, VerifiedCaller, accept_pq_async, ct_eq,
+};
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::maildir;
+
+/// Transport security classification attached to every HTTP request by the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshTransportKind {
+    /// Arrived over an `APQT/1` post-quantum mutual-auth encrypted stream.
+    PqEncrypted,
+    /// Arrived over plaintext TCP on `:19001`.
+    PlaintextNetwork,
+    /// Arrived over local IPC (`host.web.sock`).
+    LocalIpc,
+}
 
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -121,6 +136,9 @@ pub struct NetworkReloadConfig {
     pub direct_reachable: bool,
     pub labels: BTreeMap<String, String>,
     pub taints: Vec<String>,
+    pub identity_dir: Option<PathBuf>,
+    pub require_pq_transport: bool,
+    pub acl_rules: Vec<AclRule>,
 }
 
 /// Dynamic local peer registration & live network hot-reload command (used by plugins, sidecars,
@@ -294,6 +312,20 @@ pub struct MeshSharedState {
     pub wakeup: Arc<WakeSignal>,
     workbench_web_sock: RwLock<Option<PathBuf>>,
     started_at: std::time::Instant,
+    /// Post-quantum node identity + cert + CRL-aware verifier (when enrolled).
+    pq_config: RwLock<Option<Arc<PqServerConfig>>>,
+    /// Optional Cluster CA handle (present only on the CA/primary node for `POST /v1/enroll`).
+    cluster_ca: RwLock<Option<Arc<Mutex<ClusterCa>>>>,
+    /// Identity store used to persist CA ticket burns & CRL updates.
+    identity_store: RwLock<Option<IdentityStore>>,
+    /// P1 #4b Default-Deny Capability ACL engine.
+    acl: RwLock<AclEngine>,
+    /// Enforce `APQT/1` encrypted transport for all protected Mesh endpoints when PQ identity is enrolled.
+    require_pq_transport: RwLock<bool>,
+    /// Keep-alive `APQT/1` HTTP/1.1 connection pool for outbound P2P requests.
+    pq_pool: Arc<PqClientPool>,
+    /// Dedicated channel carrying network-received envelopes with cryptographically verified `VerifiedCaller`.
+    remote_envelope_tx: RwLock<Option<mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>>,
 }
 
 impl MeshSharedState {
@@ -358,7 +390,87 @@ impl MeshSharedState {
             wakeup,
             workbench_web_sock: RwLock::new(None),
             started_at: std::time::Instant::now(),
+            pq_config: RwLock::new(None),
+            cluster_ca: RwLock::new(None),
+            identity_store: RwLock::new(None),
+            acl: RwLock::new(AclEngine::default()),
+            require_pq_transport: RwLock::new(true),
+            pq_pool: Arc::new(PqClientPool::new()),
+            remote_envelope_tx: RwLock::new(None),
         })
+    }
+
+    pub fn set_pq_auth(
+        &self,
+        pq_config: Option<Arc<PqServerConfig>>,
+        cluster_ca: Option<Arc<Mutex<ClusterCa>>>,
+        identity_store: Option<IdentityStore>,
+        require_pq_transport: bool,
+    ) {
+        if let Ok(mut g) = self.pq_config.write() {
+            *g = pq_config;
+        }
+        if let Ok(mut g) = self.cluster_ca.write() {
+            *g = cluster_ca;
+        }
+        if let Ok(mut g) = self.identity_store.write() {
+            *g = identity_store;
+        }
+        if let Ok(mut g) = self.require_pq_transport.write() {
+            *g = require_pq_transport;
+        }
+        self.pq_pool.clear();
+    }
+
+    pub fn pq_config(&self) -> Option<Arc<PqServerConfig>> {
+        self.pq_config.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn cluster_ca(&self) -> Option<Arc<Mutex<ClusterCa>>> {
+        self.cluster_ca.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn identity_store(&self) -> Option<IdentityStore> {
+        self.identity_store.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn pq_pool(&self) -> Arc<PqClientPool> {
+        Arc::clone(&self.pq_pool)
+    }
+
+    pub fn is_pq_required(&self) -> bool {
+        self.pq_config().is_some() && self.require_pq_transport.read().map(|g| *g).unwrap_or(true)
+    }
+
+    pub fn set_acl_rules(&self, rules: Vec<AclRule>) {
+        if let Ok(mut g) = self.acl.write() {
+            *g = AclEngine::new(rules);
+        }
+    }
+
+    pub fn acl_engine(&self) -> AclEngine {
+        self.acl.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_remote_envelope_tx(&self, tx: mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>) {
+        if let Ok(mut g) = self.remote_envelope_tx.write() {
+            *g = Some(tx);
+        }
+    }
+
+    pub fn send_remote_envelope_verified(
+        &self,
+        caller: VerifiedCaller,
+        env: MaildirEnvelope,
+    ) -> Result<(), Box<MaildirEnvelope>> {
+        if let Ok(guard) = self.remote_envelope_tx.read()
+            && let Some(ref tx) = *guard
+            && tx.send((caller, env.clone())).is_ok()
+        {
+            self.wakeup.notify();
+            return Ok(());
+        }
+        Err(Box::new(env))
     }
 
     pub fn set_workbench_web_sock(&self, path: PathBuf) {
@@ -514,6 +626,8 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
     Router::new()
         .route("/join.md", get(handle_join_md))
         .route("/v1/health", get(handle_health))
+        .route("/v1/enroll", post(handle_enroll))
+        .route("/v1/crl", get(handle_get_crl).post(handle_post_crl))
         .route("/v1/events", get(handle_events))
         .route("/v1/topology", get(handle_topology))
         .route("/v1/peers", get(handle_peers))
@@ -528,7 +642,70 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .with_state(state)
 }
 
-fn check_mesh_auth(headers: &HeaderMap, state: &MeshSharedState) -> Result<(), Response> {
+fn json_err(status: StatusCode, msg: &str) -> Response {
+    let body = serde_json::json!({ "ok": false, "error": msg });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+/// Authenticate the caller and evaluate the P1 #4b Default-Deny ACL engine for `action`.
+fn authenticate_and_authorize(
+    caller_ext: Option<&VerifiedCaller>,
+    transport_ext: Option<MeshTransportKind>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    state: &MeshSharedState,
+    action: &Action,
+) -> Result<VerifiedCaller, Response> {
+    let transport = transport_ext.unwrap_or(MeshTransportKind::LocalIpc);
+
+    // 1. Cryptographically verified caller from `APQT/1` mutual-auth handshake (or local IPC).
+    let caller = if let Some(c) = caller_ext {
+        c.clone()
+    } else if transport == MeshTransportKind::LocalIpc {
+        // Local IPC (`host.web.sock`) without network listener wrapper.
+        VerifiedCaller::LocalAdmin
+    } else if state.is_pq_required() {
+        // Plaintext network connection rejected when PQ identity is active!
+        return Err(json_err(
+            StatusCode::UPGRADE_REQUIRED,
+            "APQT/1 post-quantum mutual-auth transport required (use `anix-agent hive join <ticket>`)",
+        ));
+    } else {
+        // Legacy / un-enrolled compatibility mode: verify shared token in constant time,
+        // still enforcing hard local-only lockouts!
+        check_legacy_token(headers, query, state)?;
+        // Even in legacy token mode, a TCP network caller is NEVER LocalAdmin.
+        VerifiedCaller::RemoteNode {
+            node_id: headers
+                .get("x-hive-node-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("legacy-peer")
+                .to_owned(),
+            key_fp: "legacy-token".into(),
+            cert_serial: 0,
+            role: hive_auth::NodeRole::Admin,
+            tags: Vec::new(),
+        }
+    };
+
+    // 2. Evaluate P1 #4b ACL engine (includes hard lockouts for `MeshRegisterLocal` & `InternalAdmin`).
+    let decision = state.acl_engine().check(&caller, action);
+    if !decision.allowed {
+        return Err(json_err(StatusCode::FORBIDDEN, &decision.reason));
+    }
+    Ok(caller)
+}
+
+fn check_legacy_token(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    state: &MeshSharedState,
+) -> Result<(), Response> {
     let Some(expected) = state.token() else {
         return Ok(());
     };
@@ -543,16 +720,145 @@ fn check_mesh_auth(headers: &HeaderMap, state: &MeshSharedState) -> Result<(), R
                     v.strip_prefix("Bearer ")
                         .or_else(|| v.strip_prefix("bearer "))
                 })
+        })
+        .or_else(|| {
+            query.and_then(|q| {
+                q.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == "token").then_some(v)
+                })
+            })
         });
-    if supplied == Some(expected.as_str()) {
+    if supplied.is_some_and(|s| ct_eq(s.as_bytes(), expected.as_bytes())) {
         Ok(())
     } else {
-        Err((
+        Err(json_err(
             StatusCode::UNAUTHORIZED,
+            "invalid or missing hive token",
+        ))
+    }
+}
+
+async fn handle_enroll(State(state): State<Arc<MeshSharedState>>, body: Bytes) -> Response {
+    let Some(ca_arc) = state.cluster_ca() else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            "this node is not a Cluster CA (run `anix-agent hive invite` on the primary host)",
+        );
+    };
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "post-quantum identity not initialized on CA host",
+        );
+    };
+    let req: EnrollRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!("malformed EnrollRequest JSON: {err}"),
+            );
+        }
+    };
+    let res = {
+        let Ok(mut ca) = ca_arc.lock() else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "CA lock poisoned");
+        };
+        let out = ca.process_enroll_request(&req, &pq_cfg.identity.kem);
+        if out.is_ok()
+            && let Some(store) = state.identity_store()
+        {
+            let _ = store.save_cluster_ca(&ca);
+        }
+        out
+    };
+    match res {
+        Ok((resp, _cert)) => (
+            StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
-            r#"{"ok":false,"error":"invalid or missing hive token"}"#,
+            serde_json::to_vec(&resp).unwrap_or_default(),
         )
-            .into_response())
+            .into_response(),
+        Err(err) => json_err(StatusCode::FORBIDDEN, &err.to_string()),
+    }
+}
+
+async fn handle_get_crl(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let crl = pq_cfg.verifier.current_crl();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&crl).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_post_crl(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let crl: SignedCrl = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, &format!("bad CRL JSON: {err}")),
+    };
+    match pq_cfg.verifier.update_crl(crl.clone()) {
+        Ok(advanced) => {
+            if advanced {
+                if let Some(store) = state.identity_store() {
+                    let _ = store.save_crl(&crl);
+                }
+                if let Some(ref cb) = pq_cfg.on_crl_updated {
+                    cb(&crl);
+                }
+            }
+            let payload = serde_json::json!({
+                "ok": true,
+                "advanced": advanced,
+                "crl_rev": pq_cfg.verifier.crl_rev(),
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            )
+                .into_response()
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
@@ -594,9 +900,18 @@ async fn handle_health(State(state): State<Arc<MeshSharedState>>) -> Response {
 
 async fn handle_topology(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
         return resp;
     }
     let bytes = state
@@ -613,8 +928,20 @@ async fn handle_topology(
         .into_response()
 }
 
-async fn handle_peers(State(state): State<Arc<MeshSharedState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+async fn handle_peers(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
         return resp;
     }
     let ann = state.self_announcement.read().map(|g| g.clone()).ok();
@@ -627,8 +954,20 @@ async fn handle_peers(State(state): State<Arc<MeshSharedState>>, headers: Header
         .into_response()
 }
 
-async fn handle_events(State(state): State<Arc<MeshSharedState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+async fn handle_events(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
         return resp;
     }
     let rx = state.sse_tx.subscribe();
@@ -666,14 +1005,50 @@ async fn handle_events(State(state): State<Arc<MeshSharedState>>, headers: Heade
 
 async fn handle_gossip(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
-        return resp;
-    }
+    let verified_caller = match authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     match serde_json::from_slice::<PeerAnnouncement>(&body) {
-        Ok(remote) => {
+        Ok(mut remote) => {
+            // Bind announced node_id to cryptographically verified peer cert when using PQ auth!
+            if let VerifiedCaller::RemoteNode {
+                ref node_id,
+                ref key_fp,
+                ..
+            } = verified_caller
+                && key_fp != "legacy-token"
+                && !remote.node_id.eq_ignore_ascii_case(node_id)
+            {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    &format!(
+                        "gossip node_id `{}` does not match verified certificate `{node_id}`",
+                        remote.node_id
+                    ),
+                );
+            }
+            if let VerifiedCaller::RemoteNode {
+                ref node_id,
+                ref key_fp,
+                ..
+            } = verified_caller
+                && key_fp != "legacy-token"
+            {
+                remote.node_id = node_id.clone();
+            }
             let _ = state.gossip_tx.send(remote);
             state.wakeup.notify();
             let mine = state.self_announcement.read().map(|g| g.clone()).ok();
@@ -685,24 +1060,26 @@ async fn handle_gossip(
             )
                 .into_response()
         }
-        Err(err) => {
-            let resp = serde_json::json!({"ok": false, "error": format!("bad gossip JSON: {err}")});
-            (
-                StatusCode::BAD_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                serde_json::to_vec(&resp).unwrap_or_default(),
-            )
-                .into_response()
-        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &format!("bad gossip JSON: {err}")),
     }
 }
 
 async fn handle_register_peer(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+    // Hard-locked to LocalAdmin only (never reachable over network `:19001`).
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshRegisterLocal,
+    ) {
         return resp;
     }
     match serde_json::from_slice::<RegisterPeerPayload>(&body) {
@@ -718,25 +1095,29 @@ async fn handle_register_peer(
             )
                 .into_response()
         }
-        Err(err) => {
-            let resp =
-                serde_json::json!({"ok": false, "error": format!("bad PeerCard JSON: {err}")});
-            (
-                StatusCode::BAD_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                serde_json::to_vec(&resp).unwrap_or_default(),
-            )
-                .into_response()
-        }
+        Err(err) => json_err(
+            StatusCode::BAD_REQUEST,
+            &format!("bad PeerCard JSON: {err}"),
+        ),
     }
 }
 
 async fn handle_unregister_peer(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+    // Hard-locked to LocalAdmin only (never reachable over network `:19001`).
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshRegisterLocal,
+    ) {
         return resp;
     }
     state.unregister_local_peer(id.clone());
@@ -751,58 +1132,117 @@ async fn handle_unregister_peer(
 
 async fn handle_envelope(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
-        return resp;
-    }
+    // Require authenticated mesh transport first; fine-grained capability ACL is evaluated below.
+    let verified_caller = match authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     match serde_json::from_slice::<MaildirEnvelope>(&body) {
         Ok(env) => {
-            let dir = state.inbox_dir.clone();
-            let res = tokio::task::spawn_blocking(move || maildir::deliver_maildir(&dir, &env))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(format!("task join error: {e}"))));
-            match res {
-                Ok(_) => {
-                    state.wakeup.notify();
-                    (
-                        StatusCode::ACCEPTED,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        r#"{"ok":true}"#,
-                    )
-                        .into_response()
+            // Early capability ACL check at the HTTP boundary (returns 403 immediately for unauthorized remote calls).
+            if !verified_caller.is_local()
+                && let Some(action) = action_for_envelope(&env, &state.node_id)
+            {
+                let dec = state.acl_engine().check(&verified_caller, &action);
+                if !dec.allowed {
+                    return json_err(StatusCode::FORBIDDEN, &dec.reason);
                 }
-                Err(err) => {
-                    let resp = serde_json::json!({"ok": false, "error": format!("inbox write failed: {err}")});
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        serde_json::to_vec(&resp).unwrap_or_default(),
-                    )
-                        .into_response()
+            }
+            // Prefer verified remote channel so `HiveGateway` preserves `VerifiedCaller` provenance
+            // without mixing remote network traffic into the trusted local CLI Maildir!
+            match state.send_remote_envelope_verified(verified_caller, env) {
+                Ok(()) => (
+                    StatusCode::ACCEPTED,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"ok":true}"#,
+                )
+                    .into_response(),
+                Err(env) => {
+                    let dir = state.inbox_dir.clone();
+                    let res =
+                        tokio::task::spawn_blocking(move || maildir::deliver_maildir(&dir, &env))
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(std::io::Error::other(format!("task join error: {e}")))
+                            });
+                    match res {
+                        Ok(_) => {
+                            state.wakeup.notify();
+                            (
+                                StatusCode::ACCEPTED,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                r#"{"ok":true}"#,
+                            )
+                                .into_response()
+                        }
+                        Err(err) => json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("inbox write failed: {err}"),
+                        ),
+                    }
                 }
             }
         }
-        Err(err) => {
-            let resp =
-                serde_json::json!({"ok": false, "error": format!("bad envelope JSON: {err}")});
-            (
-                StatusCode::BAD_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                serde_json::to_vec(&resp).unwrap_or_default(),
-            )
-                .into_response()
+        Err(err) => json_err(
+            StatusCode::BAD_REQUEST,
+            &format!("bad envelope JSON: {err}"),
+        ),
+    }
+}
+
+/// Derive the P1 #4b [`Action`] required for a routed `MaildirEnvelope`.
+pub fn action_for_envelope(env: &MaildirEnvelope, local_node_id: &str) -> Option<Action> {
+    let meta = hive_router::RoutingMeta::from_headers(&env.headers).ok()?;
+    match meta.target {
+        hive_router::LogicalTarget::Capability(cap) => Some(Action::Capability(cap)),
+        hive_router::LogicalTarget::Peer(peer) => {
+            // Direct `peer://<self>` ping probes (`anix-agent hive ping`) map to `cap:ping.<self>`
+            // when body looks like a ping or empty; otherwise require `cap:peer.<target>`.
+            if peer.eq_ignore_ascii_case(local_node_id)
+                && (env.body.trim().is_empty() || env.body.trim().starts_with("ping"))
+            {
+                Some(Action::Capability(format!(
+                    "ping.{}",
+                    local_node_id.to_ascii_lowercase()
+                )))
+            } else {
+                Some(Action::Capability(format!(
+                    "peer.{}",
+                    peer.to_ascii_lowercase()
+                )))
+            }
         }
+        hive_router::LogicalTarget::Swarm(capability) => Some(Action::Capability(capability)),
     }
 }
 
 async fn handle_reply(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth(&headers, &state) {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
         return resp;
     }
     match serde_json::from_slice::<MaildirEnvelope>(&body) {
@@ -821,55 +1261,14 @@ async fn handle_reply(
                     )
                         .into_response()
                 }
-                Err(err) => {
-                    let resp = serde_json::json!({"ok": false, "error": format!("reply write failed: {err}")});
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        serde_json::to_vec(&resp).unwrap_or_default(),
-                    )
-                        .into_response()
-                }
+                Err(err) => json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("reply write failed: {err}"),
+                ),
             }
         }
-        Err(err) => {
-            let resp = serde_json::json!({"ok": false, "error": format!("bad reply JSON: {err}")});
-            (
-                StatusCode::BAD_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                serde_json::to_vec(&resp).unwrap_or_default(),
-            )
-                .into_response()
-        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &format!("bad reply JSON: {err}")),
     }
-}
-
-fn check_mesh_auth_with_query(
-    headers: &HeaderMap,
-    query: Option<&str>,
-    state: &MeshSharedState,
-) -> Result<(), Response> {
-    if check_mesh_auth(headers, state).is_ok() {
-        return Ok(());
-    }
-    if let Some(expected) = state.token()
-        && let Some(q) = query
-    {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "token"
-                && v == expected.as_str()
-            {
-                return Ok(());
-            }
-        }
-    }
-    Err((
-        StatusCode::UNAUTHORIZED,
-        [(header::CONTENT_TYPE, "application/json")],
-        r#"{"ok":false,"error":"invalid or missing hive token"}"#,
-    )
-        .into_response())
 }
 
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {
@@ -941,7 +1340,18 @@ async fn handle_workbench_http(
     AxumPath(rest): AxumPath<String>,
     req: Request,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth_with_query(req.headers(), req.uri().query(), &state) {
+    let caller_ext = req.extensions().get::<VerifiedCaller>().cloned();
+    let transport_ext = req.extensions().get::<MeshTransportKind>().copied();
+    let clean_rest = rest.trim_start_matches('/');
+    let required_action = Action::for_workbench_http(req.method().as_str(), clean_rest);
+    if let Err(resp) = authenticate_and_authorize(
+        caller_ext.as_ref(),
+        transport_ext,
+        req.headers(),
+        req.uri().query(),
+        &state,
+        &required_action,
+    ) {
         return resp;
     }
     let Some(web_sock) = state.workbench_web_sock() else {
@@ -1031,13 +1441,23 @@ async fn handle_workbench_http(
 
 async fn handle_workbench_ws(
     State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
     headers: HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_mesh_auth_with_query(&headers, uri.query(), &state) {
-        return resp;
-    }
+    let verified_caller = match authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        uri.query(),
+        &state,
+        &Action::WorkbenchRead,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let Some(web_sock) = state.workbench_web_sock() else {
         return (
             StatusCode::NOT_FOUND,
@@ -1062,13 +1482,18 @@ async fn handle_workbench_ws(
     };
     let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
-    ws.on_upgrade(move |client_ws| bridge_workbench_ws(client_ws, upstream_stream, target_uri))
+    let acl = state.acl_engine();
+    ws.on_upgrade(move |client_ws| {
+        bridge_workbench_ws(client_ws, upstream_stream, target_uri, verified_caller, acl)
+    })
 }
 
 async fn bridge_workbench_ws(
     client_ws: WebSocket,
     upstream_stream: WorkbenchUpstream,
     target_uri: String,
+    caller: VerifiedCaller,
+    acl: AclEngine,
 ) {
     use tokio_tungstenite::tungstenite::Message as TungMsg;
 
@@ -1078,11 +1503,39 @@ async fn bridge_workbench_ws(
     };
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let (to_client_tx, mut to_client_rx) = tokio::sync::mpsc::unbounded_channel::<AxumWsMsg>();
 
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = to_client_rx.recv().await {
+            if client_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let err_tx = to_client_tx.clone();
     let c2u = async {
         while let Some(Ok(msg)) = client_rx.next().await {
             let mapped = match msg {
-                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
+                AxumWsMsg::Text(t) => {
+                    // Enforce per-command P1 #4b ACL on remote Workbench WS frames!
+                    if !caller.is_local()
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(t.as_str())
+                        && let Some(cmd_type) = val.get("type").and_then(|v| v.as_str())
+                    {
+                        let act = Action::for_workbench_ws_command(cmd_type);
+                        let dec = acl.check(&caller, &act);
+                        if !dec.allowed {
+                            let notice = serde_json::json!({
+                                "type": "error",
+                                "message": format!("ACL denied: {}", dec.reason),
+                            });
+                            let _ = err_tx.send(AxumWsMsg::Text(notice.to_string().into()));
+                            continue;
+                        }
+                    }
+                    TungMsg::Text(t.as_str().into())
+                }
                 AxumWsMsg::Binary(b) => TungMsg::Binary(b),
                 AxumWsMsg::Ping(p) => TungMsg::Ping(p),
                 AxumWsMsg::Pong(p) => TungMsg::Pong(p),
@@ -1105,12 +1558,12 @@ async fn bridge_workbench_ws(
                 TungMsg::Ping(p) => AxumWsMsg::Ping(p),
                 TungMsg::Pong(p) => AxumWsMsg::Pong(p),
                 TungMsg::Close(_) => {
-                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                    let _ = to_client_tx.send(AxumWsMsg::Close(None));
                     break;
                 }
                 TungMsg::Frame(_) => continue,
             };
-            if client_tx.send(mapped).await.is_err() {
+            if to_client_tx.send(mapped).is_err() {
                 break;
             }
         }
@@ -1120,6 +1573,7 @@ async fn bridge_workbench_ws(
         _ = c2u => {}
         _ = u2c => {}
     }
+    writer_task.abort();
 }
 
 /// Running standalone Axum Mesh HTTP server bound to a TCP socket.
@@ -1205,16 +1659,28 @@ impl MeshHttpServer {
                 let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
                     return;
                 };
-                let app = build_mesh_router(Arc::clone(&router_state)).merge(
+                let base_app = build_mesh_router(Arc::clone(&router_state)).merge(
                     Router::new()
                         .route("/", get(handle_join_md))
-                        .with_state(router_state),
+                        .with_state(Arc::clone(&router_state)),
                 );
-                let _ = axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
+                let mut shutdown_rx = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _peer_addr)) = accepted else {
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let app = base_app.clone();
+                            let state = Arc::clone(&router_state);
+                            tokio::spawn(async move {
+                                serve_mesh_tcp_connection(stream, app, state).await;
+                            });
+                        }
+                    }
+                }
             });
         });
 
@@ -1273,6 +1739,49 @@ impl Drop for MeshHttpServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+async fn serve_mesh_tcp_connection(
+    stream: tokio::net::TcpStream,
+    base_app: Router,
+    state: Arc<MeshSharedState>,
+) {
+    let mut peek_buf = [0u8; 5];
+    let peek_n =
+        match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut peek_buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return,
+        };
+
+    if peek_n == APQT_PREFACE.len() && &peek_buf == APQT_PREFACE {
+        let Some(pq_cfg) = state.pq_config() else {
+            return;
+        };
+        let Ok(pq_stream) = tokio::time::timeout(
+            Duration::from_secs(10),
+            accept_pq_async(stream, &pq_cfg, false),
+        )
+        .await
+        .unwrap_or_else(|_| Err(hive_auth::AuthError::Handshake("handshake timeout".into()))) else {
+            return;
+        };
+        let verified_caller = pq_stream.peer().caller.clone();
+        let conn_app = base_app
+            .layer(Extension(verified_caller))
+            .layer(Extension(MeshTransportKind::PqEncrypted));
+        let svc = hyper_util::service::TowerToHyperService::new(conn_app);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(pq_stream), svc)
+            .with_upgrades()
+            .await;
+    } else {
+        let conn_app = base_app.layer(Extension(MeshTransportKind::PlaintextNetwork));
+        let svc = hyper_util::service::TowerToHyperService::new(conn_app);
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+            .with_upgrades()
+            .await;
     }
 }
 
@@ -1352,6 +1861,59 @@ pub fn post_json(
     Ok((status, resp_body))
 }
 
+/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway, using pooled
+/// Keep-Alive `APQT/1` encrypted transport when `pq_cfg` is provided.
+pub fn post_json_with_pq(
+    endpoint: &str,
+    path: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    body: &[u8],
+    timeout_ms: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    if let Some(cfg) = pq_cfg {
+        let host_port = parse_mesh_host_port(endpoint)?;
+        let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
+        if let Some(pool) = pq_pool {
+            return pool.request_json(&host_port, "POST", path, body, cfg, timeout);
+        }
+        let one_shot = PqClientPool::new();
+        return one_shot.request_json(&host_port, "POST", path, body, cfg, timeout);
+    }
+    post_json(endpoint, path, token, body, timeout_ms)
+}
+
+/// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope` (PQ-aware).
+pub fn send_remote_envelope_pq(
+    endpoint: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    envelope: &MaildirEnvelope,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let payload =
+        serde_json::to_vec(envelope).map_err(|e| format!("failed encoding envelope JSON: {e}"))?;
+    let (status, resp_body) = post_json_with_pq(
+        endpoint,
+        "/v1/envelope",
+        token,
+        pq_cfg,
+        pq_pool,
+        &payload,
+        timeout_ms,
+    )?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote gateway `{endpoint}` rejected envelope (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
+}
+
 /// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope`.
 pub fn send_remote_envelope(
     endpoint: &str,
@@ -1359,14 +1921,34 @@ pub fn send_remote_envelope(
     envelope: &MaildirEnvelope,
     timeout_ms: u64,
 ) -> Result<(), String> {
+    send_remote_envelope_pq(endpoint, token, None, None, envelope, timeout_ms)
+}
+
+/// Deliver a correlated reply back to a remote Hive gateway via `POST /v1/reply` (PQ-aware).
+pub fn send_remote_reply_pq(
+    endpoint: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    reply: &MaildirEnvelope,
+    timeout_ms: u64,
+) -> Result<(), String> {
     let payload =
-        serde_json::to_vec(envelope).map_err(|e| format!("failed encoding envelope JSON: {e}"))?;
-    let (status, resp_body) = post_json(endpoint, "/v1/envelope", token, &payload, timeout_ms)?;
+        serde_json::to_vec(reply).map_err(|e| format!("failed encoding reply JSON: {e}"))?;
+    let (status, resp_body) = post_json_with_pq(
+        endpoint,
+        "/v1/reply",
+        token,
+        pq_cfg,
+        pq_pool,
+        &payload,
+        timeout_ms,
+    )?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!(
-            "remote gateway `{endpoint}` rejected envelope (HTTP {status}): {}",
+            "remote gateway `{endpoint}` rejected reply (HTTP {status}): {}",
             String::from_utf8_lossy(&resp_body).trim()
         ))
     }
@@ -1379,28 +1961,28 @@ pub fn send_remote_reply(
     reply: &MaildirEnvelope,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let payload =
-        serde_json::to_vec(reply).map_err(|e| format!("failed encoding reply JSON: {e}"))?;
-    let (status, resp_body) = post_json(endpoint, "/v1/reply", token, &payload, timeout_ms)?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "remote gateway `{endpoint}` rejected reply (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+    send_remote_reply_pq(endpoint, token, None, None, reply, timeout_ms)
 }
 
-/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`).
-pub fn gossip_with_seed(
+/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware).
+pub fn gossip_with_seed_pq(
     seed_endpoint: &str,
     token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
     mine: &PeerAnnouncement,
 ) -> Result<PeerAnnouncement, String> {
     let payload =
         serde_json::to_vec(mine).map_err(|e| format!("failed encoding gossip JSON: {e}"))?;
-    let (status, resp_body) = post_json(seed_endpoint, "/v1/gossip", token, &payload, 5_000)?;
+    let (status, resp_body) = post_json_with_pq(
+        seed_endpoint,
+        "/v1/gossip",
+        token,
+        pq_cfg,
+        pq_pool,
+        &payload,
+        5_000,
+    )?;
     if !(200..300).contains(&status) {
         return Err(format!(
             "gossip with `{seed_endpoint}` failed (HTTP {status}): {}",
@@ -1409,6 +1991,61 @@ pub fn gossip_with_seed(
     }
     serde_json::from_slice::<PeerAnnouncement>(&resp_body)
         .map_err(|e| format!("invalid gossip response from `{seed_endpoint}`: {e}"))
+}
+
+/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`).
+pub fn gossip_with_seed(
+    seed_endpoint: &str,
+    token: Option<&str>,
+    mine: &PeerAnnouncement,
+) -> Result<PeerAnnouncement, String> {
+    gossip_with_seed_pq(seed_endpoint, token, None, None, mine)
+}
+
+/// Send an encrypted `EnrollRequest` to a seed CA's `POST /v1/enroll` endpoint.
+pub fn enroll_with_seed(
+    seed_endpoint: &str,
+    req: &EnrollRequest,
+    timeout_ms: u64,
+) -> Result<hive_auth::EnrollResponse, String> {
+    let payload =
+        serde_json::to_vec(req).map_err(|e| format!("failed encoding EnrollRequest JSON: {e}"))?;
+    let (status, resp_body) = post_json(seed_endpoint, "/v1/enroll", None, &payload, timeout_ms)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "enrollment with `{seed_endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ));
+    }
+    serde_json::from_slice::<hive_auth::EnrollResponse>(&resp_body)
+        .map_err(|e| format!("invalid EnrollResponse from `{seed_endpoint}`: {e}"))
+}
+
+/// Push a signed `SignedCrl` revocation update to a peer (`POST /v1/crl`) over `APQT/1`.
+pub fn push_crl_to_peer(
+    peer_endpoint: &str,
+    pq_cfg: &PqServerConfig,
+    pq_pool: Option<&PqClientPool>,
+    crl: &SignedCrl,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(crl).map_err(|e| format!("failed encoding CRL JSON: {e}"))?;
+    let (status, resp_body) = post_json_with_pq(
+        peer_endpoint,
+        "/v1/crl",
+        None,
+        Some(pq_cfg),
+        pq_pool,
+        &payload,
+        5_000,
+    )?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "CRL push to `{peer_endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
 }
 
 /// Generate a ready-to-paste Markdown join guide for Windows/macOS/Linux peers.

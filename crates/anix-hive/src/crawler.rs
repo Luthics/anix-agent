@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hive_auth::{PqClientPool, PqServerConfig, connect_pq_sync};
 use serde::{Deserialize, Serialize};
 
 use crate::mesh_http::{MeshSharedState, RouteEventRecord, TopologyPeerView, TopologySnapshot};
@@ -500,6 +501,8 @@ pub fn crawl_mesh_from_shared(
         &mut queue,
     );
 
+    let pq_cfg = shared.pq_config();
+    let pq_pool = shared.pq_pool();
     let mut gateways_crawled = 1usize;
     crawl_queue(
         &mut queue,
@@ -507,6 +510,8 @@ pub fn crawl_mesh_from_shared(
         &mut gateways_crawled,
         Some(&local_id),
         token.as_deref(),
+        pq_cfg.as_deref(),
+        Some(pq_pool.as_ref()),
         &mut nodes,
         &mut edges,
         &mut events,
@@ -570,6 +575,8 @@ pub fn crawl_mesh(entry: &str, token: Option<&str>) -> GlobalMeshView {
         &mut gateways_crawled,
         None,
         token,
+        None,
+        None,
         &mut nodes,
         &mut edges,
         &mut events,
@@ -595,6 +602,8 @@ fn crawl_queue(
     gateways_crawled: &mut usize,
     local_node_id: Option<&str>,
     token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
     nodes: &mut BTreeMap<String, MeshNode>,
     edges: &mut BTreeMap<(String, String), MeshEdge>,
     events: &mut Vec<MeshEvent>,
@@ -604,7 +613,7 @@ fn crawl_queue(
         if *gateways_crawled >= MAX_CRAWL_NODES {
             break;
         }
-        match fetch_node_topology(&host_port, token) {
+        match fetch_node_topology(&host_port, token, pq_cfg, pq_pool) {
             Ok(NodeFetch::Full(topo)) => {
                 *gateways_crawled += 1;
                 ingest_topology(
@@ -738,8 +747,13 @@ enum NodeFetch {
     HealthOnly(RemoteHealth),
 }
 
-fn fetch_node_topology(host_port: &str, token: Option<&str>) -> Result<NodeFetch, String> {
-    match http_get(host_port, "/v1/topology", token) {
+fn fetch_node_topology(
+    host_port: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+) -> Result<NodeFetch, String> {
+    match http_get_pq(host_port, "/v1/topology", token, pq_cfg, pq_pool) {
         Ok((200, body)) => {
             let topo: RemoteTopology =
                 serde_json::from_slice(&body).map_err(|e| format!("bad /v1/topology JSON: {e}"))?;
@@ -760,6 +774,23 @@ fn fetch_node_topology(host_port: &str, token: Option<&str>) -> Result<NodeFetch
         )),
         Err(err) => Err(err),
     }
+}
+
+fn http_get_pq(
+    host_port: &str,
+    path: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+) -> Result<(u16, Vec<u8>), String> {
+    if let Some(cfg) = pq_cfg {
+        if let Some(pool) = pq_pool {
+            return pool.request_json(host_port, "GET", path, &[], cfg, CRAWL_TIMEOUT);
+        }
+        let one_shot = PqClientPool::new();
+        return one_shot.request_json(host_port, "GET", path, &[], cfg, CRAWL_TIMEOUT);
+    }
+    http_get(host_port, path, token)
 }
 
 fn http_get(host_port: &str, path: &str, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
@@ -808,7 +839,17 @@ fn http_get(host_port: &str, path: &str, token: Option<&str>) -> Result<(u16, Ve
 pub fn subscribe_upstream_sse(
     entry: &str,
     token: Option<&str>,
-    mut on_push: impl FnMut() -> bool,
+    on_push: impl FnMut() -> bool,
+) -> Result<(), String> {
+    subscribe_upstream_sse_pq(entry, token, None, on_push)
+}
+
+/// Subscribe to an upstream gateway's `GET /v1/events` SSE stream over `APQT/1` when `pq_cfg` is provided.
+pub fn subscribe_upstream_sse_pq(
+    entry: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    on_push: impl FnMut() -> bool,
 ) -> Result<(), String> {
     let host_port = normalize_host_port(entry)?;
     let addr = host_port
@@ -816,11 +857,26 @@ pub fn subscribe_upstream_sse(
         .map_err(|e| format!("resolve failed: {e}"))?
         .next()
         .ok_or_else(|| "no resolved address".to_string())?;
-    let mut stream =
+    let stream =
         TcpStream::connect_timeout(&addr, CRAWL_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(CRAWL_TIMEOUT));
 
+    if let Some(cfg) = pq_cfg {
+        let pq_stream = connect_pq_sync(stream, cfg)
+            .map_err(|e| format!("APQT/1 handshake for SSE failed: {e}"))?;
+        run_sse_stream(pq_stream, &host_port, None, on_push)
+    } else {
+        run_sse_stream(stream, &host_port, token, on_push)
+    }
+}
+
+fn run_sse_stream<S: Read + Write>(
+    mut stream: S,
+    host_port: &str,
+    token: Option<&str>,
+    mut on_push: impl FnMut() -> bool,
+) -> Result<(), String> {
     let mut req = format!(
         "GET /v1/events HTTP/1.1\r\nHost: {host_port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
     );

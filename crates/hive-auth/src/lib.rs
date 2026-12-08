@@ -1,0 +1,34 @@
+//! Pure-Rust Post-Quantum Authentication, Authorization, and Encrypted Transport for Anix Hive & WebUI.
+//!
+//! Cryptographic suite (zero Ed25519, zero C/CMake dependencies):
+//! - Identity & Signatures: **ML-DSA-65** (FIPS 204)
+//! - Key Exchange / KEM: **ML-KEM-768** (FIPS 203)
+//! - Authenticated Encryption: **ChaCha20-Poly1305** (RFC 8439)
+//! - Key Derivation / Hashing: **HKDF-SHA256** / **SHA-256**
+
+pub mod acl;
+pub mod cert;
+pub mod crypto;
+pub mod relay_e2e;
+pub mod transport;
+pub mod web_auth;
+
+pub use acl::{AclDecision, AclEngine, AclRule, Action, VerifiedCaller};
+pub use cert::{
+    CertVerifier, ClusterCa, ClusterRootPub, CrlPayload, EnrollRequest, EnrollResponse,
+    EnrollmentTicket, IdentityStore, IssuedCertRecord, NodeCert, NodeCertPayload, NodeIdentity,
+    NodeRole, SignedCrl, TicketPayload, default_identity_dir, now_unix_secs,
+};
+pub use crypto::{
+    AuthError, KemKeypair, KemPublicKey, KeyAlg, SigningKeypair, SigningPublicKey, aead_open,
+    aead_seal, ct_eq, hkdf_sha256, random_bytes, sha256, sha256_hex, short_fp,
+};
+pub use relay_e2e::{RelayChallenge, RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache};
+pub use transport::{
+    APQT_PREFACE, AsyncPqStream, PqClientPool, PqHandshakeResult, PqServerConfig, PqSyncStream,
+    accept_pq_async, accept_pq_sync, connect_pq_async, connect_pq_sync,
+};
+pub use web_auth::{
+    OneTimeLoginTicket, PairingChallengeView, PairingStatus, SESSION_COOKIE_NAME, WebAuthManager,
+    WebSessionRecord, extract_cookie,
+};

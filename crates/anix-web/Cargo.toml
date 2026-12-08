@@ -12,6 +12,7 @@ anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+hive-auth = { path = "../hive-auth" }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 mime_guess = "2"

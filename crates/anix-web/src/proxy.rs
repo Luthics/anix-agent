@@ -18,6 +18,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
+use hive_auth::{WebAuthManager, ct_eq};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -35,6 +36,10 @@ type UpstreamStream = tokio::net::TcpStream;
 #[derive(Clone, Debug)]
 pub struct ProxyState {
     pub web_sock: PathBuf,
+    /// When `true` (non-loopback bind without `--no-auth`), require valid `HttpOnly` session cookie
+    /// (or explicit legacy token fallback).
+    pub auth_required: bool,
+    pub web_auth: Arc<WebAuthManager>,
     pub auth_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
 }
@@ -137,28 +142,65 @@ fn query_token_from_uri(uri: &Uri) -> Option<&str> {
     None
 }
 
+fn is_public_auth_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/auth/status"
+            | "/api/auth/pair/start"
+            | "/api/auth/pair/poll"
+            | "/api/auth/logout"
+            | "/auth/redeem"
+    )
+}
+
+fn is_local_only_path(path: &str) -> bool {
+    path.starts_with("/api/internal/")
+        || path == "/api/internal"
+        || path == "/api/auth/approve"
+        || path == "/api/auth/login-ticket"
+        || path.starts_with("/api/hive/register")
+}
+
 fn check_proxy_auth(
-    auth_token: Option<&String>,
+    state: &ProxyState,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), Response> {
-    let Some(expected) = auth_token.map(String::as_str) else {
+    if !state.auth_required && state.auth_token.is_none() {
         return Ok(());
-    };
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        && auth == expected
+    }
+    // 1. Primary browser auth: `HttpOnly; SameSite=Strict` session cookie (auto-reloaded on mtime).
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
     {
         return Ok(());
     }
-    if query_token == Some(expected) {
-        return Ok(());
+    // 2. Explicit legacy token fallback (Bearer header or query param, constant-time).
+    if let Some(expected) = state.auth_token.as_deref().map(String::as_str) {
+        if let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            && ct_eq(auth.as_bytes(), expected.as_bytes())
+        {
+            return Ok(());
+        }
+        if let Some(qt) = query_token
+            && ct_eq(qt.as_bytes(), expected.as_bytes())
+        {
+            return Ok(());
+        }
     }
+    let body = serde_json::json!({
+        "ok": false,
+        "error": "authentication required",
+        "auth_mode": "pairing",
+        "legacy_token_enabled": state.auth_token.is_some(),
+    });
     Err((
         StatusCode::UNAUTHORIZED,
-        "unauthorized: missing or invalid token",
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
     )
         .into_response())
 }
@@ -226,7 +268,7 @@ async fn ws_proxy_handler(
     Query(q): Query<TokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_proxy_auth(state.auth_token.as_deref(), &headers, q.token.as_deref()) {
+    if let Err(resp) = check_proxy_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
     let (upstream_stream, upstream_token) = match connect_internal_web_socket(&state.web_sock).await
@@ -307,11 +349,20 @@ async fn bridge_websocket(
 
 async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/api/internal/") {
+    if path.starts_with("/api/internal/") || path == "/api/internal" {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if is_local_only_path(path) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":false,"error":"endpoint restricted to local IPC (host.web.sock)"}"#,
+        )
+            .into_response();
     }
     if req.method() == axum::http::Method::GET
         && !path.starts_with("/api/")
+        && !path.starts_with("/auth/")
         && !path.starts_with("/v1/")
         && !path.starts_with("/ws")
         && path != "/join.md"
@@ -319,11 +370,8 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         return crate::server::serve_ui_index(state.dev_ui_dir.as_deref());
     }
     if path.starts_with("/api/")
-        && let Err(resp) = check_proxy_auth(
-            state.auth_token.as_deref(),
-            req.headers(),
-            query_token_from_uri(req.uri()),
-        )
+        && !is_public_auth_path(path)
+        && let Err(resp) = check_proxy_auth(&state, req.headers(), query_token_from_uri(req.uri()))
     {
         return resp;
     }
@@ -451,6 +499,8 @@ mod tests {
         let proxy_addr = proxy_listener.local_addr().unwrap();
         let proxy_app = build_proxy_router(ProxyState {
             web_sock: web_sock.clone(),
+            auth_required: false,
+            web_auth: Arc::new(WebAuthManager::open(None, None)),
             auth_token: None,
             dev_ui_dir: None,
         });

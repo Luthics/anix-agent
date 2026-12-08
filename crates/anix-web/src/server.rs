@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt, stream};
+use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 use rust_embed::Embed;
 use serde::Deserialize;
 use workbench_proto::{ClientCommand, CreateSessionRequest, HostInfo, ServerEvent};
@@ -40,6 +41,12 @@ pub struct HiveWebState {
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub engine: WorkbenchEngine,
+    /// Require browser session cookie (or explicit legacy token) for `/api/*` and `/ws*`.
+    pub auth_required: bool,
+    /// True ONLY on the local IPC (`host.web.sock`) listener; unlocks `/api/auth/approve`,
+    /// `/api/auth/login-ticket`, and `/api/internal/shutdown`.
+    pub local_ipc: bool,
+    pub web_auth: Arc<WebAuthManager>,
     pub auth_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
     pub hive: Option<HiveWebState>,
@@ -84,23 +91,41 @@ fn check_auth(
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), Response> {
-    let Some(expected) = state.auth_token.as_deref() else {
+    if !state.auth_required && state.auth_token.is_none() {
         return Ok(());
-    };
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        && auth == expected.as_str()
+    }
+    // 1. Primary Human Browser Auth: `HttpOnly; SameSite=Strict` session cookie.
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && state.web_auth.verify_cookie_header(cookie_hdr).is_some()
     {
         return Ok(());
     }
-    if query_token == Some(expected.as_str()) {
-        return Ok(());
+    // 2. Explicit legacy token or Windows loopback internal IPC token (constant-time).
+    if let Some(expected) = state.auth_token.as_deref() {
+        if let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            && ct_eq(auth.as_bytes(), expected.as_bytes())
+        {
+            return Ok(());
+        }
+        if let Some(qt) = query_token
+            && ct_eq(qt.as_bytes(), expected.as_bytes())
+        {
+            return Ok(());
+        }
     }
+    let body = serde_json::json!({
+        "ok": false,
+        "error": "authentication required",
+        "auth_mode": "pairing",
+        "legacy_token_enabled": state.auth_token.is_some(),
+    });
     Err((
         StatusCode::UNAUTHORIZED,
-        "unauthorized: missing or invalid token",
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&body).unwrap_or_default(),
     )
         .into_response())
 }
@@ -114,6 +139,15 @@ pub fn build_router(state: AppState) -> Router {
     let base = Router::new()
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_asset))
+        .route("/auth/redeem", get(auth_redeem_one_time))
+        .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/pair/start", post(api_auth_pair_start))
+        .route("/api/auth/pair/poll", get(api_auth_pair_poll))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/approve", post(api_auth_approve))
+        .route("/api/auth/login-ticket", post(api_auth_login_ticket))
+        .route("/api/auth/sessions", get(api_auth_list_sessions))
+        .route("/api/auth/sessions/{id}", delete(api_auth_revoke_session))
         .route("/api/host", get(api_host))
         .route("/api/internal/shutdown", post(api_internal_shutdown))
         .route("/api/hive/status", get(api_hive_status))
@@ -221,6 +255,9 @@ async fn api_internal_shutdown(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    if !state.local_ipc {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(ref notify) = state.shutdown_notify else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -229,6 +266,251 @@ async fn api_internal_shutdown(
     }
     notify.notify_waiters();
     (StatusCode::OK, "shutting down").into_response()
+}
+
+// ─────────────────────────────── Human WebUI Pairing & Session Auth ───────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct PairPollQuery {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RedeemQuery {
+    code: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovePairingRequest {
+    code: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoginTicketRequest {
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+}
+
+async fn api_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let cookie_ok = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| state.web_auth.verify_cookie_header(c))
+        .is_some();
+    let authenticated = (!state.auth_required && state.auth_token.is_none()) || cookie_ok;
+    Json(serde_json::json!({
+        "ok": true,
+        "auth_required": state.auth_required || state.auth_token.is_some(),
+        "authenticated": authenticated,
+        "pairing_enabled": true,
+        "legacy_token_enabled": state.auth_token.is_some(),
+    }))
+    .into_response()
+}
+
+async fn api_auth_pair_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Browser");
+    let view = state.web_auth.start_pairing(ua);
+    Json(serde_json::json!({
+        "ok": true,
+        "challenge_id": view.challenge_id,
+        "code": view.code,
+        "expires_at": view.expires_at,
+        "status": view.status,
+    }))
+    .into_response()
+}
+
+async fn api_auth_pair_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PairPollQuery>,
+) -> Response {
+    let (status, secret) = state.web_auth.poll_pairing(&q.id);
+    if status == PairingStatus::Approved
+        && let Some(sec) = secret
+    {
+        let cookie = WebAuthManager::build_set_cookie_header(&sec, is_https_request(&headers));
+        let mut resp = Json(serde_json::json!({
+            "ok": true,
+            "status": "approved",
+        }))
+        .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+        return resp;
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "status": status,
+    }))
+    .into_response()
+}
+
+async fn auth_redeem_one_time(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RedeemQuery>,
+) -> Response {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Browser");
+    match state.web_auth.redeem_one_time_login(&q.code, ua) {
+        Ok((secret, _view)) => {
+            let cookie =
+                WebAuthManager::build_set_cookie_header(&secret, is_https_request(&headers));
+            let mut resp = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            format!("One-time login link invalid or expired: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_auth_logout() -> Response {
+    let clear = WebAuthManager::build_clear_cookie_header();
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_auth_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ApprovePairingRequest>,
+) -> Response {
+    if !state.local_ipc {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "pairing approval is strictly restricted to local IPC (`anix-agent web approve`)"
+            })),
+        )
+            .into_response();
+    }
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    match state.web_auth.approve_pairing_code(&req.code, req.label) {
+        Ok(session) => Json(serde_json::json!({
+            "ok": true,
+            "session": session,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_auth_login_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !state.local_ipc {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "login ticket minting is strictly restricted to local IPC (`anix-agent web login`)"
+            })),
+        )
+            .into_response();
+    }
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let req: LoginTicketRequest = if body.is_empty() {
+        LoginTicketRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let ticket = state.web_auth.create_one_time_login(req.label);
+    Json(serde_json::json!({
+        "ok": true,
+        "code": ticket.code,
+        "expires_at": ticket.expires_at,
+    }))
+    .into_response()
+}
+
+async fn api_auth_list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let sessions = state.web_auth.list_sessions();
+    let pending = if state.local_ipc {
+        state.web_auth.list_pending_pairings()
+    } else {
+        Vec::new()
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "sessions": sessions,
+        "pending_pairings": pending,
+    }))
+    .into_response()
+}
+
+async fn api_auth_revoke_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    match state.web_auth.revoke_session(&id) {
+        Ok(removed) => Json(serde_json::json!({
+            "ok": true,
+            "removed": removed,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_host(
@@ -618,6 +900,7 @@ async fn api_hive_stream(
              watched: &mut BTreeSet<String>,
              rtx: &tokio::sync::mpsc::UnboundedSender<()>,
              tok: Option<String>,
+             pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
              stop_flag: &Arc<AtomicBool>| {
                 for node in &view.nodes {
                     if node.kind != "gateway" || node.is_local {
@@ -637,13 +920,17 @@ async fn api_hive_stream(
                     }
                     let rtx = rtx.clone();
                     let tok = tok.clone();
+                    let pq_cfg = pq_cfg.clone();
                     let stop_flag = Arc::clone(stop_flag);
                     std::thread::spawn(move || {
                         let mut connected_once = false;
                         while !stop_flag.load(Ordering::Relaxed) {
                             let mut skip_first = !connected_once;
-                            let res =
-                                anix_hive::subscribe_upstream_sse(&addr, tok.as_deref(), || {
+                            let res = anix_hive::subscribe_upstream_sse_pq(
+                                &addr,
+                                tok.as_deref(),
+                                pq_cfg.as_deref(),
+                                || {
                                     if stop_flag.load(Ordering::Relaxed) {
                                         return false;
                                     }
@@ -653,7 +940,8 @@ async fn api_hive_stream(
                                         return true;
                                     }
                                     rtx.send(()).is_ok()
-                                });
+                                },
+                            );
                             if stop_flag.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -716,6 +1004,7 @@ async fn api_hive_stream(
                 &mut watched_addrs,
                 &remote_tx,
                 shared.token(),
+                shared.pq_config(),
                 &cancel_bg,
             );
             if let Ok(json) = serde_json::to_string(&view)
@@ -832,20 +1121,60 @@ async fn api_node_http_proxy(
         }
     };
 
-    let io = hyper_util::rt::TokioIo::new(tcp);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("handshake with node `{node_id}` failed: {err}"),
-            )
-                .into_response();
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let mut sender: hyper::client::conn::http1::SendRequest<Body> =
+        if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
+            let pq_stream =
+                match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
+                    .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                        )
+                            .into_response();
+                    }
+                    Err(_) => {
+                        return (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                        )
+                            .into_response();
+                    }
+                };
+            let io = hyper_util::rt::TokioIo::new(pq_stream);
+            let (s, conn) = match hyper::client::conn::http1::handshake(io).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("HTTP handshake with node `{node_id}` failed: {err}"),
+                    )
+                        .into_response();
+                }
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            s
+        } else {
+            let io = hyper_util::rt::TokioIo::new(tcp);
+            let (s, conn) = match hyper::client::conn::http1::handshake(io).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("handshake with node `{node_id}` failed: {err}"),
+                    )
+                        .into_response();
+                }
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            s
+        };
 
     let (parts, body) = req.into_parts();
     let clean_rest = rest.trim_start_matches('/');
@@ -938,6 +1267,7 @@ async fn ws_node_proxy_handler(
         }
     };
     let hive_token = hive.mesh_shared.token();
+    let pq_cfg = hive.mesh_shared.pq_config();
     let forward_query = uri
         .query()
         .map(|q| {
@@ -951,17 +1281,26 @@ async fn ws_node_proxy_handler(
         Some(q) => format!("ws://{addr}/v1/workbench/ws?{q}"),
         None => format!("ws://{addr}/v1/workbench/ws"),
     };
-    ws.on_upgrade(move |client_ws| bridge_remote_node_ws(client_ws, ws_url, hive_token))
+    ws.on_upgrade(move |client_ws| {
+        bridge_remote_node_ws(client_ws, addr, ws_url, hive_token, pq_cfg)
+    })
 }
 
-async fn bridge_remote_node_ws(client_ws: WebSocket, ws_url: String, hive_token: Option<String>) {
-    use tokio_tungstenite::tungstenite::Message as TungMsg;
+async fn bridge_remote_node_ws(
+    client_ws: WebSocket,
+    addr: String,
+    ws_url: String,
+    hive_token: Option<String>,
+    pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
+) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let Ok(mut req) = ws_url.into_client_request() else {
         return;
     };
-    if let Some(tok) = hive_token {
+    if pq_cfg.is_none()
+        && let Some(tok) = hive_token
+    {
         if let Ok(hv) = HeaderValue::from_str(&tok) {
             req.headers_mut()
                 .insert(HeaderName::from_static("x-hive-token"), hv);
@@ -970,9 +1309,33 @@ async fn bridge_remote_node_ws(client_ws: WebSocket, ws_url: String, hive_token:
             req.headers_mut().insert(header::AUTHORIZATION, hv);
         }
     }
-    let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(req).await else {
-        return;
-    };
+
+    if let Some(cfg) = pq_cfg {
+        let Ok(tcp) = tokio::net::TcpStream::connect(&addr).await else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let Ok(pq_stream) = connect_pq_async(tcp, &cfg).await else {
+            return;
+        };
+        let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(req, pq_stream).await else {
+            return;
+        };
+        pump_remote_ws(client_ws, upstream_ws).await;
+    } else {
+        let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(req).await else {
+            return;
+        };
+        pump_remote_ws(client_ws, upstream_ws).await;
+    }
+}
+
+async fn pump_remote_ws<S>(client_ws: WebSocket, upstream_ws: tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
 

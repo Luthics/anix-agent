@@ -15,9 +15,10 @@ pub mod transport;
 
 pub use crawler::{
     GlobalMeshView, MeshEdge, MeshEvent, MeshNode, crawl_mesh, crawl_mesh_from_shared,
-    normalize_host_port, resolve_node_http_addr, subscribe_upstream_sse,
+    normalize_host_port, resolve_node_http_addr, subscribe_upstream_sse, subscribe_upstream_sse_pq,
 };
 pub use daemon::{DaemonConfig, HiveGateway};
+pub use hive_auth;
 pub use hive_router::{
     Endpoint, HiveRouter, LogicalTarget, MaildirEnvelope, MaildirHeaders, MatchKind, PeerCard,
     RankedCandidate, ReplyAction, RouteAction, RouterConfig, RoutingMeta,

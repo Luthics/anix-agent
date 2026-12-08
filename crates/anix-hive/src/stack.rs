@@ -84,6 +84,16 @@ pub struct HiveStackConfig {
     pub lan_hint: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Optional custom directory for Post-Quantum node identity & Cluster CA files
+    /// (defaults to `~/.config/anix-agent/identity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_dir: Option<PathBuf>,
+    /// Require `APQT/1` post-quantum mutual-auth transport on `:19001` when enrolled (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_pq_transport: Option<bool>,
+    /// Declarative P1 #4b capability ACL rules (`[[acl]]`), evaluated Default-Deny on top of node roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "acl")]
+    pub acl: Vec<hive_auth::AclRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<String>,
     /// Public Relay/DERP hub URL (e.g. `https://vps:3777`) for outbound WS directory & NAT traversal.
@@ -295,6 +305,9 @@ impl HiveStackConfig {
             advertise_addr: self.advertise.clone(),
             lan_hint: self.lan_hint.clone(),
             token: self.token.clone(),
+            identity_dir: self.identity_dir.as_ref().map(|p| expand_tilde(p)),
+            require_pq_transport: self.require_pq_transport.unwrap_or(true),
+            acl_rules: self.acl.clone(),
             seeds: self.seeds.clone(),
             relay_url: self.relay.clone(),
             direct_reachable: self.direct_reachable.unwrap_or(self.advertise.is_some()),

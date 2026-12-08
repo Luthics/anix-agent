@@ -202,15 +202,30 @@ pub enum HiveCommand {
         #[arg(long, env = "ANIX_HIVE_TOKEN")]
         token: Option<String>,
     },
-    /// Print ready-to-paste `anix-agent hive join anixh://...` commands for every local IP (Tailscale, LAN, Public, Relay).
+    /// Issue a Post-Quantum single-use enrollment ticket (`anixjoin1_...`) or legacy join command.
     Invite {
         /// Mesh listen port (defaults to configured port or `19001`).
         #[arg(long)]
         port: Option<u16>,
-        /// Explicit cluster token override (auto-generates `anix_<hex>` if not yet configured).
+        /// Role granted to the joining node (`admin`, `worker`, or `readonly`).
+        #[arg(long, default_value = "worker")]
+        role: String,
+        /// Ticket validity duration (e.g. `10m`, `1h`, `600`; default `10m`).
+        #[arg(long, default_value = "10m")]
+        ttl: String,
+        /// Maximum number of devices that may enroll with this ticket (default `1`).
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Node ACL tag stamped into the issued NodeCert (repeatable, e.g. `--tag gpu`).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Emit legacy shared-token join commands instead of a PQ enrollment ticket.
+        #[arg(long)]
+        legacy_token: bool,
+        /// Explicit legacy cluster token override.
         #[arg(long, env = "ANIX_HIVE_TOKEN")]
         token: Option<String>,
-        /// Rotate to a fresh random cluster token.
+        /// Rotate to a fresh random legacy cluster token.
         #[arg(long)]
         rotate_token: bool,
         /// Print only raw `anix-agent hive join ...` commands (one per line, no headers or comments).
@@ -225,6 +240,23 @@ pub enum HiveCommand {
         /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
+    },
+    /// Revoke a single compromised or lost node's certificate (publishes a signed CRL update across the mesh).
+    Revoke {
+        /// Logical node ID to revoke (e.g. `win-laptop`).
+        node_id: String,
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Inspect this node's Post-Quantum certificate, Cluster CA status, and issued/revoked devices.
+    Certs {
+        /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
+        #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// Join this machine to a Hive cluster via direct P2P (`anixh://host:port`) or Relay/DERP (`https://vps:3777`).
     Join {
@@ -461,6 +493,9 @@ pub fn run(command: HiveCommand) -> ExitCode {
                 advertise_addr: advertise.clone(),
                 lan_hint,
                 token,
+                identity_dir: None,
+                require_pq_transport: true,
+                acl_rules: Vec::new(),
                 seeds,
                 relay_url: None,
                 direct_reachable: advertise.is_some(),
@@ -588,13 +623,37 @@ pub fn run(command: HiveCommand) -> ExitCode {
         },
         HiveCommand::Invite {
             port,
+            role,
+            ttl,
+            uses,
+            tags,
+            legacy_token,
             token,
             rotate_token,
             plain,
             no_save,
             config,
             socket,
-        } => run_invite(port, token, rotate_token, plain, no_save, config, socket),
+        } => run_invite(
+            port,
+            role,
+            ttl,
+            uses,
+            tags,
+            legacy_token,
+            token,
+            rotate_token,
+            plain,
+            no_save,
+            config,
+            socket,
+        ),
+        HiveCommand::Revoke {
+            node_id,
+            config,
+            socket,
+        } => run_revoke(node_id, config, socket),
+        HiveCommand::Certs { config } => run_certs(config),
         HiveCommand::Join {
             target,
             token,
@@ -1298,8 +1357,51 @@ fn extract_port_from_addr(addr: &str) -> Option<u16> {
         .and_then(|(_, p)| p.parse::<u16>().ok())
 }
 
+fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(n.max(30));
+    }
+    if let Some(num) = s.strip_suffix('s')
+        && let Ok(n) = num.parse::<u64>()
+    {
+        return Ok(n.max(30));
+    }
+    if let Some(num) = s.strip_suffix('m')
+        && let Ok(n) = num.parse::<u64>()
+    {
+        return Ok(n.saturating_mul(60).max(30));
+    }
+    if let Some(num) = s.strip_suffix('h')
+        && let Ok(n) = num.parse::<u64>()
+    {
+        return Ok(n.saturating_mul(3600).max(30));
+    }
+    if let Some(num) = s.strip_suffix('d')
+        && let Ok(n) = num.parse::<u64>()
+    {
+        return Ok(n.saturating_mul(86_400).max(30));
+    }
+    Err(format!(
+        "invalid duration `{raw}` (expected seconds or e.g. `10m`, `1h`, `1d`)"
+    ))
+}
+
+fn identity_store_for_cfg(cfg: &HiveStackConfig) -> hive_auth::IdentityStore {
+    match cfg.identity_dir {
+        Some(ref dir) => hive_auth::IdentityStore::new(dir),
+        None => hive_auth::IdentityStore::default_store(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_invite(
     port_override: Option<u16>,
+    role_str: String,
+    ttl_str: String,
+    uses: u32,
+    tags: Vec<String>,
+    legacy_token: bool,
     token_override: Option<String>,
     rotate_token: bool,
     plain: bool,
@@ -1344,16 +1446,6 @@ fn run_invite(
         dirty = true;
     }
 
-    if let Some(tok) = token_override {
-        if cfg.token.as_deref() != Some(tok.as_str()) {
-            cfg.token = Some(tok);
-            dirty = true;
-        }
-    } else if rotate_token || cfg.token.is_none() {
-        cfg.token = Some(net::generate_invite_token());
-        dirty = true;
-    }
-
     let ifaces = net::enumerate_local_ipv4();
     if cfg.advertise.is_none()
         && let Some(best) = ifaces.first()
@@ -1370,6 +1462,152 @@ fn run_invite(
             cfg.advertise = Some(updated);
             dirty = true;
         }
+    }
+
+    let use_legacy = legacy_token || token_override.is_some() || rotate_token;
+    if use_legacy {
+        if let Some(tok) = token_override {
+            if cfg.token.as_deref() != Some(tok.as_str()) {
+                cfg.token = Some(tok);
+                dirty = true;
+            }
+        } else if rotate_token || cfg.token.is_none() {
+            cfg.token = Some(net::generate_invite_token());
+            dirty = true;
+        }
+    }
+
+    // Default mode: Post-Quantum single-use Enrollment Ticket (ML-DSA-65 + ML-KEM-768)!
+    if !use_legacy {
+        let role = match hive_auth::NodeRole::parse(&role_str) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("anix-agent hive invite: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let ttl_secs = match parse_duration_secs(&ttl_str) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("anix-agent hive invite: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let store = identity_store_for_cfg(&cfg);
+        let (mut ca, identity, _cert) = match store.bootstrap_primary_admin(&cfg.node_id, None) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                eprintln!("anix-agent hive invite: failed initializing Cluster CA: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let seed_addr = cfg
+            .advertise
+            .clone()
+            .or_else(|| ifaces.first().map(|i| format!("{}:{port}", i.ip)))
+            .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+        let ticket = match ca.issue_ticket(
+            seed_addr.clone(),
+            identity.kem.public_key(),
+            role,
+            tags.clone(),
+            ttl_secs,
+            uses.max(1),
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("anix-agent hive invite: failed issuing ticket: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !no_save {
+            if let Err(err) = store.save_cluster_ca(&ca) {
+                eprintln!("anix-agent hive invite: failed saving Cluster CA: {err}");
+                return ExitCode::FAILURE;
+            }
+            if dirty {
+                if let Some(parent) = cfg_path.parent()
+                    && let Err(err) = fs::create_dir_all(parent)
+                {
+                    eprintln!(
+                        "anix-agent hive invite: failed creating `{}`: {err}",
+                        parent.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if let Ok(rendered) = toml::to_string_pretty(&cfg)
+                    && let Err(err) = fs::write(&cfg_path, rendered)
+                {
+                    eprintln!(
+                        "anix-agent hive invite: failed writing `{}`: {err}",
+                        cfg_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let sync_outcome = if !no_save {
+            Some(sync_or_start_daemon(&cfg_path, socket))
+        } else {
+            None
+        };
+        let ticket_str = match ticket.encode_token() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("anix-agent hive invite: failed encoding ticket: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let cmd = format!("anix-agent hive join {ticket_str}");
+        if plain {
+            println!("{cmd}");
+            return ExitCode::SUCCESS;
+        }
+        let listen_disp = cfg.listen.as_deref().unwrap_or(&desired_listen);
+        println!(
+            "◈ anix-agent hive invite  (node: {} · listen: {listen_disp} · PQ ML-DSA-65 + ML-KEM-768)",
+            cfg.node_id
+        );
+        println!(
+            "  cluster: {} ({})",
+            ca.cluster_id(),
+            hive_auth::short_fp(&ca.root_pub().cluster_fp)
+        );
+        println!(
+            "  ticket:  role={} · uses={} · ttl={}s · seed=anixh://{seed_addr}",
+            role.as_str(),
+            uses.max(1),
+            ttl_secs
+        );
+        if !tags.is_empty() {
+            println!("  tags:    {}", tags.join(", "));
+        }
+        if let Some(outcome) = sync_outcome {
+            match outcome {
+                DaemonSyncOutcome::HotReloaded => {
+                    println!("  live:    hot-reloaded running daemon (enrollment endpoint active)");
+                }
+                DaemonSyncOutcome::AutoStarted => {
+                    println!("  live:    auto-started background `anix-agent daemon`");
+                }
+                DaemonSyncOutcome::OutdatedDaemon(code) => {
+                    println!(
+                        "  warn:    running daemon returned HTTP {code}; run `anix-agent daemon restart`"
+                    );
+                }
+                DaemonSyncOutcome::StartFailed(err) => {
+                    println!("  warn:    auto-start failed ({err}); run `anix-agent daemon start`");
+                }
+            }
+        }
+        println!();
+        println!("  # Paste on the joining Mac / Windows / Linux host (single-use, MITM-pinned):");
+        println!("  {cmd}");
+        println!();
+        println!(
+            "  tip: revoke any device individually later via `anix-agent hive revoke <node_id>`."
+        );
+        return ExitCode::SUCCESS;
     }
 
     let mut sync_outcome: Option<DaemonSyncOutcome> = None;
@@ -1411,7 +1649,7 @@ fn run_invite(
     if !plain {
         let listen_disp = cfg.listen.as_deref().unwrap_or(&desired_listen);
         println!(
-            "◈ anix-agent hive invite  (node: {} · listen: {listen_disp})",
+            "◈ anix-agent hive invite  (node: {} · listen: {listen_disp} · legacy token)",
             cfg.node_id
         );
         if let Some(outcome) = sync_outcome {
@@ -1539,9 +1777,72 @@ fn run_join(
 
     let mut joined_mode = "p2p-seed";
     let mut p2p_target_hp: Option<String> = None;
+    let mut enrolled_summary: Option<(String, String, String, String)> = None;
     if let Some(raw_target) = target {
         let trimmed = raw_target.trim();
-        if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
+        if hive_auth::EnrollmentTicket::is_ticket_string(trimmed) {
+            joined_mode = "pq-enrolled";
+            let ticket = match hive_auth::EnrollmentTicket::decode_token(trimmed) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("anix-agent hive join: invalid enrollment ticket: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let store = identity_store_for_cfg(&cfg);
+            let identity = match store.load_or_create_node_identity() {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("anix-agent hive join: failed creating local PQ identity: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let req = match hive_auth::cert::build_enroll_request(&ticket, &cfg.node_id, &identity)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("anix-agent hive join: failed preparing enrollment request: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let seed_uri = if ticket.payload.seed_addr.contains("://") {
+                ticket.payload.seed_addr.clone()
+            } else {
+                format!("anixh://{}", ticket.payload.seed_addr)
+            };
+            let resp = match mesh_http::enroll_with_seed(&seed_uri, &req, 15_000) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("anix-agent hive join: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bundle = match hive_auth::cert::open_enroll_response(&resp, &identity, &ticket) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("anix-agent hive join: enrollment verification failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = store.save_enrolled_bundle(&bundle) {
+                eprintln!("anix-agent hive join: failed saving enrolled certificate: {err}");
+                return ExitCode::FAILURE;
+            }
+            if let Ok(hp) = mesh_http::parse_mesh_host_port(&seed_uri) {
+                p2p_target_hp = Some(hp);
+            }
+            if !cfg.seeds.iter().any(|s| s == &seed_uri) {
+                cfg.seeds.push(seed_uri);
+            }
+            cfg.token = None;
+            cfg.require_pq_transport = Some(true);
+            enrolled_summary = Some((
+                bundle.cluster_root.cluster_id.clone(),
+                hive_auth::short_fp(&bundle.cluster_root.cluster_fp),
+                bundle.node_cert.payload.role.as_str().to_owned(),
+                hive_auth::short_fp(identity.signing.public_key().fingerprint_hex()),
+            ));
+        } else if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
             joined_mode = "p2p";
             let canonical = if let Some(rest) = trimmed.strip_prefix("hive://") {
                 format!("anixh://{rest}")
@@ -1615,7 +1916,7 @@ fn run_join(
         }
         cfg.advertise = Some(bare_adv);
         cfg.direct_reachable = Some(true);
-    } else if joined_mode == "p2p"
+    } else if (joined_mode == "p2p" || joined_mode == "pq-enrolled")
         && let Some(ref target_hp) = p2p_target_hp
         && cfg.advertise.is_none()
         && let Some(local_ip) = net::detect_outbound_ipv4_for(target_hp)
@@ -1690,6 +1991,11 @@ fn run_join(
         cfg_path.display()
     );
     println!("  node_id: {}", cfg.node_id);
+    if let Some((cluster_id, cluster_fp, role, key_fp)) = enrolled_summary {
+        println!("  cluster: {cluster_id} ({cluster_fp})");
+        println!("  cert:    role={role} · key={key_fp} · ML-DSA-65 + ML-KEM-768");
+        println!("  crypto:  APQT/1 mutual-auth ChaCha20-Poly1305 (zero shared token)");
+    }
     if let Some(ref relay) = cfg.relay {
         println!("  relay:   {relay}");
     }
@@ -1732,6 +2038,161 @@ fn run_join(
         DaemonSyncOutcome::StartFailed(err) => {
             println!("  warn:    auto-start failed ({err})");
             println!("  next:    run `anix-agent daemon start` to connect immediately");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_revoke(node_id: String, config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let cfg = if cfg_path.is_file() {
+        HiveStackConfig::load(&cfg_path).ok()
+    } else {
+        None
+    };
+    let store = cfg
+        .as_ref()
+        .map(identity_store_for_cfg)
+        .unwrap_or_else(hive_auth::IdentityStore::default_store);
+
+    if !store.has_cluster_ca() {
+        eprintln!(
+            "anix-agent hive revoke: no Cluster CA found in `{}` (run this command on the primary CA host)",
+            store.dir().display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let mut ca = match store.load_cluster_ca() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent hive revoke: failed loading Cluster CA: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let crl = match ca.revoke_node(&node_id) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent hive revoke: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = store.save_cluster_ca(&ca) {
+        eprintln!("anix-agent hive revoke: failed saving updated CA/CRL: {err}");
+        return ExitCode::FAILURE;
+    }
+    // Hot-reload local daemon so it immediately enforces the bumped CRL.
+    let _ = sync_or_start_daemon(&cfg_path, socket.clone());
+
+    // Proactively push the signed CRL to all currently online P2P peers.
+    let mut pushed = 0usize;
+    if let Ok(info) = fetch_live_daemon_info(socket)
+        && let (Ok(id), Ok(cert), Ok(ver)) = (
+            store.load_or_create_node_identity(),
+            store.load_node_cert(),
+            store.load_verifier(),
+        )
+    {
+        let pq_cfg = hive_auth::PqServerConfig::new(
+            std::sync::Arc::new(id),
+            std::sync::Arc::new(cert),
+            std::sync::Arc::new(ver),
+        );
+        for peer in &info.topology.peers {
+            if !peer.id.eq_ignore_ascii_case(&node_id)
+                && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
+                && mesh_http::push_crl_to_peer(&peer.endpoint, &pq_cfg, None, &crl).is_ok()
+            {
+                pushed += 1;
+            }
+        }
+    }
+
+    println!("◈ revoked node `{node_id}`");
+    println!(
+        "  crl_rev: {} (revoked_nodes={})",
+        crl.payload.rev,
+        crl.payload.revoked_nodes.len()
+    );
+    println!(
+        "  pushed:  {pushed} online peer(s) updated immediately (remaining peers sync on next handshake)"
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_certs(config: Option<PathBuf>) -> ExitCode {
+    let cfg_path = config.unwrap_or_else(user_config_path);
+    let store = if cfg_path.is_file() {
+        HiveStackConfig::load(&cfg_path)
+            .ok()
+            .map(|c| identity_store_for_cfg(&c))
+            .unwrap_or_else(hive_auth::IdentityStore::default_store)
+    } else {
+        hive_auth::IdentityStore::default_store()
+    };
+
+    println!("◈ anix-agent hive certs  ({})", store.dir().display());
+    if !store.has_enrolled_identity() {
+        println!(
+            "  status: not enrolled (run `anix-agent hive invite` on primary host or `anix-agent hive join <ticket>`)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let (Ok(root), Ok(cert), Ok(crl)) = (
+        store.load_cluster_root(),
+        store.load_node_cert(),
+        store.load_crl(),
+    ) {
+        let key_fp = cert
+            .key_fingerprint()
+            .map(|f| hive_auth::short_fp(&f))
+            .unwrap_or_else(|_| "unknown".into());
+        println!(
+            "  cluster: {} ({})",
+            root.cluster_id,
+            hive_auth::short_fp(&root.cluster_fp)
+        );
+        println!(
+            "  local:   node={} · role={} · serial={} · key={} · alg={}+{}",
+            cert.payload.node_id,
+            cert.payload.role.as_str(),
+            cert.payload.serial,
+            key_fp,
+            cert.payload.sign_alg.as_str(),
+            cert.payload.kem_alg.as_str()
+        );
+        if !cert.payload.tags.is_empty() {
+            println!("  tags:    {}", cert.payload.tags.join(", "));
+        }
+        println!(
+            "  crl:     rev={} · revoked_nodes=[{}]",
+            crl.payload.rev,
+            crl.payload.revoked_nodes.join(", ")
+        );
+    }
+
+    if store.has_cluster_ca()
+        && let Ok(ca) = store.load_cluster_ca()
+    {
+        println!();
+        println!(
+            "  Cluster CA issued certificates ({}):",
+            ca.issued_certs().len()
+        );
+        for rec in ca.issued_certs() {
+            let status = if rec.revoked { "REVOKED" } else { "active" };
+            let tags_s = if rec.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" tags=[{}]", rec.tags.join(","))
+            };
+            println!(
+                "    #{:<3} {:<20} {:<8} {:<8} {}{tags_s}",
+                rec.serial,
+                rec.node_id,
+                rec.role.as_str(),
+                status,
+                hive_auth::short_fp(&rec.key_fp),
+            );
         }
     }
     ExitCode::SUCCESS

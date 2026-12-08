@@ -7,7 +7,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
+use hive_auth::{PqClientPool, PqServerConfig};
 use hive_router::{Endpoint, MaildirEnvelope};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,8 @@ struct PluginReply {
 pub struct TransportDispatcher {
     plugins_dir: Option<PathBuf>,
     mesh_token: Option<String>,
+    pq_config: Option<Arc<PqServerConfig>>,
+    pq_pool: Option<Arc<PqClientPool>>,
     relay: Option<RelayClientHandle>,
 }
 
@@ -61,8 +65,29 @@ impl TransportDispatcher {
         Self {
             plugins_dir,
             mesh_token,
+            pq_config: None,
+            pq_pool: None,
             relay: None,
         }
+    }
+
+    pub fn with_pq(
+        mut self,
+        pq_config: Option<Arc<PqServerConfig>>,
+        pq_pool: Option<Arc<PqClientPool>>,
+    ) -> Self {
+        self.pq_config = pq_config;
+        self.pq_pool = pq_pool;
+        self
+    }
+
+    pub fn set_pq(
+        &mut self,
+        pq_config: Option<Arc<PqServerConfig>>,
+        pq_pool: Option<Arc<PqClientPool>>,
+    ) {
+        self.pq_config = pq_config;
+        self.pq_pool = pq_pool;
     }
 
     pub fn with_relay(mut self, relay: Option<RelayClientHandle>) -> Self {
@@ -119,9 +144,11 @@ impl TransportDispatcher {
                 Ok(DeliveryOutcome::AsyncAccepted)
             }
             Some("anixh") | Some("hive") => {
-                match mesh_http::send_remote_envelope(
+                match mesh_http::send_remote_envelope_pq(
                     endpoint.as_str(),
                     self.mesh_token.as_deref(),
+                    self.pq_config.as_deref(),
+                    self.pq_pool.as_deref(),
                     envelope,
                     timeout_ms,
                 ) {

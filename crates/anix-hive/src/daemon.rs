@@ -6,10 +6,13 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hive_auth::{
+    AclEngine, AclRule, ClusterCa, IdentityStore, PqClientPool, PqServerConfig, VerifiedCaller,
+};
 use hive_router::{
     Endpoint, HiveRouter, KEY_CANCEL_TARGET, KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_TRACE_ID,
     LogicalTarget, MaildirEnvelope, MaildirHeaders, MessageKind, ReplyAction, RouteAction,
@@ -22,7 +25,7 @@ use crate::mesh_http::{
     KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
     PeerAnnouncement, RouteEventRecord, TopologyPeerView, TopologySnapshot, WakeSignal,
 };
-use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client};
+use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client_pq};
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
 use crate::{maildir, mesh_http, registry};
@@ -47,8 +50,14 @@ pub struct DaemonConfig {
     pub advertise_addr: Option<String>,
     /// Optional LAN `host:port` shown as a fallback hint in `/join.md`.
     pub lan_hint: Option<String>,
-    /// Optional shared secret token for `/v1/*` Mesh endpoints.
+    /// Optional shared secret token for `/v1/*` Mesh endpoints (legacy fallback when PQ identity is not enrolled).
     pub token: Option<String>,
+    /// Optional custom directory for Post-Quantum identity & Cluster CA files (`~/.config/anix-agent/identity`).
+    pub identity_dir: Option<PathBuf>,
+    /// Require `APQT/1` encrypted transport on `:19001` whenever a PQ identity is enrolled (default `true`).
+    pub require_pq_transport: bool,
+    /// Declarative P1 #4b capability ACL rules (`[[acl]]`).
+    pub acl_rules: Vec<AclRule>,
     /// Seed gateway URIs (e.g. `hive://100.64.0.1:19001`) to gossip with periodically.
     pub seeds: Vec<String>,
     /// Optional public Relay/DERP hub URL (e.g. `https://vps:3777` or `http://vps:3777`) for
@@ -85,6 +94,9 @@ impl Default for DaemonConfig {
             advertise_addr: None,
             lan_hint: None,
             token: None,
+            identity_dir: None,
+            require_pq_transport: true,
+            acl_rules: Vec::new(),
             seeds: Vec::new(),
             relay_url: None,
             direct_reachable: false,
@@ -115,6 +127,11 @@ pub struct HiveGateway {
     wakeup: Arc<WakeSignal>,
     gossip_rx: mpsc::Receiver<PeerAnnouncement>,
     local_peer_rx: mpsc::Receiver<LocalPeerCmd>,
+    remote_envelope_tx: mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>,
+    remote_envelope_rx: mpsc::Receiver<(VerifiedCaller, MaildirEnvelope)>,
+    acl: AclEngine,
+    pq_config: Option<Arc<PqServerConfig>>,
+    pq_pool: Option<Arc<PqClientPool>>,
     relay_dir_tx: mpsc::Sender<Vec<RelayPeerInfo>>,
     relay_dir_rx: mpsc::Receiver<Vec<RelayPeerInfo>>,
     relay_client: Option<RelayClientHandle>,
@@ -184,8 +201,12 @@ impl HiveGateway {
 
         let (gossip_tx, gossip_rx) = mpsc::channel();
         let (local_peer_tx, local_peer_rx) = mpsc::channel();
+        let (remote_envelope_tx, remote_envelope_rx) = mpsc::channel();
         let (relay_dir_tx, relay_dir_rx) = mpsc::channel();
         let wakeup = Arc::new(WakeSignal::new());
+        let acl = AclEngine::new(cfg.acl_rules.clone());
+        let (pq_config, cluster_ca, identity_store) =
+            load_pq_auth_for_node(&cfg.node_id, cfg.identity_dir.as_deref());
 
         // Auto-populate standard `os` and `arch` labels if not explicitly set.
         cfg.labels
@@ -271,6 +292,18 @@ impl HiveGateway {
             (None, Some(shared))
         };
 
+        let pq_pool = mesh_shared.as_ref().map(|s| s.pq_pool());
+        if let Some(ref shared) = mesh_shared {
+            shared.set_acl_rules(cfg.acl_rules.clone());
+            shared.set_remote_envelope_tx(remote_envelope_tx.clone());
+            shared.set_pq_auth(
+                pq_config.clone(),
+                cluster_ca,
+                identity_store,
+                cfg.require_pq_transport,
+            );
+        }
+
         let relay_client = cfg.relay_url.clone().map(|url| {
             let init_self = RelaySelfInfo {
                 node_id: cfg.node_id.clone(),
@@ -280,18 +313,21 @@ impl HiveGateway {
                 labels: cfg.labels.clone(),
                 taints: cfg.taints.clone(),
             };
-            start_relay_client(
+            start_relay_client_pq(
                 url,
                 cfg.token.clone(),
+                pq_config.clone(),
                 init_self,
                 cfg.inbox_dir.clone(),
                 reply_inbox_dir.clone(),
                 Arc::clone(&wakeup),
                 relay_dir_tx.clone(),
+                Some(remote_envelope_tx.clone()),
             )
         });
 
         let dispatcher = TransportDispatcher::new(cfg.plugins_dir.clone(), cfg.token.clone())
+            .with_pq(pq_config.clone(), pq_pool.clone())
             .with_relay(relay_client.clone());
         let now = Instant::now();
         let gw = Self {
@@ -305,6 +341,11 @@ impl HiveGateway {
             wakeup,
             gossip_rx,
             local_peer_rx,
+            remote_envelope_tx,
+            remote_envelope_rx,
+            acl,
+            pq_config,
+            pq_pool,
             relay_dir_tx,
             relay_dir_rx,
             relay_client,
@@ -575,166 +616,26 @@ impl HiveGateway {
             self.execute_reply_action(action);
         }
 
-        // 3. Drain new inbound requests (and cancel frames) from the gateway Maildir.
+        // 3a. Drain verified remote network / Relay envelopes first (preserving cryptographic `VerifiedCaller`).
+        let mut remote_batch = Vec::new();
+        while let Ok(item) = self.remote_envelope_rx.try_recv() {
+            remote_batch.push(item);
+        }
+        for (caller, envelope) in remote_batch {
+            processed += 1;
+            self.process_inbound_envelope(caller, envelope, &reply_ep, &mut topology_changed);
+        }
+
+        // 3b. Drain new local inbound requests (and cancel frames) from the gateway Maildir (`LocalAdmin`).
         if let Ok(inbound) = maildir::claim_new(&self.cfg.inbox_dir) {
             for claimed in inbound {
                 processed += 1;
-                let mut envelope = claimed.envelope;
-                if MessageKind::from_headers(&envelope.headers) == MessageKind::Cancel {
-                    let target_id = envelope
-                        .headers
-                        .extra
-                        .get(KEY_CANCEL_TARGET)
-                        .cloned()
-                        .or_else(|| envelope.headers.in_reply_to.clone())
-                        .unwrap_or_default();
-                    if !target_id.is_empty()
-                        && let Some(cancel_action) =
-                            self.router.cancel_inflight(&target_id, Self::next_hop_id())
-                    {
-                        self.inflight_idempotency
-                            .remove(&cancel_action.original_message_id);
-                        self.record_event(
-                            "cancel",
-                            target_id.clone(),
-                            Some(cancel_action.peer_id.clone()),
-                            Some(130),
-                            format!("hop={}", cancel_action.hop_message_id),
-                        );
-                        let _ = self.dispatcher.deliver_to_peer(
-                            &cancel_action.peer_id,
-                            &cancel_action.endpoint,
-                            &cancel_action.cancel_envelope,
-                            5_000,
-                        );
-                        if let Some(ref rt) = cancel_action.reply_to {
-                            self.deliver_reply_to(
-                                rt,
-                                &cancel_action.original_message_id,
-                                &self.cfg.node_id,
-                                130,
-                                "[anix-hive] request canceled",
-                                cancel_action.trace_id.as_deref(),
-                                MessageKind::Reply,
-                            );
-                        }
-                    }
-                    maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
-                    continue;
-                }
-
-                // Auto-assign `Anix-X-Trace-Id` on ingress when caller omitted it.
-                let trace_id = envelope
-                    .headers
-                    .extra
-                    .entry(KEY_TRACE_ID.into())
-                    .or_insert_with(|| format!("tr-{}", &Uuid::new_v4().simple().to_string()[..12]))
-                    .clone();
-
-                // Deduplicate non-idempotent requests by `Anix-X-Idempotency-Key`.
-                if let Some(idem_key) = envelope
-                    .headers
-                    .extra
-                    .get(KEY_IDEMPOTENCY_KEY)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
-                    self.prune_idempotency_cache();
-                    if let Some((_, cached_code, cached_body)) =
-                        self.idempotency_cache.get(&idem_key).cloned()
-                    {
-                        let orig_id = envelope.message_id().to_string();
-                        self.record_event(
-                            "idempotent_hit",
-                            envelope
-                                .headers
-                                .extra
-                                .get("to")
-                                .cloned()
-                                .unwrap_or_default(),
-                            Some(self.cfg.node_id.clone()),
-                            Some(cached_code),
-                            format!("key={idem_key} trace={trace_id}"),
-                        );
-                        if let Some(ref rt) = envelope.headers.reply_to {
-                            self.deliver_reply_to(
-                                rt,
-                                &orig_id,
-                                &self.cfg.node_id,
-                                cached_code,
-                                &cached_body,
-                                Some(&trace_id),
-                                MessageKind::Reply,
-                            );
-                        }
-                        maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
-                        continue;
-                    }
-                    self.inflight_idempotency
-                        .insert(envelope.message_id().to_string(), idem_key);
-                }
-
-                // Handle builtin spawner capability (`cap://spawn.<self>` or `cap://spawn.agent`)
-                // directly in memory without routing through a virtual `spawner-*` Maildir peer.
-                if self.spawner.is_some()
-                    && let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
-                    && let LogicalTarget::Capability(ref cap) = meta.target
-                {
-                    let cap_lower = cap.to_ascii_lowercase();
-                    let self_spawn = format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase());
-                    let is_self_excluded = meta
-                        .exclude
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&self.cfg.node_id));
-                    if !is_self_excluded && (cap_lower == self_spawn || cap_lower == "spawn.agent")
-                    {
-                        let orig_id = envelope.message_id().to_string();
-                        let reply_to = envelope.headers.reply_to.clone();
-                        let (exit_code, reply_body) = self
-                            .spawner
-                            .as_mut()
-                            .expect("checked is_some")
-                            .handle_control_json(&envelope.body);
-                        self.record_event(
-                            "local_self",
-                            meta.target.to_uri(),
-                            Some(self.cfg.node_id.clone()),
-                            Some(exit_code),
-                            format!("builtin=spawner msg={orig_id} trace={trace_id}"),
-                        );
-                        if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
-                            self.idempotency_cache
-                                .insert(idem_key, (Instant::now(), exit_code, reply_body.clone()));
-                        }
-                        if let Some(ref rt) = reply_to {
-                            self.deliver_reply_to(
-                                rt,
-                                &orig_id,
-                                &self.cfg.node_id,
-                                exit_code,
-                                &reply_body,
-                                Some(&trace_id),
-                                MessageKind::Reply,
-                            );
-                        }
-                        topology_changed = true;
-                        maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
-                        continue;
-                    }
-                }
-
-                let now_ms = self.now_ms();
-                let orig_copy = envelope.clone();
-                let action =
-                    self.router
-                        .route_inbound(envelope, Self::next_hop_id(), &reply_ep, now_ms);
-                if matches!(action, RouteAction::Reject { .. }) {
-                    self.inflight_idempotency.remove(orig_copy.message_id());
-                    if let RouteAction::Reject { ref reason, .. } = action {
-                        self.archive_dead_letter(&orig_copy, reason);
-                    }
-                }
-                self.execute_route_action(action, Some(&trace_id));
+                self.process_inbound_envelope(
+                    VerifiedCaller::LocalAdmin,
+                    claimed.envelope,
+                    &reply_ep,
+                    &mut topology_changed,
+                );
                 maildir::archive_done(&self.cfg.inbox_dir, &claimed.filename);
             }
         }
@@ -744,6 +645,203 @@ impl HiveGateway {
         }
 
         processed
+    }
+
+    fn process_inbound_envelope(
+        &mut self,
+        caller: VerifiedCaller,
+        mut envelope: MaildirEnvelope,
+        reply_ep: &str,
+        topology_changed: &mut bool,
+    ) {
+        if MessageKind::from_headers(&envelope.headers) == MessageKind::Cancel {
+            let target_id = envelope
+                .headers
+                .extra
+                .get(KEY_CANCEL_TARGET)
+                .cloned()
+                .or_else(|| envelope.headers.in_reply_to.clone())
+                .unwrap_or_default();
+            if !target_id.is_empty()
+                && let Some(cancel_action) =
+                    self.router.cancel_inflight(&target_id, Self::next_hop_id())
+            {
+                self.inflight_idempotency
+                    .remove(&cancel_action.original_message_id);
+                self.record_event(
+                    "cancel",
+                    target_id.clone(),
+                    Some(cancel_action.peer_id.clone()),
+                    Some(130),
+                    format!("hop={}", cancel_action.hop_message_id),
+                );
+                let _ = self.dispatcher.deliver_to_peer(
+                    &cancel_action.peer_id,
+                    &cancel_action.endpoint,
+                    &cancel_action.cancel_envelope,
+                    5_000,
+                );
+                if let Some(ref rt) = cancel_action.reply_to {
+                    self.deliver_reply_to(
+                        rt,
+                        &cancel_action.original_message_id,
+                        &self.cfg.node_id,
+                        130,
+                        "[anix-hive] request canceled",
+                        cancel_action.trace_id.as_deref(),
+                        MessageKind::Reply,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Never trust self-declared `Anix-From` on remote envelopes: stamp verified caller identity!
+        if !caller.is_local() {
+            envelope.headers.from = Some(caller.display_id().to_owned());
+            if let Some(action) = mesh_http::action_for_envelope(&envelope, &self.cfg.node_id) {
+                let dec = self.acl.check(&caller, &action);
+                if !dec.allowed {
+                    let orig_id = envelope.message_id().to_string();
+                    let target_uri = envelope
+                        .headers
+                        .extra
+                        .get("to")
+                        .cloned()
+                        .unwrap_or_default();
+                    self.record_event(
+                        "acl_denied",
+                        target_uri,
+                        Some(caller.display_id().to_owned()),
+                        Some(77),
+                        dec.reason.clone(),
+                    );
+                    if let Some(ref rt) = envelope.headers.reply_to {
+                        self.deliver_reply_to(
+                            rt,
+                            &orig_id,
+                            &self.cfg.node_id,
+                            77,
+                            &format!("[anix-hive] ACL denied: {}", dec.reason),
+                            envelope.headers.extra.get(KEY_TRACE_ID).map(String::as_str),
+                            MessageKind::Reply,
+                        );
+                    }
+                    *topology_changed = true;
+                    return;
+                }
+            }
+        }
+
+        // Auto-assign `Anix-X-Trace-Id` on ingress when caller omitted it.
+        let trace_id = envelope
+            .headers
+            .extra
+            .entry(KEY_TRACE_ID.into())
+            .or_insert_with(|| format!("tr-{}", &Uuid::new_v4().simple().to_string()[..12]))
+            .clone();
+
+        // Deduplicate non-idempotent requests by `Anix-X-Idempotency-Key`.
+        if let Some(idem_key) = envelope
+            .headers
+            .extra
+            .get(KEY_IDEMPOTENCY_KEY)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.prune_idempotency_cache();
+            if let Some((_, cached_code, cached_body)) =
+                self.idempotency_cache.get(&idem_key).cloned()
+            {
+                let orig_id = envelope.message_id().to_string();
+                self.record_event(
+                    "idempotent_hit",
+                    envelope
+                        .headers
+                        .extra
+                        .get("to")
+                        .cloned()
+                        .unwrap_or_default(),
+                    Some(self.cfg.node_id.clone()),
+                    Some(cached_code),
+                    format!("key={idem_key} trace={trace_id}"),
+                );
+                if let Some(ref rt) = envelope.headers.reply_to {
+                    self.deliver_reply_to(
+                        rt,
+                        &orig_id,
+                        &self.cfg.node_id,
+                        cached_code,
+                        &cached_body,
+                        Some(&trace_id),
+                        MessageKind::Reply,
+                    );
+                }
+                return;
+            }
+            self.inflight_idempotency
+                .insert(envelope.message_id().to_string(), idem_key);
+        }
+
+        // Handle builtin spawner capability (`cap://spawn.<self>` or `cap://spawn.agent`)
+        // directly in memory without routing through a virtual `spawner-*` Maildir peer.
+        if self.spawner.is_some()
+            && let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
+            && let LogicalTarget::Capability(ref cap) = meta.target
+        {
+            let cap_lower = cap.to_ascii_lowercase();
+            let self_spawn = format!("spawn.{}", self.cfg.node_id.to_ascii_lowercase());
+            let is_self_excluded = meta
+                .exclude
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&self.cfg.node_id));
+            if !is_self_excluded && (cap_lower == self_spawn || cap_lower == "spawn.agent") {
+                let orig_id = envelope.message_id().to_string();
+                let reply_to = envelope.headers.reply_to.clone();
+                let (exit_code, reply_body) = self
+                    .spawner
+                    .as_mut()
+                    .expect("checked is_some")
+                    .handle_control_json(&envelope.body);
+                self.record_event(
+                    "local_self",
+                    meta.target.to_uri(),
+                    Some(self.cfg.node_id.clone()),
+                    Some(exit_code),
+                    format!("builtin=spawner msg={orig_id} trace={trace_id}"),
+                );
+                if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
+                    self.idempotency_cache
+                        .insert(idem_key, (Instant::now(), exit_code, reply_body.clone()));
+                }
+                if let Some(ref rt) = reply_to {
+                    self.deliver_reply_to(
+                        rt,
+                        &orig_id,
+                        &self.cfg.node_id,
+                        exit_code,
+                        &reply_body,
+                        Some(&trace_id),
+                        MessageKind::Reply,
+                    );
+                }
+                *topology_changed = true;
+                return;
+            }
+        }
+
+        let now_ms = self.now_ms();
+        let orig_copy = envelope.clone();
+        let action = self
+            .router
+            .route_inbound(envelope, Self::next_hop_id(), reply_ep, now_ms);
+        if matches!(action, RouteAction::Reject { .. }) {
+            self.inflight_idempotency.remove(orig_copy.message_id());
+            if let RouteAction::Reject { ref reason, .. } = action {
+                self.archive_dead_letter(&orig_copy, reason);
+            }
+        }
+        self.execute_route_action(action, Some(&trace_id));
     }
 
     /// Run continuously until `shutdown` becomes `true`, waking immediately on Maildir
@@ -779,8 +877,9 @@ impl HiveGateway {
 
     fn apply_network_reload(&mut self, reload: NetworkReloadConfig) {
         let listen_changed = self.cfg.listen_addr != reload.listen_addr;
-        let relay_changed =
-            self.cfg.relay_url != reload.relay_url || self.cfg.token != reload.token;
+        let relay_changed = self.cfg.relay_url != reload.relay_url
+            || self.cfg.token != reload.token
+            || self.cfg.identity_dir != reload.identity_dir;
 
         self.cfg.listen_addr = reload.listen_addr;
         self.cfg.advertise_addr = reload.advertise_addr;
@@ -788,6 +887,13 @@ impl HiveGateway {
         self.cfg.seeds = reload.seeds;
         self.cfg.relay_url = reload.relay_url;
         self.cfg.direct_reachable = reload.direct_reachable;
+        self.cfg.identity_dir = reload.identity_dir;
+        self.cfg.require_pq_transport = reload.require_pq_transport;
+        self.cfg.acl_rules = reload.acl_rules;
+        self.acl = AclEngine::new(self.cfg.acl_rules.clone());
+        let (pq_config, cluster_ca, identity_store) =
+            load_pq_auth_for_node(&self.cfg.node_id, self.cfg.identity_dir.as_deref());
+        self.pq_config = pq_config.clone();
         self.cfg.labels = reload.labels;
         self.cfg
             .labels
@@ -801,6 +907,13 @@ impl HiveGateway {
 
         if let Some(ref shared) = self.mesh_shared {
             shared.set_token(self.cfg.token.clone());
+            shared.set_acl_rules(self.cfg.acl_rules.clone());
+            shared.set_pq_auth(
+                pq_config.clone(),
+                cluster_ca,
+                identity_store,
+                self.cfg.require_pq_transport,
+            );
             let new_adv = self
                 .cfg
                 .advertise_addr
@@ -855,19 +968,23 @@ impl HiveGateway {
                     labels: ann.labels,
                     taints: ann.taints,
                 };
-                self.relay_client = Some(start_relay_client(
+                self.relay_client = Some(start_relay_client_pq(
                     url.clone(),
                     self.cfg.token.clone(),
+                    self.pq_config.clone(),
                     init_self,
                     self.cfg.inbox_dir.clone(),
                     self.reply_inbox_dir.clone(),
                     Arc::clone(&self.wakeup),
                     self.relay_dir_tx.clone(),
+                    Some(self.remote_envelope_tx.clone()),
                 ));
             }
         }
 
         self.dispatcher.set_mesh_token(self.cfg.token.clone());
+        self.dispatcher
+            .set_pq(self.pq_config.clone(), self.pq_pool.clone());
         self.dispatcher.set_relay(self.relay_client.clone());
         self.last_gossip = None;
         self.last_gossip_failed = false;
@@ -1239,7 +1356,13 @@ impl HiveGateway {
             {
                 continue;
             }
-            match mesh_http::gossip_with_seed(&target, self.cfg.token.as_deref(), &mine) {
+            match mesh_http::gossip_with_seed_pq(
+                &target,
+                self.cfg.token.as_deref(),
+                self.pq_config.as_deref(),
+                self.pq_pool.as_deref(),
+                &mine,
+            ) {
                 Ok(remote) => {
                     let (peer_changed, _) = self.upsert_dynamic_peer(remote, "seed");
                     if peer_changed {
@@ -1366,9 +1489,14 @@ impl HiveGateway {
             || reply_to.starts_with("hive://")
             || reply_to.starts_with("http://")
         {
-            if let Err(err) =
-                mesh_http::send_remote_reply(reply_to, self.cfg.token.as_deref(), &env, 10_000)
-                && self.cfg.verbose
+            if let Err(err) = mesh_http::send_remote_reply_pq(
+                reply_to,
+                self.cfg.token.as_deref(),
+                self.pq_config.as_deref(),
+                self.pq_pool.as_deref(),
+                &env,
+                10_000,
+            ) && self.cfg.verbose
             {
                 eprintln!(
                     "[anix-hive:{}] failed delivering remote reply to `{reply_to}`: {err}",
@@ -1677,4 +1805,53 @@ impl HiveGateway {
             }
         }
     }
+}
+
+type LoadedPqAuth = (
+    Option<Arc<PqServerConfig>>,
+    Option<Arc<Mutex<ClusterCa>>>,
+    Option<IdentityStore>,
+);
+
+/// Load enrolled Post-Quantum identity, verifier, and optional Cluster CA from disk.
+///
+/// When `explicit_dir` is `None`, loads from `~/.config/anix-agent/identity` ONLY if an enrolled
+/// certificate exists whose `node_id` matches `node_id` (preventing host keys from leaking into
+/// isolated unit tests).
+fn load_pq_auth_for_node(node_id: &str, explicit_dir: Option<&Path>) -> LoadedPqAuth {
+    let store = match explicit_dir {
+        Some(dir) => IdentityStore::new(dir),
+        None => IdentityStore::default_store(),
+    };
+    if !store.has_enrolled_identity() {
+        return (None, None, None);
+    }
+    let Ok(cert) = store.load_node_cert() else {
+        return (None, None, None);
+    };
+    if explicit_dir.is_none() && !cert.payload.node_id.eq_ignore_ascii_case(node_id) {
+        return (None, None, None);
+    }
+    let Ok(identity) = store.load_or_create_node_identity() else {
+        return (None, None, None);
+    };
+    let Ok(verifier) = store.load_verifier() else {
+        return (None, None, None);
+    };
+    let persist_store = store.clone();
+    let pq_cfg = Arc::new(
+        PqServerConfig::new(Arc::new(identity), Arc::new(cert), Arc::new(verifier))
+            .with_crl_callback(move |crl| {
+                let _ = persist_store.save_crl(crl);
+            }),
+    );
+    let cluster_ca = if store.has_cluster_ca() {
+        store
+            .load_cluster_ca()
+            .ok()
+            .map(|ca| Arc::new(Mutex::new(ca)))
+    } else {
+        None
+    };
+    (Some(pq_cfg), cluster_ca, Some(store))
 }
