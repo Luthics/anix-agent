@@ -208,7 +208,11 @@ pub fn default_hive_state_dir() -> PathBuf {
         return PathBuf::from(xdg).join("anix-agent/hive");
     }
     if let Some(home) = home_dir() {
-        return home.join(".local/state/anix-agent/hive");
+        return home
+            .join(".local")
+            .join("state")
+            .join("anix-agent")
+            .join("hive");
     }
     PathBuf::from("/tmp/anix-hive")
 }

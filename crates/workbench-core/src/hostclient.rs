@@ -3,5 +3,5 @@
 
 pub use workbench_client::{
     ClientEvent, ClientLinkState, ConnectedHostInfo, ENV_HOST_SOCKET, ReconnectClient,
-    ThinHostClient as HostClient, WakeCallback, backoff_for_attempt,
+    ThinHostClient as HostClient, WakeCallback, backoff_for_attempt, read_loopback_descriptor,
 };

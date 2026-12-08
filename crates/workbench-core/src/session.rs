@@ -233,7 +233,7 @@ impl SessionStore {
         let xdg_data_root = env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir.join(".local/share"));
+            .unwrap_or_else(|| home_dir.join(".local").join("share"));
 
         let sessions_dir = xdg_data_root.join("anix/sessions");
         let data_dir = xdg_data_root.join("anix-agent");
