@@ -881,14 +881,22 @@ args = ["run", "--gateway", "{inbox}", "--peers-dir", "{peers_dir}", "--default-
             .iter()
             .map(|a| render_template(a, &vars))
             .collect();
+        let expected_inbox = PathBuf::from("/tmp/hive-unit")
+            .join("gateway")
+            .display()
+            .to_string();
+        let expected_peers = PathBuf::from("/tmp/hive-unit")
+            .join("peers")
+            .display()
+            .to_string();
         assert_eq!(
             rendered,
             vec![
                 "run",
                 "--gateway",
-                "/tmp/hive-unit/gateway",
+                expected_inbox.as_str(),
                 "--peers-dir",
-                "/tmp/hive-unit/peers",
+                expected_peers.as_str(),
                 "--default-target",
                 "peer://mac-host",
             ]
