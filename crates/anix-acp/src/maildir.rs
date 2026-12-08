@@ -29,6 +29,21 @@ pub fn deliver(dir: &Path, env: &MaildirEnvelope) -> io::Result<PathBuf> {
     Ok(new_path)
 }
 
+/// Fast non-consuming check for whether at least one pending message exists in `<dir>/new/`.
+pub fn has_new(dir: &Path) -> bool {
+    let new_dir = dir.join("new");
+    let Ok(entries) = fs::read_dir(&new_dir) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).any(|de| {
+        let p = de.path();
+        p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+    })
+}
+
 /// Claim and parse all currently pending files in `<dir>/new/` (sorted lexicographically),
 /// moving each file atomically into `<dir>/cur/`.
 pub fn drain_new(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
@@ -63,4 +78,38 @@ pub fn drain_new(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anix_proto::maildir::MaildirHeaders;
+
+    #[test]
+    fn has_new_detects_only_non_hidden_pending_envelopes() {
+        let dir = std::env::temp_dir().join(format!("anix-maildir-{}", Uuid::new_v4().simple()));
+        ensure_maildir(&dir).unwrap();
+        assert!(!has_new(&dir));
+
+        // Hidden temp files must be ignored.
+        fs::write(dir.join("new").join(".hidden"), b"tmp").unwrap();
+        assert!(!has_new(&dir));
+
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("user".into()),
+                ..Default::default()
+            },
+            body: "steer now".into(),
+        };
+        deliver(&dir, &env).unwrap();
+        assert!(has_new(&dir));
+
+        let drained = drain_new(&dir).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].body.trim(), "steer now");
+        assert!(!has_new(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

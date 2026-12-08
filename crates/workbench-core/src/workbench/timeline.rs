@@ -3,13 +3,25 @@
 //! Wire DTOs (`TimelineItem`, `TimelineItemKind`, `TimelinePatch`, `TimelineSnapshot`,
 //! `DeltaField`, `NoticeSeverity`) live in `workbench-proto` and are re-exported here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::session::{AcpTurnMeta, now_rfc3339};
 use crate::wal_view::ReplayEntry;
 pub use workbench_proto::timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineSnapshot,
 };
+
+/// Crash-safe append-only journal persisting live timeline state (tool calls, reasoning,
+/// partial/interrupted turns, and messages) for sessions without a native `main.wal.jsonl`
+/// (in particular live ACP sessions).
+pub const TIMELINE_JOURNAL_FILE: &str = "timeline.jsonl";
+
+const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1500);
+const STREAM_CHECKPOINT_BYTES: usize = 512;
 
 /// In-memory canonical timeline projection for one session.
 #[derive(Debug, Default, Clone)]
@@ -23,6 +35,10 @@ pub struct TimelineProjection {
     active_assistant: BTreeMap<String, usize>,
     /// Running tool item index by `(worker_id, tool_call_id)`.
     active_tools: BTreeMap<(String, String), usize>,
+    /// Optional crash-safe local journal path (`<session_dir>/timeline.jsonl`).
+    journal_path: Option<PathBuf>,
+    /// Periodic checkpoint watermarks for streaming items `(last_flush_at, flushed_bytes)`.
+    stream_checkpoints: BTreeMap<String, (Instant, usize)>,
 }
 
 impl TimelineProjection {
@@ -36,6 +52,121 @@ impl TimelineProjection {
 
     pub fn items(&self) -> &[TimelineItem] {
         &self.items
+    }
+
+    /// Attach a local append-only `timeline.jsonl` journal without modifying current items.
+    pub fn attach_journal(&mut self, path: PathBuf) {
+        self.journal_path = Some(path);
+    }
+
+    /// Hydrate this projection from an existing `timeline.jsonl` journal (if present) and
+    /// attach `path` for subsequent writes. Tolerates a truncated final line caused by `SIGKILL`
+    /// and normalizes leftover in-flight `streaming`/`running` flags to `false`.
+    ///
+    /// Returns `true` when at least one historical timeline item was restored.
+    pub fn hydrate_from_journal(&mut self, path: &Path) -> bool {
+        self.journal_path = Some(path.to_path_buf());
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let reader = BufReader::new(file);
+        let mut items: Vec<TimelineItem> = Vec::new();
+        let mut idx_by_id: HashMap<String, usize> = HashMap::new();
+        let mut max_seq: u64 = 0;
+
+        for line in reader.lines() {
+            let Ok(raw) = line else {
+                break;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(patch) = serde_json::from_str::<TimelinePatch>(trimmed) else {
+                // Ignore a partially written trailing line after an abrupt crash/SIGKILL.
+                continue;
+            };
+            apply_patch_to_vec(&mut items, &mut idx_by_id, &mut max_seq, patch);
+        }
+
+        if items.is_empty() {
+            return false;
+        }
+
+        let mut max_id_num: u64 = 0;
+        for item in &mut items {
+            if let Some(num) = parse_item_id_suffix(&item.id) {
+                max_id_num = max_id_num.max(num);
+            }
+            max_seq = max_seq.max(item.seq);
+            match &mut item.kind {
+                TimelineItemKind::Reasoning { streaming, .. }
+                | TimelineItemKind::AssistantMessage { streaming, .. } => {
+                    *streaming = false;
+                }
+                TimelineItemKind::ToolCall {
+                    running, waiting, ..
+                } => {
+                    *running = false;
+                    *waiting = false;
+                }
+                _ => {}
+            }
+        }
+
+        self.items = items;
+        self.seq = max_seq;
+        self.next_item_num = self.next_item_num.max(max_id_num);
+        self.active_reasoning.clear();
+        self.active_assistant.clear();
+        self.active_tools.clear();
+        self.stream_checkpoints.clear();
+        true
+    }
+
+    fn persist_patch(&self, patch: &TimelinePatch) {
+        let Some(ref path) = self.journal_path else {
+            return;
+        };
+        let Ok(mut line) = serde_json::to_string(patch) else {
+            return;
+        };
+        line.push('\n');
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if matches!(patch, TimelinePatch::Reset { .. }) {
+            let tmp = path.with_extension("jsonl.tmp");
+            if let Ok(mut f) = fs::File::create(&tmp)
+                && f.write_all(line.as_bytes()).is_ok()
+                && f.flush().is_ok()
+            {
+                let _ = fs::rename(&tmp, path);
+            }
+            return;
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    fn maybe_checkpoint_stream(&mut self, id: &str, idx: usize, cur_len: usize) {
+        if self.journal_path.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let should_flush = match self.stream_checkpoints.get(id) {
+            Some(&(last_ts, last_len)) => {
+                cur_len >= last_len.saturating_add(STREAM_CHECKPOINT_BYTES)
+                    || now.duration_since(last_ts) >= STREAM_CHECKPOINT_INTERVAL
+            }
+            None => cur_len >= STREAM_CHECKPOINT_BYTES,
+        };
+        if should_flush && let Some(item) = self.items.get(idx).cloned() {
+            self.stream_checkpoints
+                .insert(id.to_owned(), (now, cur_len));
+            self.persist_patch(&TimelinePatch::Append { item });
+        }
     }
 
     pub fn snapshot(&self) -> TimelineSnapshot {
@@ -81,6 +212,16 @@ impl TimelineProjection {
     }
 
     fn append_item(&mut self, id: String, kind: TimelineItemKind) -> (usize, TimelinePatch) {
+        let (idx, patch) = self.append_item_inner(id, kind, true);
+        (idx, patch)
+    }
+
+    fn append_item_inner(
+        &mut self,
+        id: String,
+        kind: TimelineItemKind,
+        persist: bool,
+    ) -> (usize, TimelinePatch) {
         let seq = self.bump_seq();
         let item = TimelineItem {
             seq,
@@ -90,7 +231,11 @@ impl TimelineProjection {
         };
         let idx = self.items.len();
         self.items.push(item.clone());
-        (idx, TimelinePatch::Append { item })
+        let patch = TimelinePatch::Append { item };
+        if persist {
+            self.persist_patch(&patch);
+        }
+        (idx, patch)
     }
 
     /// Clear the timeline and emit a `Reset` patch.
@@ -99,11 +244,14 @@ impl TimelineProjection {
         self.active_reasoning.clear();
         self.active_assistant.clear();
         self.active_tools.clear();
+        self.stream_checkpoints.clear();
         let seq = self.bump_seq();
-        TimelinePatch::Reset {
+        let patch = TimelinePatch::Reset {
             seq,
             items: Vec::new(),
-        }
+        };
+        self.persist_patch(&patch);
+        patch
     }
 
     /// Replace the timeline with historical WAL replay entries.
@@ -225,36 +373,157 @@ impl TimelineProjection {
         worker_id: &str,
         messages: &[(String, String)],
     ) -> TimelinePatch {
-        self.items.clear();
-        self.active_reasoning.clear();
-        self.active_assistant.clear();
-        self.active_tools.clear();
+        self.seed_from_acp_replay_inner(worker_id, messages, false)
+    }
+
+    /// Seed the timeline with ACP `session/load` replay messages (`(role, text)`) while
+    /// preserving any live messages/notices that arrived before `session/load` finished.
+    pub fn seed_from_acp_replay_preserving_live(
+        &mut self,
+        worker_id: &str,
+        messages: &[(String, String)],
+    ) -> TimelinePatch {
+        self.seed_from_acp_replay_inner(worker_id, messages, true)
+    }
+
+    fn seed_from_acp_replay_inner(
+        &mut self,
+        worker_id: &str,
+        messages: &[(String, String)],
+        preserve_live: bool,
+    ) -> TimelinePatch {
+        let existing_live = if preserve_live {
+            std::mem::take(&mut self.items)
+        } else {
+            self.items.clear();
+            Vec::new()
+        };
+        let old_reasoning = std::mem::take(&mut self.active_reasoning);
+        let old_assistant = std::mem::take(&mut self.active_assistant);
+        let old_tools = std::mem::take(&mut self.active_tools);
+
         for (role, text) in messages {
-            let id = self.next_id("msg");
-            let kind = if role == "user" {
-                TimelineItemKind::UserMessage {
-                    worker_id: worker_id.to_owned(),
-                    text: text.clone(),
-                    steering: false,
-                }
-            } else {
-                TimelineItemKind::AssistantMessage {
-                    worker_id: worker_id.to_owned(),
-                    text: text.clone(),
-                    streaming: false,
-                    model: None,
-                    provider: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                }
+            let (prefix, kind) = match role.as_str() {
+                "user" => (
+                    "msg",
+                    TimelineItemKind::UserMessage {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        steering: false,
+                    },
+                ),
+                "reasoning" => (
+                    "reason",
+                    TimelineItemKind::Reasoning {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        streaming: false,
+                    },
+                ),
+                _ => (
+                    "msg",
+                    TimelineItemKind::AssistantMessage {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        streaming: false,
+                        model: None,
+                        provider: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                    },
+                ),
             };
-            self.append_item(id, kind);
+            let id = self.next_id(prefix);
+            self.append_item_inner(id, kind, false);
         }
+
+        let offset = self.items.len();
+        if !existing_live.is_empty() {
+            self.items.extend(existing_live);
+            for (w, idx) in old_reasoning {
+                self.active_reasoning.insert(w, idx + offset);
+            }
+            for (w, idx) in old_assistant {
+                self.active_assistant.insert(w, idx + offset);
+            }
+            for (k, idx) in old_tools {
+                self.active_tools.insert(k, idx + offset);
+            }
+        }
+
         let seq = self.bump_seq();
-        TimelinePatch::Reset {
+        let patch = TimelinePatch::Reset {
             seq,
             items: self.items.clone(),
+        };
+        self.persist_patch(&patch);
+        patch
+    }
+
+    /// Append only genuinely newer turns from ACP `session/load` onto an already-hydrated local
+    /// `timeline.jsonl` (for example, when the user added turns in a standalone CLI outside
+    /// `anix-agent`), without disturbing existing local tool calls, reasoning, or interrupted turns.
+    pub fn merge_acp_replay_tail(
+        &mut self,
+        worker_id: &str,
+        messages: &[(String, String)],
+    ) -> Vec<TimelinePatch> {
+        let local_user_count = self
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    &it.kind,
+                    TimelineItemKind::UserMessage { worker_id: wid, .. } if wid == worker_id
+                )
+            })
+            .count();
+        let replay_user_positions: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (role, _))| (role == "user").then_some(i))
+            .collect();
+        if replay_user_positions.len() <= local_user_count {
+            return Vec::new();
         }
+        let start_idx = replay_user_positions[local_user_count];
+        let mut patches = Vec::new();
+        for (role, text) in &messages[start_idx..] {
+            let (prefix, kind) = match role.as_str() {
+                "user" => (
+                    "msg",
+                    TimelineItemKind::UserMessage {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        steering: false,
+                    },
+                ),
+                "reasoning" => (
+                    "reason",
+                    TimelineItemKind::Reasoning {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        streaming: false,
+                    },
+                ),
+                _ => (
+                    "msg",
+                    TimelineItemKind::AssistantMessage {
+                        worker_id: worker_id.to_owned(),
+                        text: text.clone(),
+                        streaming: false,
+                        model: None,
+                        provider: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                    },
+                ),
+            };
+            let id = self.next_id(prefix);
+            let (_, patch) = self.append_item(id, kind);
+            patches.push(patch);
+        }
+        patches
     }
 
     /// Attach per-turn model/token provenance recovered from an external transcript (e.g.
@@ -319,14 +588,16 @@ impl TimelineProjection {
                 let in_t = *input_tokens;
                 let out_t = *output_tokens;
                 let seq = self.bump_seq();
-                patches.push(TimelinePatch::UpdateAssistantMeta {
+                let patch = TimelinePatch::UpdateAssistantMeta {
                     seq,
                     id,
                     model: m,
                     provider: p,
                     input_tokens: in_t,
                     output_tokens: out_t,
-                });
+                };
+                self.persist_patch(&patch);
+                patches.push(patch);
             }
         }
         patches
@@ -356,8 +627,10 @@ impl TimelineProjection {
             && let TimelineItemKind::Reasoning { text, .. } = &mut item.kind
         {
             text.push_str(delta);
+            let cur_len = text.len();
             let id = item.id.clone();
             let seq = self.bump_seq();
+            self.maybe_checkpoint_stream(&id, idx, cur_len);
             return TimelinePatch::AppendDelta {
                 seq,
                 id,
@@ -367,13 +640,15 @@ impl TimelineProjection {
         }
         let id = self.next_id("reason");
         let (idx, patch) = self.append_item(
-            id,
+            id.clone(),
             TimelineItemKind::Reasoning {
                 worker_id: worker_id.to_owned(),
                 text: delta.to_owned(),
                 streaming: true,
             },
         );
+        self.stream_checkpoints
+            .insert(id, (Instant::now(), delta.len()));
         self.active_reasoning.insert(worker_id.to_owned(), idx);
         patch
     }
@@ -399,8 +674,10 @@ impl TimelineProjection {
             && let TimelineItemKind::AssistantMessage { text, .. } = &mut item.kind
         {
             text.push_str(delta);
+            let cur_len = text.len();
             let id = item.id.clone();
             let seq = self.bump_seq();
+            self.maybe_checkpoint_stream(&id, idx, cur_len);
             patches.push(TimelinePatch::AppendDelta {
                 seq,
                 id,
@@ -411,7 +688,7 @@ impl TimelineProjection {
         }
         let id = self.next_id("msg");
         let (idx, patch) = self.append_item(
-            id,
+            id.clone(),
             TimelineItemKind::AssistantMessage {
                 worker_id: worker_id.to_owned(),
                 text: delta.to_owned(),
@@ -428,6 +705,8 @@ impl TimelineProjection {
                 output_tokens: None,
             },
         );
+        self.stream_checkpoints
+            .insert(id, (Instant::now(), delta.len()));
         self.active_assistant.insert(worker_id.to_owned(), idx);
         patches.push(patch);
         patches
@@ -488,14 +767,16 @@ impl TimelineProjection {
         let in_t = *item_in;
         let out_t = *item_out;
         let seq = self.bump_seq();
-        Some(TimelinePatch::UpdateAssistantMeta {
+        let patch = TimelinePatch::UpdateAssistantMeta {
             seq,
             id,
             model: m,
             provider: p,
             input_tokens: in_t,
             output_tokens: out_t,
-        })
+        };
+        self.persist_patch(&patch);
+        Some(patch)
     }
 
     pub fn finalize_reasoning(&mut self, worker_id: &str) -> Option<TimelinePatch> {
@@ -505,7 +786,13 @@ impl TimelineProjection {
             *streaming = false;
         }
         let id = item.id.clone();
+        let snapshot_item = item.clone();
         let seq = self.bump_seq();
+        self.stream_checkpoints.remove(&id);
+        // Persist complete finalized text in one compact upsert record.
+        self.persist_patch(&TimelinePatch::Append {
+            item: snapshot_item,
+        });
         Some(TimelinePatch::Finalize { seq, id })
     }
 
@@ -516,7 +803,13 @@ impl TimelineProjection {
             *streaming = false;
         }
         let id = item.id.clone();
+        let snapshot_item = item.clone();
         let seq = self.bump_seq();
+        self.stream_checkpoints.remove(&id);
+        // Persist complete finalized text in one compact upsert record.
+        self.persist_patch(&TimelinePatch::Append {
+            item: snapshot_item,
+        });
         Some(TimelinePatch::Finalize { seq, id })
     }
 
@@ -576,11 +869,13 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
-        Some(TimelinePatch::UpdateToolOutput {
+        let patch = TimelinePatch::UpdateToolOutput {
             seq,
             id,
             raw_output: raw_output.to_owned(),
-        })
+        };
+        self.persist_patch(&patch);
+        Some(patch)
     }
 
     pub fn on_tool_waiting(
@@ -606,7 +901,9 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
-        Some(TimelinePatch::SetToolWaiting { seq, id, waiting })
+        let patch = TimelinePatch::SetToolWaiting { seq, id, waiting };
+        self.persist_patch(&patch);
+        Some(patch)
     }
 
     pub fn on_tool_end(
@@ -638,13 +935,15 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
-        Some(TimelinePatch::FinishTool {
+        let patch = TimelinePatch::FinishTool {
             seq,
             id,
             exit_code,
             turn_id,
             duration_ms,
-        })
+        };
+        self.persist_patch(&patch);
+        Some(patch)
     }
 
     pub fn push_notice(
@@ -703,6 +1002,174 @@ impl TimelineProjection {
             },
         );
         patch
+    }
+}
+
+fn parse_item_id_suffix(id: &str) -> Option<u64> {
+    id.rsplit_once('-')?.1.parse::<u64>().ok()
+}
+
+fn apply_patch_to_vec(
+    items: &mut Vec<TimelineItem>,
+    idx_by_id: &mut HashMap<String, usize>,
+    max_seq: &mut u64,
+    patch: TimelinePatch,
+) {
+    match patch {
+        TimelinePatch::Reset {
+            seq,
+            items: new_items,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            items.clear();
+            idx_by_id.clear();
+            for item in new_items {
+                *max_seq = (*max_seq).max(item.seq);
+                let idx = items.len();
+                idx_by_id.insert(item.id.clone(), idx);
+                items.push(item);
+            }
+        }
+        TimelinePatch::Append { item } => {
+            *max_seq = (*max_seq).max(item.seq);
+            if let Some(&idx) = idx_by_id.get(&item.id) {
+                items[idx] = item;
+            } else {
+                let idx = items.len();
+                idx_by_id.insert(item.id.clone(), idx);
+                items.push(item);
+            }
+        }
+        TimelinePatch::AppendDelta {
+            seq,
+            id,
+            field,
+            delta,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+            {
+                item.seq = seq;
+                match (&mut item.kind, field) {
+                    (TimelineItemKind::Reasoning { text, .. }, DeltaField::Reasoning)
+                    | (
+                        TimelineItemKind::AssistantMessage { text, .. },
+                        DeltaField::AssistantText,
+                    ) => {
+                        text.push_str(&delta);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TimelinePatch::Finalize { seq, id } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+            {
+                item.seq = seq;
+                match &mut item.kind {
+                    TimelineItemKind::Reasoning { streaming, .. }
+                    | TimelineItemKind::AssistantMessage { streaming, .. } => {
+                        *streaming = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TimelinePatch::UpdateAssistantMeta {
+            seq,
+            id,
+            model,
+            provider,
+            input_tokens,
+            output_tokens,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+                && let TimelineItemKind::AssistantMessage {
+                    model: m,
+                    provider: p,
+                    input_tokens: in_t,
+                    output_tokens: out_t,
+                    ..
+                } = &mut item.kind
+            {
+                item.seq = seq;
+                if model.is_some() {
+                    *m = model;
+                }
+                if provider.is_some() {
+                    *p = provider;
+                }
+                if input_tokens.is_some() {
+                    *in_t = input_tokens;
+                }
+                if output_tokens.is_some() {
+                    *out_t = output_tokens;
+                }
+            }
+        }
+        TimelinePatch::UpdateToolOutput {
+            seq,
+            id,
+            raw_output,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+                && let TimelineItemKind::ToolCall { output, .. } = &mut item.kind
+            {
+                item.seq = seq;
+                *output = Some(raw_output);
+            }
+        }
+        TimelinePatch::SetToolWaiting { seq, id, waiting } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+                && let TimelineItemKind::ToolCall {
+                    waiting: w,
+                    running,
+                    ..
+                } = &mut item.kind
+            {
+                item.seq = seq;
+                *w = waiting;
+                if waiting {
+                    *running = true;
+                }
+            }
+        }
+        TimelinePatch::FinishTool {
+            seq,
+            id,
+            exit_code,
+            turn_id,
+            duration_ms,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+                && let TimelineItemKind::ToolCall {
+                    exit_code: ec,
+                    turn_id: tid,
+                    duration_ms: dur,
+                    running,
+                    waiting,
+                    ..
+                } = &mut item.kind
+            {
+                item.seq = seq;
+                *ec = Some(exit_code);
+                *tid = Some(turn_id);
+                *dur = Some(duration_ms);
+                *running = false;
+                *waiting = false;
+            }
+        }
     }
 }
 
@@ -825,5 +1292,117 @@ mod tests {
         );
         assert!(matches!(acp_reset, TimelinePatch::Reset { items, .. } if items.len() == 2));
         assert_eq!(tl.items().len(), 2);
+    }
+
+    #[test]
+    fn timeline_journal_survives_kill_with_interrupted_tools_and_partial_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-tl-journal-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join(TIMELINE_JOURNAL_FILE);
+
+        let mut tl = TimelineProjection::new();
+        tl.attach_journal(journal.clone());
+
+        // Turn 1: user -> reasoning -> tool (completed) -> assistant
+        tl.push_user_message("main", "fix bug", false);
+        tl.push_reasoning_delta("main", "inspecting files");
+        tl.on_tool_start("main", "tc-1", "edit", "src/lib.rs");
+        tl.on_tool_output("main", "tc-1", "Applied 2 edits");
+        tl.on_tool_end("main", "tc-1", 0, 1, 42);
+        tl.push_text_delta("main", "Done!");
+        tl.finalize_assistant("main");
+
+        // Turn 2: interrupted mid-flight (tool still running, NO final assistant text!)
+        tl.push_user_message("main", "refactor ui", false);
+        tl.on_tool_start("main", "tc-2", "write_file", "web/App.tsx");
+        tl.on_tool_output("main", "tc-2", "Created file.");
+        // Simulate SIGKILL mid-write by appending a corrupt truncated JSON line.
+        {
+            let mut f = OpenOptions::new().append(true).open(&journal).unwrap();
+            f.write_all(b"{\"op\":\"append\",\"item\":{\"truncated")
+                .unwrap();
+        }
+
+        // Hydrate into a fresh daemon projection.
+        let mut restored = TimelineProjection::new();
+        assert!(restored.hydrate_from_journal(&journal));
+        assert_eq!(restored.items().len(), 6);
+        assert!(matches!(
+            &restored.items()[5].kind,
+            TimelineItemKind::ToolCall {
+                tool_call_id,
+                running: false,
+                waiting: false,
+                output: Some(out),
+                ..
+            } if tool_call_id == "tc-2" && out == "Created file."
+        ));
+
+        // Ensure new IDs after restart do not collide with hydrated IDs.
+        let new_patch = restored.push_user_message("main", "continue", false);
+        if let TimelinePatch::Append { item } = new_patch {
+            assert_ne!(item.id, restored.items()[0].id);
+        } else {
+            panic!("expected Append patch");
+        }
+
+        // ACP replay with fewer/equal turns must NOT clobber our richer local timeline.
+        let extra = restored.merge_acp_replay_tail(
+            "main",
+            &[
+                ("user".into(), "fix bug".into()),
+                ("assistant".into(), "Done!".into()),
+                ("user".into(), "refactor ui".into()),
+            ],
+        );
+        assert!(extra.is_empty());
+        assert_eq!(restored.items().len(), 7);
+
+        // External CLI adding a brand-new 4th turn appends cleanly to the tail.
+        let extra2 = restored.merge_acp_replay_tail(
+            "main",
+            &[
+                ("user".into(), "fix bug".into()),
+                ("assistant".into(), "Done!".into()),
+                ("user".into(), "refactor ui".into()),
+                ("user".into(), "continue".into()),
+                ("user".into(), "external cli turn".into()),
+                ("assistant".into(), "external reply".into()),
+            ],
+        );
+        assert_eq!(extra2.len(), 2);
+        assert_eq!(restored.items().len(), 9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_replay_preserving_live_keeps_pending_user_prompt_and_reasoning() {
+        let mut tl = TimelineProjection::new();
+        tl.push_user_message("main", "sent while loading", false);
+
+        tl.seed_from_acp_replay_preserving_live(
+            "main",
+            &[
+                ("user".into(), "first".into()),
+                ("reasoning".into(), "thinking...".into()),
+                ("assistant".into(), "reply".into()),
+            ],
+        );
+        assert_eq!(tl.items().len(), 4);
+        assert!(matches!(
+            &tl.items()[1].kind,
+            TimelineItemKind::Reasoning { text, streaming: false, .. } if text == "thinking..."
+        ));
+        assert!(matches!(
+            &tl.items()[3].kind,
+            TimelineItemKind::UserMessage { text, .. } if text == "sent while loading"
+        ));
     }
 }

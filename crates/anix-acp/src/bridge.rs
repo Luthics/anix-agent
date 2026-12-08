@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -341,53 +341,141 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
     let mut replayed_msgs: Vec<(String, String)> = Vec::new();
     let mut latest_context: Option<ContextWatermark> = None;
-    let session = if let Some(ref resume_id) = opts.resume_session
-        && supports_load
-    {
-        match proc.load_session_with_events(resume_id, &effective_mcp_servers, boot_timeout, |ev| {
-            if let AcpEvent::SessionUpdate { update, .. } = ev {
-                match update {
-                    SessionUpdate::UserMessageChunk { text } if !text.is_empty() => {
-                        if let Some((last_role, last_buf)) = replayed_msgs.last_mut()
-                            && last_role == "user"
-                        {
-                            last_buf.push_str(text);
-                        } else {
-                            replayed_msgs.push(("user".to_owned(), text.clone()));
+    let session = if let Some(ref resume_id) = opts.resume_session {
+        if !supports_load {
+            let msg = format!(
+                "ACP server `{}` does not support `session/load`; refusing to replace bound session `{resume_id}` with a fresh empty session",
+                opts.name
+            );
+            trace.emit(
+                "provider_error",
+                json!({ "code": "acp_session_load_unsupported", "message": msg }),
+            );
+            append_log(
+                opts.log_path.as_deref(),
+                &json!({
+                    "ts": now_rfc3339(),
+                    "event": "session_load_failed",
+                    "peer": opts.name,
+                    "session_id": resume_id,
+                    "error": msg,
+                }),
+            );
+            return Err(msg);
+        }
+
+        const MAX_LOAD_ATTEMPTS: usize = 3;
+        let mut loaded = None;
+        let mut last_err = String::new();
+        for attempt in 0..MAX_LOAD_ATTEMPTS {
+            replayed_msgs.clear();
+            latest_context = None;
+            // Track whether the previous replayed event can safely coalesce with the next
+            // chunk of the same role. Any intermediate tool call or role switch breaks
+            // coalescing so interrupted turns never glue consecutive user prompts together.
+            let mut can_merge_role: Option<&'static str> = None;
+            match proc.load_session_with_events(
+                resume_id,
+                &effective_mcp_servers,
+                boot_timeout,
+                |ev| {
+                    if let AcpEvent::SessionUpdate { update, .. } = ev {
+                        match update {
+                            SessionUpdate::UserMessageChunk { text } if !text.is_empty() => {
+                                if can_merge_role == Some("user")
+                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                                {
+                                    last_buf.push_str(text);
+                                } else {
+                                    replayed_msgs.push(("user".to_owned(), text.clone()));
+                                    can_merge_role = Some("user");
+                                }
+                            }
+                            SessionUpdate::AgentMessageChunk { text } if !text.is_empty() => {
+                                if can_merge_role == Some("assistant")
+                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                                {
+                                    last_buf.push_str(text);
+                                } else {
+                                    replayed_msgs.push(("assistant".to_owned(), text.clone()));
+                                    can_merge_role = Some("assistant");
+                                }
+                            }
+                            SessionUpdate::AgentThoughtChunk { text } if !text.is_empty() => {
+                                if can_merge_role == Some("reasoning")
+                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                                {
+                                    last_buf.push_str(text);
+                                } else {
+                                    replayed_msgs.push(("reasoning".to_owned(), text.clone()));
+                                    can_merge_role = Some("reasoning");
+                                }
+                            }
+                            SessionUpdate::ToolCall { .. }
+                            | SessionUpdate::ToolCallUpdate { .. } => {
+                                can_merge_role = None;
+                            }
+                            SessionUpdate::UsageUpdate {
+                                used: Some(u),
+                                size: Some(s),
+                                ..
+                            } if *s > 0 => {
+                                latest_context = Some(ContextWatermark {
+                                    tokens: *u,
+                                    max_tokens: (*s).min(u32::MAX as u64) as u32,
+                                });
+                            }
+                            _ => {}
                         }
                     }
-                    SessionUpdate::AgentMessageChunk { text } if !text.is_empty() => {
-                        if let Some((last_role, last_buf)) = replayed_msgs.last_mut()
-                            && last_role == "assistant"
-                        {
-                            last_buf.push_str(text);
-                        } else {
-                            replayed_msgs.push(("assistant".to_owned(), text.clone()));
-                        }
+                },
+            ) {
+                Ok(s) => {
+                    loaded = Some(s);
+                    break;
+                }
+                Err(err) => {
+                    replayed_msgs.clear();
+                    latest_context = None;
+                    last_err = err;
+                    if attempt + 1 < MAX_LOAD_ATTEMPTS
+                        && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                    {
+                        trace.emit(
+                            "warning",
+                            json!({
+                                "message": format!(
+                                    "ACP session/load `{resume_id}` failed (attempt {}/{MAX_LOAD_ATTEMPTS}: {last_err}); retrying…",
+                                    attempt + 1
+                                )
+                            }),
+                        );
+                        thread::sleep(Duration::from_secs((attempt + 1) as u64));
                     }
-                    SessionUpdate::UsageUpdate {
-                        used: Some(u),
-                        size: Some(s),
-                        ..
-                    } if *s > 0 => {
-                        latest_context = Some(ContextWatermark {
-                            tokens: *u,
-                            max_tokens: (*s).min(u32::MAX as u64) as u32,
-                        });
-                    }
-                    _ => {}
                 }
             }
-        }) {
-            Ok(s) => s,
-            Err(err) => {
-                replayed_msgs.clear();
-                latest_context = None;
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP session/load `{resume_id}` failed ({err}); starting fresh session") }),
+        }
+        match loaded {
+            Some(s) => s,
+            None => {
+                let msg = format!(
+                    "ACP session/load `{resume_id}` failed after {MAX_LOAD_ATTEMPTS} attempts ({last_err}); refusing to overwrite session with a fresh empty session"
                 );
-                proc.new_session(&effective_mcp_servers, boot_timeout)?
+                trace.emit(
+                    "provider_error",
+                    json!({ "code": "acp_session_load_failed", "message": msg }),
+                );
+                append_log(
+                    opts.log_path.as_deref(),
+                    &json!({
+                        "ts": now_rfc3339(),
+                        "event": "session_load_failed",
+                        "peer": opts.name,
+                        "session_id": resume_id,
+                        "error": last_err,
+                    }),
+                );
+                return Err(msg);
             }
         }
     } else {
@@ -528,6 +616,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     };
     let mut cycles_completed = 0usize;
     let mut cycle_id = 0u64;
+    let mut cycle_turns = 0u64;
+    let mut continuing_steered_cycle = false;
+    let mut carried_reply_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut session_usage = TokenUsage::default();
     // Session-scoped tool card tracking prevents duplicate ghost cards across multi-turn
     // interactive tools (e.g. `ask_question` pausing in `pending` across turns).
@@ -559,13 +650,33 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let batch = maildir::drain_new(&opts.inbox)
             .map_err(|e| format!("failed polling inbox `{}`: {e}", opts.inbox.display()))?;
         if batch.is_empty() {
+            if continuing_steered_cycle {
+                continuing_steered_cycle = false;
+                trace.emit(
+                    "cycle_end",
+                    json!({
+                        "cycle_id": cycle_id,
+                        "source": "inbox",
+                        "reason": "steered",
+                        "exit_code": 0,
+                        "turns": cycle_turns.max(1),
+                        "session_usage": session_usage,
+                        "context": latest_context,
+                    }),
+                );
+                trace.emit("idle", json!({ "active_holds": 0 }));
+                let targets = std::mem::take(&mut carried_reply_targets);
+                deliver_replies(&opts.name, &targets, opts.notify.as_deref(), "", 0);
+                cycles_completed += 1;
+            }
             thread::sleep(poll);
             continue;
         }
 
         let mut prompt_sections: Vec<String> = Vec::new();
         let mut media_attachments: Vec<MediaAttachment> = Vec::new();
-        let mut reply_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut reply_targets: Vec<(PathBuf, Option<String>)> =
+            std::mem::take(&mut carried_reply_targets);
         let mut saw_compact = false;
 
         for env in &batch {
@@ -652,15 +763,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         if let Some(ref sup) = supervisor {
             sup.reset_turn_budget();
         }
-        cycle_id = cycle_id.saturating_add(1);
-
-        trace.emit(
-            "cycle_start",
-            json!({
-                "cycle_id": cycle_id,
-                "source": "inbox",
-            }),
-        );
+        if continuing_steered_cycle {
+            continuing_steered_cycle = false;
+            cycle_turns = cycle_turns.saturating_add(1);
+            trace.emit(
+                "inbox_steered",
+                json!({
+                    "count": batch.len(),
+                }),
+            );
+        } else {
+            cycle_id = cycle_id.saturating_add(1);
+            cycle_turns = 1;
+            trace.emit(
+                "cycle_start",
+                json!({
+                    "cycle_id": cycle_id,
+                    "source": "inbox",
+                }),
+            );
+        }
         trace.emit(
             "llm_request_start",
             json!({
@@ -685,8 +807,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let log_path = opts.log_path.as_deref();
         let peer_name = &opts.name;
         let mut turn_started_tools: HashSet<String> = HashSet::new();
+        let mut in_flight_tools: HashSet<String> = HashSet::new();
+        let in_flight_count = AtomicUsize::new(0);
+        let inbox_for_steer = opts.inbox.clone();
 
-        let turn_res = proc.run_prompt_cancellable(
+        let turn_res = proc.run_prompt_with_steering(
             &session.session_id,
             &prompt_blocks,
             turn_timeout,
@@ -695,11 +820,19 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 if let AcpEvent::SessionUpdate { update, .. } = ev {
                     match update {
                         SessionUpdate::AgentMessageChunk { text } => {
+                            if !in_flight_tools.is_empty() {
+                                in_flight_tools.clear();
+                                in_flight_count.store(0, Ordering::Release);
+                            }
                             if !text.is_empty() {
                                 trace.emit("text_delta", json!({ "text": text }));
                             }
                         }
                         SessionUpdate::AgentThoughtChunk { text } => {
+                            if !in_flight_tools.is_empty() {
+                                in_flight_tools.clear();
+                                in_flight_count.store(0, Ordering::Release);
+                            }
                             if !text.is_empty() {
                                 trace.emit("reasoning_delta", json!({ "text": text }));
                             }
@@ -742,8 +875,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(st) = status.as_deref() {
-                                if is_waiting_tool_status(st) {
+                            let tool_active = match status.as_deref() {
+                                Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
                                             "tool_waiting",
@@ -753,7 +886,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                } else if is_terminal_tool_status(st) {
+                                    false
+                                }
+                                Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
                                         tool_seq = tool_seq.saturating_add(1);
@@ -772,10 +907,23 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                } else {
-                                    pending_tools.remove(tool_call_id);
+                                    false
                                 }
+                                Some(_) => {
+                                    pending_tools.remove(tool_call_id);
+                                    true
+                                }
+                                None => {
+                                    !ended_tools.contains(tool_call_id)
+                                        && !pending_tools.contains(tool_call_id)
+                                }
+                            };
+                            if tool_active {
+                                in_flight_tools.insert(tool_call_id.clone());
+                            } else {
+                                in_flight_tools.remove(tool_call_id);
                             }
+                            in_flight_count.store(in_flight_tools.len(), Ordering::Release);
                             append_log(
                                 log_path,
                                 &json!({
@@ -829,8 +977,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(st) = status.as_deref() {
-                                if is_waiting_tool_status(st) {
+                            let tool_active = match status.as_deref() {
+                                Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
                                             "tool_waiting",
@@ -840,7 +988,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                } else if is_terminal_tool_status(st) {
+                                    false
+                                }
+                                Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
                                         tool_seq = tool_seq.saturating_add(1);
@@ -859,10 +1009,23 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                } else {
-                                    pending_tools.remove(tool_call_id);
+                                    false
                                 }
+                                Some(_) => {
+                                    pending_tools.remove(tool_call_id);
+                                    true
+                                }
+                                None => {
+                                    !ended_tools.contains(tool_call_id)
+                                        && !pending_tools.contains(tool_call_id)
+                                }
+                            };
+                            if tool_active {
+                                in_flight_tools.insert(tool_call_id.clone());
+                            } else {
+                                in_flight_tools.remove(tool_call_id);
                             }
+                            in_flight_count.store(in_flight_tools.len(), Ordering::Release);
                         }
                         SessionUpdate::Plan { entries } => {
                             let steps: Vec<Value> = entries
@@ -918,6 +1081,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     }
                 }
             },
+            || in_flight_count.load(Ordering::Acquire) == 0 && maildir::has_new(&inbox_for_steer),
         );
 
         // Close non-pending tool cards started in this turn that didn't emit an explicit terminal update.
@@ -955,20 +1119,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "usage": cycle_usage,
                     }),
                 );
-                trace.emit(
-                    "cycle_end",
-                    json!({
-                        "cycle_id": cycle_id,
-                        "source": "inbox",
-                        "reason": turn.stop_reason,
-                        "exit_code": 0,
-                        "turns": 1,
-                        "cycle_usage": cycle_usage,
-                        "session_usage": session_usage,
-                        "context": latest_context,
-                    }),
-                );
-                trace.emit("idle", json!({ "active_holds": 0 }));
 
                 append_log(
                     opts.log_path.as_deref(),
@@ -978,12 +1128,40 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "peer": opts.name,
                         "session_id": session.session_id,
                         "stop_reason": turn.stop_reason,
+                        "steered": turn.steered,
                         "reply_chars": turn.text.len(),
                         "thought_chars": turn.thought.len(),
                         "usage": turn.usage,
                         "mediation": proc.metrics,
                     }),
                 );
+
+                if turn.steered
+                    && !CANCEL_REQUESTED.load(Ordering::Acquire)
+                    && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                {
+                    // Mid-cycle steering took effect at the turn boundary: stay busy, carry
+                    // pending `--wait` reply targets forward, and immediately dispatch the
+                    // steering message(s) on the next loop iteration.
+                    carried_reply_targets = reply_targets;
+                    continuing_steered_cycle = true;
+                    continue;
+                }
+
+                trace.emit(
+                    "cycle_end",
+                    json!({
+                        "cycle_id": cycle_id,
+                        "source": "inbox",
+                        "reason": turn.stop_reason,
+                        "exit_code": 0,
+                        "turns": cycle_turns.max(1),
+                        "cycle_usage": cycle_usage,
+                        "session_usage": session_usage,
+                        "context": latest_context,
+                    }),
+                );
+                trace.emit("idle", json!({ "active_holds": 0 }));
                 deliver_replies(
                     &opts.name,
                     &reply_targets,

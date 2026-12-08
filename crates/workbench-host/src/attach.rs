@@ -517,12 +517,44 @@ mod tests {
             "reconnecting client with since_seq must receive missed Plan update incrementally"
         );
 
+        // Client 4 simulates reconnecting after a daemon restart with a stale `since_seq`
+        // higher than the new daemon's `current_seq()`. Must receive a full `Snapshot`, NOT empty!
+        let c4 = HostClient::connect(&sock).expect("connect c4");
+        let rx4 = c4.subscribe();
+        c4.send(&ClientCommand::Subscribe {
+            session_id: active_sid.clone(),
+            since_seq: Some(99_999),
+            limit_turns: Some(30),
+        })
+        .expect("send Subscribe stale since_seq");
+
+        let mut got_full_snapshot = false;
+        let deadline3 = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline3 {
+            if let Ok(frame) = rx4.recv_timeout(Duration::from_millis(200))
+                && let HostFrame::Event {
+                    event: ServerEvent::Snapshot { snapshot },
+                    ..
+                } = frame
+                && snapshot.session_id == active_sid
+            {
+                got_full_snapshot = true;
+                break;
+            }
+        }
+        assert!(
+            got_full_snapshot,
+            "reconnecting client with stale since_seq > current_seq must receive a full Snapshot"
+        );
+
         drop(rx1);
         drop(rx2);
         drop(rx3);
+        drop(rx4);
         drop(c1);
         drop(c2);
         drop(c3);
+        drop(c4);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
