@@ -176,48 +176,11 @@ pub fn discover_agents() -> Vec<AgentEntry> {
 }
 
 fn resolve_anix_binary() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("ANIX_BIN")
-        && !env_p.trim().is_empty()
-        && let Some(found) = resolve_command_on_path(env_p.trim())
-    {
-        return Some(found);
-    }
-    if let Some(found) = resolve_command_on_path("anix") {
-        return Some(found);
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-    {
-        let bin = format!("anix{}", std::env::consts::EXE_SUFFIX);
-        let cand = PathBuf::from(home).join(".local").join("bin").join(bin);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    workbench_proto::resolve_anix_bin(None).ok()
 }
 
 fn resolve_anix_agent_binary() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && exe.is_file()
-    {
-        return Some(exe);
-    }
-    if let Some(found) = resolve_command_on_path("anix-agent") {
-        return Some(found);
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-    {
-        let bin = format!("anix-agent{}", std::env::consts::EXE_SUFFIX);
-        let cand = PathBuf::from(home).join(".local").join("bin").join(bin);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    workbench_proto::resolve_anix_agent_bin()
 }
 
 fn query_anix_offline_models(anix_bin: &Path) -> Vec<String> {

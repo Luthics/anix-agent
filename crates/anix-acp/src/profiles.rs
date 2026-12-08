@@ -24,58 +24,7 @@ pub struct AgentProfile {
 
 /// Check whether `command` exists as an executable path or on `$PATH`.
 pub fn resolve_command_on_path(command: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(command);
-    if direct.components().count() > 1 {
-        return resolve_exe_candidate(&direct);
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if let Some(found) = resolve_exe_candidate(&dir.join(command)) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn resolve_exe_candidate(base: &Path) -> Option<PathBuf> {
-    if is_executable(base) {
-        return Some(base.to_path_buf());
-    }
-    #[cfg(windows)]
-    {
-        if base.extension().is_none() {
-            let exts =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            for raw_ext in exts.split(';') {
-                let ext = raw_ext.trim().trim_start_matches('.');
-                if ext.is_empty() {
-                    continue;
-                }
-                let mut cand = base.as_os_str().to_os_string();
-                cand.push(".");
-                cand.push(ext.to_ascii_lowercase());
-                let p = PathBuf::from(cand);
-                if is_executable(&p) {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
-    }
+    workbench_proto::resolve_command_on_path(command)
 }
 
 const BUILTIN_PROFILES: &[(&str, &str)] = &[

@@ -710,45 +710,7 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
 
 /// Resolve the Layer 1 `anix` executable path (`--anix-bin` > `$ANIX_BIN` > `$PATH` > `~/.local/bin/anix` > sibling).
 pub fn resolve_anix_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
-    if let Some(p) = explicit {
-        if let Some(found) = crate::platform::resolve_exe_candidate(p) {
-            return Ok(found);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("explicit --anix-bin `{}` is not executable", p.display()),
-        ));
-    }
-    if let Ok(env_p) = env::var("ANIX_BIN")
-        && !env_p.trim().is_empty()
-    {
-        let p = PathBuf::from(env_p.trim());
-        if let Some(found) = crate::platform::resolve_exe_candidate(&p) {
-            return Ok(found);
-        }
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            if let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix")) {
-                return Ok(found);
-            }
-        }
-    }
-    if let Some(home) = crate::platform::discover_home_dir()
-        && let Some(found) = crate::platform::resolve_exe_candidate(&home.join(".local/bin/anix"))
-    {
-        return Ok(found);
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-        && let Some(found) = crate::platform::resolve_exe_candidate(&dir.join("anix"))
-    {
-        return Ok(found);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Layer 1 `anix` binary not found in $PATH or ~/.local/bin/anix (install from https://github.com/Luthics/anix or pass --anix-bin)",
-    ))
+    workbench_proto::resolve_anix_bin(explicit)
 }
 
 /// Locate the ACP bridge executable (explicit flag -> `$ANIX_ACP_BIN` -> current unified `anix-agent` binary).

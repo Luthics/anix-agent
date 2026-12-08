@@ -31,6 +31,7 @@ dependencies = [
  "time",
  "toml",
  "uuid",
+ "workbench-proto",
 ]
 
 [[package]]
@@ -79,6 +80,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "uuid",
+ "workbench-proto",
 ]
 
 [[package]]
