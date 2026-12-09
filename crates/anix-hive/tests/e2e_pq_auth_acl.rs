@@ -1567,3 +1567,180 @@ fn e2e_direct_first_upgrade_from_relay_and_relay_topology_crawl() {
     drop(gw_c);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn e2e_inbound_nat_gossip_preserves_relay_and_pq_reload_restarts_relay() {
+    let root = temp_dir("inbound-nat-reload");
+    let id_vps_dir = root.join("id-vps");
+    let id_nat_dir = root.join("id-nat");
+    let store_vps = IdentityStore::new(&id_vps_dir);
+    let (mut auth, _, _) = store_vps
+        .bootstrap_or_load_admin("vps-a", Some("hive-nat-test"))
+        .unwrap();
+
+    // Start PQ-enforcing Blind-E2E Relay server (blind verifier=None, enforces ML-DSA-65 RegisterAuth).
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub = RelayHub::new_pq(None, format!("http://{addr}"), None);
+            let app = build_relay_router(hub);
+            let _ = addr_tx.send(addr);
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let relay_addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let relay_url = format!("http://{relay_addr}");
+
+    // 1. Start public `vps-a` (listening + Relay).
+    let mut gw_vps = HiveGateway::open(DaemonConfig {
+        node_id: "vps-a".into(),
+        inbox_dir: root.join("inbox-vps"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: true,
+        identity_dir: Some(id_vps_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let vps_ep = format!("anixh://{}", gw_vps.mesh_shared().unwrap().advertise());
+
+    // 2. Start `nat-b` BEFORE PQ enrollment (empty `id_nat_dir`, same `relay_url`!),
+    //    advertising an unreachable port `127.0.0.1:1` (simulating NAT private IP from VPS POV).
+    fs::create_dir_all(&id_nat_dir).unwrap();
+    let mut gw_nat = HiveGateway::open(DaemonConfig {
+        node_id: "nat-b".into(),
+        inbox_dir: root.join("inbox-nat"),
+        listen_addr: None,
+        advertise_addr: Some("127.0.0.1:1".into()),
+        seeds: vec![vps_ep.clone()],
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: false,
+        identity_dir: Some(id_nat_dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    gw_vps.step_once();
+    gw_nat.step_once();
+
+    // 3. Enroll `nat-b` into `id_nat_dir` and trigger hot-reload with IDENTICAL `relay_url` &
+    //    `identity_dir` — `apply_network_reload` MUST detect `pq_changed` and restart `relay_client`!
+    let store_nat = IdentityStore::new(&id_nat_dir);
+    let nat_id = store_nat.load_or_create_node_identity().unwrap();
+    let (nat_cert, _) = auth
+        .issue_node_cert(
+            "nat-b",
+            NodeRole::Admin,
+            vec![],
+            nat_id.signing.public_key(),
+            nat_id.kem.public_key(),
+            3600,
+        )
+        .unwrap();
+    store_vps.save_admin_authority(&auth).unwrap();
+    store_nat
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            trust_chain: auth.trust_chain(),
+            node_cert: nat_cert,
+            crl: auth.crl(),
+            policy: None,
+        })
+        .unwrap();
+
+    gw_nat
+        .mesh_shared()
+        .unwrap()
+        .reload_network(mesh_http::NetworkReloadConfig {
+            listen_addr: None,
+            advertise_addr: Some("127.0.0.1:1".into()),
+            token: None,
+            seeds: vec![vps_ep.clone()],
+            relay_url: Some(relay_url.clone()),
+            direct_reachable: false,
+            identity_dir: Some(id_nat_dir.clone()),
+            acl_rules: Vec::new(),
+            labels: Default::default(),
+            taints: Vec::new(),
+        });
+
+    // Wait for `nat-b` to connect to PQ Relay, gossip outbound to `vps-a`, and settle routes.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        gw_vps.step_once();
+        gw_nat.step_once();
+        let nat_relay_ok = gw_nat
+            .mesh_shared()
+            .unwrap()
+            .relay_client()
+            .is_some_and(|r| r.is_connected());
+        let nat_direct_vps = gw_nat
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "vps-a" && p.card.endpoint.as_str() == vps_ep);
+        let vps_relay_nat = gw_vps
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "relay://nat-b");
+        if nat_relay_ok && nat_direct_vps && vps_relay_nat {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(
+        gw_nat
+            .mesh_shared()
+            .unwrap()
+            .relay_client()
+            .is_some_and(|r| r.is_connected()),
+        "hot-reload after PQ enrollment MUST restart relay_client so PQ Relay authenticates"
+    );
+    assert!(
+        gw_nat
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "vps-a" && p.card.endpoint.as_str() == vps_ep),
+        "nat-b -> vps-a must stay verified direct anixh://"
+    );
+    assert!(
+        gw_vps
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "relay://nat-b"),
+        "vps-a -> nat-b must keep relay://nat-b and NOT be overwritten by unverified inbound gossip"
+    );
+
+    // 4. Verify live ping `vps-a -> nat-b` succeeds over `relay://nat-b`!
+    let reply = send_envelope_wait(
+        &mut gw_vps,
+        &mut gw_nat,
+        &root.join("inbox-vps"),
+        "cap://ping.nat-b",
+        "hello-nat",
+    );
+    assert!(
+        reply.body.contains("nat-b"),
+        "ping vps-a -> nat-b via Relay must succeed, got: {}",
+        reply.body
+    );
+
+    let _ = stop_tx.send(());
+    let _ = relay_thread.join();
+    drop(gw_vps);
+    drop(gw_nat);
+    let _ = fs::remove_dir_all(&root);
+}
