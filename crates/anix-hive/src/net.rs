@@ -88,6 +88,57 @@ pub fn classify_ipv4(ip: Ipv4Addr, iface_name: &str) -> Option<InterfaceKind> {
     Some(InterfaceKind::Public)
 }
 
+/// Return `true` if `endpoint_or_host_port` (`anixh://host:port`, `http://host:port`, or bare
+/// `host:port`) targets a publicly routable IP address or non-local domain name.
+///
+/// Private RFC1918 LAN (`10/8`, `172.16/12`, `192.168/16`), Tailscale/CGNAT (`100.64/10`),
+/// loopback (`127/8`, `::1`, `localhost`), link-local (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`),
+/// and `*.local` hostnames return `false`.
+pub fn is_public_endpoint(endpoint_or_host_port: &str) -> bool {
+    let trimmed = endpoint_or_host_port.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("local://")
+        || trimmed.starts_with("relay://")
+        || trimmed.starts_with("relay-reply://")
+    {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => classify_ipv4(v4, "") == Some(InterfaceKind::Public),
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !is_ula
+                    && !is_link_local
+            }
+        };
+    }
+    let lower = host.to_ascii_lowercase();
+    lower != "localhost" && !lower.ends_with(".local") && !lower.ends_with(".internal")
+}
+
 /// Query the OS kernel routing table (zero packets sent on the wire) to discover which local
 /// IPv4 address this machine uses to reach `target_host_port` (e.g. `100.64.0.1:19001`).
 pub fn detect_outbound_ipv4_for(target_host_port: &str) -> Option<Ipv4Addr> {
@@ -268,5 +319,19 @@ mod tests {
         assert!(a.starts_with("anix_"));
         assert_eq!(a.len(), 21);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn classifies_public_vs_private_endpoints() {
+        assert!(is_public_endpoint("anixh://49.234.221.216:39778"));
+        assert!(is_public_endpoint("http://49.234.221.216:39777"));
+        assert!(is_public_endpoint("https://relay.example.com:39777"));
+        assert!(!is_public_endpoint("anixh://100.64.0.4:19001"));
+        assert!(!is_public_endpoint("192.168.50.213:19001"));
+        assert!(!is_public_endpoint("10.0.0.5:19001"));
+        assert!(!is_public_endpoint("http://127.0.0.1:39777"));
+        assert!(!is_public_endpoint("http://localhost:39777"));
+        assert!(!is_public_endpoint("local://mac"));
+        assert!(!is_public_endpoint("relay://luthics-yii"));
     }
 }

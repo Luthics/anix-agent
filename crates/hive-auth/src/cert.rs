@@ -32,12 +32,12 @@ use crate::crypto::{
     aead_seal, b64_decode, b64_encode, ct_eq, hkdf_sha256, random_bytes, sha256, sha256_hex,
 };
 
-const DOMAIN_TRUST_RING: &[u8] = b"anix-trust-ring-v2";
-const DOMAIN_CERT: &[u8] = b"anix-node-cert-v2";
-const DOMAIN_CRL: &[u8] = b"anix-crl-v2";
-const DOMAIN_POLICY: &[u8] = b"anix-policy-v2";
-const DOMAIN_ENROLL_PROOF: &[u8] = b"anix-enroll-proof-v2";
-const GENESIS_DOMAIN: &[u8] = b"anix-hive-genesis-v2\0";
+const DOMAIN_TRUST_RING: &[u8] = b"anix-trust-ring-v1";
+const DOMAIN_CERT: &[u8] = b"anix-node-cert-v1";
+const DOMAIN_CRL: &[u8] = b"anix-crl-v1";
+const DOMAIN_POLICY: &[u8] = b"anix-policy-v1";
+const DOMAIN_ENROLL_PROOF: &[u8] = b"anix-enroll-proof-v1";
+const GENESIS_DOMAIN: &[u8] = b"anix-hive-genesis-v1\0";
 
 /// Ticket string prefix (`anixjoin1_<base64url(json)>`).
 pub const TICKET_PREFIX: &str = "anixjoin1_";
@@ -193,7 +193,7 @@ impl SignedTrustRing {
     }
 
     fn verify_self_consistency(&self) -> Result<(), AuthError> {
-        if self.payload.version != 2 {
+        if self.payload.version != 1 {
             return Err(AuthError::CertRejected(format!(
                 "unsupported trust ring version {}",
                 self.payload.version
@@ -314,7 +314,7 @@ impl TrustChain {
 
         let founder = AdminMember::from_signing_pk(founder_node_id, founder_kp.public_key(), now);
         let payload = TrustRingPayload {
-            version: 2,
+            version: 1,
             cluster_id,
             cluster_fp,
             epoch: 1,
@@ -496,7 +496,7 @@ impl SignedCrl {
     }
 
     pub fn verify(&self, ring: &SignedTrustRing) -> Result<(), AuthError> {
-        if self.payload.version != 2 {
+        if self.payload.version != 1 {
             return Err(AuthError::CrlRejected(format!(
                 "unsupported CRL version {}",
                 self.payload.version
@@ -575,7 +575,7 @@ impl SignedPolicy {
     }
 
     pub fn verify(&self, ring: &SignedTrustRing) -> Result<(), AuthError> {
-        if self.payload.version != 2 {
+        if self.payload.version != 1 {
             return Err(AuthError::CertRejected(format!(
                 "unsupported policy version {}",
                 self.payload.version
@@ -747,7 +747,7 @@ pub fn build_enroll_request(
     hkdf_sha256(
         &ticket_sec,
         ticket.payload.ticket_id.as_bytes(),
-        b"anix-enroll-req-v2",
+        b"anix-enroll-req-v1",
         &mut key,
     )?;
     ticket_sec.zeroize();
@@ -761,7 +761,7 @@ pub fn build_enroll_request(
     key.zeroize();
 
     Ok(EnrollRequest {
-        version: 2,
+        version: 1,
         ticket_id: ticket.payload.ticket_id.clone(),
         nonce_b64: b64_encode(&nonce),
         ciphertext_b64: b64_encode(&ct),
@@ -779,7 +779,7 @@ pub fn open_enroll_response(
     identity: &NodeIdentity,
     ticket: &EnrollmentTicket,
 ) -> Result<EnrolledBundle, AuthError> {
-    if resp.version != 2 {
+    if resp.version != 1 {
         return Err(AuthError::Handshake(format!(
             "unsupported enroll response version {}",
             resp.version
@@ -801,9 +801,9 @@ pub fn open_enroll_response(
     ticket_sec.zeroize();
 
     let mut key = [0u8; 32];
-    hkdf_sha256(&combined, &kem_ct, b"anix-enroll-resp-v2", &mut key)?;
+    hkdf_sha256(&combined, &kem_ct, b"anix-enroll-resp-v1", &mut key)?;
     combined.zeroize();
-    let plain_bytes = aead_open(&key, &nonce, b"anix-enroll-resp-v2", &ciphertext)?;
+    let plain_bytes = aead_open(&key, &nonce, b"anix-enroll-resp-v1", &ciphertext)?;
     key.zeroize();
 
     let mut bundle: EnrolledBundle = serde_json::from_slice(&plain_bytes)
@@ -893,7 +893,7 @@ pub struct AdminLedger {
 }
 
 fn default_ledger_version() -> u8 {
-    2
+    1
 }
 
 /// Result of processing an `EnrollRequest` on an admin node.
@@ -1002,7 +1002,7 @@ impl AdminAuthority {
         self.ensure_active_admin()?;
         let next_rev = self.verifier.policy_rev().saturating_add(1);
         let payload = PolicyPayload {
-            version: 2,
+            version: 1,
             cluster_fp: self.cluster_fp(),
             rev: next_rev,
             updated_at: now_unix_secs(),
@@ -1038,7 +1038,7 @@ impl AdminAuthority {
             let mut admins = cur.payload.admins.clone();
             admins.push(AdminMember::from_signing_pk(node_id.clone(), sign_pk, now));
             let next_payload = TrustRingPayload {
-                version: 2,
+                version: 1,
                 cluster_id: cur.payload.cluster_id.clone(),
                 cluster_fp: cur.payload.cluster_fp.clone(),
                 epoch: cur.payload.epoch.saturating_add(1),
@@ -1053,7 +1053,7 @@ impl AdminAuthority {
 
         let serial = generate_cert_serial();
         let payload = NodeCertPayload {
-            version: 2,
+            version: 1,
             serial,
             cluster_fp: self.cluster_fp(),
             node_id: node_id.clone(),
@@ -1108,7 +1108,7 @@ impl AdminAuthority {
         let issuer_node_id = clean_relay.as_ref().map(|_| self.node_id.clone());
 
         let payload = TicketPayload {
-            version: 2,
+            version: 1,
             ticket_id: ticket_id.clone(),
             seed_addr: seed_addr.into(),
             relay_url: clean_relay,
@@ -1144,7 +1144,7 @@ impl AdminAuthority {
         req: &EnrollRequest,
     ) -> Result<EnrollOutcome, AuthError> {
         self.ensure_active_admin()?;
-        if req.version != 2 {
+        if req.version != 1 {
             return Err(AuthError::TicketRejected(format!(
                 "unsupported enroll request version {}",
                 req.version
@@ -1185,7 +1185,7 @@ impl AdminAuthority {
         hkdf_sha256(
             &ticket_sec,
             req.ticket_id.as_bytes(),
-            b"anix-enroll-req-v2",
+            b"anix-enroll-req-v1",
             &mut req_key,
         )?;
         let plain_bytes = aead_open(&req_key, &nonce, req.ticket_id.as_bytes(), &ciphertext)
@@ -1253,20 +1253,20 @@ impl AdminAuthority {
         ticket_sec.zeroize();
 
         let mut resp_key = [0u8; 32];
-        hkdf_sha256(&combined, &resp_ct, b"anix-enroll-resp-v2", &mut resp_key)?;
+        hkdf_sha256(&combined, &resp_ct, b"anix-enroll-resp-v1", &mut resp_key)?;
         combined.zeroize();
         let resp_nonce = random_bytes::<12>();
         let resp_ciphertext = aead_seal(
             &resp_key,
             &resp_nonce,
-            b"anix-enroll-resp-v2",
+            b"anix-enroll-resp-v1",
             &bundle_bytes,
         )?;
         resp_key.zeroize();
 
         Ok(EnrollOutcome {
             response: EnrollResponse {
-                version: 2,
+                version: 1,
                 kem_ct_b64: b64_encode(&resp_ct),
                 nonce_b64: b64_encode(&resp_nonce),
                 ciphertext_b64: b64_encode(&resp_ciphertext),
@@ -1323,7 +1323,7 @@ impl AdminAuthority {
                 key_fps.insert(removed.key_fp.clone());
             }
             let next_payload = TrustRingPayload {
-                version: 2,
+                version: 1,
                 cluster_id: cur_ring.payload.cluster_id.clone(),
                 cluster_fp: cur_ring.payload.cluster_fp.clone(),
                 epoch: cur_ring.payload.epoch.saturating_add(1),
@@ -1346,7 +1346,7 @@ impl AdminAuthority {
         }
 
         let next_payload = CrlPayload {
-            version: 2,
+            version: 1,
             cluster_fp: self.cluster_fp(),
             rev: cur_crl.payload.rev.saturating_add(1),
             updated_at: now_unix_secs(),
@@ -1522,7 +1522,7 @@ impl CertVerifier {
         }
 
         // Slow path: full ML-DSA-65 admin signature verification against active TrustRing.
-        if cert.payload.version != 2 {
+        if cert.payload.version != 1 {
             return Err(AuthError::CertRejected(format!(
                 "unsupported NodeCert version {}",
                 cert.payload.version
@@ -1909,7 +1909,7 @@ impl IdentityStore {
         let now = now_unix_secs();
         let crl = SignedCrl::sign(
             CrlPayload {
-                version: 2,
+                version: 1,
                 cluster_fp: chain.cluster_fp().to_owned(),
                 rev: 1,
                 updated_at: now,
@@ -1923,7 +1923,7 @@ impl IdentityStore {
         let mut ledger = AdminLedger::default();
         let serial = generate_cert_serial();
         let payload = NodeCertPayload {
-            version: 2,
+            version: 1,
             serial,
             cluster_fp: chain.cluster_fp().to_owned(),
             node_id: node_id.to_owned(),
@@ -2167,11 +2167,11 @@ mod tests {
         combined[..32].copy_from_slice(&ss);
         combined[32..].copy_from_slice(&sec);
         let mut key = [0u8; 32];
-        hkdf_sha256(&combined, &ct, b"anix-enroll-resp-v2", &mut key).unwrap();
+        hkdf_sha256(&combined, &ct, b"anix-enroll-resp-v1", &mut key).unwrap();
         let nonce = random_bytes::<12>();
-        let enc = aead_seal(&key, &nonce, b"anix-enroll-resp-v2", &bytes).unwrap();
+        let enc = aead_seal(&key, &nonce, b"anix-enroll-resp-v1", &bytes).unwrap();
         let fake_resp = EnrollResponse {
-            version: 2,
+            version: 1,
             kem_ct_b64: b64_encode(&ct),
             nonce_b64: b64_encode(&nonce),
             ciphertext_b64: b64_encode(&enc),

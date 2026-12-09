@@ -304,7 +304,11 @@ impl HiveGateway {
             let init_self = RelaySelfInfo {
                 node_id: cfg.node_id.clone(),
                 advertise_addr: cfg.advertise_addr.clone(),
-                direct_reachable: cfg.direct_reachable && cfg.advertise_addr.is_some(),
+                direct_reachable: effective_relay_direct_reachable(
+                    cfg.direct_reachable,
+                    cfg.advertise_addr.as_deref(),
+                    Some(&url),
+                ),
                 capabilities: vec![format!("ping.{}", cfg.node_id.to_ascii_lowercase())],
                 labels: cfg.labels.clone(),
                 taints: cfg.taints.clone(),
@@ -874,6 +878,10 @@ impl HiveGateway {
                     format!("msg={orig_id} trace={trace_id}"),
                 );
                 let node_id = self.cfg.node_id.clone();
+                let caller_node = match &caller {
+                    VerifiedCaller::RemoteNode { node_id, .. } => Some(node_id.clone()),
+                    VerifiedCaller::LocalAdmin => None,
+                };
                 let pq_cfg = self.pq_config.clone();
                 let pq_pool = self.pq_pool.clone();
                 let relay_client = self.relay_client.clone();
@@ -895,6 +903,7 @@ impl HiveGateway {
                                 pq_cfg.as_deref(),
                                 pq_pool.as_deref(),
                                 relay_client.as_ref(),
+                                caller_node.as_deref(),
                                 verbose,
                             );
                         }
@@ -1072,8 +1081,11 @@ impl HiveGateway {
                 let init_self = RelaySelfInfo {
                     node_id: self.cfg.node_id.clone(),
                     advertise_addr: self.cfg.advertise_addr.clone(),
-                    direct_reachable: self.cfg.direct_reachable
-                        && self.cfg.advertise_addr.is_some(),
+                    direct_reachable: effective_relay_direct_reachable(
+                        self.cfg.direct_reachable,
+                        self.cfg.advertise_addr.as_deref(),
+                        Some(url),
+                    ),
                     capabilities: ann.capabilities,
                     labels: ann.labels,
                     taints: ann.taints,
@@ -1316,7 +1328,11 @@ impl HiveGateway {
             relay.update_self(RelaySelfInfo {
                 node_id: self.cfg.node_id.clone(),
                 advertise_addr: self.cfg.advertise_addr.clone(),
-                direct_reachable: self.cfg.direct_reachable && self.cfg.advertise_addr.is_some(),
+                direct_reachable: effective_relay_direct_reachable(
+                    self.cfg.direct_reachable,
+                    self.cfg.advertise_addr.as_deref(),
+                    self.cfg.relay_url.as_deref(),
+                ),
                 capabilities: ann.capabilities,
                 labels: ann.labels,
                 taints: ann.taints,
@@ -1429,7 +1445,11 @@ impl HiveGateway {
             let init_self = RelaySelfInfo {
                 node_id: self.cfg.node_id.clone(),
                 advertise_addr: self.cfg.advertise_addr.clone(),
-                direct_reachable: self.cfg.direct_reachable && self.cfg.advertise_addr.is_some(),
+                direct_reachable: effective_relay_direct_reachable(
+                    self.cfg.direct_reachable,
+                    self.cfg.advertise_addr.as_deref(),
+                    Some(rurl),
+                ),
                 capabilities: ann_self.capabilities,
                 labels: ann_self.labels,
                 taints: ann_self.taints,
@@ -1614,6 +1634,12 @@ impl HiveGateway {
         trace_id: Option<&str>,
         kind: MessageKind,
     ) {
+        let fallback_node = self
+            .router
+            .peer_states()
+            .into_iter()
+            .find(|p| p.card.endpoint.as_str() == reply_to)
+            .map(|p| p.card.id.clone());
         deliver_reply_envelope(
             reply_to,
             in_reply_to,
@@ -1625,6 +1651,7 @@ impl HiveGateway {
             self.pq_config.as_deref(),
             self.pq_pool.as_deref(),
             self.relay_client.as_ref(),
+            fallback_node.as_deref(),
             self.cfg.verbose,
         );
     }
@@ -1877,6 +1904,7 @@ impl HiveGateway {
             && let Some(remote_reply_ep) = select_remote_reply_to(
                 &self.cfg.node_id,
                 self.mesh_advertise().as_deref(),
+                endpoint.as_str(),
                 self.cfg.direct_reachable,
                 self.relay_client.is_some(),
                 self.relay_peer_ids.contains(peer_id),
@@ -2009,6 +2037,7 @@ fn deliver_reply_envelope(
     pq_config: Option<&PqServerConfig>,
     pq_pool: Option<&PqClientPool>,
     relay_client: Option<&RelayClientHandle>,
+    fallback_relay_node: Option<&str>,
     verbose: bool,
 ) {
     let mut extra = BTreeMap::new();
@@ -2049,9 +2078,24 @@ fn deliver_reply_envelope(
     {
         if let Err(err) =
             mesh_http::send_remote_reply_pq(reply_to, None, pq_config, pq_pool, &env, 10_000)
-            && verbose
         {
-            eprintln!("[anix-hive:{from}] failed delivering remote reply to `{reply_to}`: {err}");
+            // Automatic Blind-E2E Relay fallback when direct reply fails (e.g. NAT / private IP).
+            if let Some(relay) = relay_client
+                && let Some(node) = fallback_relay_node
+                && relay.has_peer(node)
+            {
+                if let Err(r_err) = relay.reply(node, env)
+                    && verbose
+                {
+                    eprintln!(
+                        "[anix-hive:{from}] direct reply to `{reply_to}` failed ({err}) and relay fallback to `{node}` also failed: {r_err}"
+                    );
+                }
+            } else if verbose {
+                eprintln!(
+                    "[anix-hive:{from}] failed delivering remote reply to `{reply_to}`: {err}"
+                );
+            }
         }
     } else {
         let dir = Path::new(reply_to);
@@ -2266,15 +2310,44 @@ fn is_shareable_relay_url(url: &str) -> bool {
         && host != "0.0.0.0"
 }
 
+/// Determine whether this node should advertise `direct_reachable = true` in the Relay directory.
+///
+/// When connected to a PUBLIC Relay (e.g. a VPS with a public IP/domain), a node whose own
+/// `advertise_addr` is a private LAN or Tailscale CGNAT IP (`100.64.x.x`, `192.168.x.x`, `10.x`)
+/// is NOT directly reachable by public Relay peers — so we automatically advertise
+/// `direct_reachable = false` on the Relay without requiring manual `hive.toml` tweaks, while
+/// keeping direct P2P gossip intact for LAN/Tailscale peers.
+fn effective_relay_direct_reachable(
+    direct_reachable: bool,
+    advertise_addr: Option<&str>,
+    relay_url: Option<&str>,
+) -> bool {
+    let Some(adv) = advertise_addr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !direct_reachable {
+        return false;
+    }
+    if let Some(rurl) = relay_url
+        && crate::net::is_public_endpoint(rurl)
+        && !crate::net::is_public_endpoint(adv)
+    {
+        return false;
+    }
+    true
+}
+
 /// Choose the `Anix-Reply-To` URI stamped onto outbound `anixh://` / `hive://` hops.
 ///
-/// When a NAT/private node (`!direct_reachable`, or no non-local `advertise`) has an active
-/// Relay connection and dials a Relay-discovered public peer (not a direct LAN/Tailscale peer),
-/// replies must return via `relay-reply://<node_id>` so the public peer doesn't try to dial
-/// our unreachable private IP.
+/// Replies automatically return via `relay-reply://<node_id>` when:
+/// - we have no non-local `advertise`, OR
+/// - `!direct_reachable` and the target is on the same Relay, OR
+/// - our `advertise` is a private/Tailscale IP while the target is a public IP on the same Relay
+///   (even if `direct_reachable = true` was left on in `hive.toml`).
 fn select_remote_reply_to(
     self_node_id: &str,
     mesh_advertise: Option<&str>,
+    target_endpoint: &str,
     direct_reachable: bool,
     has_relay: bool,
     is_relay_peer: bool,
@@ -2282,7 +2355,12 @@ fn select_remote_reply_to(
     let adv = mesh_advertise
         .map(str::trim)
         .filter(|a| !a.is_empty() && !a.starts_with("local://"));
-    let reply_via_relay = has_relay && (adv.is_none() || (!direct_reachable && is_relay_peer));
+    let self_non_public = adv.is_some_and(|a| !crate::net::is_public_endpoint(a));
+    let target_public = crate::net::is_public_endpoint(target_endpoint);
+    let reply_via_relay = has_relay
+        && (adv.is_none()
+            || (!direct_reachable && is_relay_peer)
+            || (is_relay_peer && self_non_public && target_public));
     if reply_via_relay {
         Some(format!("relay-reply://{self_node_id}"))
     } else {
@@ -2298,16 +2376,17 @@ fn select_remote_reply_to(
 
 #[cfg(test)]
 mod tests {
-    use super::select_remote_reply_to;
+    use super::{effective_relay_direct_reachable, select_remote_reply_to};
 
     #[test]
     fn select_remote_reply_to_routes_nat_to_public_peer_back_via_relay() {
         // NAT Mac (private Tailscale IP, direct_reachable=false, connected to public Relay)
-        // calling a Relay peer (even if also gossiped outbound) -> reply MUST return over Relay.
+        // calling a Relay peer -> reply MUST return over Relay.
         assert_eq!(
             select_remote_reply_to(
                 "luthicszhao-mb3",
                 Some("100.64.0.1:19001"),
+                "anixh://49.234.221.216:39778",
                 false,
                 true,
                 true,
@@ -2315,11 +2394,40 @@ mod tests {
             Some("relay-reply://luthicszhao-mb3".to_owned())
         );
 
+        // Private/Tailscale Windows node WITH `direct_reachable=true` calling a PUBLIC VPS on Relay
+        // -> STILL automatically routes reply over Relay without manual `hive.toml` edits!
+        assert_eq!(
+            select_remote_reply_to(
+                "luthics-yii",
+                Some("100.64.0.4:19001"),
+                "anixh://49.234.221.216:39778",
+                true,
+                true,
+                true,
+            ),
+            Some("relay-reply://luthics-yii".to_owned())
+        );
+
+        // Private/Tailscale Windows node WITH `direct_reachable=true` calling a sibling Tailscale peer
+        // -> keeps fast direct Tailscale reply!
+        assert_eq!(
+            select_remote_reply_to(
+                "luthics-yii",
+                Some("100.64.0.4:19001"),
+                "anixh://100.64.0.1:19001",
+                true,
+                true,
+                true,
+            ),
+            Some("anixh://100.64.0.4:19001".to_owned())
+        );
+
         // Same Mac calling a direct LAN/Tailscale-only peer not on Relay -> keep direct P2P reply.
         assert_eq!(
             select_remote_reply_to(
                 "luthicszhao-mb3",
                 Some("100.64.0.1:19001"),
+                "anixh://100.64.0.4:19001",
                 false,
                 true,
                 false,
@@ -2329,7 +2437,14 @@ mod tests {
 
         // Outbound-only NAT node (no listener -> advertise is `local://...`) -> always Relay.
         assert_eq!(
-            select_remote_reply_to("nat-laptop", Some("local://nat-laptop"), false, true, false,),
+            select_remote_reply_to(
+                "nat-laptop",
+                Some("local://nat-laptop"),
+                "anixh://49.234.221.216:39778",
+                false,
+                true,
+                false,
+            ),
             Some("relay-reply://nat-laptop".to_owned())
         );
 
@@ -2338,11 +2453,40 @@ mod tests {
             select_remote_reply_to(
                 "vm-0-2-centos",
                 Some("49.234.221.216:39778"),
+                "anixh://100.64.0.1:19001",
                 true,
                 true,
                 true,
             ),
             Some("anixh://49.234.221.216:39778".to_owned())
         );
+    }
+
+    #[test]
+    fn effective_relay_direct_reachable_suppresses_private_ips_on_public_relay() {
+        // Private Tailscale IP on public VPS Relay -> false even if config says true.
+        assert!(!effective_relay_direct_reachable(
+            true,
+            Some("100.64.0.4:19001"),
+            Some("http://49.234.221.216:39777"),
+        ));
+        // Public VPS on public VPS Relay -> true.
+        assert!(effective_relay_direct_reachable(
+            true,
+            Some("49.234.221.216:39778"),
+            Some("http://49.234.221.216:39777"),
+        ));
+        // Public VPS talking to its own loopback Relay -> true.
+        assert!(effective_relay_direct_reachable(
+            true,
+            Some("49.234.221.216:39778"),
+            Some("http://127.0.0.1:39777"),
+        ));
+        // Private LAN node on private/local test Relay -> true (allows local E2E direct path).
+        assert!(effective_relay_direct_reachable(
+            true,
+            Some("127.0.0.1:19001"),
+            Some("http://127.0.0.1:39777"),
+        ));
     }
 }
