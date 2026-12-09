@@ -1544,8 +1544,12 @@ fn run_join(
             } else {
                 Err("no direct seed_addr in ticket".into())
             };
+            let mut enrolled_via_direct = false;
             let resp = match direct_res {
-                Ok(r) => r,
+                Ok(r) => {
+                    enrolled_via_direct = true;
+                    r
+                }
                 Err(direct_err) => {
                     if let (Some(relay_url), Some(issuer_node)) = (
                         ticket.payload.relay_url.as_deref(),
@@ -1580,7 +1584,7 @@ fn run_join(
                 eprintln!("anix-agent hive join: failed saving enrolled certificate: {err}");
                 return ExitCode::FAILURE;
             }
-            if !seed_uri.is_empty() {
+            if !seed_uri.is_empty() && (enrolled_via_direct || ticket.payload.relay_url.is_none()) {
                 if let Ok(hp) = mesh_http::parse_mesh_host_port(&seed_uri) {
                     p2p_target_hp = Some(hp);
                 }

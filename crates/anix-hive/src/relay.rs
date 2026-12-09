@@ -120,6 +120,20 @@ impl RelayPeerInfo {
         }
     }
 
+    /// Compare peer directory metadata ignoring transient `last_seen_sec` heartbeat timestamps.
+    fn metadata_eq(&self, other: &Self) -> bool {
+        self.node_id == other.node_id
+            && self.advertise_addr == other.advertise_addr
+            && self.direct_reachable == other.direct_reachable
+            && self.capabilities == other.capabilities
+            && self.labels == other.labels
+            && self.taints == other.taints
+            && self.os == other.os
+            && self.arch == other.arch
+            && self.session_epoch == other.session_epoch
+            && self.cert == other.cert
+    }
+
     /// Backwards-compatible helper returning the Relay fallback `PeerCard`.
     pub fn to_peer_card(&self) -> PeerCard {
         self.to_relay_card()
@@ -334,11 +348,15 @@ impl RelayWsClientStream {
 
 // ─────────────────────────────── Relay Server (DERP Hub) ───────────────────────────────
 
+/// Bounded per-connection outbound queue on the Relay Hub. Prevents a slow or stalled
+/// cross-region peer from accumulating unbounded RAM or burying live frames behind stale ones.
+const RELAY_CONN_QUEUE_CAP: usize = 256;
+
 #[derive(Debug)]
 struct ConnectedNode {
     conn_id: u64,
     info: RelayPeerInfo,
-    tx: tokio_mpsc::UnboundedSender<RelayFrame>,
+    tx: tokio_mpsc::Sender<RelayFrame>,
 }
 
 /// Thread-safe directory & packet forwarder for `anix-agent hive relay`.
@@ -386,17 +404,25 @@ impl RelayHub {
         peers
     }
 
-    fn register_node(
-        &self,
-        conn_id: u64,
-        info: RelayPeerInfo,
-        tx: tokio_mpsc::UnboundedSender<RelayFrame>,
-    ) {
+    fn register_node(&self, conn_id: u64, info: RelayPeerInfo, tx: tokio_mpsc::Sender<RelayFrame>) {
         let node_id = info.node_id.clone();
+        let mut directory_changed = true;
         if let Ok(mut guard) = self.nodes.write() {
-            guard.insert(node_id, ConnectedNode { conn_id, info, tx });
+            if let Some(existing) = guard.get_mut(&node_id)
+                && existing.conn_id == conn_id
+                && existing.info.metadata_eq(&info)
+            {
+                // Steady-state heartbeat on the same live connection with identical metadata:
+                // refresh `last_seen_sec` silently without flooding every peer with 50KB Directory frames!
+                existing.info.last_seen_sec = info.last_seen_sec;
+                directory_changed = false;
+            } else {
+                guard.insert(node_id, ConnectedNode { conn_id, info, tx });
+            }
         }
-        self.broadcast_directory();
+        if directory_changed {
+            self.broadcast_directory();
+        }
     }
 
     fn unregister_conn(&self, node_id: &str, conn_id: u64) {
@@ -417,7 +443,7 @@ impl RelayHub {
         let frame = RelayFrame::Directory { peers };
         if let Ok(guard) = self.nodes.read() {
             for node in guard.values() {
-                let _ = node.tx.send(frame.clone());
+                let _ = node.tx.try_send(frame.clone());
             }
         }
     }
@@ -429,10 +455,14 @@ impl RelayHub {
         let Some(target) = guard.get(to_node) else {
             return Err(format!("node `{to_node}` is not connected to relay"));
         };
-        target
-            .tx
-            .send(frame)
-            .map_err(|_| format!("node `{to_node}` connection closed"))
+        target.tx.try_send(frame).map_err(|err| match err {
+            tokio_mpsc::error::TrySendError::Full(_) => {
+                format!("node `{to_node}` relay send queue full (slow or stalled peer)")
+            }
+            tokio_mpsc::error::TrySendError::Closed(_) => {
+                format!("node `{to_node}` connection closed")
+            }
+        })
     }
 }
 
@@ -611,9 +641,11 @@ async fn relay_ws_handler(
 }
 
 async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
+    const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
     let conn_id = hub.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<RelayFrame>();
+    let (out_tx, mut out_rx) = tokio_mpsc::channel::<RelayFrame>(RELAY_CONN_QUEUE_CAP);
 
     let writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
@@ -627,18 +659,18 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
 
     let mut registered_node: Option<String> = None;
     let challenge = RelayChallenge::generate();
-    let _ = out_tx.send(RelayFrame::Challenge {
+    let _ = out_tx.try_send(RelayFrame::Challenge {
         nonce_b64: challenge.nonce_b64.clone(),
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(RELAY_IDLE_TIMEOUT, ws_rx.next()).await {
         let text = match msg {
             AxumWsMsg::Text(t) => t.to_string(),
             AxumWsMsg::Close(_) => break,
             _ => continue,
         };
         let Ok(frame) = serde_json::from_str::<RelayFrame>(&text) else {
-            let _ = out_tx.send(RelayFrame::Error {
+            let _ = out_tx.try_send(RelayFrame::Error {
                 message: "invalid RelayFrame JSON".into(),
             });
             continue;
@@ -672,14 +704,14 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     hub.register_node(conn_id, info, out_tx.clone());
                 }
                 Err(err) => {
-                    let _ = out_tx.send(RelayFrame::Error {
+                    let _ = out_tx.try_send(RelayFrame::Error {
                         message: format!("relay ML-DSA-65 auth failed: {err}"),
                     });
                     break;
                 }
             },
             RelayFrame::Register { .. } => {
-                let _ = out_tx.send(RelayFrame::Error {
+                let _ = out_tx.try_send(RelayFrame::Error {
                     message: "relay requires RegisterAuth (ML-DSA-65 challenge-response)".into(),
                 });
                 continue;
@@ -690,7 +722,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 sealed,
             } => {
                 let Some(ref authed_from) = registered_node else {
-                    let _ = out_tx.send(RelayFrame::Error {
+                    let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
@@ -705,7 +737,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                         sealed,
                     },
                 ) {
-                    let _ = out_tx.send(RelayFrame::Error { message: err });
+                    let _ = out_tx.try_send(RelayFrame::Error { message: err });
                 }
             }
             RelayFrame::SealedReply {
@@ -714,7 +746,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 sealed,
             } => {
                 let Some(ref authed_from) = registered_node else {
-                    let _ = out_tx.send(RelayFrame::Error {
+                    let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
@@ -728,7 +760,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                         sealed,
                     },
                 ) {
-                    let _ = out_tx.send(RelayFrame::Error { message: err });
+                    let _ = out_tx.try_send(RelayFrame::Error { message: err });
                 }
             }
             RelayFrame::SealedTunnel {
@@ -737,7 +769,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 sealed,
             } => {
                 let Some(ref authed_from) = registered_node else {
-                    let _ = out_tx.send(RelayFrame::Error {
+                    let _ = out_tx.try_send(RelayFrame::Error {
                         message: "must complete RegisterAuth before sending frames".into(),
                     });
                     continue;
@@ -751,7 +783,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                         sealed,
                     },
                 ) {
-                    let _ = out_tx.send(RelayFrame::Error { message: err });
+                    let _ = out_tx.try_send(RelayFrame::Error { message: err });
                 }
             }
             RelayFrame::RekeyRequest { from_node, to_node } => {
@@ -782,13 +814,13 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 }
             }
             RelayFrame::Deliver { .. } => {
-                let _ = out_tx.send(RelayFrame::Error {
+                let _ = out_tx.try_send(RelayFrame::Error {
                     message: "relay requires E2E SealedDeliver frames".into(),
                 });
                 continue;
             }
             RelayFrame::Reply { .. } => {
-                let _ = out_tx.send(RelayFrame::Error {
+                let _ = out_tx.try_send(RelayFrame::Error {
                     message: "relay requires E2E SealedReply frames".into(),
                 });
                 continue;
@@ -853,7 +885,7 @@ pub fn run_relay_server(
 // ─────────────────────────────── Relay Client (Outbound WS) ───────────────────────────────
 
 /// Local node descriptor published to the Relay on connect & capability updates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySelfInfo {
     pub node_id: String,
     pub advertise_addr: Option<String>,
@@ -1108,6 +1140,12 @@ impl RelayClientHandle {
     }
 
     pub fn update_self(&self, info: RelaySelfInfo) {
+        if let Ok(mut slot) = self.self_info.write() {
+            if *slot == info {
+                return;
+            }
+            *slot = info.clone();
+        }
         let frame = build_register_frame(
             &info,
             self.pq_config.as_deref(),
@@ -1117,9 +1155,6 @@ impl RelayClientHandle {
                 .and_then(|g| g.clone())
                 .as_deref(),
         );
-        if let Ok(mut slot) = self.self_info.write() {
-            *slot = info;
-        }
         if let Some(f) = frame {
             let _ = self.out_tx.send(f);
         }
@@ -2132,4 +2167,90 @@ async fn handle_incoming_tunnel_ws(
         map.remove(&stream_id);
     }
     let _ = relay.send_tunnel_payload(&from_node, &RelayTunnelPayload::WsClose { stream_id });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer_info(node_id: &str, epoch: u64, last_seen_sec: u64, caps: &[&str]) -> RelayPeerInfo {
+        RelayPeerInfo {
+            node_id: node_id.to_owned(),
+            advertise_addr: None,
+            direct_reachable: false,
+            capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            last_seen_sec,
+            session_epoch: epoch,
+            cert: None,
+        }
+    }
+
+    #[test]
+    fn relay_hub_skips_directory_broadcast_on_steady_state_heartbeat() {
+        let hub = RelayHub::new(None, "http://127.0.0.1:39777".into());
+        let (tx_a, mut rx_a) = tokio_mpsc::channel(16);
+        let (tx_b, mut rx_b) = tokio_mpsc::channel(16);
+
+        // Initial registrations MUST broadcast Directory.
+        hub.register_node(
+            1,
+            peer_info("node-a", 1, 100, &["ping.node-a"]),
+            tx_a.clone(),
+        );
+        assert!(rx_a.try_recv().is_ok());
+
+        hub.register_node(
+            2,
+            peer_info("node-b", 2, 101, &["ping.node-b"]),
+            tx_b.clone(),
+        );
+        assert!(rx_a.try_recv().is_ok());
+        assert!(rx_b.try_recv().is_ok());
+
+        // Steady-state heartbeat (only `last_seen_sec` changed, same conn_id) MUST NOT broadcast!
+        hub.register_node(
+            1,
+            peer_info("node-a", 1, 125, &["ping.node-a"]),
+            tx_a.clone(),
+        );
+        assert!(
+            rx_a.try_recv().is_err(),
+            "heartbeat must not trigger Directory broadcast"
+        );
+        assert!(
+            rx_b.try_recv().is_err(),
+            "heartbeat must not flood peers with Directory frames"
+        );
+        assert_eq!(
+            hub.snapshot_peers()
+                .into_iter()
+                .find(|p| p.node_id == "node-a")
+                .unwrap()
+                .last_seen_sec,
+            125
+        );
+
+        // Capability change MUST broadcast Directory.
+        hub.register_node(
+            1,
+            peer_info("node-a", 1, 130, &["ping.node-a", "exec.node-a"]),
+            tx_a,
+        );
+        assert!(rx_a.try_recv().is_ok());
+        assert!(rx_b.try_recv().is_ok());
+
+        // Reconnect with new `conn_id` (`session_epoch`) MUST broadcast Directory for auto-rekey.
+        let (tx_a2, mut rx_a2) = tokio_mpsc::channel(16);
+        hub.register_node(
+            3,
+            peer_info("node-a", 3, 135, &["ping.node-a", "exec.node-a"]),
+            tx_a2,
+        );
+        assert!(rx_a2.try_recv().is_ok());
+        assert!(rx_b.try_recv().is_ok());
+    }
 }

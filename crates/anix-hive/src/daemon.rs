@@ -603,7 +603,11 @@ impl HiveGateway {
         let has_gossip_targets = !self.cfg.seeds.is_empty()
             || !self.dynamic_peer_ids.is_empty()
             || !self.discovered_p2p_peers.is_empty();
-        let retry_interval = if self.last_gossip_failed {
+        let relay_connected = self
+            .relay_client
+            .as_ref()
+            .is_some_and(RelayClientHandle::is_connected);
+        let retry_interval = if self.last_gossip_failed && !relay_connected {
             Duration::from_millis(self.cfg.gossip_interval_ms.min(1_500))
         } else {
             Duration::from_millis(self.cfg.gossip_interval_ms)
@@ -1712,8 +1716,33 @@ impl HiveGateway {
     fn run_seed_gossip(&mut self) -> (bool, bool) {
         let mut changed = false;
         let mut any_failed = false;
+        let relay_connected = self
+            .relay_client
+            .as_ref()
+            .is_some_and(RelayClientHandle::is_connected);
+        let verified_endpoints: BTreeSet<String> = self
+            .router
+            .peer_states()
+            .into_iter()
+            .filter(|st| self.verified_direct_peer_ids.contains(&st.card.id))
+            .map(|st| st.card.endpoint.as_str().to_string())
+            .collect();
         let mine = self.current_announcement();
-        let mut targets: BTreeSet<String> = self.cfg.seeds.iter().cloned().collect();
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        let mut async_probe_seeds: Vec<String> = Vec::new();
+        for seed in &self.cfg.seeds {
+            if relay_connected && !verified_endpoints.contains(seed) {
+                // When Relay is already connected, never stall the main gateway loop synchronously
+                // dialing an unverified/unreachable seed (e.g. Tailscale seed on a non-Tailscale NAT VM).
+                // Probe asynchronously with 1.5s timeout + 60s cooldown instead!
+                async_probe_seeds.push(seed.clone());
+            } else {
+                targets.insert(seed.clone());
+            }
+        }
+        for seed in async_probe_seeds {
+            self.spawn_direct_probe("seed", &seed);
+        }
         for ep in &self.discovered_p2p_peers {
             targets.insert(ep.clone());
         }
@@ -1817,7 +1846,9 @@ impl HiveGateway {
             self.dynamic_peer_ids.remove(&card.id);
             self.router.register_peer(card);
         }
-        self.refresh_self_announcement();
+        if changed {
+            self.refresh_self_announcement();
+        }
         changed
     }
 
