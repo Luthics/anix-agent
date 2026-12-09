@@ -17,7 +17,7 @@ import sql from 'highlight.js/lib/languages/sql';
 import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
-import { Marked } from 'marked';
+import { Marked, Renderer, type Tokens } from 'marked';
 
 hljs.registerLanguage('bash', bash);
 hljs.registerLanguage('sh', bash);
@@ -90,6 +90,10 @@ const markedInstance = new Marked({
       const safeHref = escapeHtml(href || '');
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
       return `<a href="${safeHref}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
+    },
+    table(this: Renderer, token: Tokens.Table) {
+      const inner = Renderer.prototype.table.call(this, token);
+      return `<div class="dsh-table-wrap">${inner}</div>`;
     },
   },
 });

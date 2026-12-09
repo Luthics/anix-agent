@@ -91,6 +91,53 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     ))
 }
 
+/// Detect whether an Antigravity (`agy`) session to be resumed lives in the Antigravity Desktop
+/// App data directory (`~/.gemini/antigravity`) instead of the CLI default (`antigravity-cli`).
+///
+/// `agy acp --stdio` defaults to `--app-data-dir antigravity-cli` and refuses to load Desktop
+/// conversations unless `--app-data-dir antigravity` is passed explicitly.
+pub fn detect_agy_app_data_dir_override(
+    profile: &str,
+    resume_session: Option<&str>,
+) -> Option<&'static str> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+    detect_agy_app_data_dir_override_in(&PathBuf::from(home), profile, resume_session)
+}
+
+pub fn detect_agy_app_data_dir_override_in(
+    home: &Path,
+    profile: &str,
+    resume_session: Option<&str>,
+) -> Option<&'static str> {
+    if !profile.eq_ignore_ascii_case("agy") {
+        return None;
+    }
+    let sid = resume_session.map(str::trim).filter(|s| !s.is_empty())?;
+    if sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return None;
+    }
+    let gemini = home.join(".gemini");
+    let cli_conv = gemini
+        .join("antigravity-cli")
+        .join("conversations")
+        .join(format!("{sid}.pb"));
+    let cli_brain = gemini.join("antigravity-cli").join("brain").join(sid);
+    if cli_conv.is_file() || cli_brain.is_dir() {
+        return None;
+    }
+    let app_conv = gemini
+        .join("antigravity")
+        .join("conversations")
+        .join(format!("{sid}.pb"));
+    let app_brain = gemini.join("antigravity").join("brain").join(sid);
+    if app_conv.is_file() || app_brain.is_dir() {
+        return Some("antigravity");
+    }
+    None
+}
+
 fn read_profile_file(path: &Path) -> Result<AgentProfile, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed reading profile `{}`: {e}", path.display()))?;
@@ -108,5 +155,34 @@ mod tests {
             assert_eq!(p.name, *name);
             assert!(!p.command.is_empty());
         }
+    }
+
+    #[test]
+    fn detects_antigravity_desktop_app_data_dir_override() {
+        let tmp = std::env::temp_dir().join(format!("anix-agy-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cli_id = "11111111-1111-1111-1111-111111111111";
+        let app_id = "22222222-2222-2222-2222-222222222222";
+        fs::create_dir_all(tmp.join(".gemini/antigravity-cli/brain").join(cli_id)).unwrap();
+        fs::create_dir_all(tmp.join(".gemini/antigravity/brain").join(app_id)).unwrap();
+
+        assert_eq!(
+            detect_agy_app_data_dir_override_in(&tmp, "agy", Some(cli_id)),
+            None
+        );
+        assert_eq!(
+            detect_agy_app_data_dir_override_in(&tmp, "agy", Some(app_id)),
+            Some("antigravity")
+        );
+        assert_eq!(
+            detect_agy_app_data_dir_override_in(&tmp, "codex", Some(app_id)),
+            None
+        );
+        assert_eq!(
+            detect_agy_app_data_dir_override_in(&tmp, "agy", Some("../escape")),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1270,7 +1270,7 @@ fn compute_completion(
             ("codex", "Browse Codex CLI sessions (~/.codex/sessions)"),
             (
                 "antigravity",
-                "Browse Antigravity sessions (~/.gemini/antigravity-cli/brain)",
+                "Browse Antigravity sessions (~/.gemini/antigravity[-cli]/brain)",
             ),
         ]
         .into_iter()
@@ -1548,7 +1548,7 @@ fn compute_completion(
             ),
             (
                 "agy",
-                "Browse Antigravity sessions (~/.gemini/antigravity-cli/brain)",
+                "Browse Antigravity sessions (~/.gemini/antigravity[-cli]/brain)",
             ),
             ("claude", "Browse Claude Code sessions (~/.claude/projects)"),
             ("codex", "Browse Codex CLI sessions (~/.codex/sessions)"),

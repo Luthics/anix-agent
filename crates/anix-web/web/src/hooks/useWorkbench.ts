@@ -6,6 +6,7 @@ import {
   deleteSession as apiDeleteSession,
   fetchHost,
   fetchSessions,
+  markSessionRead,
   setActiveApiNode,
 } from '../api';
 import type {
@@ -178,6 +179,19 @@ export function useWorkbench(activeNodeId: string | null = null) {
     setNodeError(null);
     setAuthEpoch((n) => n + 1);
   }, []);
+
+  const markRead = useCallback(
+    (sessionId: string) => {
+      if (!sessionId) return;
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId && s.has_unread ? { ...s, has_unread: false } : s)),
+      );
+      void markSessionRead(sessionId, activeNodeId).catch(() => {
+        // ignore transient errors; backend state remains authoritative on next refresh
+      });
+    },
+    [activeNodeId],
+  );
 
   const retryNode = useCallback(() => {
     setNodeError(null);
@@ -614,6 +628,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
     switchingSessionId,
     sendCommand,
     selectSession,
+    markRead,
     loadFullHistory,
     createNewSession,
     removeSession,

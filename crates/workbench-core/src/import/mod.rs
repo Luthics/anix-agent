@@ -23,7 +23,7 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 
 use crate::session::now_rfc3339;
 
-pub use antigravity::AntigravityAdapter;
+pub use antigravity::{AGY_APP_DATA_DIRS, AntigravityAdapter, find_agy_transcript};
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 
@@ -793,6 +793,35 @@ mod tests {
         assert_eq!(
             antigravity::decode_file_uri("file:///C:/Users/demo/repo").as_deref(),
             Some("C:/Users/demo/repo")
+        );
+
+        // Also discover Antigravity Desktop App sessions under `~/.gemini/antigravity/brain`
+        // including Windows drive-letter `cwd:` hints.
+        let desktop_uuid = "2eac9c54-73da-4182-a847-ab5e7295c7fc";
+        let desktop_logs = tmp
+            .join(".gemini/antigravity/brain")
+            .join(desktop_uuid)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&desktop_logs).unwrap();
+        let desktop_transcript = desktop_logs.join("transcript.jsonl");
+        let desktop_content = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-09T09:00:00Z","content":"Active Workspaces:\n- D:\\luthics\\stone\n<USER_REQUEST>\nDesktop chat\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T09:00:02Z","content":"Desktop reply!"}"#,
+        ]
+        .join("\n");
+        fs::write(&desktop_transcript, desktop_content).unwrap();
+
+        let both = discover_all_sessions(&tmp, &tmp, Some(ImportSource::Antigravity));
+        assert_eq!(both.len(), 2);
+        let desktop_entry = both
+            .iter()
+            .find(|s| s.id == desktop_uuid)
+            .expect("desktop session discovered");
+        assert_eq!(desktop_entry.title, "Desktop chat");
+        assert_eq!(desktop_entry.cwd.as_deref(), Some(r"D:\luthics\stone"));
+        assert_eq!(
+            find_agy_transcript(&tmp, desktop_uuid).as_deref(),
+            Some(desktop_transcript.as_path())
         );
 
         let _ = fs::remove_dir_all(&tmp);

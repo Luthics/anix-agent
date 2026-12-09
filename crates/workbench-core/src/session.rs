@@ -59,9 +59,27 @@ pub struct SessionMeta {
     /// Last authoritative context window capacity observed for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_max_tokens: Option<u32>,
+    /// Monotonic counter incremented each time the main worker finishes a reply cycle.
+    /// Bounded O(1) per session inside `meta.json` (zero unbounded growth).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reply_seq: u64,
+    /// Last `reply_seq` acknowledged as read by any connected client (WebUI / TUI).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub read_seq: u64,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+impl SessionMeta {
+    /// Returns `true` when the main worker has produced a reply not yet acknowledged as read.
+    pub fn has_unread(&self) -> bool {
+        self.reply_seq > self.read_seq
+    }
 }
 
 /// Lightweight provider descriptor returned by `anix models --json` (zero API keys or config parsing).
@@ -401,6 +419,8 @@ impl SessionStore {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            reply_seq: 0,
+            read_seq: 0,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -1059,118 +1079,114 @@ pub fn inspect_acp_session_telemetry(
 
     if acp_profile.eq_ignore_ascii_case("agy")
         && let Some(conv_id) = acp_session_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(transcript) = crate::import::find_agy_transcript(home_dir, conv_id)
+        && let Ok(file) = fs::File::open(&transcript)
     {
-        let transcript = home_dir
-            .join(".gemini/antigravity-cli/brain")
-            .join(conv_id)
-            .join(".system_generated/logs/transcript.jsonl");
-        if let Ok(file) = fs::File::open(&transcript) {
-            let reader = io::BufReader::new(file);
-            let mut last_model: Option<String> = None;
-            let mut last_effort: Option<String> = None;
-            let mut last_ctx_tokens: Option<u64> = None;
-            let mut last_ts: Option<String> = None;
-            let mut total_in = 0u64;
-            let mut total_cache = 0u64;
-            let mut total_out = 0u64;
-            let mut turns = 0usize;
-            let mut per_turn = Vec::new();
+        let reader = io::BufReader::new(file);
+        let mut last_model: Option<String> = None;
+        let mut last_effort: Option<String> = None;
+        let mut last_ctx_tokens: Option<u64> = None;
+        let mut last_ts: Option<String> = None;
+        let mut total_in = 0u64;
+        let mut total_cache = 0u64;
+        let mut total_out = 0u64;
+        let mut turns = 0usize;
+        let mut per_turn = Vec::new();
 
-            for line in io::BufRead::lines(reader).map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || !trimmed.contains("\"PLANNER_RESPONSE\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                    continue;
-                };
-                if v.get("type").and_then(serde_json::Value::as_str) != Some("PLANNER_RESPONSE") {
-                    continue;
-                }
-                turns = turns.saturating_add(1);
-                let mut turn_base_model = None;
-                if let Some(raw_m) = v.get("model").and_then(serde_json::Value::as_str)
-                    && !raw_m.trim().is_empty()
-                {
-                    let (base, eff) = split_agy_model_and_effort(raw_m);
-                    turn_base_model = Some(base.clone());
-                    last_model = Some(base);
-                    last_effort = eff;
-                }
-                let in_tok = v
-                    .get("input_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let cache_tok = v
-                    .get("cache_read_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let out_tok = v
-                    .get("output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                total_in = total_in.saturating_add(in_tok);
-                total_cache = total_cache.saturating_add(cache_tok);
-                total_out = total_out.saturating_add(out_tok);
-                let step_ctx = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
-                if step_ctx > 0 {
-                    last_ctx_tokens = Some(step_ctx);
-                }
-                if let Some(ts) = v.get("created_at").and_then(serde_json::Value::as_str) {
-                    last_ts = Some(ts.to_owned());
-                }
-                let has_visible_text = v
-                    .get("content")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|c| !c.trim().is_empty());
-                if has_visible_text {
-                    per_turn.push(AcpTurnMeta {
-                        model: turn_base_model,
-                        input_tokens: (in_tok + cache_tok > 0).then_some(in_tok + cache_tok),
-                        output_tokens: (out_tok > 0).then_some(out_tok),
-                    });
-                }
+        for line in io::BufRead::lines(reader).map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.contains("\"PLANNER_RESPONSE\"") {
+                continue;
             }
-
-            if last_model.is_some() {
-                out.model = last_model;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if v.get("type").and_then(serde_json::Value::as_str) != Some("PLANNER_RESPONSE") {
+                continue;
             }
-            if last_effort.is_some() {
-                out.effort = last_effort;
+            turns = turns.saturating_add(1);
+            let mut turn_base_model = None;
+            if let Some(raw_m) = v.get("model").and_then(serde_json::Value::as_str)
+                && !raw_m.trim().is_empty()
+            {
+                let (base, eff) = split_agy_model_and_effort(raw_m);
+                turn_base_model = Some(base.clone());
+                last_model = Some(base);
+                last_effort = eff;
             }
-            if turns > out.turn_count {
-                out.turn_count = turns;
+            let in_tok = v
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let cache_tok = v
+                .get("cache_read_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let out_tok = v
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            total_in = total_in.saturating_add(in_tok);
+            total_cache = total_cache.saturating_add(cache_tok);
+            total_out = total_out.saturating_add(out_tok);
+            let step_ctx = in_tok.saturating_add(cache_tok).saturating_add(out_tok);
+            if step_ctx > 0 {
+                last_ctx_tokens = Some(step_ctx);
             }
-            if total_in > 0 || total_cache > 0 || total_out > 0 {
-                out.usage = Some(anix_proto::provider::TokenUsage {
-                    input_tokens: total_in.saturating_add(total_cache),
-                    output_tokens: total_out,
-                    cached_tokens: (total_cache > 0).then_some(total_cache),
-                    cache_write_tokens: None,
-                    reasoning_tokens: None,
-                    cost: None,
+            if let Some(ts) = v.get("created_at").and_then(serde_json::Value::as_str) {
+                last_ts = Some(ts.to_owned());
+            }
+            let has_visible_text = v
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|c| !c.trim().is_empty());
+            if has_visible_text {
+                per_turn.push(AcpTurnMeta {
+                    model: turn_base_model,
+                    input_tokens: (in_tok + cache_tok > 0).then_some(in_tok + cache_tok),
+                    output_tokens: (out_tok > 0).then_some(out_tok),
                 });
             }
-            out.per_turn_models = per_turn;
+        }
 
-            // Prefer whichever context watermark is fresher (bridge `usage_update` vs transcript).
-            let bridge_is_fresher = match (bridge.context_ts.as_deref(), last_ts.as_deref()) {
-                (Some(bts), Some(tts)) => bts >= tts,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            if !bridge_is_fresher && let Some(ctx_toks) = last_ctx_tokens {
-                let max_toks = bridge
-                    .context
-                    .map(|c| c.max_tokens)
-                    .or_else(|| infer_acp_context_window(acp_profile, out.model.as_deref()))
-                    .unwrap_or(0);
-                if max_toks > 0 {
-                    out.context = Some(anix_proto::trace::ContextWatermark {
-                        tokens: ctx_toks,
-                        max_tokens: max_toks,
-                    });
-                }
+        if last_model.is_some() {
+            out.model = last_model;
+        }
+        if last_effort.is_some() {
+            out.effort = last_effort;
+        }
+        if turns > out.turn_count {
+            out.turn_count = turns;
+        }
+        if total_in > 0 || total_cache > 0 || total_out > 0 {
+            out.usage = Some(anix_proto::provider::TokenUsage {
+                input_tokens: total_in.saturating_add(total_cache),
+                output_tokens: total_out,
+                cached_tokens: (total_cache > 0).then_some(total_cache),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: None,
+            });
+        }
+        out.per_turn_models = per_turn;
+
+        // Prefer whichever context watermark is fresher (bridge `usage_update` vs transcript).
+        let bridge_is_fresher = match (bridge.context_ts.as_deref(), last_ts.as_deref()) {
+            (Some(bts), Some(tts)) => bts >= tts,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !bridge_is_fresher && let Some(ctx_toks) = last_ctx_tokens {
+            let max_toks = bridge
+                .context
+                .map(|c| c.max_tokens)
+                .or_else(|| infer_acp_context_window(acp_profile, out.model.as_deref()))
+                .unwrap_or(0);
+            if max_toks > 0 {
+                out.context = Some(anix_proto::trace::ContextWatermark {
+                    tokens: ctx_toks,
+                    max_tokens: max_toks,
+                });
             }
         }
     }
@@ -1408,6 +1424,8 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            reply_seq: 0,
+            read_seq: 0,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

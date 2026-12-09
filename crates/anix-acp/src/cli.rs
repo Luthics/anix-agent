@@ -369,7 +369,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             let ResolvedCommand {
                 name: default_name,
                 command,
-                args,
+                mut args,
                 default_permission: default_perm,
                 install_hint,
             } = match resolve_command(profile.as_deref(), &cmd) {
@@ -379,6 +379,19 @@ pub fn run(command: AcpCommand) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if mux_sock.is_none()
+                && let Some(prof) = profile.as_deref()
+                && let Some(app_dir) = crate::profiles::detect_agy_app_data_dir_override(
+                    prof,
+                    resume_session.as_deref(),
+                )
+                && !args
+                    .iter()
+                    .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
+            {
+                args.push("--app-data-dir".to_owned());
+                args.push(app_dir.to_owned());
+            }
             let perm_raw = permission
                 .or(default_perm)
                 .unwrap_or_else(|| "readonly".into());

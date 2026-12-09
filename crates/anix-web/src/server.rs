@@ -216,6 +216,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}",
             get(api_get_session).delete(api_delete_session),
         )
+        .route("/api/sessions/{id}/read", post(api_mark_session_read))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
@@ -2326,6 +2327,29 @@ async fn api_get_session(
         Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_mark_session_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.mark_session_read(&id)).await {
+        Ok(Ok(changed)) => {
+            Json(serde_json::json!({ "ok": true, "changed": changed })).into_response()
+        }
+        Ok(Err(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
         )
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),

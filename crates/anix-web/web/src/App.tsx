@@ -82,6 +82,7 @@ export function App() {
     switchingSessionId,
     sendCommand,
     selectSession,
+    markRead,
     loadFullHistory,
     createNewSession,
     removeSession,
@@ -118,6 +119,27 @@ export function App() {
     }, 10000);
     return () => window.clearInterval(timer);
   }, [authRequired, refreshNotifications]);
+
+  // Automatically acknowledge unread replies when the user is actively viewing that session
+  // in a visible browser tab (never clears while tab is hidden or on another session/Hive view).
+  useEffect(() => {
+    if (authRequired || activeView !== 'chat' || !snapshot?.session_id) return;
+    const activeSid = snapshot.session_id;
+    const activeItem = sessions.find((s) => s.id === activeSid);
+    if (!activeItem?.has_unread) return;
+    const syncReadIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        markRead(activeSid);
+      }
+    };
+    syncReadIfVisible();
+    document.addEventListener('visibilitychange', syncReadIfVisible);
+    window.addEventListener('focus', syncReadIfVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', syncReadIfVisible);
+      window.removeEventListener('focus', syncReadIfVisible);
+    };
+  }, [authRequired, activeView, snapshot?.session_id, sessions, markRead]);
 
   const handleChangeView = useCallback((view: 'chat' | 'hive') => {
     setActiveView(view);

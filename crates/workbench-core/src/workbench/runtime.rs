@@ -1431,9 +1431,16 @@ impl SessionRuntime {
                         self.meta.last_context_tokens = Some(c.tokens);
                         self.meta.last_context_max_tokens = Some(c.max_tokens);
                     }
+                    let produced_reply = turns > 0 || !reply_preview.is_empty();
+                    if produced_reply {
+                        self.meta.reply_seq = self.meta.reply_seq.saturating_add(1);
+                    }
                     self.meta.updated_at = now_rfc3339();
                     let _ = save_session_meta(&self.session_dir, &self.meta);
                     self.timeline.compact_journal_if_needed();
+                    if produced_reply && cycle_elapsed.is_none() {
+                        out.effects.push(RuntimeEffect::PersistMeta);
+                    }
                 }
 
                 if is_focused {
@@ -1661,6 +1668,8 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            reply_seq: 0,
+            read_seq: 0,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),
@@ -1746,5 +1755,62 @@ mod tests {
             &sess.timeline.items()[3].kind,
             TimelineItemKind::AssistantMessage { text, .. } if text == "second reply"
         ));
+    }
+
+    #[test]
+    fn cycle_end_advances_reply_seq_and_marks_unread() {
+        let mut sess = make_test_session(None);
+        assert!(!sess.meta.has_unread());
+
+        // Empty cancelled cycle (turns=0, no reply text) must NOT falsely trigger unread.
+        sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 1,
+                    source: "user".into(),
+                    reason: "cancelled".into(),
+                    exit_code: 0,
+                    turns: 0,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        assert!(!sess.meta.has_unread());
+        assert_eq!(sess.meta.reply_seq, 0);
+
+        // Completed reply cycle increments `reply_seq` -> unread until acknowledged.
+        sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 2,
+                    source: "user".into(),
+                    reason: "end_turn".into(),
+                    exit_code: 0,
+                    turns: 1,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        assert!(sess.meta.has_unread());
+        assert_eq!(sess.meta.reply_seq, 1);
+        assert_eq!(sess.meta.read_seq, 0);
+
+        // Marking read catches `read_seq` up to `reply_seq` with O(1) fixed storage.
+        sess.meta.read_seq = sess.meta.reply_seq;
+        assert!(!sess.meta.has_unread());
     }
 }

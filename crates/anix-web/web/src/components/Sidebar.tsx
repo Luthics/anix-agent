@@ -402,13 +402,16 @@ export function Sidebar({
                 return grp.items;
               }
               const head = grp.items.slice(0, DEFAULT_VISIBLE_PER_PROJECT);
+              const extras: SessionListItem[] = [];
               const activeId = switchingSessionId ?? activeSessionId;
-              if (activeId && !head.some((it) => it.id === activeId)) {
-                const activeItem = grp.items.find((it) => it.id === activeId);
-                if (activeItem) return [...head, activeItem];
+              for (const it of grp.items.slice(DEFAULT_VISIBLE_PER_PROJECT)) {
+                if (it.id === activeId || it.has_unread) {
+                  extras.push(it);
+                }
               }
-              return head;
+              return extras.length > 0 ? [...head, ...extras] : head;
             })();
+            const unreadInGroup = grp.items.filter((it) => Boolean(it.has_unread) && !it.is_busy).length;
             const hiddenCount = grp.items.length - visibleItems.length;
             const deletableItems = grp.items.filter((it) => it.id !== activeSessionId);
 
@@ -437,6 +440,14 @@ export function Sidebar({
                     />
                   </span>
                   <span className="dsh-project-name">{grp.name}</span>
+                  {isClosed && unreadInGroup > 0 && (
+                    <span
+                      className="dsh-folder-unread-badge"
+                      title={`${unreadInGroup} session(s) with unread reply`}
+                    >
+                      {unreadInGroup}
+                    </span>
+                  )}
                   {grp.isPinned && (
                     <Pin size={11} className="dsh-project-pin-icon" aria-label="Pinned project" />
                   )}
@@ -543,11 +554,13 @@ export function Sidebar({
                 {!isClosed &&
                   visibleItems.map((s) => {
                     const isSelected = s.id === activeSessionId || s.id === switchingSessionId;
+                    const isUnread = Boolean(s.has_unread) && !s.is_busy;
                     const cleanTitle = s.title
                       .replace(/^\[acp:[^\]]+\]\s*/, '')
                       .replace(/^\[(agy|claude|codex)\]\s*/i, '');
                     const tooltipLines = [
                       s.title,
+                      isUnread ? 'Unread reply' : null,
                       s.model ? `Model: ${s.model}` : null,
                       s.import_source ? `Imported static WAL (${s.import_source})` : null,
                       s.cwd,
@@ -555,7 +568,7 @@ export function Sidebar({
                     return (
                       <div
                         key={s.id}
-                        className={`dsh-session-row${isSelected ? ' selected' : ''}`}
+                        className={`dsh-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}`}
                         onClick={() => {
                           onChangeView('chat');
                           onSelectSession(s.id);
@@ -563,7 +576,10 @@ export function Sidebar({
                         }}
                         title={tooltipLines.join('\n')}
                       >
-                        {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy) && (
+                        {(s.has_pending_approval ||
+                          s.has_pending_elicitation ||
+                          s.is_busy ||
+                          isUnread) && (
                           <span className="dsh-session-slot">
                             <span
                               className={`dsh-state-dot ${
@@ -571,14 +587,18 @@ export function Sidebar({
                                   ? 'approval'
                                   : s.has_pending_elicitation
                                     ? 'elicitation'
-                                    : 'busy'
+                                    : s.is_busy
+                                      ? 'busy'
+                                      : 'unread'
                               }`}
                               title={
                                 s.has_pending_approval
                                   ? 'Pending approval'
                                   : s.has_pending_elicitation
                                     ? 'Waiting for input'
-                                    : 'Running'
+                                    : s.is_busy
+                                      ? 'Running'
+                                      : 'Unread reply'
                               }
                             />
                           </span>
@@ -587,6 +607,12 @@ export function Sidebar({
                         <span className="dsh-session-title">
                           {cleanTitle || 'New session'}
                         </span>
+
+                        {isUnread && (
+                          <span className="dsh-unread-chip" title="New unread reply">
+                            new
+                          </span>
+                        )}
 
                         {s.acp_profile ? (
                           <span className="dsh-acp-chip" title={`Live ACP (${s.acp_profile})`}>

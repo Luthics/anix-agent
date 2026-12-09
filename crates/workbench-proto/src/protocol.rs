@@ -113,6 +113,8 @@ pub struct SessionListItem {
     pub has_pending_approval: bool,
     #[serde(default)]
     pub has_pending_elicitation: bool,
+    #[serde(default)]
+    pub has_unread: bool,
 }
 
 /// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.

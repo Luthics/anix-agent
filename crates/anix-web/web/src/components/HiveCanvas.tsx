@@ -1691,7 +1691,9 @@ export function HiveCanvas({
                   ? 'approval needed'
                   : hoveredAgent.agent.is_busy
                     ? 'running'
-                    : 'open'}
+                    : hoveredAgent.agent.has_unread
+                      ? 'new reply'
+                      : 'open'}
               </span>
             </div>
             {hoveredAgent.agent.cwd && (

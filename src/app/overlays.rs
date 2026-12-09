@@ -315,7 +315,7 @@ impl Workbench {
             return self.push_notice(
                 terminal,
                 Color::Yellow,
-                "no importable sessions found in ~/.claude, ~/.codex, or ~/.gemini/antigravity-cli (you can also pass `/import <path.jsonl>`)",
+                "no importable sessions found in ~/.claude, ~/.codex, or ~/.gemini/antigravity[-cli] (you can also pass `/import <path.jsonl>`)",
             );
         }
         let mut picker = ImportPicker {

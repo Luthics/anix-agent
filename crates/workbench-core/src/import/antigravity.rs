@@ -1,11 +1,36 @@
-//! Import adapter for Antigravity CLI transcripts
-//! (`~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`).
+//! Import adapter for Antigravity CLI & Desktop App transcripts
+//! (`~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+//! and `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Subdirectories under `~/.gemini/` used by Antigravity CLI and Antigravity Desktop/App.
+pub const AGY_APP_DATA_DIRS: &[&str] = &["antigravity-cli", "antigravity"];
+
+/// Locate an Antigravity `transcript.jsonl` across both CLI (`antigravity-cli`) and Desktop App
+/// (`antigravity`) data directories.
+pub fn find_agy_transcript(home: &Path, conv_id: &str) -> Option<PathBuf> {
+    let sid = conv_id.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return None;
+    }
+    for dir_name in AGY_APP_DATA_DIRS {
+        let candidate = home
+            .join(".gemini")
+            .join(dir_name)
+            .join("brain")
+            .join(sid)
+            .join(".system_generated/logs/transcript.jsonl");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 use anix_proto::provider::TokenUsage;
 use serde_json::Value;
@@ -48,42 +73,49 @@ impl ImportAdapter for AntigravityAdapter {
     }
 
     fn discover(&self, home: &Path, current_cwd: &Path) -> Vec<ExternalSessionSummary> {
-        let agy_root = home.join(".gemini/antigravity-cli");
-        let brain_dir = agy_root.join("brain");
-        let Ok(entries) = fs::read_dir(&brain_dir) else {
-            return Vec::new();
-        };
-        let annotations_dir = agy_root.join("annotations");
-        let db_meta = load_agy_db_summaries(&agy_root.join("conversation_summaries.db"));
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let conv_dir = entry.path();
-            if !conv_dir.is_dir() {
+        let mut by_id: HashMap<String, ExternalSessionSummary> = HashMap::new();
+        for dir_name in AGY_APP_DATA_DIRS {
+            let agy_root = home.join(".gemini").join(dir_name);
+            let brain_dir = agy_root.join("brain");
+            let Ok(entries) = fs::read_dir(&brain_dir) else {
                 continue;
-            }
-            let transcript = conv_dir.join(".system_generated/logs/transcript.jsonl");
-            if !transcript.is_file() {
-                continue;
-            }
-            let conv_id = entry.file_name().to_string_lossy().into_owned();
-            let ann_title =
-                read_agy_annotation_title(&annotations_dir.join(format!("{conv_id}.pbtxt")));
-            let db_row = db_meta.get(&conv_id);
-            let title_override = ann_title
-                .as_deref()
-                .or_else(|| db_row.and_then(|r| r.title.as_deref()));
-            let cwd_override = db_row.and_then(|r| r.cwd.as_deref());
-            if let Some(summary) = scan_agy_summary(
-                &transcript,
-                &conv_id,
-                current_cwd,
-                title_override,
-                cwd_override,
-            ) {
-                out.push(summary);
+            };
+            let annotations_dir = agy_root.join("annotations");
+            let db_meta = load_agy_db_summaries(&agy_root.join("conversation_summaries.db"));
+            for entry in entries.flatten() {
+                let conv_dir = entry.path();
+                if !conv_dir.is_dir() {
+                    continue;
+                }
+                let transcript = conv_dir.join(".system_generated/logs/transcript.jsonl");
+                if !transcript.is_file() {
+                    continue;
+                }
+                let conv_id = entry.file_name().to_string_lossy().into_owned();
+                let ann_title =
+                    read_agy_annotation_title(&annotations_dir.join(format!("{conv_id}.pbtxt")));
+                let db_row = db_meta.get(&conv_id);
+                let title_override = ann_title
+                    .as_deref()
+                    .or_else(|| db_row.and_then(|r| r.title.as_deref()));
+                let cwd_override = db_row.and_then(|r| r.cwd.as_deref());
+                if let Some(summary) = scan_agy_summary(
+                    &transcript,
+                    &conv_id,
+                    current_cwd,
+                    title_override,
+                    cwd_override,
+                ) {
+                    match by_id.get(&conv_id) {
+                        Some(existing) if existing.updated_epoch >= summary.updated_epoch => {}
+                        _ => {
+                            by_id.insert(conv_id, summary);
+                        }
+                    }
+                }
             }
         }
-        out
+        by_id.into_values().collect()
     }
 
     fn load(&self, path: &Path) -> Result<ImportedConversation, String> {
@@ -598,12 +630,20 @@ fn extract_agy_cwd_hint(raw: &str) -> Option<String> {
         if let Some(pos) = raw.find(marker) {
             let after = &raw[pos + marker.len()..];
             let line = after.lines().next()?.trim();
-            if line.starts_with('/') {
+            if is_absolute_path_hint(line) {
                 return Some(line.to_owned());
             }
         }
     }
     None
+}
+
+fn is_absolute_path_hint(line: &str) -> bool {
+    if line.starts_with('/') {
+        return true;
+    }
+    let b = line.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 fn summarize_agy_tool_args(args: Option<&Value>) -> String {

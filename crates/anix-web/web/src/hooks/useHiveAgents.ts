@@ -5,7 +5,12 @@ import type { GlobalMeshNode, SessionListItem } from '../types';
 function filterAndSortActive(list: SessionListItem[]): SessionListItem[] {
   return list
     .filter(
-      (s) => s.is_busy || s.is_open || s.has_pending_approval || Boolean(s.has_pending_elicitation),
+      (s) =>
+        s.is_busy ||
+        s.is_open ||
+        s.has_pending_approval ||
+        Boolean(s.has_pending_elicitation) ||
+        Boolean(s.has_unread),
     )
     .sort((a, b) => {
       const aAttn = a.has_pending_approval || a.has_pending_elicitation ? 1 : 0;
@@ -14,6 +19,9 @@ function filterAndSortActive(list: SessionListItem[]): SessionListItem[] {
       const aBusy = a.is_busy ? 1 : 0;
       const bBusy = b.is_busy ? 1 : 0;
       if (aBusy !== bBusy) return bBusy - aBusy;
+      const aUnread = a.has_unread ? 1 : 0;
+      const bUnread = b.has_unread ? 1 : 0;
+      if (aUnread !== bUnread) return bUnread - aUnread;
       return b.updated_at.localeCompare(a.updated_at);
     });
 }

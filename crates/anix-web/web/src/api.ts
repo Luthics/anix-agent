@@ -142,6 +142,18 @@ export function createSession(
   });
 }
 
+export function markSessionRead(
+  sessionId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; changed: boolean }> {
+  return requestJson<{ ok: boolean; changed: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/read`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
 export function deleteSession(
   sessionId: string,
   nodeId: string | null = activeApiNodeId,

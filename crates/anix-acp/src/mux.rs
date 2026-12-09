@@ -843,15 +843,39 @@ impl AcpMuxPool {
     /// on first use. Returns `Ok(None)` when multiplexing is disabled for this profile (so the
     /// caller falls back to dedicated per-session spawning).
     pub fn ensure_mux_socket(&self, profile: &str) -> Result<Option<PathBuf>, String> {
+        self.ensure_mux_socket_for_session(profile, None)
+    }
+
+    /// Session-aware variant of [`Self::ensure_mux_socket`]: when resuming an Antigravity Desktop
+    /// conversation (`~/.gemini/antigravity`), launches/reuses a dedicated `agy-antigravity` mux
+    /// server with `--app-data-dir antigravity` so `session/load` succeeds natively without
+    /// interfering with CLI (`antigravity-cli`) sessions.
+    pub fn ensure_mux_socket_for_session(
+        &self,
+        profile: &str,
+        resume_session: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
         if !is_multiplex_env_enabled() {
             return Ok(None);
         }
-        let spec = profiles::load_profile(profile)?;
+        let mut spec = profiles::load_profile(profile)?;
         if !spec.multiplex {
             return Ok(None);
         }
+        let mut mux_key = spec.name.clone();
+        if let Some(app_dir) = profiles::detect_agy_app_data_dir_override(profile, resume_session) {
+            if !spec
+                .args
+                .iter()
+                .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
+            {
+                spec.args.push("--app-data-dir".to_owned());
+                spec.args.push(app_dir.to_owned());
+            }
+            mux_key = format!("{}-{app_dir}", spec.name);
+        }
         self.ensure_mux_for_command(
-            &spec.name,
+            &mux_key,
             &spec.command,
             spec.args,
             &self.default_cwd,

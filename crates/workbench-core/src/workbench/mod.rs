@@ -401,6 +401,8 @@ mod tests {
             external_session_id: None,
             last_context_tokens: None,
             last_context_max_tokens: None,
+            reply_seq: 0,
+            read_seq: 0,
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));

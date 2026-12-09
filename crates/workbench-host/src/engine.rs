@@ -315,7 +315,10 @@ impl WorkbenchEngine {
                 while let Ok(mut req) = spawn_rx.recv() {
                     if req.spec.acp_mux_sock.is_none()
                         && let Some(ref prof) = req.spec.acp_profile
-                        && let Ok(Some(sock)) = req.acp_mux_pool.ensure_mux_socket(prof)
+                        && let Ok(Some(sock)) = req.acp_mux_pool.ensure_mux_socket_for_session(
+                            prof,
+                            req.spec.acp_resume_session.as_deref(),
+                        )
                     {
                         req.spec.acp_mux_sock = Some(sock);
                     }
@@ -1071,24 +1074,34 @@ impl WorkbenchEngine {
     }
 
     pub fn list_sessions(&self) -> Vec<SessionListItem> {
+        struct OpenSessionState {
+            title: String,
+            updated_at: String,
+            is_busy: bool,
+            has_pending_approval: bool,
+            has_pending_elicitation: bool,
+            has_unread: bool,
+        }
         let (store, open_meta, drafts) = {
             let guard = self.inner.lock().unwrap();
-            let mut open_meta: HashMap<String, (String, String, bool, bool, bool)> = HashMap::new();
+            let mut open_meta: HashMap<String, OpenSessionState> = HashMap::new();
             let mut drafts: Vec<SessionListItem> = Vec::new();
             for sid in guard.host.open_session_ids() {
                 if let Some(sess) = guard.host.session(sid) {
                     let is_busy = sess.any_worker_busy();
                     let has_apr = !sess.approvals.is_empty();
                     let has_elc = !sess.elicitations.is_empty();
+                    let has_unread = sess.meta.has_unread();
                     open_meta.insert(
                         sess.meta.id.clone(),
-                        (
-                            sess.meta.title.clone(),
-                            sess.meta.updated_at.clone(),
+                        OpenSessionState {
+                            title: sess.meta.title.clone(),
+                            updated_at: sess.meta.updated_at.clone(),
                             is_busy,
-                            has_apr,
-                            has_elc,
-                        ),
+                            has_pending_approval: has_apr,
+                            has_pending_elicitation: has_elc,
+                            has_unread,
+                        },
                     );
                     if !sess.persisted {
                         drafts.push(SessionListItem {
@@ -1115,6 +1128,7 @@ impl WorkbenchEngine {
                             is_busy,
                             has_pending_approval: has_apr,
                             has_pending_elicitation: has_elc,
+                            has_unread,
                         });
                     }
                 }
@@ -1130,15 +1144,14 @@ impl WorkbenchEngine {
             }
             let open = open_meta.get(&item.meta.id);
             let import_source = effective_import_source(&item.meta);
+            let disk_unread = item.meta.has_unread();
             out.push(SessionListItem {
                 id: item.meta.id,
-                title: open
-                    .map(|(t, _, _, _, _)| t.clone())
-                    .unwrap_or(item.meta.title),
+                title: open.map(|o| o.title.clone()).unwrap_or(item.meta.title),
                 cwd: item.meta.cwd.display().to_string(),
                 is_current_project: item.is_current_project,
                 updated_at: open
-                    .map(|(_, u, _, _, _)| u.clone())
+                    .map(|o| o.updated_at.clone())
                     .unwrap_or(item.meta.updated_at),
                 model: item.meta.model,
                 provider: item.meta.provider,
@@ -1147,9 +1160,10 @@ impl WorkbenchEngine {
                 import_source,
                 turn_count: item.turn_count,
                 is_open: open.is_some(),
-                is_busy: open.is_some_and(|(_, _, b, _, _)| *b),
-                has_pending_approval: open.is_some_and(|(_, _, _, a, _)| *a),
-                has_pending_elicitation: open.is_some_and(|(_, _, _, _, e)| *e),
+                is_busy: open.is_some_and(|o| o.is_busy),
+                has_pending_approval: open.is_some_and(|o| o.has_pending_approval),
+                has_pending_elicitation: open.is_some_and(|o| o.has_pending_elicitation),
+                has_unread: open.map(|o| o.has_unread).unwrap_or(disk_unread),
             });
         }
         out
@@ -1163,9 +1177,20 @@ impl WorkbenchEngine {
                 guard.host.store.cwd.clone(),
             )
         };
+        // Enforce per-source fairness so a busy Claude/Codex history cannot crowd out Antigravity
+        // (or vice versa) while preserving the global `matches_cwd` + recency sort order.
+        const PER_SOURCE_LIMIT: usize = 250;
+        let mut counts: HashMap<&'static str, usize> = HashMap::new();
         discover_all_sessions(&home_dir, &cwd, None)
             .into_iter()
-            .take(80)
+            .filter(|s| {
+                let n = counts.entry(s.source.label()).or_insert(0);
+                if *n >= PER_SOURCE_LIMIT {
+                    return false;
+                }
+                *n += 1;
+                true
+            })
             .map(|s| ExternalSessionDto {
                 source: s.source.label().to_owned(),
                 acp_profile: s.source.acp_profile().to_owned(),
@@ -1512,6 +1537,40 @@ impl WorkbenchEngine {
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(snap)
+    }
+
+    /// Mark a session's latest replies as read (`read_seq = reply_seq`) and broadcast
+    /// `SessionsChanged` so every connected browser/device clears its unread indicator in real time.
+    ///
+    /// Strictly O(1) bounded per session (updates the existing `meta.json` in place, zero side logs).
+    pub fn mark_session_read(&self, session_id: &str) -> Result<bool, String> {
+        let changed = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(sess) = guard.host.session_mut(session_id) {
+                if sess.meta.read_seq < sess.meta.reply_seq {
+                    sess.meta.read_seq = sess.meta.reply_seq;
+                    sess.persist_meta_if_materialized();
+                    true
+                } else {
+                    false
+                }
+            } else if let Some((dir, mut meta)) = guard.host.store.find_session(session_id) {
+                if meta.read_seq < meta.reply_seq {
+                    meta.read_seq = meta.reply_seq;
+                    workbench_core::session::save_session_meta(&dir, &meta)
+                        .map_err(|e| format!("failed saving session read state: {e}"))?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                return Err(format!("session `{session_id}` not found"));
+            }
+        };
+        if changed {
+            self.emit(ServerEvent::SessionsChanged);
+        }
+        Ok(changed)
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
@@ -1889,6 +1948,13 @@ impl WorkbenchEngine {
                         guard = self.inner.lock().unwrap();
                     }
                     guard.host.focus_session(&session_id);
+                    if let Some(sess) = guard.host.session_mut(&session_id)
+                        && sess.meta.read_seq < sess.meta.reply_seq
+                    {
+                        sess.meta.read_seq = sess.meta.reply_seq;
+                        sess.persist_meta_if_materialized();
+                        to_emit.push(ServerEvent::SessionsChanged);
+                    }
 
                     let mut media: Vec<(String, PathBuf)> = Vec::new();
                     let mut timeline_media: Vec<TimelineMedia> = Vec::new();
@@ -2314,6 +2380,13 @@ impl WorkbenchEngine {
                         return Err(format!("session `{session_id}` not open"));
                     }
                     guard.host.focus_session(&session_id);
+                    if let Some(sess) = guard.host.session_mut(&session_id)
+                        && sess.meta.read_seq < sess.meta.reply_seq
+                    {
+                        sess.meta.read_seq = sess.meta.reply_seq;
+                        sess.persist_meta_if_materialized();
+                        to_emit.push(ServerEvent::SessionsChanged);
+                    }
                     let acp_profile = guard
                         .host
                         .session(&session_id)

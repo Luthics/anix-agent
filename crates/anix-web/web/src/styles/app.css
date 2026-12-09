@@ -540,6 +540,11 @@ a:hover {
   animation: dsh-pulse 1.4s ease-in-out infinite;
 }
 
+.dsh-state-dot.unread {
+  background: var(--dsw-alias-state-success-primary);
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-success-tertiary);
+}
+
 .dsh-session-title {
   flex: 1;
   min-width: 0;
@@ -553,6 +558,39 @@ a:hover {
 
 .dsh-session-row.selected .dsh-session-title {
   font-weight: 500;
+}
+
+.dsh-session-row.unread .dsh-session-title {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.dsh-unread-chip {
+  flex: none;
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-success-tertiary);
+  color: var(--dsw-alias-state-success-primary);
+  letter-spacing: 0.02em;
+}
+
+.dsh-folder-unread-badge {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  background: var(--dsw-alias-state-success-tertiary);
+  color: var(--dsw-alias-state-success-primary);
 }
 
 .dsh-acp-chip {
@@ -1262,14 +1300,22 @@ a:hover {
   margin: 16px 0;
 }
 
-.dsh-assistant-body table {
+.dsh-table-wrap {
   width: 100%;
-  border-collapse: collapse;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   margin: 14px 0;
+  border-radius: var(--dsw-radius-md);
+}
+
+.dsh-assistant-body table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
   font-size: 13px;
   line-height: 22px;
-  display: block;
-  overflow-x: auto;
 }
 
 .dsh-assistant-body th,
@@ -1277,6 +1323,9 @@ a:hover {
   border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   padding: 7px 12px;
   text-align: left;
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
 }
 
 .dsh-assistant-body th {
@@ -4071,10 +4120,21 @@ body[data-ds-dark-theme] {
   }
 
   .dsh-assistant-body pre,
-  .dsh-assistant-body table,
+  .dsh-table-wrap,
   .dsh-tool-io-pre {
     max-width: 100%;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .dsh-assistant-body table {
+    font-size: 12.5px;
+    line-height: 20px;
+  }
+
+  .dsh-assistant-body th,
+  .dsh-assistant-body td {
+    padding: 6px 10px;
   }
 
   /* Composer & Tucked Device/Folder Tray */
