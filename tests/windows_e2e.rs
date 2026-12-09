@@ -237,6 +237,7 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
         acp_resume_session: None,
         acp_log_path: None,
         acp_mode: None,
+        acp_mux_sock: None,
         hive_inbox: None,
     };
 

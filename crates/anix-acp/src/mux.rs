@@ -1,0 +1,946 @@
+//! Shared per-profile ACP process multiplexer (`AcpMuxPool`).
+//!
+//! Instead of spawning a separate 250–350 MB external CLI process (`agy acp --stdio`,
+//! `codex-acp` + `codex app-server`) for every open session, `anix-agent daemon` hosts one
+//! [`AcpMuxPool`]. Each multiplexed profile (e.g. `agy`, `codex`) runs at most ONE shared
+//! upstream ACP server process and exposes a local IPC socket (`acp-mux-<profile>.sock` on Unix;
+//! authenticated loopback TCP descriptor on Windows).
+//!
+//! Each session's lightweight `anix-acp bridge --mux-sock <path>` connects to that socket and
+//! speaks standard ACP JSON-RPC 2.0 NDJSON transparently:
+//! - `initialize` is answered instantly from the cached upstream `initialize` result.
+//! - Client requests (`session/new`, `session/load`, `session/prompt`, `session/set_*`) have
+//!   their JSON-RPC `id` rewritten onto the shared upstream and responses routed back solely to
+//!   the originating client.
+//! - `session/update` notifications and server->client requests (`session/request_permission`,
+//!   `elicitation/create`, `fs/*`, `terminal/*`) are routed strictly by `params.sessionId` to the
+//!   owning client.
+//! - Client disconnect cancels only that client's in-flight prompts without disturbing sibling
+//!   sessions; when all clients disconnect for the idle sleep timeout, the shared upstream child
+//!   is terminated cleanly to reclaim memory.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::profiles;
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const REAPER_INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+pub(crate) type MuxStream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+pub(crate) type MuxStream = std::net::TcpStream;
+
+#[cfg(unix)]
+enum MuxListener {
+    Unix(std::os::unix::net::UnixListener),
+}
+
+#[cfg(not(unix))]
+enum MuxListener {
+    Tcp(std::net::TcpListener, String),
+}
+
+/// Connect an `anix-acp bridge` client to a running [`AcpMuxPool`] endpoint.
+#[cfg(unix)]
+pub(crate) fn connect_mux_stream(ipc_path: &Path) -> io::Result<MuxStream> {
+    std::os::unix::net::UnixStream::connect(ipc_path)
+}
+
+/// Connect an `anix-acp bridge` client to a running [`AcpMuxPool`] loopback endpoint on Windows.
+#[cfg(not(unix))]
+pub(crate) fn connect_mux_stream(ipc_path: &Path) -> io::Result<MuxStream> {
+    let raw = fs::read_to_string(ipc_path)?;
+    let mut parts = raw.split_whitespace();
+    let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed ACP mux loopback descriptor",
+        ));
+    };
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    let _ = stream.set_nodelay(true);
+    writeln!(stream, "AUTH {token}")?;
+    stream.flush()?;
+    Ok(stream)
+}
+
+fn bind_mux_listener(endpoint: &Path) -> io::Result<MuxListener> {
+    if let Some(parent) = endpoint.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::remove_file(endpoint);
+        let listener = std::os::unix::net::UnixListener::bind(endpoint)?;
+        let _ = fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+        Ok(MuxListener::Unix(listener))
+    }
+    #[cfg(not(unix))]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let token = Uuid::new_v4().simple().to_string();
+        let tmp = endpoint.with_extension(format!("mux.tmp.{}", std::process::id()));
+        fs::write(&tmp, format!("{addr} {token}\n"))?;
+        let _ = fs::remove_file(endpoint);
+        fs::rename(&tmp, endpoint)?;
+        Ok(MuxListener::Tcp(listener, token))
+    }
+}
+
+fn accept_mux_stream(listener: &MuxListener) -> io::Result<Option<MuxStream>> {
+    #[cfg(unix)]
+    {
+        let MuxListener::Unix(l) = listener;
+        match l.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                Ok(Some(stream))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+        let MuxListener::Tcp(l, expected_token) = listener;
+        match l.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                // Read strictly up to `\n` one byte at a time so pipelined JSON-RPC frames
+                // immediately following `AUTH <token>\n` are never consumed by BufReader ahead.
+                let mut auth_bytes = Vec::with_capacity(64);
+                let mut b = [0u8; 1];
+                while auth_bytes.len() < 256 {
+                    match stream.read(&mut b) {
+                        Ok(0) => return Ok(None),
+                        Ok(_) => {
+                            if b[0] == b'\n' {
+                                break;
+                            }
+                            auth_bytes.push(b[0]);
+                        }
+                        Err(_) => return Ok(None),
+                    }
+                }
+                let auth_line = String::from_utf8_lossy(&auth_bytes);
+                let expected = format!("AUTH {expected_token}");
+                if auth_line.trim() != expected {
+                    return Ok(None);
+                }
+                let _ = stream.set_read_timeout(None);
+                Ok(Some(stream))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Global opt-out knob (`ANIX_ACP_MULTIPLEX=0` forces isolated per-session ACP processes).
+pub fn is_multiplex_env_enabled() -> bool {
+    !matches!(
+        std::env::var("ANIX_ACP_MULTIPLEX")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn default_idle_sleep() -> Option<Duration> {
+    let secs = std::env::var("ANIX_ACP_IDLE_SLEEP_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(900);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+struct UpstreamSpec {
+    profile: String,
+    command: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    idle_sleep: Option<Duration>,
+}
+
+struct UpstreamHandle {
+    child: Child,
+    stdin_tx: mpsc::Sender<String>,
+    generation: u64,
+}
+
+enum PendingTarget {
+    Client {
+        client_id: u64,
+        orig_id: Value,
+        method: String,
+        session_id: Option<String>,
+    },
+    InternalInit {
+        tx: mpsc::SyncSender<Value>,
+    },
+}
+
+struct MuxState {
+    upstream: Option<UpstreamHandle>,
+    upstream_gen: u64,
+    init_result: Option<Value>,
+    clients: HashMap<u64, mpsc::Sender<String>>,
+    session_owner: HashMap<String, u64>,
+    pending_c2u: HashMap<u64, PendingTarget>,
+    pending_u2c: HashMap<(u64, u64), Value>,
+    next_client_id: u64,
+    next_upstream_id: u64,
+    next_local_id: u64,
+    last_zero_clients_at: Option<Instant>,
+}
+
+impl MuxState {
+    fn new() -> Self {
+        Self {
+            upstream: None,
+            upstream_gen: 0,
+            init_result: None,
+            clients: HashMap::new(),
+            session_owner: HashMap::new(),
+            pending_c2u: HashMap::new(),
+            pending_u2c: HashMap::new(),
+            next_client_id: 1,
+            next_upstream_id: 1,
+            next_local_id: 1,
+            last_zero_clients_at: None,
+        }
+    }
+
+    fn kill_upstream(&mut self) {
+        if let Some(mut up) = self.upstream.take() {
+            drop(up.stdin_tx);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = up.child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let _ = up.child.kill();
+            let _ = up.child.wait();
+        }
+        self.init_result = None;
+        self.session_owner.clear();
+        self.pending_c2u.clear();
+        self.pending_u2c.clear();
+        self.last_zero_clients_at = None;
+    }
+}
+
+struct MuxServer {
+    endpoint: PathBuf,
+    spec: Arc<UpstreamSpec>,
+    init_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<MuxState>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl MuxServer {
+    fn start(endpoint: PathBuf, spec: UpstreamSpec) -> Result<Arc<Self>, String> {
+        let listener = bind_mux_listener(&endpoint)
+            .map_err(|e| format!("failed binding ACP mux `{}`: {e}", endpoint.display()))?;
+        let server = Arc::new(Self {
+            endpoint,
+            spec: Arc::new(spec),
+            init_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(MuxState::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Accept loop
+        let srv_accept = Arc::clone(&server);
+        thread::Builder::new()
+            .name(format!("acp-mux-{}", srv_accept.spec.profile))
+            .spawn(move || {
+                while !srv_accept.shutdown.load(Ordering::Acquire) {
+                    match accept_mux_stream(&listener) {
+                        Ok(Some(stream)) => {
+                            let srv = Arc::clone(&srv_accept);
+                            thread::spawn(move || srv.handle_client(stream));
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(15)),
+                        Err(_) => thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+            })
+            .map_err(|e| format!("failed spawning ACP mux accept thread: {e}"))?;
+
+        // Idle upstream reaper
+        let srv_reap = Arc::clone(&server);
+        thread::Builder::new()
+            .name(format!("acp-mux-reap-{}", srv_reap.spec.profile))
+            .spawn(move || {
+                while !srv_reap.shutdown.load(Ordering::Acquire) {
+                    thread::sleep(REAPER_INTERVAL);
+                    if srv_reap.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(max_idle) = srv_reap.spec.idle_sleep else {
+                        continue;
+                    };
+                    let mut st = srv_reap.state.lock().unwrap();
+                    if st.clients.is_empty()
+                        && st.upstream.is_some()
+                        && let Some(since) = st.last_zero_clients_at
+                        && since.elapsed() >= max_idle
+                    {
+                        st.kill_upstream();
+                    }
+                }
+            })
+            .map_err(|e| format!("failed spawning ACP mux reaper thread: {e}"))?;
+
+        Ok(server)
+    }
+
+    fn ensure_upstream_initialized(&self, init_params: &Value) -> Result<Value, String> {
+        let _guard = self.init_lock.lock().unwrap();
+
+        // Fast path: already initialized and upstream alive.
+        {
+            let mut st = self.state.lock().unwrap();
+            let alive = st
+                .upstream
+                .as_mut()
+                .is_some_and(|u| matches!(u.child.try_wait(), Ok(None)));
+            if alive && let Some(ref cached) = st.init_result {
+                return Ok(cached.clone());
+            }
+            if !alive && st.upstream.is_some() {
+                st.kill_upstream();
+            }
+        }
+
+        // Spawn shared upstream ACP server process.
+        let canonical_cwd =
+            fs::canonicalize(&self.spec.cwd).unwrap_or_else(|_| self.spec.cwd.clone());
+        let mut child = Command::new(&self.spec.command)
+            .args(&self.spec.args)
+            .current_dir(&canonical_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed spawning shared ACP `{}`: {e}", self.spec.command))?;
+
+        let mut child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "shared ACP stdin unavailable".to_owned())?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "shared ACP stdout unavailable".to_owned())?;
+        if let Some(stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for _ in reader.lines() {}
+            });
+        }
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        thread::Builder::new()
+            .name(format!("acp-mux-in-{}", self.spec.profile))
+            .spawn(move || {
+                while let Ok(line) = stdin_rx.recv() {
+                    if child_stdin.write_all(line.as_bytes()).is_err()
+                        || child_stdin.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed spawning shared ACP stdin writer: {e}"))?;
+
+        let (init_tx, init_rx) = mpsc::sync_channel::<Value>(1);
+        let (init_req_id, generation) = {
+            let mut st = self.state.lock().unwrap();
+            st.upstream_gen += 1;
+            let current_gen = st.upstream_gen;
+            st.upstream = Some(UpstreamHandle {
+                child,
+                stdin_tx: stdin_tx.clone(),
+                generation: current_gen,
+            });
+            let rid = st.next_upstream_id;
+            st.next_upstream_id += 1;
+            st.pending_c2u
+                .insert(rid, PendingTarget::InternalInit { tx: init_tx });
+            (rid, current_gen)
+        };
+
+        // Start upstream stdout router thread.
+        let state_reader = Arc::clone(&self.state);
+        let prof_name = self.spec.profile.clone();
+        thread::Builder::new()
+            .name(format!("acp-mux-out-{prof_name}"))
+            .spawn(move || {
+                let reader = BufReader::new(child_stdout);
+                for raw in reader.lines() {
+                    let Ok(line) = raw else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    route_upstream_message(&state_reader, msg);
+                }
+                handle_upstream_eof(&state_reader, generation);
+            })
+            .map_err(|e| format!("failed spawning shared ACP stdout reader: {e}"))?;
+
+        // Send `initialize` request to upstream.
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": init_req_id,
+            "method": "initialize",
+            "params": init_params,
+        });
+        let encoded = format!("{init_frame}\n");
+        if stdin_tx.send(encoded).is_err() {
+            let mut st = self.state.lock().unwrap();
+            st.kill_upstream();
+            return Err("failed writing initialize to shared ACP process".to_owned());
+        }
+
+        match init_rx.recv_timeout(INIT_TIMEOUT) {
+            Ok(resp) => {
+                if let Some(result) = resp.get("result").cloned() {
+                    let mut st = self.state.lock().unwrap();
+                    st.init_result = Some(result.clone());
+                    Ok(result)
+                } else {
+                    let err_msg = resp
+                        .get("error")
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "shared ACP initialize failed".to_owned());
+                    let mut st = self.state.lock().unwrap();
+                    st.kill_upstream();
+                    Err(err_msg)
+                }
+            }
+            Err(_) => {
+                let mut st = self.state.lock().unwrap();
+                st.kill_upstream();
+                Err(format!(
+                    "shared ACP `{}` timed out during initialize ({}s)",
+                    self.spec.command,
+                    INIT_TIMEOUT.as_secs()
+                ))
+            }
+        }
+    }
+
+    fn handle_client(&self, stream: MuxStream) {
+        let Ok(mut writer_stream) = stream.try_clone() else {
+            return;
+        };
+        let (client_tx, client_rx) = mpsc::channel::<String>();
+        let client_id = {
+            let mut st = self.state.lock().unwrap();
+            let id = st.next_client_id;
+            st.next_client_id += 1;
+            st.clients.insert(id, client_tx.clone());
+            st.last_zero_clients_at = None;
+            id
+        };
+
+        // Per-client writer thread.
+        thread::spawn(move || {
+            while let Ok(line) = client_rx.recv() {
+                if line.is_empty()
+                    || writer_stream.write_all(line.as_bytes()).is_err()
+                    || writer_stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+            let _ = writer_stream.shutdown(std::net::Shutdown::Both);
+        });
+
+        let reader = BufReader::new(stream);
+        for raw in reader.lines() {
+            let Ok(line) = raw else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(mut msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if !self.handle_client_message(client_id, &client_tx, &mut msg) {
+                break;
+            }
+        }
+
+        self.cleanup_client(client_id);
+    }
+
+    fn handle_client_message(
+        &self,
+        client_id: u64,
+        client_tx: &mpsc::Sender<String>,
+        msg: &mut Value,
+    ) -> bool {
+        let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
+        let id = msg.get("id").cloned();
+
+        // 1. Intercept `initialize` — served from cached result or spawns shared upstream once.
+        if method.as_deref() == Some("initialize") {
+            let orig_id = id.unwrap_or(Value::Null);
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            let reply = match self.ensure_upstream_initialized(&params) {
+                Ok(result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": orig_id,
+                    "result": result,
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": orig_id,
+                    "error": { "code": -32000, "message": err },
+                }),
+            };
+            return client_tx.send(format!("{reply}\n")).is_ok();
+        }
+
+        // 2. Client -> Upstream JSON-RPC request (has `method` and `id`).
+        if let (Some(method_name), Some(orig_id)) = (method.clone(), id.clone()) {
+            let req_sid = extract_session_id(msg);
+            let mut st = self.state.lock().unwrap();
+            let Some(ref up) = st.upstream else {
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": orig_id,
+                    "error": { "code": -32000, "message": "shared ACP upstream not initialized" },
+                });
+                return client_tx.send(format!("{reply}\n")).is_ok();
+            };
+            let stdin_tx = up.stdin_tx.clone();
+            // Pre-register ownership on `session/load` / `session/prompt` so replay updates and
+            // side-channel callbacks arriving before the RPC response route to this client.
+            if let Some(ref sid) = req_sid {
+                st.session_owner.insert(sid.clone(), client_id);
+            }
+            let upstream_id = st.next_upstream_id;
+            st.next_upstream_id += 1;
+            st.pending_c2u.insert(
+                upstream_id,
+                PendingTarget::Client {
+                    client_id,
+                    orig_id,
+                    method: method_name,
+                    session_id: req_sid,
+                },
+            );
+            drop(st);
+
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("id".to_owned(), Value::from(upstream_id));
+            }
+            return stdin_tx.send(format!("{msg}\n")).is_ok();
+        }
+
+        // 3. Client -> Upstream notification (has `method`, no `id`, e.g. `session/cancel`).
+        if method.is_some() {
+            let stdin_tx = {
+                let st = self.state.lock().unwrap();
+                st.upstream.as_ref().map(|u| u.stdin_tx.clone())
+            };
+            if let Some(tx) = stdin_tx {
+                let _ = tx.send(format!("{msg}\n"));
+            }
+            return true;
+        }
+
+        // 4. Client -> Upstream response (has `id`, no `method`, replying to a server->client RPC).
+        if let Some(local_id_val) = id
+            && let Some(local_id) = local_id_val.as_u64()
+        {
+            let (orig_server_id, stdin_tx) = {
+                let mut st = self.state.lock().unwrap();
+                let orig = st.pending_u2c.remove(&(client_id, local_id));
+                let tx = st.upstream.as_ref().map(|u| u.stdin_tx.clone());
+                (orig, tx)
+            };
+            if let (Some(orig_sid), Some(tx)) = (orig_server_id, stdin_tx) {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("id".to_owned(), orig_sid);
+                }
+                let _ = tx.send(format!("{msg}\n"));
+            }
+        }
+
+        true
+    }
+
+    fn cleanup_client(&self, client_id: u64) {
+        let (stdin_tx, cancel_sids, abort_server_ids) = {
+            let mut st = self.state.lock().unwrap();
+            st.clients.remove(&client_id);
+            st.session_owner.retain(|_, owner| *owner != client_id);
+
+            let mut cancel_sids = Vec::new();
+            st.pending_c2u.retain(|_, target| match target {
+                PendingTarget::Client {
+                    client_id: cid,
+                    method,
+                    session_id,
+                    ..
+                } if *cid == client_id => {
+                    if method == "session/prompt"
+                        && let Some(sid) = session_id
+                    {
+                        cancel_sids.push(sid.clone());
+                    }
+                    false
+                }
+                _ => true,
+            });
+
+            let mut abort_server_ids = Vec::new();
+            st.pending_u2c.retain(|(cid, _), orig_id| {
+                if *cid == client_id {
+                    abort_server_ids.push(orig_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+
+            if st.clients.is_empty() {
+                st.last_zero_clients_at = Some(Instant::now());
+            }
+            let tx = st.upstream.as_ref().map(|u| u.stdin_tx.clone());
+            (tx, cancel_sids, abort_server_ids)
+        };
+
+        if let Some(tx) = stdin_tx {
+            for orig_id in abort_server_ids {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": orig_id,
+                    "error": { "code": -32000, "message": "ACP session client disconnected" },
+                });
+                let _ = tx.send(format!("{err_resp}\n"));
+            }
+            for sid in cancel_sids {
+                let cancel_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": sid },
+                });
+                let _ = tx.send(format!("{cancel_notif}\n"));
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap();
+            for (_, tx) in st.clients.drain() {
+                let _ = tx.send(String::new());
+            }
+            st.kill_upstream();
+        }
+        let _ = fs::remove_file(&self.endpoint);
+    }
+}
+
+fn extract_session_id(msg: &Value) -> Option<String> {
+    msg.get("params")
+        .and_then(|p| p.get("sessionId").or_else(|| p.get("session_id")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
+    let has_method = msg.get("method").and_then(Value::as_str).is_some();
+    let has_id = msg.get("id").is_some();
+
+    // 1. Upstream -> Client response (has `id`, no `method`).
+    if has_id && !has_method {
+        let Some(up_id) = msg.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let target = {
+            let mut st = state.lock().unwrap();
+            st.pending_c2u.remove(&up_id)
+        };
+        match target {
+            Some(PendingTarget::InternalInit { tx }) => {
+                let _ = tx.try_send(msg);
+            }
+            Some(PendingTarget::Client {
+                client_id,
+                orig_id,
+                method,
+                session_id,
+            }) => {
+                let client_tx = {
+                    let mut st = state.lock().unwrap();
+                    if method == "session/new" || method == "session/load" {
+                        let resp_sid = msg
+                            .get("result")
+                            .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or(session_id);
+                        if let Some(sid) = resp_sid
+                            && msg.get("result").is_some()
+                        {
+                            st.session_owner.insert(sid, client_id);
+                        }
+                    }
+                    st.clients.get(&client_id).cloned()
+                };
+                if let Some(tx) = client_tx {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert("id".to_owned(), orig_id);
+                    }
+                    let _ = tx.send(format!("{msg}\n"));
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+
+    // 2. Upstream -> Client server request (has both `id` and `method`, e.g. `session/request_permission`).
+    if has_id && has_method {
+        let orig_server_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let sid = extract_session_id(&msg);
+        let (target_tx, local_id, fallback_stdin_tx) = {
+            let mut st = state.lock().unwrap();
+            let owner = sid
+                .as_deref()
+                .and_then(|s| st.session_owner.get(s).copied());
+            if let Some(cid) = owner
+                && let Some(tx) = st.clients.get(&cid).cloned()
+            {
+                let lid = st.next_local_id;
+                st.next_local_id += 1;
+                st.pending_u2c.insert((cid, lid), orig_server_id.clone());
+                (Some(tx), lid, None)
+            } else {
+                (None, 0, st.upstream.as_ref().map(|u| u.stdin_tx.clone()))
+            }
+        };
+        if let Some(tx) = target_tx {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("id".to_owned(), Value::from(local_id));
+            }
+            let _ = tx.send(format!("{msg}\n"));
+        } else if let Some(stdin_tx) = fallback_stdin_tx {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": orig_server_id,
+                "error": { "code": -32000, "message": "no active ACP client owns this session" },
+            });
+            let _ = stdin_tx.send(format!("{err_resp}\n"));
+        }
+        return;
+    }
+
+    // 3. Upstream -> Client notification (has `method`, no `id`, e.g. `session/update`).
+    if has_method {
+        let sid = extract_session_id(&msg);
+        let encoded = format!("{msg}\n");
+        let targets: Vec<mpsc::Sender<String>> = {
+            let st = state.lock().unwrap();
+            if let Some(ref s) = sid {
+                st.session_owner
+                    .get(s)
+                    .and_then(|cid| st.clients.get(cid).cloned())
+                    .into_iter()
+                    .collect()
+            } else {
+                st.clients.values().cloned().collect()
+            }
+        };
+        for tx in targets {
+            let _ = tx.send(encoded.clone());
+        }
+    }
+}
+
+fn handle_upstream_eof(state: &Arc<Mutex<MuxState>>, generation: u64) {
+    let mut st = state.lock().unwrap();
+    let matches_gen = st
+        .upstream
+        .as_ref()
+        .is_some_and(|u| u.generation == generation);
+    if !matches_gen {
+        return;
+    }
+    st.kill_upstream();
+    // Disconnect all attached bridges cleanly so Host reconciles state and respawns on demand.
+    for (_, tx) in st.clients.drain() {
+        let _ = tx.send(String::new());
+    }
+}
+
+/// Multi-profile pool owned by `anix-agent daemon` (`WorkbenchEngine`).
+#[derive(Debug)]
+pub struct AcpMuxPool {
+    runtime_dir: PathBuf,
+    default_cwd: PathBuf,
+    servers: Mutex<HashMap<String, Arc<MuxServer>>>,
+}
+
+impl std::fmt::Debug for MuxServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxServer")
+            .field("profile", &self.spec.profile)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+impl AcpMuxPool {
+    pub fn new(runtime_dir: PathBuf, default_cwd: PathBuf) -> Self {
+        Self {
+            runtime_dir,
+            default_cwd,
+            servers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return the local IPC endpoint for a multiplexed ACP profile, starting its listener lazily
+    /// on first use. Returns `Ok(None)` when multiplexing is disabled for this profile (so the
+    /// caller falls back to dedicated per-session spawning).
+    pub fn ensure_mux_socket(&self, profile: &str) -> Result<Option<PathBuf>, String> {
+        if !is_multiplex_env_enabled() {
+            return Ok(None);
+        }
+        let spec = profiles::load_profile(profile)?;
+        if !spec.multiplex {
+            return Ok(None);
+        }
+        self.ensure_mux_for_command(
+            &spec.name,
+            &spec.command,
+            spec.args,
+            &self.default_cwd,
+            default_idle_sleep(),
+        )
+        .map(Some)
+    }
+
+    /// Low-level helper to ensure a shared mux listener for an arbitrary command (used both by
+    /// [`Self::ensure_mux_socket`] and automated E2E tests).
+    pub fn ensure_mux_for_command(
+        &self,
+        key: &str,
+        command: &str,
+        args: Vec<String>,
+        cwd: &Path,
+        idle_sleep: Option<Duration>,
+    ) -> Result<PathBuf, String> {
+        let safe_key: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut guard = self.servers.lock().unwrap();
+        if let Some(existing) = guard.get(&safe_key)
+            && !existing.shutdown.load(Ordering::Acquire)
+        {
+            return Ok(existing.endpoint.clone());
+        }
+
+        let candidate = self
+            .runtime_dir
+            .join(format!("mux-{}-{safe_key}.sock", std::process::id()));
+        #[cfg(unix)]
+        let endpoint = if candidate.as_os_str().len() < 96 {
+            candidate
+        } else {
+            PathBuf::from(format!(
+                "/tmp/anix-mux-{}-{}-{safe_key}.sock",
+                std::process::id(),
+                &Uuid::new_v4().simple().to_string()[..6]
+            ))
+        };
+        #[cfg(not(unix))]
+        let endpoint = candidate;
+
+        let server = MuxServer::start(
+            endpoint.clone(),
+            UpstreamSpec {
+                profile: safe_key.clone(),
+                command: command.to_owned(),
+                args,
+                cwd: cwd.to_path_buf(),
+                idle_sleep,
+            },
+        )?;
+        guard.insert(safe_key, server);
+        Ok(endpoint)
+    }
+
+    /// Return the current upstream PID for `key` if a shared process is currently running (useful
+    /// for telemetry and tests proving multiple sessions share one PID).
+    pub fn upstream_pid(&self, key: &str) -> Option<u32> {
+        let safe_key = key.to_ascii_lowercase();
+        let guard = self.servers.lock().unwrap();
+        let srv = guard.get(&safe_key)?;
+        let st = srv.state.lock().unwrap();
+        st.upstream.as_ref().map(|u| u.child.id())
+    }
+
+    /// Cleanly terminate all shared upstream ACP processes and remove IPC endpoints.
+    pub fn shutdown(&self) {
+        let servers: Vec<Arc<MuxServer>> = {
+            let mut guard = self.servers.lock().unwrap();
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for srv in servers {
+            srv.shutdown();
+        }
+    }
+}
+
+impl Drop for AcpMuxPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

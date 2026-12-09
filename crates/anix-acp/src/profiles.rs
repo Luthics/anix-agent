@@ -20,6 +20,11 @@ pub struct AgentProfile {
     pub notes: Option<String>,
     #[serde(default)]
     pub install_hint: Option<String>,
+    /// Whether this ACP backend safely supports sharing a single long-lived server process across
+    /// multiple concurrent sessions via [`crate::mux::AcpMuxPool`] (empirically verified for
+    /// `agy` and `codex`). Defaults to `false` so unverified backends stay isolated per session.
+    #[serde(default)]
+    pub multiplex: bool,
 }
 
 /// Check whether `command` exists as an executable path or on `$PATH`.

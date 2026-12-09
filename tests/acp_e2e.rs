@@ -1344,3 +1344,834 @@ for raw in sys.stdin:
     let st = bridge.wait().expect("headless bridge exit");
     assert!(st.success());
 }
+
+#[test]
+fn mux_pool_shares_single_acp_server_across_concurrent_bridges() {
+    use anix_acp::mux::AcpMuxPool;
+    use workbench_core::approve::ApprovalServer;
+
+    const MULTI_SESSION_MOCK_PY: &str = r#"
+import json
+import os
+import sys
+import threading
+import time
+
+write_lock = threading.Lock()
+pending_lock = threading.Lock()
+pending_callbacks = {}
+sessions = {}
+next_sess = 1
+next_cb = 1
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+def call_client(method, params):
+    global next_cb
+    ev = threading.Event()
+    box = {}
+    with pending_lock:
+        cid = f"srv-cb-{next_cb}"
+        next_cb += 1
+        pending_callbacks[cid] = (ev, box)
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    if not ev.wait(10):
+        raise RuntimeError(f"timeout waiting for client callback {cid}")
+    return box["msg"]
+
+def handle_prompt(req_id, sid, text):
+    cwd = sessions.get(sid, {}).get("cwd", "unknown")
+    perm_resp = call_client("session/request_permission", {
+        "sessionId": sid,
+        "toolCall": {"toolCallId": f"tc-{sid}", "kind": "execute", "title": f"run {text}"},
+        "options": [
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+        ],
+    })
+    chosen = ((perm_resp.get("result") or {}).get("outcome") or {}).get("optionId", "none")
+    time.sleep(0.15)
+    reply = f"PID={os.getpid()}|SID={sid}|CWD={os.path.basename(cwd)}|PERM={chosen}|ECHO={text}"
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": reply},
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"stopReason": "end_turn"},
+    })
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if "method" not in msg and "id" in msg:
+        cid = msg["id"]
+        with pending_lock:
+            entry = pending_callbacks.pop(cid, None)
+        if entry:
+            ev, box = entry
+            box["msg"] = msg
+            ev.set()
+        continue
+
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "multi-mock-acp", "version": "0.1.0"},
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        sid = f"mux-s-{next_sess}"
+        next_sess += 1
+        sessions[sid] = {"cwd": params.get("cwd", "")}
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        sessions.setdefault(sid, {"cwd": params.get("cwd", "")})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        threading.Thread(target=handle_prompt, args=(req_id, sid, text), daemon=True).start()
+"#;
+
+    let tmp = TempDir::new("mux-pool-e2e");
+    let script = tmp.path().join("multi_mock_acp.py");
+    fs::write(&script, MULTI_SESSION_MOCK_PY).expect("write multi mock");
+
+    let dir_a = tmp.path().join("proj-alpha");
+    let dir_b = tmp.path().join("proj-beta");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let inbox_a = tmp.path().join("inbox-a");
+    let reply_a = tmp.path().join("reply-a");
+    let inbox_b = tmp.path().join("inbox-b");
+    let reply_b = tmp.path().join("reply-b");
+
+    // Two independent approval servers: session A approves, session B denies.
+    let rt_a = tmp.path().join("rt-a");
+    let rt_b = tmp.path().join("rt-b");
+    fs::create_dir_all(&rt_a).unwrap();
+    fs::create_dir_all(&rt_b).unwrap();
+    let approve_a = ApprovalServer::start(&rt_a, |req| {
+        let cmd = req.cmd.clone();
+        req.allow(cmd);
+    })
+    .expect("start approve_a");
+    let approve_b = ApprovalServer::start(&rt_b, |req| {
+        req.deny("denied by test");
+    })
+    .expect("start approve_b");
+
+    // Start shared AcpMuxPool hosting 1 upstream mock process.
+    let pool = AcpMuxPool::new(tmp.path().join("mux-rt"), tmp.path().to_path_buf());
+    let mux_sock = pool
+        .ensure_mux_for_command(
+            "mock-multi",
+            "python3",
+            vec!["-u".into(), script.display().to_string()],
+            tmp.path(),
+            None,
+        )
+        .expect("start mux server");
+
+    let bin = env!("CARGO_BIN_EXE_anix-agent");
+    let mut bridge_a = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "mock-multi",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--inbox",
+            &inbox_a.display().to_string(),
+            "--cwd",
+            &dir_a.display().to_string(),
+            "--approve-ipc",
+            &approve_a.socket_path().display().to_string(),
+            "--worker-id",
+            "w-a",
+            "--permission",
+            "readonly",
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_a");
+
+    let mut bridge_b = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "mock-multi",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--inbox",
+            &inbox_b.display().to_string(),
+            "--cwd",
+            &dir_b.display().to_string(),
+            "--approve-ipc",
+            &approve_b.socket_path().display().to_string(),
+            "--worker-id",
+            "w-b",
+            "--permission",
+            "readonly",
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_b");
+
+    // Fire prompts concurrently to both bridges!
+    deliver_maildir(
+        &inbox_a,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("ma-1".into()),
+                reply_to: Some(reply_a.display().to_string()),
+                ..Default::default()
+            },
+            body: "ALPHA_MSG".into(),
+        },
+    );
+    deliver_maildir(
+        &inbox_b,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("mb-1".into()),
+                reply_to: Some(reply_b.display().to_string()),
+                ..Default::default()
+            },
+            body: "BETA_MSG".into(),
+        },
+    );
+
+    let ra = wait_for_maildir_envelope(&reply_a, Duration::from_secs(15));
+    let rb = wait_for_maildir_envelope(&reply_b, Duration::from_secs(15));
+    assert!(bridge_a.wait().expect("wait a").success());
+    assert!(bridge_b.wait().expect("wait b").success());
+
+    let shared_pid = pool
+        .upstream_pid("mock-multi")
+        .expect("shared upstream process must still be alive");
+    let pid_tag = format!("PID={shared_pid}|");
+    assert!(
+        ra.body.starts_with(&pid_tag),
+        "bridge A must share upstream PID {shared_pid}, got: {}",
+        ra.body
+    );
+    assert!(
+        rb.body.starts_with(&pid_tag),
+        "bridge B must share upstream PID {shared_pid}, got: {}",
+        rb.body
+    );
+    assert!(
+        ra.body.contains("CWD=proj-alpha|PERM=allow|ECHO=ALPHA_MSG"),
+        "unexpected reply A: {}",
+        ra.body
+    );
+    assert!(
+        rb.body.contains("CWD=proj-beta|PERM=deny|ECHO=BETA_MSG"),
+        "unexpected reply B: {}",
+        rb.body
+    );
+
+    pool.shutdown();
+    assert!(
+        pool.upstream_pid("mock-multi").is_none(),
+        "pool.shutdown() must terminate shared upstream process"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mux_pool_handles_disconnect_cancel_resume_and_upstream_crash() {
+    use anix_acp::mux::AcpMuxPool;
+
+    const LIFECYCLE_MOCK_PY: &str = r#"
+import json
+import os
+import sys
+import threading
+import time
+
+write_lock = threading.Lock()
+cancel_events = {}
+cancelled_sids = []
+sessions = {}
+next_sess = 1
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+def handle_prompt(req_id, sid, text):
+    ev = cancel_events.setdefault(sid, threading.Event())
+    ev.clear()
+    if "SLOW" in text:
+        for _ in range(50):
+            if ev.wait(0.1):
+                cancelled_sids.append(sid)
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                return
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "CHECK_CANCELLED" in text:
+        time.sleep(0.2)
+        reply = f"PID={os.getpid()}|SID={sid}|CANCELLED={','.join(cancelled_sids)}"
+    else:
+        reply = f"PID={os.getpid()}|SID={sid}|TEXT={text}"
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": reply},
+            },
+        },
+    })
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "lifecycle-mock", "version": "0.1.0"},
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        sid = f"lc-{next_sess}"
+        next_sess += 1
+        sessions[sid] = True
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        sessions[sid] = True
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "REPLAYED_HISTORY"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        if sid in cancel_events:
+            cancel_events[sid].set()
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        threading.Thread(target=handle_prompt, args=(req_id, sid, text), daemon=True).start()
+"#;
+
+    let tmp = TempDir::new("mux-lifecycle");
+    let script = tmp.path().join("lifecycle_mock.py");
+    fs::write(&script, LIFECYCLE_MOCK_PY).expect("write lifecycle mock");
+
+    let pool = AcpMuxPool::new(tmp.path().join("mux-rt"), tmp.path().to_path_buf());
+    let mux_sock = pool
+        .ensure_mux_for_command(
+            "lifecycle",
+            "python3",
+            vec!["-u".into(), script.display().to_string()],
+            tmp.path(),
+            None,
+        )
+        .expect("start mux");
+
+    let bin = env!("CARGO_BIN_EXE_anix-agent");
+
+    // 1. Start slow bridge A and kill it mid-prompt -> mux must send session/cancel ONLY for A,
+    //    while bridge B completes cleanly on the exact same upstream PID.
+    let inbox_a = tmp.path().join("inbox-a");
+    let inbox_b = tmp.path().join("inbox-b");
+    let reply_b = tmp.path().join("reply-b");
+    let mut bridge_a = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "lifecycle",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--inbox",
+            &inbox_a.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_a");
+
+    deliver_maildir(
+        &inbox_a,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("slow-1".into()),
+                ..Default::default()
+            },
+            body: "SLOW_TASK".into(),
+        },
+    );
+
+    // Wait until bridge_a initialized upstream & claimed its slow prompt.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_deadline {
+        let cur_count = fs::read_dir(inbox_a.join("cur"))
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        if pool.upstream_pid("lifecycle").is_some() && cur_count > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let pid_before_crash = pool.upstream_pid("lifecycle").expect("upstream running");
+    thread::sleep(Duration::from_millis(120));
+    let _ = bridge_a.kill();
+    let _ = bridge_a.wait();
+
+    // Bridge B verifies upstream survived AND cancelled bridge_a's session.
+    let mut bridge_b = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "lifecycle",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--inbox",
+            &inbox_b.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_b");
+    deliver_maildir(
+        &inbox_b,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("chk-1".into()),
+                reply_to: Some(reply_b.display().to_string()),
+                ..Default::default()
+            },
+            body: "CHECK_CANCELLED".into(),
+        },
+    );
+    let rb = wait_for_maildir_envelope(&reply_b, Duration::from_secs(10));
+    assert!(bridge_b.wait().expect("wait b").success());
+    assert!(
+        rb.body.contains(&format!("PID={pid_before_crash}|")),
+        "bridge B must stay on same upstream PID, got: {}",
+        rb.body
+    );
+    assert!(
+        rb.body.contains("CANCELLED=lc-1"),
+        "disconnecting bridge A must auto-cancel lc-1, got: {}",
+        rb.body
+    );
+
+    // 2. Resume `lc-1` via `--resume-session` through the same mux.
+    let inbox_r = tmp.path().join("inbox-resume");
+    let reply_r = tmp.path().join("reply-resume");
+    let mut bridge_r = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "lifecycle",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--resume-session",
+            "lc-1",
+            "--inbox",
+            &inbox_r.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_r");
+    deliver_maildir(
+        &inbox_r,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("res-1".into()),
+                reply_to: Some(reply_r.display().to_string()),
+                ..Default::default()
+            },
+            body: "AFTER_RESUME".into(),
+        },
+    );
+    let rr = wait_for_maildir_envelope(&reply_r, Duration::from_secs(10));
+    assert!(bridge_r.wait().expect("wait r").success());
+    assert_eq!(
+        rr.body,
+        format!("PID={pid_before_crash}|SID=lc-1|TEXT=AFTER_RESUME")
+    );
+
+    // 3. Crash the shared upstream process (`SIGKILL`) -> next bridge must auto-respawn a fresh PID.
+    unsafe {
+        libc::kill(pid_before_crash as libc::pid_t, libc::SIGKILL);
+    }
+    let crash_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < crash_deadline && pool.upstream_pid("lifecycle").is_some() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        pool.upstream_pid("lifecycle").is_none(),
+        "mux must detect dead upstream after SIGKILL"
+    );
+
+    let inbox_c = tmp.path().join("inbox-recover");
+    let reply_c = tmp.path().join("reply-recover");
+    let mut bridge_c = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "lifecycle",
+            "--mux-sock",
+            &mux_sock.display().to_string(),
+            "--inbox",
+            &inbox_c.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--no-mcp",
+            "--poll-ms",
+            "25",
+            "--max-cycles",
+            "1",
+            "--",
+            "python3",
+            "-u",
+            &script.display().to_string(),
+        ])
+        .spawn()
+        .expect("spawn bridge_c");
+    deliver_maildir(
+        &inbox_c,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("rec-1".into()),
+                reply_to: Some(reply_c.display().to_string()),
+                ..Default::default()
+            },
+            body: "RECOVERED".into(),
+        },
+    );
+    let rc = wait_for_maildir_envelope(&reply_c, Duration::from_secs(10));
+    assert!(bridge_c.wait().expect("wait c").success());
+    let pid_after_crash = pool.upstream_pid("lifecycle").expect("respawned upstream");
+    assert_ne!(pid_after_crash, pid_before_crash);
+    assert_eq!(
+        rc.body,
+        format!("PID={pid_after_crash}|SID=lc-1|TEXT=RECOVERED")
+    );
+
+    pool.shutdown();
+}
+
+/// Live end-to-end smoke test against real local `agy` and `codex` CLIs via `AcpMuxPool`.
+/// Run manually with:
+/// `cargo test --test acp_e2e live_mux_pool_real_agy_and_codex -- --ignored --nocapture`
+#[cfg(unix)]
+#[ignore]
+#[test]
+fn live_mux_pool_real_agy_and_codex() {
+    use anix_acp::mux::AcpMuxPool;
+
+    fn run_live_profile(profile: &str) {
+        let tmp = TempDir::new(&format!("live-mux-{profile}"));
+        let dir_a = tmp.path().join("ws-a");
+        let dir_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("marker.txt"), "MARKER_ALPHA_111\n").unwrap();
+        fs::write(dir_b.join("marker.txt"), "MARKER_BETA_222\n").unwrap();
+
+        let inbox_a = tmp.path().join("inbox-a");
+        let reply_a = tmp.path().join("reply-a");
+        let log_a = tmp.path().join("log-a.jsonl");
+        let inbox_b = tmp.path().join("inbox-b");
+        let reply_b = tmp.path().join("reply-b");
+        let log_b = tmp.path().join("log-b.jsonl");
+
+        let pool = AcpMuxPool::new(tmp.path().join("mux-rt"), tmp.path().to_path_buf());
+        let mux_sock = pool
+            .ensure_mux_socket(profile)
+            .expect("ensure_mux_socket")
+            .expect("profile must have multiplex = true");
+
+        let bin = env!("CARGO_BIN_EXE_anix-agent");
+        let t0 = Instant::now();
+        let mut bridge_a = Command::new(bin)
+            .args([
+                "acp",
+                "bridge",
+                "--profile",
+                profile,
+                "--mux-sock",
+                &mux_sock.display().to_string(),
+                "--inbox",
+                &inbox_a.display().to_string(),
+                "--cwd",
+                &dir_a.display().to_string(),
+                "--log",
+                &log_a.display().to_string(),
+                "--permission",
+                "readonly",
+                "--no-mcp",
+                "--poll-ms",
+                "30",
+                "--max-cycles",
+                "1",
+            ])
+            .spawn()
+            .expect("spawn bridge_a");
+
+        let mut bridge_b = Command::new(bin)
+            .args([
+                "acp",
+                "bridge",
+                "--profile",
+                profile,
+                "--mux-sock",
+                &mux_sock.display().to_string(),
+                "--inbox",
+                &inbox_b.display().to_string(),
+                "--cwd",
+                &dir_b.display().to_string(),
+                "--log",
+                &log_b.display().to_string(),
+                "--permission",
+                "readonly",
+                "--no-mcp",
+                "--poll-ms",
+                "30",
+                "--max-cycles",
+                "1",
+            ])
+            .spawn()
+            .expect("spawn bridge_b");
+
+        deliver_maildir(
+            &inbox_a,
+            &MaildirEnvelope {
+                headers: MaildirHeaders {
+                    message_id: Some("live-a1".into()),
+                    reply_to: Some(reply_a.display().to_string()),
+                    ..Default::default()
+                },
+                body: "Reply with ONLY the exact token LIVE_ALPHA_42 and nothing else.".into(),
+            },
+        );
+        deliver_maildir(
+            &inbox_b,
+            &MaildirEnvelope {
+                headers: MaildirHeaders {
+                    message_id: Some("live-b1".into()),
+                    reply_to: Some(reply_b.display().to_string()),
+                    ..Default::default()
+                },
+                body: "Reply with ONLY the exact token LIVE_BETA_99 and nothing else.".into(),
+            },
+        );
+
+        let ra = wait_for_maildir_envelope(&reply_a, Duration::from_secs(90));
+        let rb = wait_for_maildir_envelope(&reply_b, Duration::from_secs(90));
+        let elapsed_pair = t0.elapsed();
+        assert!(bridge_a.wait().unwrap().success());
+        assert!(bridge_b.wait().unwrap().success());
+
+        let pid1 = pool
+            .upstream_pid(profile)
+            .expect("shared upstream PID must be running");
+        eprintln!(
+            "[{profile}] pair finished in {:.2}s on single shared PID={pid1}: A={:?}, B={:?}",
+            elapsed_pair.as_secs_f64(),
+            ra.body.trim(),
+            rb.body.trim()
+        );
+        assert!(
+            ra.body.contains("LIVE_ALPHA_42"),
+            "[{profile}] unexpected A reply: {}",
+            ra.body
+        );
+        assert!(
+            !ra.body.contains("LIVE_BETA_99"),
+            "[{profile}] cross-talk in A reply: {}",
+            ra.body
+        );
+        assert!(
+            rb.body.contains("LIVE_BETA_99"),
+            "[{profile}] unexpected B reply: {}",
+            rb.body
+        );
+        assert!(
+            !rb.body.contains("LIVE_ALPHA_42"),
+            "[{profile}] cross-talk in B reply: {}",
+            rb.body
+        );
+
+        // Extract session_id from log_a and test `--resume-session` through the SAME shared PID.
+        let sid_a = fs::read_to_string(&log_a)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find_map(|v| {
+                v.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .expect("session_id in log_a");
+
+        let inbox_r = tmp.path().join("inbox-r");
+        let reply_r = tmp.path().join("reply-r");
+        let mut bridge_r = Command::new(bin)
+            .args([
+                "acp",
+                "bridge",
+                "--profile",
+                profile,
+                "--mux-sock",
+                &mux_sock.display().to_string(),
+                "--resume-session",
+                &sid_a,
+                "--inbox",
+                &inbox_r.display().to_string(),
+                "--cwd",
+                &dir_a.display().to_string(),
+                "--permission",
+                "readonly",
+                "--no-mcp",
+                "--poll-ms",
+                "30",
+                "--max-cycles",
+                "1",
+            ])
+            .spawn()
+            .expect("spawn bridge_r");
+        deliver_maildir(
+            &inbox_r,
+            &MaildirEnvelope {
+                headers: MaildirHeaders {
+                    message_id: Some("live-r1".into()),
+                    reply_to: Some(reply_r.display().to_string()),
+                    ..Default::default()
+                },
+                body: "Reply with ONLY the exact token RESUME_OK_77 and nothing else.".into(),
+            },
+        );
+        let rr = wait_for_maildir_envelope(&reply_r, Duration::from_secs(90));
+        assert!(bridge_r.wait().unwrap().success());
+        let pid2 = pool
+            .upstream_pid(profile)
+            .expect("shared upstream PID must remain alive after resume");
+        assert_eq!(
+            pid1, pid2,
+            "[{profile}] resume must reuse same upstream PID"
+        );
+        eprintln!(
+            "[{profile}] resume sid={sid_a} succeeded on SAME PID={pid2}: {:?}",
+            rr.body.trim()
+        );
+        assert!(
+            rr.body.contains("RESUME_OK_77"),
+            "[{profile}] unexpected resume reply: {}",
+            rr.body
+        );
+
+        pool.shutdown();
+        assert!(pool.upstream_pid(profile).is_none());
+    }
+
+    run_live_profile("agy");
+    run_live_profile("codex");
+}

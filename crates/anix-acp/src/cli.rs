@@ -155,6 +155,9 @@ pub struct BridgeCliArgs {
     /// Disable automatic injection of the built-in `anix` orchestrator MCP server.
     #[arg(long = "no-mcp")]
     no_mcp: bool,
+    /// Optional shared ACP multiplexer socket hosted by `anix-agent daemon`.
+    #[arg(long = "mux-sock", env = "ANIX_ACP_MUX_SOCK", hide = true)]
+    mux_sock: Option<PathBuf>,
     /// Print raw JSON-RPC wire frames to stderr.
     #[arg(long = "raw")]
     raw_trace: bool,
@@ -359,6 +362,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 max_cycles,
                 show_stderr,
                 no_mcp,
+                mux_sock,
                 raw_trace,
                 cmd,
             } = *args_box;
@@ -413,6 +417,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 show_stderr,
                 raw_trace,
                 install_hint,
+                mux_sock,
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {

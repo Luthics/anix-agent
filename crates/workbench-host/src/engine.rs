@@ -119,6 +119,7 @@ struct EngineInner {
     media_store: HashMap<String, StoredMedia>,
     pump_tx: mpsc::Sender<PumpEvent>,
     hive_mesh: Option<Arc<anix_hive::MeshSharedState>>,
+    acp_mux_pool: Arc<anix_acp::mux::AcpMuxPool>,
 }
 
 type StdEventSubscribers = Arc<Mutex<Vec<mpsc::Sender<(u64, ServerEvent)>>>>;
@@ -258,6 +259,10 @@ impl WorkbenchEngine {
 
         let media_dir = store.runtime_dir.join("web-media");
         std::fs::create_dir_all(&media_dir)?;
+        let acp_mux_pool = Arc::new(anix_acp::mux::AcpMuxPool::new(
+            store.runtime_dir.clone(),
+            store.cwd.clone(),
+        ));
 
         let host = WorkbenchHost::new(
             store,
@@ -287,6 +292,7 @@ impl WorkbenchEngine {
             media_store: HashMap::new(),
             pump_tx,
             hive_mesh: None,
+            acp_mux_pool,
         }));
 
         let engine = Self {
@@ -396,6 +402,7 @@ impl WorkbenchEngine {
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.host.shutdown_all_sessions();
+            guard.acp_mux_pool.shutdown();
         }
     }
 
@@ -2598,11 +2605,16 @@ impl WorkbenchEngine {
                     0,
                 );
                 spec.cwd = isolation.worker_cwd(&guard.host.store.cwd).to_path_buf();
-                let mut handle = spawn_tagged_worker(spec, &session_id, guard.pump_tx.clone())
-                    .map_err(|e| {
-                        let _ = finalize_isolation(&isolation);
-                        e.to_string()
-                    })?;
+                let mut handle = spawn_tagged_worker(
+                    spec,
+                    &session_id,
+                    guard.pump_tx.clone(),
+                    &guard.acp_mux_pool,
+                )
+                .map_err(|e| {
+                    let _ = finalize_isolation(&isolation);
+                    e.to_string()
+                })?;
                 if let Some(ref p) = prompt
                     && !p.trim().is_empty()
                 {
@@ -2749,10 +2761,17 @@ impl WorkbenchEngine {
 }
 
 fn spawn_tagged_worker(
-    spec: WorkerSpec,
+    mut spec: WorkerSpec,
     session_id: &str,
     pump_tx: mpsc::Sender<PumpEvent>,
+    acp_mux_pool: &anix_acp::mux::AcpMuxPool,
 ) -> io::Result<WorkerHandle> {
+    if spec.acp_mux_sock.is_none()
+        && let Some(ref prof) = spec.acp_profile
+        && let Ok(Some(sock)) = acp_mux_pool.ensure_mux_socket(prof)
+    {
+        spec.acp_mux_sock = Some(sock);
+    }
     let (w_tx, w_rx) = mpsc::channel::<WorkerMessage>();
     let handle = WorkerHandle::spawn(spec, w_tx)?;
     let sid = session_id.to_owned();
@@ -2913,7 +2932,7 @@ fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Re
         None,
         0,
     );
-    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone())?;
+    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone(), &guard.acp_mux_pool)?;
     guard
         .host
         .session_mut(session_id)
@@ -3038,6 +3057,7 @@ fn respawn_worker_locked(
         let sess = guard.host.session_mut(session_id).unwrap();
         spec.acp_profile = sess.meta.acp_profile.clone();
         spec.acp_bin = acp_bin;
+        spec.acp_mux_sock = None;
         spec.acp_resume_session = sess.meta.acp_session_id.clone();
         spec.acp_log_path = sess
             .meta
@@ -3062,7 +3082,7 @@ fn respawn_worker_locked(
         guard.host.refresh_active_draft_defaults();
     }
 
-    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone())?;
+    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone(), &guard.acp_mux_pool)?;
     let mut runtime = WorkerRuntime::new(handle);
     runtime.plan_steps = prev_plan;
     if !prev_turn_log.is_empty() {

@@ -358,6 +358,7 @@ impl WorkbenchHost {
             } else {
                 None
             },
+            acp_mux_sock: None,
             hive_inbox: self.hive_inbox.clone(),
         }
     }

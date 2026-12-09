@@ -69,6 +69,8 @@ pub struct WorkerSpec {
     pub acp_log_path: Option<PathBuf>,
     /// Optional initial ACP mode (`plan`, `default`, `auto`) forwarded via `--mode`.
     pub acp_mode: Option<String>,
+    /// Optional shared ACP multiplexer socket hosted by `anix-agent daemon` (`--mux-sock`).
+    pub acp_mux_sock: Option<PathBuf>,
     /// Optional local Hive gateway inbox injected as `ANIX_HIVE` into every spawned worker.
     pub hive_inbox: Option<PathBuf>,
 }
@@ -492,6 +494,9 @@ impl WorkerHandle {
             {
                 c.args(["--mode", mode.trim()]);
             }
+            if let Some(ref mux_sock) = spec.acp_mux_sock {
+                c.args(["--mux-sock", &mux_sock.display().to_string()]);
+            }
             if let Some(ref notify) = spec.notify_dir {
                 c.args(["--notify", &notify.display().to_string()]);
             }
@@ -910,6 +915,7 @@ impl WorkerHandle {
                 acp_resume_session: None,
                 acp_log_path: None,
                 acp_mode: None,
+                acp_mux_sock: None,
                 hive_inbox: None,
             },
             child: None,
@@ -1437,6 +1443,7 @@ mod tests {
             acp_resume_session: None,
             acp_log_path: None,
             acp_mode: None,
+            acp_mux_sock: None,
             hive_inbox: None,
         };
         let main_spec = base_spec(

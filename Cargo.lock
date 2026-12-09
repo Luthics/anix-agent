@@ -2211,6 +2211,7 @@ dependencies = [
 name = "workbench-host"
 version = "0.0.10"
 dependencies = [
+ "anix-acp",
  "anix-hive",
  "anix-proto",
  "serde",

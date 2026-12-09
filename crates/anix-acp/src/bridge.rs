@@ -110,6 +110,8 @@ pub struct BridgeOptions {
     pub show_stderr: bool,
     pub raw_trace: bool,
     pub install_hint: Option<String>,
+    /// Optional shared ACP multiplexer endpoint (`AcpMuxPool`) hosted by `anix-agent daemon`.
+    pub mux_sock: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -283,28 +285,64 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         None
     };
 
-    let mut proc = match AcpProcess::spawn(
-        &opts.command,
-        &opts.args,
-        &opts.cwd,
-        opts.permission,
-        false,
-        opts.show_stderr,
-        opts.raw_trace,
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = if let Some(ref hint) = opts.install_hint {
-                format!("{err}\nInstall hint: {hint}")
-            } else {
-                err
-            };
-            trace.emit(
-                "provider_error",
-                json!({ "code": "spawn_failed", "message": msg }),
-            );
-            trace.emit("run_end", json!({ "exit_code": 1 }));
-            return Err(msg);
+    let mut proc = if let Some(ref mux_sock) = opts.mux_sock {
+        match AcpProcess::connect_mux(mux_sock, &opts.cwd, opts.permission, false, opts.raw_trace) {
+            Ok(p) => p,
+            Err(mux_err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP mux unavailable ({mux_err}); falling back to dedicated process") }),
+                );
+                match AcpProcess::spawn(
+                    &opts.command,
+                    &opts.args,
+                    &opts.cwd,
+                    opts.permission,
+                    false,
+                    opts.show_stderr,
+                    opts.raw_trace,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let msg = if let Some(ref hint) = opts.install_hint {
+                            format!("{err}\nInstall hint: {hint}")
+                        } else {
+                            err
+                        };
+                        trace.emit(
+                            "provider_error",
+                            json!({ "code": "spawn_failed", "message": msg }),
+                        );
+                        trace.emit("run_end", json!({ "exit_code": 1 }));
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+    } else {
+        match AcpProcess::spawn(
+            &opts.command,
+            &opts.args,
+            &opts.cwd,
+            opts.permission,
+            false,
+            opts.show_stderr,
+            opts.raw_trace,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = if let Some(ref hint) = opts.install_hint {
+                    format!("{err}\nInstall hint: {hint}")
+                } else {
+                    err
+                };
+                trace.emit(
+                    "provider_error",
+                    json!({ "code": "spawn_failed", "message": msg }),
+                );
+                trace.emit("run_end", json!({ "exit_code": 1 }));
+                return Err(msg);
+            }
         }
     };
 

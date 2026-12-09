@@ -2,5 +2,6 @@ name = "codex"
 command = "codex-acp"
 args = []
 default_permission = "readonly"
+multiplex = true
 notes = "ACP adapter wrapping official OpenAI Codex CLI (`codex login` beforehand)."
 install_hint = "npm i -g @agentclientprotocol/codex-acp  (or: bun add -g @agentclientprotocol/codex-acp)"

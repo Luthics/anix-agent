@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -569,10 +569,11 @@ fn spawn_pipe_collector<R: Read + Send + 'static>(
     });
 }
 
-/// Live ACP child process with incremental JSON-RPC transport and mediation handlers.
+/// Live ACP child process (or multiplexed stream) with incremental JSON-RPC transport and mediation handlers.
 pub struct AcpProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+    stdin: Option<Box<dyn Write + Send>>,
+    exited: Arc<AtomicBool>,
     rx: Receiver<StdoutMsg>,
     codec: AcpClient,
     pending_events: Vec<AcpEvent>,
@@ -616,7 +617,10 @@ impl AcpProcess {
             .spawn()
             .map_err(|e| format!("failed spawning ACP server `{command}`: {e}"))?;
 
-        let stdin = child.stdin.take();
+        let stdin: Option<Box<dyn Write + Send>> = child
+            .stdin
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Write + Send>);
         let mut stdout = child
             .stdout
             .take()
@@ -633,12 +637,15 @@ impl AcpProcess {
             });
         }
 
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_reader = Arc::clone(&exited);
         let (tx, rx) = mpsc::channel::<StdoutMsg>();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match stdout.read(&mut buf) {
                     Ok(0) => {
+                        exited_reader.store(true, Ordering::Release);
                         let _ = tx.send(StdoutMsg::Eof);
                         break;
                     }
@@ -648,6 +655,7 @@ impl AcpProcess {
                         }
                     }
                     Err(err) => {
+                        exited_reader.store(true, Ordering::Release);
                         let _ = tx.send(StdoutMsg::Error(err.to_string()));
                         break;
                     }
@@ -656,8 +664,69 @@ impl AcpProcess {
         });
 
         Ok(Self {
-            child,
+            child: Some(child),
             stdin,
+            exited,
+            rx,
+            codec: AcpClient::new(),
+            pending_events: Vec::new(),
+            cwd: canonical_cwd,
+            permission_policy,
+            approval_broker: None,
+            allow_outside_cwd,
+            terminals: TerminalManager::default(),
+            metrics: MediationMetrics::default(),
+            raw_trace,
+            raw_trace_buf: Vec::new(),
+        })
+    }
+
+    /// Connect to a shared [`crate::mux::AcpMuxPool`] IPC endpoint instead of spawning a dedicated
+    /// external ACP server process.
+    pub fn connect_mux(
+        mux_sock: &Path,
+        cwd: &Path,
+        permission_policy: PermissionPolicy,
+        allow_outside_cwd: bool,
+        raw_trace: bool,
+    ) -> Result<Self, String> {
+        let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let mut reader = crate::mux::connect_mux_stream(mux_sock)
+            .map_err(|e| format!("failed connecting to ACP mux `{}`: {e}", mux_sock.display()))?;
+        let writer = reader
+            .try_clone()
+            .map_err(|e| format!("failed cloning ACP mux stream: {e}"))?;
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_reader = Arc::clone(&exited);
+        let (tx, rx) = mpsc::channel::<StdoutMsg>();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        exited_reader.store(true, Ordering::Release);
+                        let _ = tx.send(StdoutMsg::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(StdoutMsg::Chunk(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        exited_reader.store(true, Ordering::Release);
+                        let _ = tx.send(StdoutMsg::Error(err.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child: None,
+            stdin: Some(Box::new(writer)),
+            exited,
             rx,
             codec: AcpClient::new(),
             pending_events: Vec::new(),
@@ -1179,9 +1248,16 @@ impl AcpProcess {
         }
     }
 
-    /// Non-blocking check for whether the underlying ACP child process has already exited.
+    /// Non-blocking check for whether the underlying ACP child process or mux stream has exited.
     pub fn is_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        if self.exited.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(ref mut child) = self.child {
+            matches!(child.try_wait(), Ok(Some(_)))
+        } else {
+            false
+        }
     }
 
     /// Send a one-way `session/cancel` notification.
@@ -1492,15 +1568,17 @@ impl AcpProcess {
     pub fn shutdown(&mut self) {
         self.terminals.kill_all();
         self.stdin.take();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            thread::sleep(Duration::from_millis(50));
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
