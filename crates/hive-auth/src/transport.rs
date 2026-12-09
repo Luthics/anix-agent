@@ -8,12 +8,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(feature = "tokio")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "tokio")]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "tokio")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroize;
 
@@ -734,139 +737,144 @@ pub fn accept_pq_sync<S: Read + Write>(
 
 // ─────────────────────────────── Async Handshake & Stream ───────────────────────────────
 
-async fn write_async_frame<W: AsyncWrite + Unpin>(
-    w: &mut W,
-    payload: &[u8],
-) -> Result<(), AuthError> {
-    if payload.len() > MAX_HANDSHAKE_FRAME_BYTES {
-        return Err(AuthError::Handshake("handshake frame too large".into()));
+#[cfg(feature = "tokio")]
+mod async_pq {
+    use super::*;
+
+    async fn write_async_frame<W: AsyncWrite + Unpin>(
+        w: &mut W,
+        payload: &[u8],
+    ) -> Result<(), AuthError> {
+        if payload.len() > MAX_HANDSHAKE_FRAME_BYTES {
+            return Err(AuthError::Handshake("handshake frame too large".into()));
+        }
+        w.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+        w.write_all(payload).await?;
+        w.flush().await?;
+        Ok(())
     }
-    w.write_all(&(payload.len() as u32).to_be_bytes()).await?;
-    w.write_all(payload).await?;
-    w.flush().await?;
-    Ok(())
-}
 
-async fn read_async_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, AuthError> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_HANDSHAKE_FRAME_BYTES {
-        return Err(AuthError::Handshake(format!(
-            "invalid handshake frame length {len}"
-        )));
+    async fn read_async_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, AuthError> {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_HANDSHAKE_FRAME_BYTES {
+            return Err(AuthError::Handshake(format!(
+                "invalid handshake frame length {len}"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf).await?;
+        Ok(buf)
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    Ok(buf)
-}
 
-#[derive(Debug)]
-enum ReadPhase {
-    Header { buf: [u8; 4], filled: usize },
-    Body { buf: Vec<u8>, filled: usize },
-}
-
-/// Asynchronous `APQT/1` encrypted stream implementing `tokio::io::AsyncRead + AsyncWrite`.
-///
-/// Works directly with `hyper`, `axum`, and `tokio-tungstenite` (WebSockets)!
-#[derive(Debug)]
-pub struct AsyncPqStream<S> {
-    inner: S,
-    cipher: RecordCipherState,
-    read_phase: ReadPhase,
-    plain_buf: Vec<u8>,
-    plain_pos: usize,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    peer: PqHandshakeResult,
-}
-
-impl<S> AsyncPqStream<S> {
-    pub fn peer(&self) -> &PqHandshakeResult {
-        &self.peer
+    #[derive(Debug)]
+    enum ReadPhase {
+        Header { buf: [u8; 4], filled: usize },
+        Body { buf: Vec<u8>, filled: usize },
     }
-}
 
-impl<S: AsyncRead + Unpin> AsyncRead for AsyncPqStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            if this.plain_pos < this.plain_buf.len() {
-                let n = (this.plain_buf.len() - this.plain_pos).min(out.remaining());
-                out.put_slice(&this.plain_buf[this.plain_pos..this.plain_pos + n]);
-                this.plain_pos += n;
-                if this.plain_pos >= this.plain_buf.len() {
-                    this.plain_buf.clear();
-                    this.plain_pos = 0;
+    /// Asynchronous `APQT/1` encrypted stream implementing `tokio::io::AsyncRead + AsyncWrite`.
+    ///
+    /// Works directly with `hyper`, `axum`, and `tokio-tungstenite` (WebSockets)!
+    #[derive(Debug)]
+    pub struct AsyncPqStream<S> {
+        inner: S,
+        cipher: RecordCipherState,
+        read_phase: ReadPhase,
+        plain_buf: Vec<u8>,
+        plain_pos: usize,
+        write_buf: Vec<u8>,
+        write_pos: usize,
+        peer: PqHandshakeResult,
+    }
+
+    impl<S> AsyncPqStream<S> {
+        pub fn peer(&self) -> &PqHandshakeResult {
+            &self.peer
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for AsyncPqStream<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            loop {
+                if this.plain_pos < this.plain_buf.len() {
+                    let n = (this.plain_buf.len() - this.plain_pos).min(out.remaining());
+                    out.put_slice(&this.plain_buf[this.plain_pos..this.plain_pos + n]);
+                    this.plain_pos += n;
+                    if this.plain_pos >= this.plain_buf.len() {
+                        this.plain_buf.clear();
+                        this.plain_pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
                 }
-                return Poll::Ready(Ok(()));
-            }
 
-            match &mut this.read_phase {
-                ReadPhase::Header { buf, filled } => {
-                    let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = rb.filled().len();
-                            if n == 0 {
-                                if *filled == 0 {
-                                    // Clean EOF at record boundary
-                                    return Poll::Ready(Ok(()));
-                                }
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated APQT/1 record header",
-                                )));
-                            }
-                            *filled += n;
-                            if *filled == 4 {
-                                let ct_len = u32::from_be_bytes(*buf) as usize;
-                                if !(AEAD_TAG_LEN..=MAX_RECORD_CIPHERTEXT).contains(&ct_len) {
+                match &mut this.read_phase {
+                    ReadPhase::Header { buf, filled } => {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if *filled == 0 {
+                                        // Clean EOF at record boundary
+                                        return Poll::Ready(Ok(()));
+                                    }
                                     return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!("APQT/1 invalid record length {ct_len}"),
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated APQT/1 record header",
                                     )));
                                 }
-                                this.read_phase = ReadPhase::Body {
-                                    buf: vec![0u8; ct_len],
-                                    filled: 0,
-                                };
+                                *filled += n;
+                                if *filled == 4 {
+                                    let ct_len = u32::from_be_bytes(*buf) as usize;
+                                    if !(AEAD_TAG_LEN..=MAX_RECORD_CIPHERTEXT).contains(&ct_len) {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!("APQT/1 invalid record length {ct_len}"),
+                                        )));
+                                    }
+                                    this.read_phase = ReadPhase::Body {
+                                        buf: vec![0u8; ct_len],
+                                        filled: 0,
+                                    };
+                                }
                             }
                         }
                     }
-                }
-                ReadPhase::Body { buf, filled } => {
-                    let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = rb.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated APQT/1 record body",
-                                )));
-                            }
-                            *filled += n;
-                            if *filled == buf.len() {
-                                let pt = match this.cipher.open_ciphertext(buf) {
-                                    Ok(pt) => pt,
-                                    Err(e) => return Poll::Ready(Err(e)),
-                                };
-                                this.read_phase = ReadPhase::Header {
-                                    buf: [0u8; 4],
-                                    filled: 0,
-                                };
-                                this.plain_buf = pt;
-                                this.plain_pos = 0;
+                    ReadPhase::Body { buf, filled } => {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated APQT/1 record body",
+                                    )));
+                                }
+                                *filled += n;
+                                if *filled == buf.len() {
+                                    let pt = match this.cipher.open_ciphertext(buf) {
+                                        Ok(pt) => pt,
+                                        Err(e) => return Poll::Ready(Err(e)),
+                                    };
+                                    this.read_phase = ReadPhase::Header {
+                                        buf: [0u8; 4],
+                                        filled: 0,
+                                    };
+                                    this.plain_buf = pt;
+                                    this.plain_pos = 0;
+                                }
                             }
                         }
                     }
@@ -874,366 +882,370 @@ impl<S: AsyncRead + Unpin> AsyncRead for AsyncPqStream<S> {
             }
         }
     }
-}
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for AsyncPqStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        // Drain any previously sealed ciphertext first for backpressure correctness.
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "APQT/1 underlying write returned 0",
-                    )));
+    impl<S: AsyncWrite + Unpin> AsyncWrite for AsyncPqStream<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            // Drain any previously sealed ciphertext first for backpressure correctness.
+            while this.write_pos < this.write_buf.len() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "APQT/1 underlying write returned 0",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.write_pos += n,
                 }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
             }
-        }
-        this.write_buf.clear();
-        this.write_pos = 0;
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let chunk = &buf[..buf.len().min(MAX_RECORD_PLAINTEXT)];
-        this.write_buf = match this.cipher.seal_frame(chunk) {
-            Ok(f) => f,
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        this.write_pos = 0;
-
-        // Best-effort immediate write of the newly sealed frame.
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "APQT/1 underlying write returned 0",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        if this.write_pos >= this.write_buf.len() {
             this.write_buf.clear();
             this.write_pos = 0;
-        }
-        Poll::Ready(Ok(chunk.len()))
-    }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+
+            let chunk = &buf[..buf.len().min(MAX_RECORD_PLAINTEXT)];
+            this.write_buf = match this.cipher.seal_frame(chunk) {
+                Ok(f) => f,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            this.write_pos = 0;
+
+            // Best-effort immediate write of the newly sealed frame.
+            while this.write_pos < this.write_buf.len() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "APQT/1 underlying write returned 0",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.write_pos += n,
+                }
+            }
+            if this.write_pos >= this.write_buf.len() {
+                this.write_buf.clear();
+                this.write_pos = 0;
+            }
+            Poll::Ready(Ok(chunk.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while this.write_pos < this.write_buf.len() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "APQT/1 flush write returned 0",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.write_pos += n,
+                }
+            }
+            this.write_buf.clear();
+            this.write_pos = 0;
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.as_mut().poll_flush(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "APQT/1 flush write returned 0",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
+                Poll::Ready(Ok(())) => {}
+            }
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Perform asynchronous client-side `APQT/1` mutual-auth PQ handshake.
+    pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        cfg: &PqServerConfig,
+    ) -> Result<AsyncPqStream<S>, AuthError> {
+        let ephem_kem = KemKeypair::generate();
+        let client_hello = ClientHello {
+            client_nonce: random_bytes::<32>(),
+            ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
+            cluster_fp: cfg.verifier.cluster_fp(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            crl_rev: cfg.verifier.crl_rev(),
+            policy_rev: cfg.verifier.policy_rev(),
+        };
+        let f1_bytes = serde_json::to_vec(&client_hello)
+            .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
+
+        stream.write_all(APQT_PREFACE).await?;
+        write_async_frame(&mut stream, &f1_bytes).await?;
+
+        let f2a_bytes = read_async_frame(&mut stream).await?;
+        let server_hello: ServerHelloClear = serde_json::from_slice(&f2a_bytes)
+            .map_err(|e| AuthError::Handshake(format!("decode server hello: {e}")))?;
+
+        let mut ss = ephem_kem.decapsulate(&server_hello.kem_ct)?;
+        let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
+        hs_input.extend_from_slice(&f1_bytes);
+        hs_input.extend_from_slice(&f2a_bytes);
+        let hs_transcript = sha256(&hs_input);
+        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
+
+        let f2b_ct = read_async_frame(&mut stream).await?;
+        let f2b_plain = aead_open(
+            &hs_keys.s2c_key,
+            &build_nonce(&hs_keys.s2c_iv, 0),
+            b"apqt-f2b",
+            &f2b_ct,
+        )?;
+        let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
+            .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
+        cfg.apply_ring_updates(&server_auth.ring_updates)?;
+        cfg.apply_crl_update(server_auth.crl_update.clone())?;
+        cfg.apply_policy_update(server_auth.policy_update.clone())?;
+
+        let verified_server = cfg
+            .verifier
+            .verify_cert(&server_auth.cert, now_unix_secs())?;
+        let server_digest = build_server_auth_digest(
+            &hs_transcript,
+            &server_auth.cert,
+            server_auth.crl_update.as_ref(),
+        )?;
+        verified_server.sign_pk.verify_domain_b64(
+            DOMAIN_SERVER_AUTH,
+            &server_digest,
+            &server_auth.sig_b64,
+        )?;
+
+        let client_crl_update = if server_auth
+            .crl_update
+            .as_ref()
+            .map(|c| c.payload.rev)
+            .unwrap_or(0)
+            < cfg.verifier.crl_rev()
+        {
+            Some(cfg.verifier.current_crl())
+        } else {
+            None
+        };
+        let client_digest = build_client_auth_digest(
+            &hs_transcript,
+            &f2b_plain,
+            &cfg.cert,
+            client_crl_update.as_ref(),
+        )?;
+        let client_sig = cfg
+            .identity
+            .signing
+            .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
+        let client_policy_update = if server_auth
+            .policy_update
+            .as_ref()
+            .map(|p| p.payload.rev)
+            .unwrap_or(0)
+            < cfg.verifier.policy_rev()
+        {
+            cfg.verifier.current_policy()
+        } else {
+            None
+        };
+        let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
+            cfg.verifier.ring_updates_since(server_auth.ring_epoch)
+        } else {
+            Vec::new()
+        };
+        let client_auth = AuthFlight {
+            cert: (*cfg.cert).clone(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            ring_updates: client_ring_updates,
+            crl_update: client_crl_update,
+            policy_update: client_policy_update,
+            sig_b64: client_sig,
+        };
+        let f3_plain = serde_json::to_vec(&client_auth)
+            .map_err(|e| AuthError::Handshake(format!("encode client auth: {e}")))?;
+        let f3_ct = aead_seal(
+            &hs_keys.c2s_key,
+            &build_nonce(&hs_keys.c2s_iv, 0),
+            b"apqt-f3",
+            &f3_plain,
+        )?;
+        write_async_frame(&mut stream, &f3_ct).await?;
+
+        let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
+        final_in.extend_from_slice(&hs_transcript);
+        final_in.extend_from_slice(&f2b_plain);
+        final_in.extend_from_slice(&f3_plain);
+        let final_transcript = sha256(&final_in);
+        let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
+        ss.zeroize();
+
+        Ok(AsyncPqStream {
+            inner: stream,
+            cipher: RecordCipherState::for_client(&app_keys),
+            read_phase: ReadPhase::Header {
+                buf: [0u8; 4],
+                filled: 0,
+            },
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            peer: PqHandshakeResult {
+                caller: verified_server.caller,
+                peer_cert: server_auth.cert,
+            },
+        })
+    }
+
+    /// Perform asynchronous server-side `APQT/1` mutual-auth PQ handshake.
+    pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        cfg: &PqServerConfig,
+        preface_already_consumed: bool,
+    ) -> Result<AsyncPqStream<S>, AuthError> {
+        if !preface_already_consumed {
+            let mut pref = [0u8; 5];
+            stream.read_exact(&mut pref).await?;
+            if &pref != APQT_PREFACE {
+                return Err(AuthError::Handshake("invalid APQT/1 preface".into()));
             }
         }
-        this.write_buf.clear();
-        this.write_pos = 0;
-        Pin::new(&mut this.inner).poll_flush(cx)
-    }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.as_mut().poll_flush(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+        let f1_bytes = read_async_frame(&mut stream).await?;
+        let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
+            .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
+        let local_cluster_fp = cfg.verifier.cluster_fp();
+        if !ct_eq(
+            client_hello.cluster_fp.as_bytes(),
+            local_cluster_fp.as_bytes(),
+        ) {
+            return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
         }
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let client_ek = KemPublicKey::from_bytes(&client_hello.ephem_kem_ek)?;
+        let (kem_ct, mut ss) = client_ek.encapsulate();
+
+        let server_hello = ServerHelloClear {
+            server_nonce: random_bytes::<32>(),
+            kem_ct,
+        };
+        let f2a_bytes = serde_json::to_vec(&server_hello)
+            .map_err(|e| AuthError::Handshake(format!("encode server hello: {e}")))?;
+
+        let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
+        hs_input.extend_from_slice(&f1_bytes);
+        hs_input.extend_from_slice(&f2a_bytes);
+        let hs_transcript = sha256(&hs_input);
+        let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
+
+        let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
+            cfg.verifier.ring_updates_since(client_hello.ring_epoch)
+        } else {
+            Vec::new()
+        };
+        let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
+            Some(cfg.verifier.current_crl())
+        } else {
+            None
+        };
+        let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
+            cfg.verifier.current_policy()
+        } else {
+            None
+        };
+        let server_digest =
+            build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
+        let server_sig = cfg
+            .identity
+            .signing
+            .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
+        let server_auth = AuthFlight {
+            cert: (*cfg.cert).clone(),
+            ring_epoch: cfg.verifier.ring_epoch(),
+            ring_updates,
+            crl_update,
+            policy_update,
+            sig_b64: server_sig,
+        };
+        let f2b_plain = serde_json::to_vec(&server_auth)
+            .map_err(|e| AuthError::Handshake(format!("encode server auth: {e}")))?;
+        let f2b_ct = aead_seal(
+            &hs_keys.s2c_key,
+            &build_nonce(&hs_keys.s2c_iv, 0),
+            b"apqt-f2b",
+            &f2b_plain,
+        )?;
+
+        write_async_frame(&mut stream, &f2a_bytes).await?;
+        write_async_frame(&mut stream, &f2b_ct).await?;
+
+        let f3_ct = read_async_frame(&mut stream).await?;
+        let f3_plain = aead_open(
+            &hs_keys.c2s_key,
+            &build_nonce(&hs_keys.c2s_iv, 0),
+            b"apqt-f3",
+            &f3_ct,
+        )?;
+        let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
+            .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
+        cfg.apply_ring_updates(&client_auth.ring_updates)?;
+        cfg.apply_crl_update(client_auth.crl_update.clone())?;
+        cfg.apply_policy_update(client_auth.policy_update.clone())?;
+
+        let verified_client = cfg
+            .verifier
+            .verify_cert(&client_auth.cert, now_unix_secs())?;
+        let client_digest = build_client_auth_digest(
+            &hs_transcript,
+            &f2b_plain,
+            &client_auth.cert,
+            client_auth.crl_update.as_ref(),
+        )?;
+        verified_client.sign_pk.verify_domain_b64(
+            DOMAIN_CLIENT_AUTH,
+            &client_digest,
+            &client_auth.sig_b64,
+        )?;
+
+        let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
+        final_in.extend_from_slice(&hs_transcript);
+        final_in.extend_from_slice(&f2b_plain);
+        final_in.extend_from_slice(&f3_plain);
+        let final_transcript = sha256(&final_in);
+        let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
+        ss.zeroize();
+
+        Ok(AsyncPqStream {
+            inner: stream,
+            cipher: RecordCipherState::for_server(&app_keys),
+            read_phase: ReadPhase::Header {
+                buf: [0u8; 4],
+                filled: 0,
+            },
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            peer: PqHandshakeResult {
+                caller: verified_client.caller,
+                peer_cert: client_auth.cert,
+            },
+        })
     }
 }
 
-/// Perform asynchronous client-side `APQT/1` mutual-auth PQ handshake.
-pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    cfg: &PqServerConfig,
-) -> Result<AsyncPqStream<S>, AuthError> {
-    let ephem_kem = KemKeypair::generate();
-    let client_hello = ClientHello {
-        client_nonce: random_bytes::<32>(),
-        ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
-        cluster_fp: cfg.verifier.cluster_fp(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        crl_rev: cfg.verifier.crl_rev(),
-        policy_rev: cfg.verifier.policy_rev(),
-    };
-    let f1_bytes = serde_json::to_vec(&client_hello)
-        .map_err(|e| AuthError::Handshake(format!("encode client hello: {e}")))?;
-
-    stream.write_all(APQT_PREFACE).await?;
-    write_async_frame(&mut stream, &f1_bytes).await?;
-
-    let f2a_bytes = read_async_frame(&mut stream).await?;
-    let server_hello: ServerHelloClear = serde_json::from_slice(&f2a_bytes)
-        .map_err(|e| AuthError::Handshake(format!("decode server hello: {e}")))?;
-
-    let mut ss = ephem_kem.decapsulate(&server_hello.kem_ct)?;
-    let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-    hs_input.extend_from_slice(&f1_bytes);
-    hs_input.extend_from_slice(&f2a_bytes);
-    let hs_transcript = sha256(&hs_input);
-    let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
-    let f2b_ct = read_async_frame(&mut stream).await?;
-    let f2b_plain = aead_open(
-        &hs_keys.s2c_key,
-        &build_nonce(&hs_keys.s2c_iv, 0),
-        b"apqt-f2b",
-        &f2b_ct,
-    )?;
-    let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
-        .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
-    cfg.apply_ring_updates(&server_auth.ring_updates)?;
-    cfg.apply_crl_update(server_auth.crl_update.clone())?;
-    cfg.apply_policy_update(server_auth.policy_update.clone())?;
-
-    let verified_server = cfg
-        .verifier
-        .verify_cert(&server_auth.cert, now_unix_secs())?;
-    let server_digest = build_server_auth_digest(
-        &hs_transcript,
-        &server_auth.cert,
-        server_auth.crl_update.as_ref(),
-    )?;
-    verified_server.sign_pk.verify_domain_b64(
-        DOMAIN_SERVER_AUTH,
-        &server_digest,
-        &server_auth.sig_b64,
-    )?;
-
-    let client_crl_update = if server_auth
-        .crl_update
-        .as_ref()
-        .map(|c| c.payload.rev)
-        .unwrap_or(0)
-        < cfg.verifier.crl_rev()
-    {
-        Some(cfg.verifier.current_crl())
-    } else {
-        None
-    };
-    let client_digest = build_client_auth_digest(
-        &hs_transcript,
-        &f2b_plain,
-        &cfg.cert,
-        client_crl_update.as_ref(),
-    )?;
-    let client_sig = cfg
-        .identity
-        .signing
-        .sign_domain_b64(DOMAIN_CLIENT_AUTH, &client_digest);
-    let client_policy_update = if server_auth
-        .policy_update
-        .as_ref()
-        .map(|p| p.payload.rev)
-        .unwrap_or(0)
-        < cfg.verifier.policy_rev()
-    {
-        cfg.verifier.current_policy()
-    } else {
-        None
-    };
-    let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
-        cfg.verifier.ring_updates_since(server_auth.ring_epoch)
-    } else {
-        Vec::new()
-    };
-    let client_auth = AuthFlight {
-        cert: (*cfg.cert).clone(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        ring_updates: client_ring_updates,
-        crl_update: client_crl_update,
-        policy_update: client_policy_update,
-        sig_b64: client_sig,
-    };
-    let f3_plain = serde_json::to_vec(&client_auth)
-        .map_err(|e| AuthError::Handshake(format!("encode client auth: {e}")))?;
-    let f3_ct = aead_seal(
-        &hs_keys.c2s_key,
-        &build_nonce(&hs_keys.c2s_iv, 0),
-        b"apqt-f3",
-        &f3_plain,
-    )?;
-    write_async_frame(&mut stream, &f3_ct).await?;
-
-    let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-    final_in.extend_from_slice(&hs_transcript);
-    final_in.extend_from_slice(&f2b_plain);
-    final_in.extend_from_slice(&f3_plain);
-    let final_transcript = sha256(&final_in);
-    let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-    ss.zeroize();
-
-    Ok(AsyncPqStream {
-        inner: stream,
-        cipher: RecordCipherState::for_client(&app_keys),
-        read_phase: ReadPhase::Header {
-            buf: [0u8; 4],
-            filled: 0,
-        },
-        plain_buf: Vec::new(),
-        plain_pos: 0,
-        write_buf: Vec::new(),
-        write_pos: 0,
-        peer: PqHandshakeResult {
-            caller: verified_server.caller,
-            peer_cert: server_auth.cert,
-        },
-    })
-}
-
-/// Perform asynchronous server-side `APQT/1` mutual-auth PQ handshake.
-pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    cfg: &PqServerConfig,
-    preface_already_consumed: bool,
-) -> Result<AsyncPqStream<S>, AuthError> {
-    if !preface_already_consumed {
-        let mut pref = [0u8; 5];
-        stream.read_exact(&mut pref).await?;
-        if &pref != APQT_PREFACE {
-            return Err(AuthError::Handshake("invalid APQT/1 preface".into()));
-        }
-    }
-
-    let f1_bytes = read_async_frame(&mut stream).await?;
-    let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
-        .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
-    let local_cluster_fp = cfg.verifier.cluster_fp();
-    if !ct_eq(
-        client_hello.cluster_fp.as_bytes(),
-        local_cluster_fp.as_bytes(),
-    ) {
-        return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
-    }
-    let client_ek = KemPublicKey::from_bytes(&client_hello.ephem_kem_ek)?;
-    let (kem_ct, mut ss) = client_ek.encapsulate();
-
-    let server_hello = ServerHelloClear {
-        server_nonce: random_bytes::<32>(),
-        kem_ct,
-    };
-    let f2a_bytes = serde_json::to_vec(&server_hello)
-        .map_err(|e| AuthError::Handshake(format!("encode server hello: {e}")))?;
-
-    let mut hs_input = Vec::with_capacity(f1_bytes.len() + f2a_bytes.len());
-    hs_input.extend_from_slice(&f1_bytes);
-    hs_input.extend_from_slice(&f2a_bytes);
-    let hs_transcript = sha256(&hs_input);
-    let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
-
-    let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
-        cfg.verifier.ring_updates_since(client_hello.ring_epoch)
-    } else {
-        Vec::new()
-    };
-    let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
-        Some(cfg.verifier.current_crl())
-    } else {
-        None
-    };
-    let policy_update = if cfg.verifier.policy_rev() > client_hello.policy_rev {
-        cfg.verifier.current_policy()
-    } else {
-        None
-    };
-    let server_digest = build_server_auth_digest(&hs_transcript, &cfg.cert, crl_update.as_ref())?;
-    let server_sig = cfg
-        .identity
-        .signing
-        .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
-    let server_auth = AuthFlight {
-        cert: (*cfg.cert).clone(),
-        ring_epoch: cfg.verifier.ring_epoch(),
-        ring_updates,
-        crl_update,
-        policy_update,
-        sig_b64: server_sig,
-    };
-    let f2b_plain = serde_json::to_vec(&server_auth)
-        .map_err(|e| AuthError::Handshake(format!("encode server auth: {e}")))?;
-    let f2b_ct = aead_seal(
-        &hs_keys.s2c_key,
-        &build_nonce(&hs_keys.s2c_iv, 0),
-        b"apqt-f2b",
-        &f2b_plain,
-    )?;
-
-    write_async_frame(&mut stream, &f2a_bytes).await?;
-    write_async_frame(&mut stream, &f2b_ct).await?;
-
-    let f3_ct = read_async_frame(&mut stream).await?;
-    let f3_plain = aead_open(
-        &hs_keys.c2s_key,
-        &build_nonce(&hs_keys.c2s_iv, 0),
-        b"apqt-f3",
-        &f3_ct,
-    )?;
-    let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
-        .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
-    cfg.apply_ring_updates(&client_auth.ring_updates)?;
-    cfg.apply_crl_update(client_auth.crl_update.clone())?;
-    cfg.apply_policy_update(client_auth.policy_update.clone())?;
-
-    let verified_client = cfg
-        .verifier
-        .verify_cert(&client_auth.cert, now_unix_secs())?;
-    let client_digest = build_client_auth_digest(
-        &hs_transcript,
-        &f2b_plain,
-        &client_auth.cert,
-        client_auth.crl_update.as_ref(),
-    )?;
-    verified_client.sign_pk.verify_domain_b64(
-        DOMAIN_CLIENT_AUTH,
-        &client_digest,
-        &client_auth.sig_b64,
-    )?;
-
-    let mut final_in = Vec::with_capacity(32 + f2b_plain.len() + f3_plain.len());
-    final_in.extend_from_slice(&hs_transcript);
-    final_in.extend_from_slice(&f2b_plain);
-    final_in.extend_from_slice(&f3_plain);
-    let final_transcript = sha256(&final_in);
-    let app_keys = derive_directional_keys(&ss, &final_transcript, INFO_APP_KEYS)?;
-    ss.zeroize();
-
-    Ok(AsyncPqStream {
-        inner: stream,
-        cipher: RecordCipherState::for_server(&app_keys),
-        read_phase: ReadPhase::Header {
-            buf: [0u8; 4],
-            filled: 0,
-        },
-        plain_buf: Vec::new(),
-        plain_pos: 0,
-        write_buf: Vec::new(),
-        write_pos: 0,
-        peer: PqHandshakeResult {
-            caller: verified_client.caller,
-            peer_cert: client_auth.cert,
-        },
-    })
-}
+#[cfg(feature = "tokio")]
+pub use async_pq::{AsyncPqStream, accept_pq_async, connect_pq_async};
 
 // ─────────────────────────────── Keep-Alive HTTP/1.1 PQ Pool ───────────────────────────────
 
@@ -1572,6 +1584,7 @@ mod tests {
         h2.join().unwrap();
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn apqt_async_stream_roundtrip_large_payload() {
         let (_ca, cfg_server, cfg_client) = make_cluster_pair();

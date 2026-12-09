@@ -6,6 +6,10 @@ rust-version = "1.85"
 description = "Pure-Rust post-quantum identity (ML-DSA-65), key exchange (ML-KEM-768), capability ACL, APQT/1 transport, blind Relay E2E, and WebUI session auth for Anix"
 license = "Apache-2.0"
 
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio"]
+
 [dependencies]
 base64 = "0.22"
 chacha20poly1305 = { version = "0.11", features = ["getrandom", "zeroize"] }
@@ -18,7 +22,7 @@ serde_json = "1"
 sha2 = "0.11"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"], optional = true }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

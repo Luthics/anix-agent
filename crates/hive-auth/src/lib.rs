@@ -27,9 +27,11 @@ pub use crypto::{
 };
 pub use relay_e2e::{RelayChallenge, RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache};
 pub use transport::{
-    APQT_PREFACE, AsyncPqStream, PqClientPool, PqHandshakeResult, PqServerConfig, PqSyncStream,
-    accept_pq_async, accept_pq_sync, connect_pq_async, connect_pq_sync,
+    APQT_PREFACE, PqClientPool, PqHandshakeResult, PqServerConfig, PqSyncStream, accept_pq_sync,
+    connect_pq_sync,
 };
+#[cfg(feature = "tokio")]
+pub use transport::{AsyncPqStream, accept_pq_async, connect_pq_async};
 pub use web_auth::{
     OneTimeLoginTicket, PairingChallengeView, PairingStatus, SESSION_COOKIE_NAME, WebAuthManager,
     WebSessionRecord, extract_cookie,
