@@ -415,7 +415,7 @@ export function Sidebar({
             return (
               <div
                 key={grp.cwd}
-                className="dsh-project-group"
+                className={`dsh-project-group${menuOpen ? ' has-open-menu' : ''}`}
                 ref={menuOpen ? menuContainerRef : undefined}
               >
                 <div

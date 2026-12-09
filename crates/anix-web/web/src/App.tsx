@@ -684,7 +684,7 @@ export function App() {
                       padding: '20px 24px',
                       borderRadius: 14,
                       border: '1px solid var(--dsw-alias-border-l2)',
-                      background: 'var(--dsw-alias-bg-surface)',
+                      background: 'var(--dsw-alias-bg-layer-1)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 10,
