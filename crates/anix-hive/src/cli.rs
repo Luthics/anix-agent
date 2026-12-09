@@ -1145,17 +1145,23 @@ fn auto_start_daemon_via_cli(socket_override: Option<&PathBuf>) -> Result<(), St
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
     let host_sock = default_host_socket(socket_override.cloned());
-    let out = std::process::Command::new(exe)
+    // Do NOT use `.output()` here: on Windows `CreateProcessW` inherits open stdout/stderr
+    // pipe handles into the detached `anix-agent daemon` grandchild, blocking `.output()` forever
+    // waiting for pipe EOF even after `daemon start` has exited cleanly.
+    let status = std::process::Command::new(exe)
         .args(["daemon", "start", "--socket"])
         .arg(&host_sock)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
         .map_err(|e| format!("failed spawning `anix-agent daemon start`: {e}"))?;
-    if out.status.success() {
+    if status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Err(if !stderr.is_empty() { stderr } else { stdout })
+        Err(format!(
+            "`anix-agent daemon start` exited with status {status}"
+        ))
     }
 }
 

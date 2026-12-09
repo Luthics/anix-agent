@@ -98,6 +98,29 @@ pub fn service_info() -> ServiceInfo {
     }
 }
 
+#[cfg(windows)]
+fn clear_std_handle_inheritance() {
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: Clearing `HANDLE_FLAG_INHERIT` on this process's standard handles only marks
+        // them non-inheritable for child processes so detached background daemons do not hold
+        // a caller's stdout/stderr pipes open forever on Windows.
+        unsafe {
+            let h = GetStdHandle(id);
+            if h != 0 && h != -1 {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 /// Spawn `anix-agent daemon` detached in the background (survives terminal close / `SIGHUP`)
 /// and wait up to 4 seconds for `sock_path` to become ready.
 pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
@@ -147,6 +170,7 @@ pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        clear_std_handle_inheritance();
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
@@ -830,6 +854,7 @@ pub fn spawn_detached_web(spec: &WebServiceSpec) -> Result<WebRuntimeState, Stri
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        clear_std_handle_inheritance();
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
