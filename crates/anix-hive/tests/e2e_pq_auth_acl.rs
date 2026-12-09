@@ -83,10 +83,10 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
     let admin_inbox = root.join("admin_inbox");
     let worker_inbox = root.join("worker_inbox");
 
-    // 1. Bootstrap primary Admin Cluster CA
+    // 1. Bootstrap founding Admin in Leaderless TrustRing
     let admin_store = IdentityStore::new(&admin_id_dir);
-    let (mut ca, admin_identity, _admin_cert) = admin_store
-        .bootstrap_primary_admin("mac-admin", Some("test-pq-cluster"))
+    let (mut auth, _admin_identity, _admin_cert) = admin_store
+        .bootstrap_or_load_admin("mac-admin", Some("test-pq-cluster"))
         .unwrap();
 
     // Start Admin gateway first so we know its ephemeral bound TCP port
@@ -115,24 +115,31 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
         "plaintext gossip must be rejected with 426"
     );
 
-    // 3. Issue a single-use Worker EnrollmentTicket & reload CA into running Admin gateway
-    let ticket = ca
+    // 3. Issue a single-use Worker EnrollmentTicket & reload AdminAuthority into running Admin gateway
+    let ticket = auth
         .issue_ticket(
             &admin_addr,
-            admin_identity.kem.public_key(),
+            None,
             NodeRole::Worker,
             vec!["gpu".into()],
             600,
             1,
         )
         .unwrap();
-    admin_store.save_cluster_ca(&ca).unwrap();
-    // Refresh live CA on admin gateway
+    admin_store.save_admin_authority(&auth).unwrap();
+    // Refresh live AdminAuthority on admin gateway
+    let pq_cfg_live = admin_gw.mesh_shared().unwrap().pq_config().unwrap();
+    let reloaded_auth = admin_store
+        .load_admin_authority(
+            Arc::clone(&pq_cfg_live.identity),
+            &pq_cfg_live.cert,
+            Arc::clone(&pq_cfg_live.verifier),
+        )
+        .unwrap()
+        .unwrap();
     admin_gw.mesh_shared().unwrap().set_pq_auth(
-        admin_gw.mesh_shared().unwrap().pq_config(),
-        Some(Arc::new(std::sync::Mutex::new(
-            admin_store.load_cluster_ca().unwrap(),
-        ))),
+        Some(pq_cfg_live),
+        Some(Arc::new(std::sync::Mutex::new(reloaded_auth))),
         Some(admin_store.clone()),
     );
 
@@ -293,10 +300,13 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
     );
 
     // 9. Per-node Revocation: Admin revokes `win-worker`, clears idle pool -> worker IMMEDIATELY rejected!
-    let mut ca_live = admin_store.load_cluster_ca().unwrap();
-    let crl2 = ca_live.revoke_node("win-worker").unwrap();
-    admin_store.save_cluster_ca(&ca_live).unwrap();
-    admin_pq.verifier.update_crl(crl2).unwrap();
+    {
+        let auth_arc = admin_gw.mesh_shared().unwrap().admin_authority().unwrap();
+        let mut auth_live = auth_arc.lock().unwrap();
+        let rev = auth_live.revoke_node("win-worker").unwrap();
+        admin_store.save_admin_authority(&auth_live).unwrap();
+        let _ = admin_pq.verifier.update_crl(rev.crl);
+    }
     pool.clear(); // force new handshake to verify revoked cert fails at TLS/APQT layer
 
     let revoked_res = mesh_http::post_json_with_pq(
@@ -326,14 +336,14 @@ fn e2e_blind_pq_relay_challenge_and_e2e_delivery() {
     let inbox_a = root.join("inbox_a");
     let inbox_b = root.join("inbox_b");
 
-    // Bootstrap CA and issue certs for node-a (Admin) and node-b (Admin)
+    // Bootstrap TrustRing and issue certs for node-a (Admin) and node-b (Admin)
     let store_a = IdentityStore::new(&id_a_dir);
-    let (mut ca, _id_a, _cert_a) = store_a
-        .bootstrap_primary_admin("node-a", Some("relay-pq"))
+    let (mut auth, _id_a, _cert_a) = store_a
+        .bootstrap_or_load_admin("node-a", Some("relay-pq"))
         .unwrap();
     let store_b = IdentityStore::new(&id_b_dir);
     let id_b = store_b.load_or_create_node_identity().unwrap();
-    let cert_b = ca
+    let (cert_b, _) = auth
         .issue_node_cert(
             "node-b",
             NodeRole::Admin,
@@ -343,18 +353,18 @@ fn e2e_blind_pq_relay_challenge_and_e2e_delivery() {
             3600,
         )
         .unwrap();
+    store_a.save_admin_authority(&auth).unwrap();
     store_b
         .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
-            cluster_root: ca.root_pub().clone(),
+            trust_chain: auth.trust_chain(),
             node_cert: cert_b,
-            crl: ca.crl().clone(),
+            crl: auth.crl(),
             policy: None,
         })
         .unwrap();
 
     // Start strict PQ Relay server (requires ML-DSA-65 challenge-response & SealedDeliver/SealedReply!)
-    let verifier =
-        Arc::new(hive_auth::CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap());
+    let verifier = Arc::new(hive_auth::CertVerifier::new(auth.trust_chain(), auth.crl()).unwrap());
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let relay_thread = std::thread::spawn(move || {
@@ -464,14 +474,16 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
     let builder_inbox = root.join("inbox-builder");
     let debug_inbox = root.join("inbox-debug");
 
-    // 1. Bootstrap Cluster CA with 3-tier roles & tags:
+    // 1. Bootstrap TrustRing with 3-tier roles & tags:
     //    - mac-dev:     admin  + tag:dev
     //    - win-builder: worker + tag:builder
     //    - test-debug:  worker + tag:debug
-    let mut ca = hive_auth::ClusterCa::generate("three-tier-cluster").unwrap();
     let dev_store = IdentityStore::new(&dev_id_dir);
-    let dev_identity = dev_store.load_or_create_node_identity().unwrap();
-    let dev_cert = ca
+    let (mut auth, dev_identity, _) = dev_store
+        .bootstrap_or_load_admin("mac-dev", Some("three-tier-cluster"))
+        .unwrap();
+    // Re-issue dev cert carrying `tag:dev`
+    let (dev_cert, _) = auth
         .issue_node_cert(
             "mac-dev",
             NodeRole::Admin,
@@ -481,19 +493,19 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
             86_400,
         )
         .unwrap();
-    dev_store.save_cluster_ca(&ca).unwrap();
+    dev_store.save_admin_authority(&auth).unwrap();
     dev_store
         .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
-            cluster_root: ca.root_pub().clone(),
+            trust_chain: auth.trust_chain(),
             node_cert: dev_cert,
-            crl: ca.crl().clone(),
+            crl: auth.crl(),
             policy: None,
         })
         .unwrap();
 
     let builder_store = IdentityStore::new(&builder_id_dir);
     let builder_identity = builder_store.load_or_create_node_identity().unwrap();
-    let builder_cert = ca
+    let (builder_cert, _) = auth
         .issue_node_cert(
             "win-builder",
             NodeRole::Worker,
@@ -505,16 +517,16 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
         .unwrap();
     builder_store
         .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
-            cluster_root: ca.root_pub().clone(),
+            trust_chain: auth.trust_chain(),
             node_cert: builder_cert,
-            crl: ca.crl().clone(),
+            crl: auth.crl(),
             policy: None,
         })
         .unwrap();
 
     let debug_store = IdentityStore::new(&debug_id_dir);
     let debug_identity = debug_store.load_or_create_node_identity().unwrap();
-    let debug_cert = ca
+    let (debug_cert, _) = auth
         .issue_node_cert(
             "test-debug",
             NodeRole::Worker,
@@ -526,9 +538,9 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
         .unwrap();
     debug_store
         .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
-            cluster_root: ca.root_pub().clone(),
+            trust_chain: auth.trust_chain(),
             node_cert: debug_cert,
-            crl: ca.crl().clone(),
+            crl: auth.crl(),
             policy: None,
         })
         .unwrap();
@@ -594,8 +606,8 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // 2. Sign cluster-wide SignedPolicy with `dst` selectors on CA and push to peers over APQT/1!
-    let policy = ca
+    // 2. Sign cluster-wide SignedPolicy with `dst` selectors on dev admin and push to peers over APQT/1!
+    let policy = auth
         .sign_policy(vec![
             AclRule {
                 src: vec!["tag:dev".into()],
@@ -762,15 +774,15 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
     let id_nat_dir = root.join("id_nat");
 
     let store_admin = IdentityStore::new(&id_admin_dir);
-    let (mut ca, _, _) = store_admin
-        .bootstrap_primary_admin("mac-admin", Some("relay-tunnel"))
+    let (mut auth, _, _) = store_admin
+        .bootstrap_or_load_admin("mac-admin", Some("relay-tunnel"))
         .unwrap();
 
     let enroll_role =
-        |dir: &PathBuf, node_id: &str, role: NodeRole, ca: &mut hive_auth::ClusterCa| {
+        |dir: &PathBuf, node_id: &str, role: NodeRole, auth: &mut hive_auth::AdminAuthority| {
             let st = IdentityStore::new(dir);
             let id = st.load_or_create_node_identity().unwrap();
-            let cert = ca
+            let (cert, _) = auth
                 .issue_node_cert(
                     node_id,
                     role,
@@ -780,20 +792,33 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
                     3600,
                 )
                 .unwrap();
-            st.save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
-                cluster_root: ca.root_pub().clone(),
-                node_cert: cert,
-                crl: ca.crl().clone(),
-                policy: None,
-            })
-            .unwrap();
+            (st, cert)
         };
-    enroll_role(&id_worker_dir, "win-worker", NodeRole::Worker, &mut ca);
-    enroll_role(&id_nat_dir, "nat-node", NodeRole::Admin, &mut ca);
+    let (st_worker, cert_worker) =
+        enroll_role(&id_worker_dir, "win-worker", NodeRole::Worker, &mut auth);
+    let (st_nat, cert_nat) = enroll_role(&id_nat_dir, "nat-node", NodeRole::Admin, &mut auth);
+    let final_chain = auth.trust_chain();
+    let final_crl = auth.crl();
+    store_admin.save_admin_authority(&auth).unwrap();
+    st_worker
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            trust_chain: final_chain.clone(),
+            node_cert: cert_worker,
+            crl: final_crl.clone(),
+            policy: None,
+        })
+        .unwrap();
+    st_nat
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            trust_chain: final_chain.clone(),
+            node_cert: cert_nat,
+            crl: final_crl.clone(),
+            policy: None,
+        })
+        .unwrap();
 
     // Start blind PQ Relay server.
-    let verifier =
-        Arc::new(hive_auth::CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap());
+    let verifier = Arc::new(hive_auth::CertVerifier::new(final_chain, final_crl).unwrap());
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let relay_thread = std::thread::spawn(move || {
@@ -998,5 +1023,356 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
     drop(gw_admin);
     drop(gw_worker);
     drop(gw_nat2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_leaderless_multi_admin_founder_offline_and_revocation() {
+    let root = temp_dir("leaderless-multi-admin");
+    let id_a_dir = root.join("id-a");
+    let id_b_dir = root.join("id-b");
+    let id_c_dir = root.join("id-c");
+    let id_d_dir = root.join("id-d");
+
+    // 1. Founder `admin-a` bootstraps genesis TrustRing (epoch 1) and starts live gateway
+    let store_a = IdentityStore::new(&id_a_dir);
+    let _ = store_a
+        .bootstrap_or_load_admin("admin-a", Some("hive-no-leader"))
+        .unwrap();
+    let gw_a = HiveGateway::open(DaemonConfig {
+        node_id: "admin-a".into(),
+        inbox_dir: root.join("inbox-a"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        identity_dir: Some(id_a_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let addr_a = gw_a.mesh_local_addr().unwrap().to_string();
+
+    // 2. `admin-a` invites `admin-b` as peer-equal Admin over live `POST /v1/enroll` (epoch 1 -> 2)
+    let tkt_b = {
+        let auth_arc = gw_a.mesh_shared().unwrap().admin_authority().unwrap();
+        let mut auth = auth_arc.lock().unwrap();
+        let t = auth
+            .issue_ticket(&addr_a, None, NodeRole::Admin, vec!["vps".into()], 600, 1)
+            .unwrap();
+        store_a.save_admin_authority(&auth).unwrap();
+        t
+    };
+    let store_b = IdentityStore::new(&id_b_dir);
+    let id_b = store_b.load_or_create_node_identity().unwrap();
+    let req_b = cert::build_enroll_request(&tkt_b, "admin-b", &id_b).unwrap();
+    let resp_b = mesh_http::enroll_with_seed(&addr_a, &req_b, 5_000).unwrap();
+    let bundle_b = cert::open_enroll_response(&resp_b, &id_b, &tkt_b).unwrap();
+    assert_eq!(bundle_b.trust_chain.epoch(), 2);
+    store_b.save_enrolled_bundle(&bundle_b).unwrap();
+
+    // Start `admin-b` live gateway (it automatically loads its own AdminAuthority!)
+    let mut gw_b = HiveGateway::open(DaemonConfig {
+        node_id: "admin-b".into(),
+        inbox_dir: root.join("inbox-b"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        identity_dir: Some(id_b_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let addr_b = gw_b.mesh_local_addr().unwrap().to_string();
+    assert!(
+        gw_b.mesh_shared().unwrap().admin_authority().is_some(),
+        "enrolled peer-equal Admin must automatically have live AdminAuthority"
+    );
+
+    // 3. FOUNDER `admin-a` DIES / GOES COMPLETELY OFFLINE!
+    let pq_a = gw_a.mesh_shared().unwrap().pq_config().unwrap();
+    drop(gw_a);
+
+    // 4. While `admin-a` is dead, `admin-b` independently invites `worker-c` AND `admin-d`!
+    let (tkt_c, tkt_d) = {
+        let auth_arc = gw_b.mesh_shared().unwrap().admin_authority().unwrap();
+        let mut auth = auth_arc.lock().unwrap();
+        let tc = auth
+            .issue_ticket(&addr_b, None, NodeRole::Worker, vec!["edge".into()], 600, 1)
+            .unwrap();
+        let td = auth
+            .issue_ticket(
+                &addr_b,
+                None,
+                NodeRole::Admin,
+                vec!["backup".into()],
+                600,
+                1,
+            )
+            .unwrap();
+        store_b.save_admin_authority(&auth).unwrap();
+        (tc, td)
+    };
+
+    let store_c = IdentityStore::new(&id_c_dir);
+    let id_c = store_c.load_or_create_node_identity().unwrap();
+    let req_c = cert::build_enroll_request(&tkt_c, "worker-c", &id_c).unwrap();
+    let resp_c = mesh_http::enroll_with_seed(&addr_b, &req_c, 5_000).unwrap();
+    let bundle_c = cert::open_enroll_response(&resp_c, &id_c, &tkt_c).unwrap();
+    store_c.save_enrolled_bundle(&bundle_c).unwrap();
+
+    let store_d = IdentityStore::new(&id_d_dir);
+    let id_d = store_d.load_or_create_node_identity().unwrap();
+    let req_d = cert::build_enroll_request(&tkt_d, "admin-d", &id_d).unwrap();
+    let resp_d = mesh_http::enroll_with_seed(&addr_b, &req_d, 5_000).unwrap();
+    let bundle_d = cert::open_enroll_response(&resp_d, &id_d, &tkt_d).unwrap();
+    assert_eq!(bundle_d.trust_chain.epoch(), 3);
+    store_d.save_enrolled_bundle(&bundle_d).unwrap();
+
+    // Start `worker-c` (at epoch 2!) and `admin-d` (at epoch 3) pointing at `admin-b`.
+    let mut gw_c = HiveGateway::open(DaemonConfig {
+        node_id: "worker-c".into(),
+        inbox_dir: root.join("inbox-c"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        seeds: vec![format!("anixh://{addr_b}")],
+        identity_dir: Some(id_c_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut gw_d = HiveGateway::open(DaemonConfig {
+        node_id: "admin-d".into(),
+        inbox_dir: root.join("inbox-d"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        seeds: vec![format!("anixh://{addr_b}")],
+        identity_dir: Some(id_d_dir.clone()),
+        gossip_interval_ms: 200,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait for `worker-c` and `admin-d` to gossip with `admin-b`; `worker-c` auto-syncs to epoch 3!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        gw_b.step_once();
+        gw_c.step_once();
+        gw_d.step_once();
+        let c_epoch = gw_c
+            .mesh_shared()
+            .unwrap()
+            .pq_config()
+            .unwrap()
+            .verifier
+            .ring_epoch();
+        if c_epoch >= 3
+            && gw_b
+                .router()
+                .peer_states()
+                .iter()
+                .any(|p| p.card.id == "worker-c")
+            && gw_b
+                .router()
+                .peer_states()
+                .iter()
+                .any(|p| p.card.id == "admin-d")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        gw_c.mesh_shared()
+            .unwrap()
+            .pq_config()
+            .unwrap()
+            .verifier
+            .ring_epoch(),
+        3,
+        "worker-c must auto-sync TrustRing epoch 2 -> 3 over APQT/1 handshake"
+    );
+
+    // 5. `admin-d` (the 3rd admin!) revokes FOUNDING `admin-a` (epoch 3 -> 4, CRL rev 1 -> 2)!
+    let (rev_ring, rev_crl) = {
+        let auth_arc = gw_d.mesh_shared().unwrap().admin_authority().unwrap();
+        let mut auth = auth_arc.lock().unwrap();
+        let rev = auth.revoke_node("admin-a").unwrap();
+        store_d.save_admin_authority(&auth).unwrap();
+        (rev.new_ring.unwrap(), rev.crl)
+    };
+    assert_eq!(rev_ring.payload.epoch, 4);
+    let pq_d = gw_d.mesh_shared().unwrap().pq_config().unwrap();
+    mesh_http::push_trust_to_peer(&addr_b, &pq_d, None, &[rev_ring]).unwrap();
+    mesh_http::push_crl_to_peer(&addr_b, &pq_d, None, &rev_crl).unwrap();
+
+    // 6. Revoked founder `admin-a` trying to reconnect to `admin-b` is REJECTED,
+    //    while `admin-b` <-> `admin-d` <-> `worker-c` continue working seamlessly!
+    let pool_a = hive_auth::PqClientPool::new();
+    let res_a = mesh_http::post_json_with_pq(
+        &addr_b,
+        "/v1/gossip",
+        None,
+        Some(&pq_a),
+        Some(&pool_a),
+        b"{}",
+        5_000,
+    );
+    assert!(
+        res_a.is_err(),
+        "revoked founder admin-a must be rejected by surviving admins"
+    );
+
+    let ping_reply = send_envelope_wait(
+        &mut gw_d,
+        &mut gw_b,
+        &root.join("inbox-d"),
+        "peer://admin-b",
+        "surviving-admins-alive",
+    );
+    assert_eq!(ping_reply.headers.exit_code, Some(0));
+
+    drop(gw_b);
+    drop(gw_c);
+    drop(gw_d);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_blind_relay_nat_admin_enrollment() {
+    let root = temp_dir("relay-nat-enroll");
+    let id_admin_dir = root.join("id-nat-admin");
+    let id_edge_dir = root.join("id-edge-worker");
+
+    let store_admin = IdentityStore::new(&id_admin_dir);
+    let _ = store_admin
+        .bootstrap_or_load_admin("nat-admin", Some("relay-enroll-cluster"))
+        .unwrap();
+
+    // Start blind Relay server (no cluster verifier required for multi-tenant blind relay).
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub = RelayHub::new_pq(None, format!("http://{addr}"), None);
+            let app = build_relay_router(hub);
+            let _ = addr_tx.send(addr);
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let relay_addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let relay_url = format!("http://{relay_addr}");
+
+    // NAT-behind admin: NO direct TCP listener (`listen_addr: None`), outbound Relay WS only!
+    let mut gw_admin = HiveGateway::open(DaemonConfig {
+        node_id: "nat-admin".into(),
+        inbox_dir: root.join("inbox-nat-admin"),
+        listen_addr: None,
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: false,
+        identity_dir: Some(id_admin_dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        gw_admin.step_once();
+        if gw_admin
+            .mesh_shared()
+            .and_then(|s| s.relay_client())
+            .is_some_and(|r| r.is_connected())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        gw_admin
+            .mesh_shared()
+            .unwrap()
+            .relay_client()
+            .unwrap()
+            .is_connected()
+    );
+
+    // Issue ticket with empty `seed_addr` + `relay_url` -> forces Blind-E2E Relay enrollment!
+    let ticket = {
+        let auth_arc = gw_admin.mesh_shared().unwrap().admin_authority().unwrap();
+        let mut auth = auth_arc.lock().unwrap();
+        let t = auth
+            .issue_ticket(
+                "",
+                Some(relay_url.clone()),
+                NodeRole::Worker,
+                vec!["nat-edge".into()],
+                600,
+                1,
+            )
+            .unwrap();
+        store_admin.save_admin_authority(&auth).unwrap();
+        t
+    };
+    assert_eq!(ticket.payload.issuer_node_id.as_deref(), Some("nat-admin"));
+
+    // New edge worker enrolls purely through the Blind Relay (zero direct path to nat-admin)!
+    let store_edge = IdentityStore::new(&id_edge_dir);
+    let id_edge = store_edge.load_or_create_node_identity().unwrap();
+    let req_edge = cert::build_enroll_request(&ticket, "edge-worker", &id_edge).unwrap();
+    let resp_edge = mesh_http::enroll_via_relay(&relay_url, "nat-admin", &req_edge, 10_000)
+        .expect("blind-E2E enrollment through Relay must succeed");
+    let bundle_edge = cert::open_enroll_response(&resp_edge, &id_edge, &ticket).unwrap();
+    assert_eq!(bundle_edge.node_cert.payload.node_id, "edge-worker");
+    assert_eq!(bundle_edge.node_cert.payload.role, NodeRole::Worker);
+    store_edge.save_enrolled_bundle(&bundle_edge).unwrap();
+
+    // Start `edge-worker` connected to Relay and verify Blind-E2E messaging with `nat-admin`!
+    let mut gw_edge = HiveGateway::open(DaemonConfig {
+        node_id: "edge-worker".into(),
+        inbox_dir: root.join("inbox-edge"),
+        listen_addr: None,
+        relay_url: Some(relay_url),
+        direct_reachable: false,
+        identity_dir: Some(id_edge_dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline2 {
+        gw_admin.step_once();
+        gw_edge.step_once();
+        if gw_admin
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "edge-worker")
+            && gw_edge
+                .router()
+                .peer_states()
+                .iter()
+                .any(|p| p.card.id == "nat-admin")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let reply = send_envelope_wait(
+        &mut gw_admin,
+        &mut gw_edge,
+        &root.join("inbox-nat-admin"),
+        "peer://edge-worker",
+        "hello-nat-enrolled",
+    );
+    assert_eq!(reply.headers.exit_code, Some(0));
+
+    let _ = stop_tx.send(());
+    let _ = relay_thread.join();
+    drop(gw_admin);
+    drop(gw_edge);
     let _ = fs::remove_dir_all(&root);
 }

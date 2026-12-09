@@ -290,12 +290,20 @@ export interface IssuedCertDto {
   revoked: boolean;
 }
 
+export interface AdminMemberDto {
+  node_id: string;
+  key_fp: string;
+  added_at: number;
+}
+
 export interface HiveCertsResponseDto {
   ok: boolean;
   enrolled: boolean;
   is_ca?: boolean;
   cluster_id?: string;
   cluster_fp?: string;
+  ring_epoch?: number;
+  admins?: AdminMemberDto[];
   crl_rev?: number;
   revoked_nodes?: string[];
   local_cert?: {
@@ -331,6 +339,7 @@ export interface HivePolicyResponseDto {
   ok: boolean;
   is_ca?: boolean;
   cluster_fp?: string | null;
+  ring_epoch?: number;
   policy_rev: number;
   rules: AclRuleDto[];
   pushed_peers?: string[];

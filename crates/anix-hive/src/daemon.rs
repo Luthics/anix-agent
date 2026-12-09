@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_auth::{
-    AclEngine, AclRule, ClusterCa, IdentityStore, PqClientPool, PqServerConfig, VerifiedCaller,
+    AclEngine, AclRule, AdminAuthority, IdentityStore, PqClientPool, PqServerConfig, VerifiedCaller,
 };
 use hive_router::{
     Endpoint, HiveRouter, KEY_CANCEL_TARGET, KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_TRACE_ID,
@@ -288,7 +288,7 @@ impl HiveGateway {
             (None, Some(shared))
         };
 
-        let (pq_config, cluster_ca, identity_store) = load_pq_auth_for_node(
+        let (pq_config, admin_authority, identity_store) = load_pq_auth_for_node(
             &cfg.node_id,
             cfg.identity_dir.as_deref(),
             mesh_shared.clone(),
@@ -297,7 +297,7 @@ impl HiveGateway {
         if let Some(ref shared) = mesh_shared {
             shared.set_acl_rules(cfg.acl_rules.clone());
             shared.set_remote_envelope_tx(remote_envelope_tx.clone());
-            shared.set_pq_auth(pq_config.clone(), cluster_ca, identity_store);
+            shared.set_pq_auth(pq_config.clone(), admin_authority, identity_store);
         }
 
         let relay_client = cfg.relay_url.clone().map(|url| {
@@ -1003,7 +1003,7 @@ impl HiveGateway {
         self.cfg.identity_dir = reload.identity_dir;
         self.cfg.acl_rules = reload.acl_rules;
         self.acl = AclEngine::new(self.cfg.acl_rules.clone());
-        let (pq_config, cluster_ca, identity_store) = load_pq_auth_for_node(
+        let (pq_config, admin_authority, identity_store) = load_pq_auth_for_node(
             &self.cfg.node_id,
             self.cfg.identity_dir.as_deref(),
             self.mesh_shared.clone(),
@@ -1023,7 +1023,7 @@ impl HiveGateway {
         if let Some(ref shared) = self.mesh_shared {
             shared.set_token(self.cfg.token.clone());
             shared.set_acl_rules(self.cfg.acl_rules.clone());
-            shared.set_pq_auth(pq_config.clone(), cluster_ca, identity_store);
+            shared.set_pq_auth(pq_config.clone(), admin_authority, identity_store);
             let new_adv = self
                 .cfg
                 .advertise_addr
@@ -1928,11 +1928,12 @@ impl HiveGateway {
 
 type LoadedPqAuth = (
     Option<Arc<PqServerConfig>>,
-    Option<Arc<Mutex<ClusterCa>>>,
+    Option<Arc<Mutex<AdminAuthority>>>,
     Option<IdentityStore>,
 );
 
-/// Load enrolled Post-Quantum identity, verifier, and optional Cluster CA from disk.
+/// Load enrolled Post-Quantum identity, verifier, and peer-equal `AdminAuthority` (for any active
+/// `admin` node in the Cluster Trust Ring) from disk.
 ///
 /// When `explicit_dir` is `None`, loads from `~/.config/anix-agent/identity` ONLY if an enrolled
 /// certificate exists whose `node_id` matches `node_id` (preventing host keys from leaking into
@@ -1961,30 +1962,39 @@ fn load_pq_auth_for_node(
     let Ok(verifier) = store.load_verifier() else {
         return (None, None, None);
     };
+    let identity_arc = Arc::new(identity);
+    let cert_arc = Arc::new(cert);
+    let verifier_arc = Arc::new(verifier);
+
+    let persist_ring_store = store.clone();
     let persist_crl_store = store.clone();
     let persist_policy_store = store.clone();
     let shared_for_policy = mesh_shared;
     let pq_cfg = Arc::new(
-        PqServerConfig::new(Arc::new(identity), Arc::new(cert), Arc::new(verifier))
-            .with_crl_callback(move |crl| {
-                let _ = persist_crl_store.save_crl(crl);
-            })
-            .with_policy_callback(move |pol| {
-                let _ = persist_policy_store.save_policy(pol);
-                if let Some(ref shared) = shared_for_policy {
-                    shared.refresh_effective_acl();
-                }
-            }),
+        PqServerConfig::new(
+            Arc::clone(&identity_arc),
+            Arc::clone(&cert_arc),
+            Arc::clone(&verifier_arc),
+        )
+        .with_ring_callback(move |chain| {
+            let _ = persist_ring_store.save_trust_chain(chain);
+        })
+        .with_crl_callback(move |crl| {
+            let _ = persist_crl_store.save_crl(crl);
+        })
+        .with_policy_callback(move |pol| {
+            let _ = persist_policy_store.save_policy(pol);
+            if let Some(ref shared) = shared_for_policy {
+                shared.refresh_effective_acl();
+            }
+        }),
     );
-    let cluster_ca = if store.has_cluster_ca() {
-        store
-            .load_cluster_ca()
-            .ok()
-            .map(|ca| Arc::new(Mutex::new(ca)))
-    } else {
-        None
-    };
-    (Some(pq_cfg), cluster_ca, Some(store))
+    let admin_authority = store
+        .load_admin_authority(identity_arc, &cert_arc, verifier_arc)
+        .ok()
+        .flatten()
+        .map(|auth| Arc::new(Mutex::new(auth)));
+    (Some(pq_cfg), admin_authority, Some(store))
 }
 
 #[allow(clippy::too_many_arguments)]

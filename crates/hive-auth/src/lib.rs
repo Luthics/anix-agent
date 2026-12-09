@@ -15,10 +15,11 @@ pub mod web_auth;
 
 pub use acl::{AclDecision, AclEngine, AclRule, Action, NodeTarget, VerifiedCaller};
 pub use cert::{
-    CertVerifier, ClusterCa, ClusterRootPub, CrlPayload, EnrollRequest, EnrollResponse,
-    EnrollmentTicket, IdentityStore, IssuedCertRecord, NodeCert, NodeCertPayload, NodeIdentity,
-    NodeRole, PolicyPayload, SignedCrl, SignedPolicy, TicketPayload, default_identity_dir,
-    now_unix_secs,
+    AdminAuthority, AdminLedger, AdminMember, CertVerifier, CrlPayload, EnrollOutcome,
+    EnrollRequest, EnrollResponse, EnrolledBundle, EnrollmentTicket, IdentityStore,
+    IssuedCertRecord, NodeCert, NodeCertPayload, NodeIdentity, NodeRole, PolicyPayload,
+    RevokeOutcome, SignedCrl, SignedPolicy, SignedTrustRing, TicketPayload, TrustChain,
+    TrustRingPayload, default_identity_dir, now_unix_secs,
 };
 pub use crypto::{
     AuthError, KemKeypair, KemPublicKey, KeyAlg, SigningKeypair, SigningPublicKey, aead_open,

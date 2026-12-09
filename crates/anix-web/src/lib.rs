@@ -1694,7 +1694,21 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
 
     eprintln!("\n◈ anix-agent daemon shutting down...");
     hive_shutdown.store(true, Ordering::SeqCst);
+    if let Some(ref hs) = daemon_hive_state {
+        hs.mesh_shared.wakeup.notify();
+    }
+    // Bounded exit watchdog: ensure a stuck background thread (e.g. blocked TCP connect on
+    // Windows) can NEVER leave a zombie daemon process holding `host.lock` indefinitely.
+    let watchdog_sock = sock.path().to_path_buf();
+    let watchdog_web_sock = web_sock.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let _ = std::fs::remove_file(&watchdog_sock);
+        let _ = std::fs::remove_file(&watchdog_web_sock);
+        std::process::exit(0);
+    });
     engine.shutdown();
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
     for h in hive_threads {
         let _ = h.join();
     }

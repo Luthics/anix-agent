@@ -995,11 +995,16 @@ async fn api_hive_policy(
         .pq_config()
         .map(|p| p.verifier.policy_rev())
         .unwrap_or(0);
-    let is_ca = hive.mesh_shared.cluster_ca().is_some();
+    let is_ca = hive.mesh_shared.admin_authority().is_some();
     let cluster_fp = hive
         .mesh_shared
         .pq_config()
-        .map(|p| hive_auth::short_fp(&p.verifier.root_pub().cluster_fp));
+        .map(|p| hive_auth::short_fp(&p.verifier.cluster_fp()));
+    let ring_epoch = hive
+        .mesh_shared
+        .pq_config()
+        .map(|p| p.verifier.ring_epoch())
+        .unwrap_or(0);
     let signed_rules = hive
         .mesh_shared
         .pq_config()
@@ -1010,6 +1015,7 @@ async fn api_hive_policy(
         "ok": true,
         "is_ca": is_ca,
         "cluster_fp": cluster_fp,
+        "ring_epoch": ring_epoch,
         "policy_rev": policy_rev,
         "rules": rules,
     }))
@@ -1064,23 +1070,23 @@ async fn api_hive_create_invite(
                 .into_response();
         }
     };
-    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+    let Some(auth_arc) = hive.mesh_shared.admin_authority() else {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "This host is not the Cluster CA (run on the primary host)"
+                "error": "This host is not an active cluster admin (run on any admin node)"
             })),
         )
             .into_response();
     };
-    let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
+    if hive.mesh_shared.pq_config().is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": "PQ identity not initialized" })),
         )
             .into_response();
-    };
+    }
     let topo = hive.mesh_shared.topology_snapshot();
     let seed_addr = topo
         .advertise
@@ -1088,6 +1094,14 @@ async fn api_hive_create_invite(
         .or_else(|| topo.advertise.strip_prefix("hive://"))
         .unwrap_or(&topo.advertise)
         .to_owned();
+    let shareable_relay = topo
+        .relay_url
+        .as_deref()
+        .filter(|u| {
+            let low = u.to_ascii_lowercase();
+            !low.contains("127.0.0.1") && !low.contains("localhost") && !low.contains("[::1]")
+        })
+        .map(ToOwned::to_owned);
     let tags: Vec<String> = req
         .tags
         .into_iter()
@@ -1102,19 +1116,19 @@ async fn api_hive_create_invite(
         .unwrap_or_else(hive_auth::IdentityStore::default_store);
 
     let result = {
-        let Ok(mut ca) = ca_arc.lock() else {
+        let Ok(mut auth) = auth_arc.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        ca.issue_ticket(
+        auth.issue_ticket(
             seed_addr.clone(),
-            pq_cfg.identity.kem.public_key(),
+            shareable_relay.clone(),
             role,
             tags.clone(),
             ttl_secs,
             uses,
         )
         .and_then(|t| {
-            store.save_cluster_ca(&ca)?;
+            store.save_admin_authority(&auth)?;
             let encoded = t.encode_token()?;
             Ok((t, encoded))
         })
@@ -1130,6 +1144,7 @@ async fn api_hive_create_invite(
             "uses": uses,
             "expires_at": ticket.payload.expires_at,
             "seed_addr": seed_addr,
+            "relay_url": shareable_relay,
         }))
         .into_response(),
         Err(err) => (
@@ -1154,7 +1169,7 @@ async fn api_hive_certs(
     let Some(pq_cfg) = hive.mesh_shared.pq_config() else {
         return Json(serde_json::json!({ "ok": true, "enrolled": false })).into_response();
     };
-    let root = pq_cfg.verifier.root_pub();
+    let ring = pq_cfg.verifier.current_ring();
     let crl = pq_cfg.verifier.current_crl();
     let local_cert = &pq_cfg.cert.payload;
     let local_fp = pq_cfg
@@ -1165,12 +1180,13 @@ async fn api_hive_certs(
 
     let mut is_ca = false;
     let mut issued = Vec::new();
-    if let Some(ca_arc) = hive.mesh_shared.cluster_ca()
-        && let Ok(ca) = ca_arc.lock()
+    if let Some(auth_arc) = hive.mesh_shared.admin_authority()
+        && let Ok(auth) = auth_arc.lock()
     {
-        is_ca = true;
-        for rec in ca.issued_certs() {
-            let revoked = crl.payload.revoked_serials.contains(&rec.serial)
+        is_ca = auth.is_active_admin();
+        for rec in auth.issued_certs() {
+            let revoked = rec.revoked
+                || crl.payload.revoked_serials.contains(&rec.serial)
                 || crl
                     .payload
                     .revoked_nodes
@@ -1187,13 +1203,27 @@ async fn api_hive_certs(
             }));
         }
     }
+    let admins: Vec<_> = ring
+        .payload
+        .admins
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "node_id": a.node_id,
+                "key_fp": hive_auth::short_fp(&a.key_fp),
+                "added_at": a.added_at,
+            })
+        })
+        .collect();
 
     Json(serde_json::json!({
         "ok": true,
         "enrolled": true,
         "is_ca": is_ca,
-        "cluster_id": root.cluster_id,
-        "cluster_fp": hive_auth::short_fp(&root.cluster_fp),
+        "cluster_id": ring.payload.cluster_id,
+        "cluster_fp": hive_auth::short_fp(&ring.payload.cluster_fp),
+        "ring_epoch": ring.payload.epoch,
+        "admins": admins,
         "crl_rev": crl.payload.rev,
         "revoked_nodes": crl.payload.revoked_nodes,
         "local_cert": {
@@ -1237,12 +1267,12 @@ async fn api_hive_revoke(
         )
             .into_response();
     }
-    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+    let Some(auth_arc) = hive.mesh_shared.admin_authority() else {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "This host is not the Cluster CA"
+                "error": "This host is not an active cluster admin"
             })),
         )
             .into_response();
@@ -1254,29 +1284,19 @@ async fn api_hive_revoke(
         )
             .into_response();
     };
-    if pq_cfg.cert.payload.node_id.eq_ignore_ascii_case(&node_id) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "refusing to revoke the local primary CA node itself"
-            })),
-        )
-            .into_response();
-    }
     let store = hive
         .mesh_shared
         .identity_store()
         .unwrap_or_else(hive_auth::IdentityStore::default_store);
-    let crl = {
-        let Ok(mut ca) = ca_arc.lock() else {
+    let outcome = {
+        let Ok(mut auth) = auth_arc.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        match ca.revoke_node(&node_id).and_then(|c| {
-            store.save_cluster_ca(&ca)?;
-            Ok(c)
+        match auth.revoke_node(&node_id).and_then(|o| {
+            store.save_admin_authority(&auth)?;
+            Ok(o)
         }) {
-            Ok(c) => c,
+            Ok(o) => o,
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1286,25 +1306,39 @@ async fn api_hive_revoke(
             }
         }
     };
-    let _ = pq_cfg.verifier.update_crl(crl.clone());
+    let ring_updates: Vec<_> = outcome.new_ring.iter().cloned().collect();
+    if let Some(relay) = hive.mesh_shared.relay_client() {
+        relay.broadcast_trust_sync(&ring_updates, Some(&outcome.crl), None);
+    }
     let peers = hive.mesh_shared.topology_snapshot().peers;
     let pq_pool = hive.mesh_shared.pq_pool();
-    let crl_push = crl.clone();
+    let crl_push = outcome.crl.clone();
+    let ring_push = ring_updates;
     let target_revoked = node_id.clone();
     let pushed = tokio::task::spawn_blocking(move || {
         let mut ok_peers = Vec::new();
         for peer in &peers {
             if !peer.id.eq_ignore_ascii_case(&target_revoked)
                 && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
-                && anix_hive::mesh_http::push_crl_to_peer(
+            {
+                if !ring_push.is_empty() {
+                    let _ = anix_hive::mesh_http::push_trust_to_peer(
+                        &peer.endpoint,
+                        &pq_cfg,
+                        Some(&pq_pool),
+                        &ring_push,
+                    );
+                }
+                if anix_hive::mesh_http::push_crl_to_peer(
                     &peer.endpoint,
                     &pq_cfg,
                     Some(&pq_pool),
                     &crl_push,
                 )
                 .is_ok()
-            {
-                ok_peers.push(peer.id.clone());
+                {
+                    ok_peers.push(peer.id.clone());
+                }
             }
         }
         ok_peers
@@ -1315,7 +1349,8 @@ async fn api_hive_revoke(
     Json(serde_json::json!({
         "ok": true,
         "node_id": node_id,
-        "crl_rev": crl.payload.rev,
+        "ring_epoch": outcome.new_ring.as_ref().map(|r| r.payload.epoch),
+        "crl_rev": outcome.crl.payload.rev,
         "pushed_peers": pushed,
     }))
     .into_response()
@@ -1342,12 +1377,12 @@ async fn api_hive_apply_policy(
         )
             .into_response();
     };
-    let Some(ca_arc) = hive.mesh_shared.cluster_ca() else {
+    let Some(auth_arc) = hive.mesh_shared.admin_authority() else {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "This host is not the Cluster CA (run on the primary host)"
+                "error": "This host is not an active cluster admin (run on any admin node)"
             })),
         )
             .into_response();
@@ -1365,11 +1400,11 @@ async fn api_hive_apply_policy(
         .unwrap_or_else(hive_auth::IdentityStore::default_store);
 
     let policy = {
-        let Ok(mut ca) = ca_arc.lock() else {
+        let Ok(mut auth) = auth_arc.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        match ca.sign_policy(req.rules.clone()).and_then(|p| {
-            store.save_cluster_ca(&ca)?;
+        match auth.sign_policy(req.rules.clone()).and_then(|p| {
+            store.save_admin_authority(&auth)?;
             Ok(p)
         }) {
             Ok(p) => p,
@@ -1382,7 +1417,9 @@ async fn api_hive_apply_policy(
             }
         }
     };
-    let _ = pq_cfg.verifier.update_policy(policy.clone());
+    if let Some(relay) = hive.mesh_shared.relay_client() {
+        relay.broadcast_trust_sync(&[], None, Some(&policy));
+    }
     // Clear any stale duplicate local rules so SignedPolicy is the single source of truth.
     hive.mesh_shared.set_acl_rules(Vec::new());
     hive.mesh_shared.refresh_effective_acl();

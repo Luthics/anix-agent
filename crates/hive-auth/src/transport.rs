@@ -18,7 +18,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroize;
 
 use crate::acl::VerifiedCaller;
-use crate::cert::{CertVerifier, NodeCert, NodeIdentity, SignedCrl, SignedPolicy, now_unix_secs};
+use crate::cert::{
+    CertVerifier, NodeCert, NodeIdentity, SignedCrl, SignedPolicy, SignedTrustRing, TrustChain,
+    now_unix_secs,
+};
 use crate::crypto::{
     AuthError, KemKeypair, KemPublicKey, aead_open, aead_seal, ct_eq, hkdf_sha256, random_bytes,
     sha256,
@@ -39,6 +42,8 @@ const DOMAIN_CLIENT_AUTH: &[u8] = b"anix-apqt-v1-client-auth";
 const INFO_HS_KEYS: &[u8] = b"anix-apqt-v1-hs-keys";
 const INFO_APP_KEYS: &[u8] = b"anix-apqt-v1-app-keys";
 
+/// Callback invoked when a peer handshake delivers a newer valid [`TrustChain`].
+pub type RingUpdateCallback = Arc<dyn Fn(&TrustChain) + Send + Sync>;
 /// Callback invoked when a peer handshake delivers a newer valid [`SignedCrl`].
 pub type CrlUpdateCallback = Arc<dyn Fn(&SignedCrl) + Send + Sync>;
 /// Callback invoked when a peer handshake delivers a newer valid [`SignedPolicy`].
@@ -50,6 +55,8 @@ pub struct PqServerConfig {
     pub identity: Arc<NodeIdentity>,
     pub cert: Arc<NodeCert>,
     pub verifier: Arc<CertVerifier>,
+    /// Optional callback invoked when a peer handshake delivers a newer valid `TrustChain`.
+    pub on_ring_updated: Option<RingUpdateCallback>,
     /// Optional callback invoked when a peer handshake delivers a newer valid `SignedCrl`.
     pub on_crl_updated: Option<CrlUpdateCallback>,
     /// Optional callback invoked when a peer handshake delivers a newer valid `SignedPolicy`.
@@ -61,6 +68,7 @@ impl std::fmt::Debug for PqServerConfig {
         f.debug_struct("PqServerConfig")
             .field("node_id", &self.cert.payload.node_id)
             .field("role", &self.cert.payload.role)
+            .field("ring_epoch", &self.verifier.ring_epoch())
             .field("crl_rev", &self.verifier.crl_rev())
             .field("policy_rev", &self.verifier.policy_rev())
             .finish()
@@ -77,9 +85,18 @@ impl PqServerConfig {
             identity,
             cert,
             verifier,
+            on_ring_updated: None,
             on_crl_updated: None,
             on_policy_updated: None,
         }
+    }
+
+    pub fn with_ring_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&TrustChain) + Send + Sync + 'static,
+    {
+        self.on_ring_updated = Some(Arc::new(f));
+        self
     }
 
     pub fn with_crl_callback<F>(mut self, f: F) -> Self
@@ -96,6 +113,16 @@ impl PqServerConfig {
     {
         self.on_policy_updated = Some(Arc::new(f));
         self
+    }
+
+    fn apply_ring_updates(&self, updates: &[SignedTrustRing]) -> Result<(), AuthError> {
+        if !updates.is_empty()
+            && self.verifier.update_trust_ring(updates)?
+            && let Some(ref cb) = self.on_ring_updated
+        {
+            cb(&self.verifier.trust_chain());
+        }
+        Ok(())
     }
 
     fn apply_crl_update(&self, candidate: Option<SignedCrl>) -> Result<(), AuthError> {
@@ -131,6 +158,8 @@ struct ClientHello {
     client_nonce: [u8; 32],
     ephem_kem_ek: Vec<u8>,
     cluster_fp: String,
+    #[serde(default)]
+    ring_epoch: u64,
     crl_rev: u64,
     #[serde(default)]
     policy_rev: u64,
@@ -145,6 +174,10 @@ struct ServerHelloClear {
 #[derive(Debug, Serialize, Deserialize)]
 struct AuthFlight {
     cert: NodeCert,
+    #[serde(default)]
+    ring_epoch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ring_updates: Vec<SignedTrustRing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crl_update: Option<SignedCrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,7 +474,8 @@ pub fn connect_pq_sync<S: Read + Write>(
     let client_hello = ClientHello {
         client_nonce: random_bytes::<32>(),
         ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
-        cluster_fp: cfg.verifier.root_pub().cluster_fp.clone(),
+        cluster_fp: cfg.verifier.cluster_fp(),
+        ring_epoch: cfg.verifier.ring_epoch(),
         crl_rev: cfg.verifier.crl_rev(),
         policy_rev: cfg.verifier.policy_rev(),
     };
@@ -473,6 +507,7 @@ pub fn connect_pq_sync<S: Read + Write>(
     )?;
     let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
         .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
+    cfg.apply_ring_updates(&server_auth.ring_updates)?;
     cfg.apply_crl_update(server_auth.crl_update.clone())?;
     cfg.apply_policy_update(server_auth.policy_update.clone())?;
 
@@ -523,8 +558,15 @@ pub fn connect_pq_sync<S: Read + Write>(
     } else {
         None
     };
+    let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
+        cfg.verifier.ring_updates_since(server_auth.ring_epoch)
+    } else {
+        Vec::new()
+    };
     let client_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
+        ring_epoch: cfg.verifier.ring_epoch(),
+        ring_updates: client_ring_updates,
         crl_update: client_crl_update,
         policy_update: client_policy_update,
         sig_b64: client_sig,
@@ -578,9 +620,10 @@ pub fn accept_pq_sync<S: Read + Write>(
     let f1_bytes = read_sync_frame(&mut stream)?;
     let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
         .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
+    let local_cluster_fp = cfg.verifier.cluster_fp();
     if !ct_eq(
         client_hello.cluster_fp.as_bytes(),
-        cfg.verifier.root_pub().cluster_fp.as_bytes(),
+        local_cluster_fp.as_bytes(),
     ) {
         return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
     }
@@ -600,6 +643,11 @@ pub fn accept_pq_sync<S: Read + Write>(
     let hs_transcript = sha256(&hs_input);
     let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
 
+    let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
+        cfg.verifier.ring_updates_since(client_hello.ring_epoch)
+    } else {
+        Vec::new()
+    };
     let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
         Some(cfg.verifier.current_crl())
     } else {
@@ -617,6 +665,8 @@ pub fn accept_pq_sync<S: Read + Write>(
         .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
     let server_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
+        ring_epoch: cfg.verifier.ring_epoch(),
+        ring_updates,
         crl_update,
         policy_update,
         sig_b64: server_sig,
@@ -643,6 +693,7 @@ pub fn accept_pq_sync<S: Read + Write>(
     )?;
     let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
         .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
+    cfg.apply_ring_updates(&client_auth.ring_updates)?;
     cfg.apply_crl_update(client_auth.crl_update.clone())?;
     cfg.apply_policy_update(client_auth.policy_update.clone())?;
 
@@ -920,7 +971,8 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let client_hello = ClientHello {
         client_nonce: random_bytes::<32>(),
         ephem_kem_ek: ephem_kem.public_key().to_bytes().to_vec(),
-        cluster_fp: cfg.verifier.root_pub().cluster_fp.clone(),
+        cluster_fp: cfg.verifier.cluster_fp(),
+        ring_epoch: cfg.verifier.ring_epoch(),
         crl_rev: cfg.verifier.crl_rev(),
         policy_rev: cfg.verifier.policy_rev(),
     };
@@ -950,6 +1002,7 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     )?;
     let server_auth: AuthFlight = serde_json::from_slice(&f2b_plain)
         .map_err(|e| AuthError::Handshake(format!("decode server auth: {e}")))?;
+    cfg.apply_ring_updates(&server_auth.ring_updates)?;
     cfg.apply_crl_update(server_auth.crl_update.clone())?;
     cfg.apply_policy_update(server_auth.policy_update.clone())?;
 
@@ -999,8 +1052,15 @@ pub async fn connect_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         None
     };
+    let client_ring_updates = if cfg.verifier.ring_epoch() > server_auth.ring_epoch {
+        cfg.verifier.ring_updates_since(server_auth.ring_epoch)
+    } else {
+        Vec::new()
+    };
     let client_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
+        ring_epoch: cfg.verifier.ring_epoch(),
+        ring_updates: client_ring_updates,
         crl_update: client_crl_update,
         policy_update: client_policy_update,
         sig_b64: client_sig,
@@ -1058,9 +1118,10 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let f1_bytes = read_async_frame(&mut stream).await?;
     let client_hello: ClientHello = serde_json::from_slice(&f1_bytes)
         .map_err(|e| AuthError::Handshake(format!("decode client hello: {e}")))?;
+    let local_cluster_fp = cfg.verifier.cluster_fp();
     if !ct_eq(
         client_hello.cluster_fp.as_bytes(),
-        cfg.verifier.root_pub().cluster_fp.as_bytes(),
+        local_cluster_fp.as_bytes(),
     ) {
         return Err(AuthError::CertRejected("cluster_fp mismatch".into()));
     }
@@ -1080,6 +1141,11 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     let hs_transcript = sha256(&hs_input);
     let hs_keys = derive_directional_keys(&ss, &hs_transcript, INFO_HS_KEYS)?;
 
+    let ring_updates = if cfg.verifier.ring_epoch() > client_hello.ring_epoch {
+        cfg.verifier.ring_updates_since(client_hello.ring_epoch)
+    } else {
+        Vec::new()
+    };
     let crl_update = if cfg.verifier.crl_rev() > client_hello.crl_rev {
         Some(cfg.verifier.current_crl())
     } else {
@@ -1097,6 +1163,8 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
         .sign_domain_b64(DOMAIN_SERVER_AUTH, &server_digest);
     let server_auth = AuthFlight {
         cert: (*cfg.cert).clone(),
+        ring_epoch: cfg.verifier.ring_epoch(),
+        ring_updates,
         crl_update,
         policy_update,
         sig_b64: server_sig,
@@ -1122,6 +1190,7 @@ pub async fn accept_pq_async<S: AsyncRead + AsyncWrite + Unpin>(
     )?;
     let client_auth: AuthFlight = serde_json::from_slice(&f3_plain)
         .map_err(|e| AuthError::Handshake(format!("decode client auth: {e}")))?;
+    cfg.apply_ring_updates(&client_auth.ring_updates)?;
     cfg.apply_crl_update(client_auth.crl_update.clone())?;
     cfg.apply_policy_update(client_auth.policy_update.clone())?;
 
@@ -1427,26 +1496,22 @@ fn decode_chunked_body<R: Read>(stream: &mut R, mut buf: Vec<u8>) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cert::{ClusterCa, DEFAULT_CERT_TTL_SECS, NodeRole};
+    use crate::cert::{AdminAuthority, DEFAULT_CERT_TTL_SECS, IdentityStore, NodeRole};
     use std::net::TcpListener;
 
-    fn make_cluster_pair() -> (ClusterCa, PqServerConfig, PqServerConfig) {
-        let mut ca = ClusterCa::generate("pq-test").unwrap();
-        let id_a = Arc::new(NodeIdentity::generate());
+    fn make_cluster_pair() -> (AdminAuthority, PqServerConfig, PqServerConfig) {
+        let dir = std::env::temp_dir().join(format!(
+            "hive-apqt-test-{}",
+            crate::crypto::hex_encode(&random_bytes::<8>())
+        ));
+        let store = IdentityStore::new(&dir);
+        let (mut auth, id_a, cert_a) = store
+            .bootstrap_or_load_admin("node-a", Some("pq-test"))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         let id_b = Arc::new(NodeIdentity::generate());
-        let cert_a = Arc::new(
-            ca.issue_node_cert(
-                "node-a",
-                NodeRole::Admin,
-                vec!["mac".into()],
-                id_a.signing.public_key(),
-                id_a.kem.public_key(),
-                DEFAULT_CERT_TTL_SECS,
-            )
-            .unwrap(),
-        );
-        let cert_b = Arc::new(
-            ca.issue_node_cert(
+        let (cert_b, _) = auth
+            .issue_node_cert(
                 "node-b",
                 NodeRole::Worker,
                 vec!["gpu".into()],
@@ -1454,13 +1519,12 @@ mod tests {
                 id_b.kem.public_key(),
                 DEFAULT_CERT_TTL_SECS,
             )
-            .unwrap(),
-        );
-        let ver_a = Arc::new(CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap());
-        let ver_b = Arc::new(CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap());
-        let cfg_a = PqServerConfig::new(id_a, cert_a, ver_a);
-        let cfg_b = PqServerConfig::new(id_b, cert_b, ver_b);
-        (ca, cfg_a, cfg_b)
+            .unwrap();
+        let ver_a = Arc::clone(auth.verifier());
+        let ver_b = Arc::new(CertVerifier::new(auth.trust_chain(), auth.crl()).unwrap());
+        let cfg_a = PqServerConfig::new(id_a, Arc::new(cert_a), ver_a);
+        let cfg_b = PqServerConfig::new(id_b, Arc::new(cert_b), ver_b);
+        (auth, cfg_a, cfg_b)
     }
 
     #[test]
@@ -1492,8 +1556,8 @@ mod tests {
         handle.join().unwrap();
 
         // Now revoke `node-b` on server and verify next handshake is rejected!
-        let crl2 = ca.revoke_node("node-b").unwrap();
-        cfg_server.verifier.update_crl(crl2).unwrap();
+        let rev = ca.revoke_node("node-b").unwrap();
+        let _ = cfg_server.verifier.update_crl(rev.crl);
 
         let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr2 = listener2.local_addr().unwrap();

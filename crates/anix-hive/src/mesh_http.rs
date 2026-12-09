@@ -31,8 +31,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{
-    APQT_PREFACE, AclEngine, AclRule, Action, ClusterCa, EnrollRequest, IdentityStore, NodeTarget,
-    PqClientPool, PqServerConfig, SignedCrl, SignedPolicy, VerifiedCaller, accept_pq_async,
+    APQT_PREFACE, AclEngine, AclRule, Action, AdminAuthority, EnrollRequest, IdentityStore,
+    NodeTarget, PqClientPool, PqServerConfig, SignedCrl, SignedPolicy, SignedTrustRing,
+    VerifiedCaller, accept_pq_async,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use serde::{Deserialize, Serialize};
@@ -323,11 +324,11 @@ pub struct MeshSharedState {
     pub wakeup: Arc<WakeSignal>,
     workbench_web_sock: RwLock<Option<PathBuf>>,
     started_at: std::time::Instant,
-    /// Post-quantum node identity + cert + CRL-aware verifier (when enrolled).
+    /// Post-quantum node identity + cert + TrustRing/CRL-aware verifier (when enrolled).
     pq_config: RwLock<Option<Arc<PqServerConfig>>>,
-    /// Optional Cluster CA handle (present only on the CA/primary node for `POST /v1/enroll`).
-    cluster_ca: RwLock<Option<Arc<Mutex<ClusterCa>>>>,
-    /// Identity store used to persist CA ticket burns & CRL updates.
+    /// Peer-equal AdminAuthority handle (present on EVERY active `role = admin` node in TrustRing).
+    admin_authority: RwLock<Option<Arc<Mutex<AdminAuthority>>>>,
+    /// Identity store used to persist TrustRing, ticket burns, CRL, and ACL policy updates.
     identity_store: RwLock<Option<IdentityStore>>,
     /// P1 #4b Default-Deny Capability ACL engine (cluster `SignedPolicy` + local `hive.toml` rules).
     acl: RwLock<AclEngine>,
@@ -416,7 +417,7 @@ impl MeshSharedState {
             workbench_web_sock: RwLock::new(None),
             started_at: std::time::Instant::now(),
             pq_config: RwLock::new(None),
-            cluster_ca: RwLock::new(None),
+            admin_authority: RwLock::new(None),
             identity_store: RwLock::new(None),
             acl: RwLock::new(AclEngine::default()),
             local_acl_rules: RwLock::new(Vec::new()),
@@ -430,14 +431,14 @@ impl MeshSharedState {
     pub fn set_pq_auth(
         &self,
         pq_config: Option<Arc<PqServerConfig>>,
-        cluster_ca: Option<Arc<Mutex<ClusterCa>>>,
+        admin_authority: Option<Arc<Mutex<AdminAuthority>>>,
         identity_store: Option<IdentityStore>,
     ) {
         if let Ok(mut g) = self.pq_config.write() {
             *g = pq_config;
         }
-        if let Ok(mut g) = self.cluster_ca.write() {
-            *g = cluster_ca;
+        if let Ok(mut g) = self.admin_authority.write() {
+            *g = admin_authority;
         }
         if let Ok(mut g) = self.identity_store.write() {
             *g = identity_store;
@@ -450,8 +451,48 @@ impl MeshSharedState {
         self.pq_config.read().ok().and_then(|g| g.clone())
     }
 
-    pub fn cluster_ca(&self) -> Option<Arc<Mutex<ClusterCa>>> {
-        self.cluster_ca.read().ok().and_then(|g| g.clone())
+    pub fn admin_authority(&self) -> Option<Arc<Mutex<AdminAuthority>>> {
+        self.admin_authority.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Proactively push governance updates (`TrustRing`, `SignedCrl`, `SignedPolicy`) to all online
+    /// direct P2P peers (`APQT/1`) and Relay peers (Blind-E2E `SealedTunnel`).
+    pub fn broadcast_governance_update(
+        &self,
+        ring_updates: Vec<SignedTrustRing>,
+        crl: Option<SignedCrl>,
+        policy: Option<SignedPolicy>,
+    ) {
+        let Some(pq_cfg) = self.pq_config() else {
+            return;
+        };
+        if let Some(relay) = self.relay_client() {
+            relay.broadcast_trust_sync(&ring_updates, crl.as_ref(), policy.as_ref());
+        }
+        let topo = self.topology_snapshot();
+        let pq_pool = self.pq_pool();
+        let endpoints: Vec<String> = topo
+            .peers
+            .into_iter()
+            .filter(|p| p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://"))
+            .map(|p| p.endpoint)
+            .collect();
+        if endpoints.is_empty() {
+            return;
+        }
+        thread::spawn(move || {
+            for ep in endpoints {
+                if !ring_updates.is_empty() {
+                    let _ = push_trust_to_peer(&ep, &pq_cfg, Some(&pq_pool), &ring_updates);
+                }
+                if let Some(ref c) = crl {
+                    let _ = push_crl_to_peer(&ep, &pq_cfg, Some(&pq_pool), c);
+                }
+                if let Some(ref p) = policy {
+                    let _ = push_policy_to_peer(&ep, &pq_cfg, Some(&pq_pool), p);
+                }
+            }
+        });
     }
 
     pub fn identity_store(&self) -> Option<IdentityStore> {
@@ -695,6 +736,7 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .route("/join.md", get(handle_join_md))
         .route("/v1/health", get(handle_health))
         .route("/v1/enroll", post(handle_enroll))
+        .route("/v1/trust", get(handle_get_trust).post(handle_post_trust))
         .route("/v1/crl", get(handle_get_crl).post(handle_post_crl))
         .route(
             "/v1/policy",
@@ -761,16 +803,10 @@ fn authenticate_and_authorize(
 }
 
 async fn handle_enroll(State(state): State<Arc<MeshSharedState>>, body: Bytes) -> Response {
-    let Some(ca_arc) = state.cluster_ca() else {
+    let Some(auth_arc) = state.admin_authority() else {
         return json_err(
             StatusCode::NOT_FOUND,
-            "this node is not a Cluster CA (run `anix-agent hive invite` on the primary host)",
-        );
-    };
-    let Some(pq_cfg) = state.pq_config() else {
-        return json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "post-quantum identity not initialized on CA host",
+            "this node is not an active cluster admin (run `anix-agent hive auth invite` on any admin node)",
         );
     };
     let req: EnrollRequest = match serde_json::from_slice(&body) {
@@ -783,25 +819,114 @@ async fn handle_enroll(State(state): State<Arc<MeshSharedState>>, body: Bytes) -
         }
     };
     let res = {
-        let Ok(mut ca) = ca_arc.lock() else {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "CA lock poisoned");
+        let Ok(mut auth) = auth_arc.lock() else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "admin lock poisoned");
         };
-        let out = ca.process_enroll_request(&req, &pq_cfg.identity.kem);
+        let out = auth.process_enroll_request(&req);
         if out.is_ok()
             && let Some(store) = state.identity_store()
         {
-            let _ = store.save_cluster_ca(&ca);
+            let _ = store.save_admin_authority(&auth);
         }
         out
     };
     match res {
-        Ok((resp, _cert)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::to_vec(&resp).unwrap_or_default(),
-        )
-            .into_response(),
+        Ok(outcome) => {
+            if let Some(new_ring) = outcome.new_ring {
+                state.broadcast_governance_update(vec![new_ring], None, None);
+            }
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&outcome.response).unwrap_or_default(),
+            )
+                .into_response()
+        }
         Err(err) => json_err(StatusCode::FORBIDDEN, &err.to_string()),
+    }
+}
+
+async fn handle_get_trust(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshTopology,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let chain = pq_cfg.verifier.trust_chain();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&chain).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_post_trust(
+    State(state): State<Arc<MeshSharedState>>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        None,
+        &state,
+        &Action::MeshGossip,
+    ) {
+        return resp;
+    }
+    let Some(pq_cfg) = state.pq_config() else {
+        return json_err(StatusCode::NOT_FOUND, "PQ auth not enabled on this node");
+    };
+    let updates: Vec<SignedTrustRing> = match serde_json::from_slice(&body) {
+        Ok(u) => u,
+        Err(err) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!("bad SignedTrustRing list JSON: {err}"),
+            );
+        }
+    };
+    match pq_cfg.verifier.update_trust_ring(&updates) {
+        Ok(advanced) => {
+            if advanced {
+                let chain = pq_cfg.verifier.trust_chain();
+                if let Some(store) = state.identity_store() {
+                    let _ = store.save_trust_chain(&chain);
+                }
+                if let Some(ref cb) = pq_cfg.on_ring_updated {
+                    cb(&chain);
+                }
+            }
+            let payload = serde_json::json!({
+                "ok": true,
+                "advanced": advanced,
+                "ring_epoch": pq_cfg.verifier.ring_epoch(),
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            )
+                .into_response()
+        }
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
@@ -1887,16 +2012,31 @@ async fn serve_mesh_tcp_connection(
         };
 
     if peek_n == APQT_PREFACE.len() && &peek_buf == APQT_PREFACE {
+        let peer_disp = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "unknown".into());
         let Some(pq_cfg) = state.pq_config() else {
+            eprintln!(
+                "[anix-hive] APQT/1 connection from {peer_disp} rejected: PQ identity not initialized on this node"
+            );
             return;
         };
-        let Ok(pq_stream) = tokio::time::timeout(
+        let pq_stream = match tokio::time::timeout(
             Duration::from_secs(10),
             accept_pq_async(stream, &pq_cfg, false),
         )
         .await
-        .unwrap_or_else(|_| Err(hive_auth::AuthError::Handshake("handshake timeout".into()))) else {
-            return;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                eprintln!("[anix-hive] APQT/1 handshake rejected from {peer_disp}: {err}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("[anix-hive] APQT/1 handshake timed out from {peer_disp}");
+                return;
+            }
         };
         let verified_caller = pq_stream.peer().caller.clone();
         let conn_app = base_app
@@ -2137,7 +2277,7 @@ pub fn gossip_with_seed(
     gossip_with_seed_pq(seed_endpoint, token, None, None, mine)
 }
 
-/// Send an encrypted `EnrollRequest` to a seed CA's `POST /v1/enroll` endpoint.
+/// Send an encrypted `EnrollRequest` to an inviting admin's `POST /v1/enroll` endpoint.
 pub fn enroll_with_seed(
     seed_endpoint: &str,
     req: &EnrollRequest,
@@ -2154,6 +2294,56 @@ pub fn enroll_with_seed(
     }
     serde_json::from_slice::<hive_auth::EnrollResponse>(&resp_body)
         .map_err(|e| format!("invalid EnrollResponse from `{seed_endpoint}`: {e}"))
+}
+
+/// Send an encrypted `EnrollRequest` through a Blind-E2E Relay Hub (`POST /v1/relay/enroll/{node_id}`)
+/// when the inviting admin is behind NAT. The Relay cannot read the encrypted enrollment payload.
+pub fn enroll_via_relay(
+    relay_url: &str,
+    issuer_node_id: &str,
+    req: &EnrollRequest,
+    timeout_ms: u64,
+) -> Result<hive_auth::EnrollResponse, String> {
+    let payload =
+        serde_json::to_vec(req).map_err(|e| format!("failed encoding EnrollRequest JSON: {e}"))?;
+    let path = format!("/v1/relay/enroll/{issuer_node_id}");
+    let (status, resp_body) = post_json(relay_url, &path, None, &payload, timeout_ms)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "relay enrollment via `{relay_url}` -> `{issuer_node_id}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ));
+    }
+    serde_json::from_slice::<hive_auth::EnrollResponse>(&resp_body)
+        .map_err(|e| format!("invalid EnrollResponse from relay `{relay_url}`: {e}"))
+}
+
+/// Push signed `SignedTrustRing` transitions to a peer (`POST /v1/trust`) over `APQT/1`.
+pub fn push_trust_to_peer(
+    peer_endpoint: &str,
+    pq_cfg: &PqServerConfig,
+    pq_pool: Option<&PqClientPool>,
+    updates: &[SignedTrustRing],
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(updates)
+        .map_err(|e| format!("failed encoding SignedTrustRing JSON: {e}"))?;
+    let (status, resp_body) = post_json_with_pq(
+        peer_endpoint,
+        "/v1/trust",
+        None,
+        Some(pq_cfg),
+        pq_pool,
+        &payload,
+        5_000,
+    )?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "TrustRing push to `{peer_endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
 }
 
 /// Push a signed `SignedCrl` revocation update to a peer (`POST /v1/crl`) over `APQT/1`.

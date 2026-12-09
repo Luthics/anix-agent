@@ -18,17 +18,18 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::{SinkExt, StreamExt};
 use hive_auth::{
-    Action, CertVerifier, NodeCert, PqServerConfig, RelayChallenge, RelayRegisterProof,
-    RelaySealedEnvelope, RelaySessionCache, VerifiedCaller, ct_eq,
+    Action, CertVerifier, EnrollRequest, NodeCert, PqServerConfig, RelayChallenge,
+    RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache, SignedCrl, SignedPolicy,
+    SignedTrustRing, VerifiedCaller, ct_eq,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
 use http_body_util::{BodyExt, Full};
@@ -193,6 +194,17 @@ pub enum RelayFrame {
         from_node: String,
         to_node: String,
     },
+    /// Blind-E2E enrollment request forwarded by Relay to an online NAT-behind inviting admin.
+    EnrollForward {
+        req_id: String,
+        request: Box<EnrollRequest>,
+    },
+    /// Blind-E2E enrollment response returned by inviting admin to Relay HTTP caller.
+    EnrollReply {
+        req_id: String,
+        status: u16,
+        body: String,
+    },
     Deliver {
         from_node: String,
         to_node: String,
@@ -245,6 +257,15 @@ enum RelayTunnelPayload {
     },
     WsClose {
         stream_id: String,
+    },
+    /// Blind-E2E cluster governance update (`TrustRing`, `SignedCrl`, `SignedPolicy`).
+    TrustSync {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ring_updates: Vec<SignedTrustRing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crl: Option<SignedCrl>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<SignedPolicy>,
     },
 }
 
@@ -328,6 +349,7 @@ pub struct RelayHub {
     pub require_pq_auth: bool,
     next_conn_id: AtomicU64,
     nodes: RwLock<HashMap<String, ConnectedNode>>,
+    pending_enrolls: Mutex<HashMap<String, oneshot::Sender<(u16, String)>>>,
 }
 
 impl RelayHub {
@@ -348,6 +370,7 @@ impl RelayHub {
             require_pq_auth: true,
             next_conn_id: AtomicU64::new(1),
             nodes: RwLock::new(HashMap::new()),
+            pending_enrolls: Mutex::new(HashMap::new()),
         })
     }
 
@@ -447,8 +470,81 @@ pub fn build_relay_router(hub: Arc<RelayHub>) -> Router {
         .route("/join.md", get(relay_join_md))
         .route("/v1/health", get(relay_health))
         .route("/v1/relay/peers", get(relay_peers))
+        .route("/v1/relay/enroll/{node_id}", post(relay_enroll_handler))
         .route("/v1/relay/ws", get(relay_ws_handler))
         .with_state(hub)
+}
+
+/// Forward an already-encrypted `EnrollRequest` opaquely to an online inviting admin over its
+/// Relay WebSocket so NAT-behind admins can onboard new nodes without direct inbound ports.
+async fn relay_enroll_handler(
+    State(hub): State<Arc<RelayHub>>,
+    AxumPath(node_id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: EnrollRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("malformed EnrollRequest JSON: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let req_id = Uuid::new_v4().simple().to_string();
+    let (tx, rx) = oneshot::channel();
+    if let Ok(mut map) = hub.pending_enrolls.lock() {
+        map.insert(req_id.clone(), tx);
+    }
+    if let Err(err) = hub.forward_to(
+        &node_id,
+        RelayFrame::EnrollForward {
+            req_id: req_id.clone(),
+            request: Box::new(req),
+        },
+    ) {
+        if let Ok(mut map) = hub.pending_enrolls.lock() {
+            map.remove(&req_id);
+        }
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
+    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok((status, resp_body))) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(header::CONTENT_TYPE, "application/json")],
+            resp_body,
+        )
+            .into_response(),
+        Ok(Err(_)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("inviting admin `{node_id}` disconnected during enrollment")
+            })),
+        )
+            .into_response(),
+        Err(_) => {
+            if let Ok(mut map) = hub.pending_enrolls.lock() {
+                map.remove(&req_id);
+            }
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("enrollment timed out waiting for `{node_id}` via relay")
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn relay_health(State(hub): State<Arc<RelayHub>>) -> Response {
@@ -668,6 +764,20 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     },
                 );
             }
+            RelayFrame::EnrollReply {
+                req_id,
+                status,
+                body,
+            } => {
+                if registered_node.is_none() {
+                    continue;
+                }
+                if let Ok(mut map) = hub.pending_enrolls.lock()
+                    && let Some(tx) = map.remove(&req_id)
+                {
+                    let _ = tx.send((status, body));
+                }
+            }
             RelayFrame::Deliver { .. } => {
                 let _ = out_tx.send(RelayFrame::Error {
                     message: "relay requires E2E SealedDeliver frames".into(),
@@ -682,6 +792,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
             }
             RelayFrame::Challenge { .. }
             | RelayFrame::Directory { .. }
+            | RelayFrame::EnrollForward { .. }
             | RelayFrame::Error { .. } => {}
         }
     }
@@ -789,6 +900,36 @@ impl RelayClientHandle {
 
     pub fn clear_e2e_sessions(&self) {
         self.e2e_cache.clear();
+    }
+
+    /// Broadcast signed `TrustRing` / `SignedCrl` / `SignedPolicy` updates to all currently
+    /// connected Relay peers over Blind-E2E `SealedTunnel`.
+    pub fn broadcast_trust_sync(
+        &self,
+        ring_updates: &[SignedTrustRing],
+        crl: Option<&SignedCrl>,
+        policy: Option<&SignedPolicy>,
+    ) {
+        if !self.is_connected() || self.pq_config.is_none() {
+            return;
+        }
+        let peer_ids: Vec<String> = self
+            .peer_certs
+            .read()
+            .ok()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        if peer_ids.is_empty() {
+            return;
+        }
+        let payload = RelayTunnelPayload::TrustSync {
+            ring_updates: ring_updates.to_vec(),
+            crl: crl.cloned(),
+            policy: policy.cloned(),
+        };
+        for peer in peer_ids {
+            let _ = self.send_tunnel_payload(&peer, &payload);
+        }
     }
 
     fn send_tunnel_payload(
@@ -1477,7 +1618,109 @@ pub fn start_relay_client_pq(
                                                             let _ = tx.send(text);
                                                         }
                                                     }
+                                                    RelayTunnelPayload::TrustSync {
+                                                        ring_updates,
+                                                        crl,
+                                                        policy,
+                                                    } => {
+                                                        if !ring_updates.is_empty()
+                                                            && let Ok(true) = pq.verifier.update_trust_ring(&ring_updates)
+                                                        {
+                                                            let chain = pq.verifier.trust_chain();
+                                                            if let Some(ref shared) = mesh_shared
+                                                                && let Some(store) = shared.identity_store()
+                                                            {
+                                                                let _ = store.save_trust_chain(&chain);
+                                                            }
+                                                            if let Some(ref cb) = pq.on_ring_updated {
+                                                                cb(&chain);
+                                                            }
+                                                        }
+                                                        if let Some(c) = crl
+                                                            && let Ok(true) = pq.verifier.update_crl(c.clone())
+                                                        {
+                                                            if let Some(ref shared) = mesh_shared
+                                                                && let Some(store) = shared.identity_store()
+                                                            {
+                                                                let _ = store.save_crl(&c);
+                                                            }
+                                                            if let Some(ref cb) = pq.on_crl_updated {
+                                                                cb(&c);
+                                                            }
+                                                        }
+                                                        if let Some(p) = policy
+                                                            && let Ok(true) = pq.verifier.update_policy(p.clone())
+                                                        {
+                                                            if let Some(ref shared) = mesh_shared {
+                                                                if let Some(store) = shared.identity_store() {
+                                                                    let _ = store.save_policy(&p);
+                                                                }
+                                                                shared.refresh_effective_acl();
+                                                            }
+                                                            if let Some(ref cb) = pq.on_policy_updated {
+                                                                cb(&p);
+                                                            }
+                                                        }
+                                                    }
                                                 }
+                                            }
+                                            RelayFrame::EnrollForward { req_id, request } => {
+                                                let (status, body) = if let Some(ref shared) = mesh_shared {
+                                                    if let Some(auth_arc) = shared.admin_authority() {
+                                                        let res = {
+                                                            let Ok(mut auth) = auth_arc.lock() else {
+                                                                let _ = out_tx.send(RelayFrame::EnrollReply {
+                                                                    req_id,
+                                                                    status: 500,
+                                                                    body: r#"{"ok":false,"error":"admin lock poisoned"}"#.into(),
+                                                                });
+                                                                continue;
+                                                            };
+                                                            let out = auth.process_enroll_request(&request);
+                                                            if out.is_ok()
+                                                                && let Some(store) = shared.identity_store()
+                                                            {
+                                                                let _ = store.save_admin_authority(&auth);
+                                                            }
+                                                            out
+                                                        };
+                                                        match res {
+                                                            Ok(outcome) => {
+                                                                if let Some(new_ring) = outcome.new_ring {
+                                                                    shared.broadcast_governance_update(vec![new_ring], None, None);
+                                                                }
+                                                                (
+                                                                    200,
+                                                                    serde_json::to_string(&outcome.response)
+                                                                        .unwrap_or_default(),
+                                                                )
+                                                            }
+                                                            Err(err) => (
+                                                                403,
+                                                                serde_json::json!({
+                                                                    "ok": false,
+                                                                    "error": err.to_string(),
+                                                                })
+                                                                .to_string(),
+                                                            ),
+                                                        }
+                                                    } else {
+                                                        (
+                                                            404,
+                                                            r#"{"ok":false,"error":"target node is not an active cluster admin"}"#.into(),
+                                                        )
+                                                    }
+                                                } else {
+                                                    (
+                                                        503,
+                                                        r#"{"ok":false,"error":"mesh state unavailable"}"#.into(),
+                                                    )
+                                                };
+                                                let _ = out_tx.send(RelayFrame::EnrollReply {
+                                                    req_id,
+                                                    status,
+                                                    body,
+                                                });
                                             }
                                             RelayFrame::Deliver { from_node, mut envelope, .. } => {
                                                 if pq_config.is_some() {
@@ -1497,6 +1740,7 @@ pub fn start_relay_client_pq(
                                             }
                                             RelayFrame::Register { .. }
                                             | RelayFrame::RegisterAuth { .. }
+                                            | RelayFrame::EnrollReply { .. }
                                             | RelayFrame::Error { .. } => {}
                                         }
                                     }

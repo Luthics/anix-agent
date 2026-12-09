@@ -369,24 +369,21 @@ fn sealed_aad(from_node: &str, to_node: &str, key_id: &str, seq: u64) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cert::{ClusterCa, DEFAULT_CERT_TTL_SECS, NodeRole};
+    use crate::cert::{DEFAULT_CERT_TTL_SECS, IdentityStore, NodeRole};
 
     #[test]
     fn relay_challenge_and_blind_e2e_session_cache() {
-        let mut ca = ClusterCa::generate("relay-test").unwrap();
-        let id_a = NodeIdentity::generate();
-        let id_b = NodeIdentity::generate();
-        let cert_a = ca
-            .issue_node_cert(
-                "mac-a",
-                NodeRole::Admin,
-                vec![],
-                id_a.signing.public_key(),
-                id_a.kem.public_key(),
-                DEFAULT_CERT_TTL_SECS,
-            )
+        let dir = std::env::temp_dir().join(format!(
+            "hive-relay-e2e-test-{}",
+            crate::crypto::hex_encode(&random_bytes::<8>())
+        ));
+        let store = IdentityStore::new(&dir);
+        let (mut auth, id_a, cert_a) = store
+            .bootstrap_or_load_admin("mac-a", Some("relay-test"))
             .unwrap();
-        let cert_b = ca
+        let _ = std::fs::remove_dir_all(&dir);
+        let id_b = NodeIdentity::generate();
+        let (cert_b, _) = auth
             .issue_node_cert(
                 "win-b",
                 NodeRole::Worker,
@@ -396,7 +393,7 @@ mod tests {
                 DEFAULT_CERT_TTL_SECS,
             )
             .unwrap();
-        let verifier = CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap();
+        let verifier = CertVerifier::new(auth.trust_chain(), auth.crl()).unwrap();
 
         // 1. Relay challenge-response registration proof
         let ch = RelayChallenge::generate();

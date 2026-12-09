@@ -197,13 +197,13 @@ pub enum HiveAuthAction {
         #[arg(long, env = "ANIX_AGENT_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Inspect this node's Post-Quantum certificate, Cluster CA status, and issued/revoked devices.
+    /// Inspect this node's Post-Quantum certificate, Cluster Admin Trust Ring, and issued/revoked devices.
     Certs {
         /// Target `hive.toml` path (defaults to `~/.config/anix-hive/hive.toml`).
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Manage Cluster CA-signed global ACL policy (`SignedPolicy`) distributed across all nodes.
+    /// Manage admin-signed global ACL policy (`SignedPolicy`) distributed across all nodes.
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
@@ -366,7 +366,7 @@ pub enum PolicyAction {
         #[arg(short, long, env = "ANIX_HIVE_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Sign `[[acl]]` rules from `hive.toml` with the Cluster CA and push to all online peers over `APQT/1`.
+    /// Sign `[[acl]]` rules from `hive.toml` with this admin node and push to all online peers over `APQT/1`.
     Apply {
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -1324,10 +1324,10 @@ fn run_invite(
         }
     };
     let store = identity_store_for_cfg(&cfg);
-    let (mut ca, identity, _cert) = match store.bootstrap_primary_admin(&cfg.node_id, None) {
+    let (mut auth, _identity, _cert) = match store.bootstrap_or_load_admin(&cfg.node_id, None) {
         Ok(tuple) => tuple,
         Err(err) => {
-            eprintln!("anix-agent hive invite: failed initializing Cluster CA: {err}");
+            eprintln!("anix-agent hive invite: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -1336,9 +1336,17 @@ fn run_invite(
         .clone()
         .or_else(|| ifaces.first().map(|i| format!("{}:{port}", i.ip)))
         .unwrap_or_else(|| format!("127.0.0.1:{port}"));
-    let ticket = match ca.issue_ticket(
+    let shareable_relay = cfg
+        .relay
+        .as_deref()
+        .filter(|u| {
+            let low = u.to_ascii_lowercase();
+            !low.contains("127.0.0.1") && !low.contains("localhost") && !low.contains("[::1]")
+        })
+        .map(ToOwned::to_owned);
+    let ticket = match auth.issue_ticket(
         seed_addr.clone(),
-        identity.kem.public_key(),
+        shareable_relay.clone(),
         role,
         tags.clone(),
         ttl_secs,
@@ -1351,8 +1359,8 @@ fn run_invite(
         }
     };
     if !no_save {
-        if let Err(err) = store.save_cluster_ca(&ca) {
-            eprintln!("anix-agent hive invite: failed saving Cluster CA: {err}");
+        if let Err(err) = store.save_admin_authority(&auth) {
+            eprintln!("anix-agent hive invite: failed saving admin authority state: {err}");
             return ExitCode::FAILURE;
         }
         if dirty {
@@ -1399,10 +1407,15 @@ fn run_invite(
         cfg.node_id
     );
     println!(
-        "  cluster: {} ({})",
-        ca.cluster_id(),
-        hive_auth::short_fp(&ca.root_pub().cluster_fp)
+        "  cluster: {} ({}) · ring_epoch={} · admins={}",
+        auth.cluster_id(),
+        hive_auth::short_fp(&auth.cluster_fp()),
+        auth.verifier().ring_epoch(),
+        auth.verifier().current_ring().payload.admins.len(),
     );
+    if let Some(ref relay) = shareable_relay {
+        println!("  relay:   {relay} (NAT enrollment fallback enabled)");
+    }
     println!(
         "  ticket:  role={} · uses={} · ttl={}s · seed=anixh://{seed_addr}",
         role.as_str(),
@@ -1513,16 +1526,41 @@ fn run_join(
                     return ExitCode::FAILURE;
                 }
             };
-            let seed_uri = if ticket.payload.seed_addr.contains("://") {
+            let seed_uri = if ticket.payload.seed_addr.is_empty() {
+                String::new()
+            } else if ticket.payload.seed_addr.contains("://") {
                 ticket.payload.seed_addr.clone()
             } else {
                 format!("anixh://{}", ticket.payload.seed_addr)
             };
-            let resp = match mesh_http::enroll_with_seed(&seed_uri, &req, 15_000) {
+            let direct_res = if !seed_uri.is_empty() {
+                mesh_http::enroll_with_seed(&seed_uri, &req, 10_000)
+            } else {
+                Err("no direct seed_addr in ticket".into())
+            };
+            let resp = match direct_res {
                 Ok(r) => r,
-                Err(err) => {
-                    eprintln!("anix-agent hive join: {err}");
-                    return ExitCode::FAILURE;
+                Err(direct_err) => {
+                    if let (Some(relay_url), Some(issuer_node)) = (
+                        ticket.payload.relay_url.as_deref(),
+                        ticket.payload.issuer_node_id.as_deref(),
+                    ) {
+                        match mesh_http::enroll_via_relay(relay_url, issuer_node, &req, 15_000) {
+                            Ok(r) => {
+                                joined_mode = "pq-enrolled (via blind-E2E relay)";
+                                r
+                            }
+                            Err(relay_err) => {
+                                eprintln!(
+                                    "anix-agent hive join: direct enroll failed ({direct_err}); relay enroll also failed ({relay_err})"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        eprintln!("anix-agent hive join: {direct_err}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             };
             let bundle = match hive_auth::cert::open_enroll_response(&resp, &identity, &ticket) {
@@ -1536,22 +1574,29 @@ fn run_join(
                 eprintln!("anix-agent hive join: failed saving enrolled certificate: {err}");
                 return ExitCode::FAILURE;
             }
-            if let Ok(hp) = mesh_http::parse_mesh_host_port(&seed_uri) {
-                p2p_target_hp = Some(hp);
+            if !seed_uri.is_empty() {
+                if let Ok(hp) = mesh_http::parse_mesh_host_port(&seed_uri) {
+                    p2p_target_hp = Some(hp);
+                }
+                if !cfg.seeds.iter().any(|s| s == &seed_uri) {
+                    cfg.seeds.push(seed_uri);
+                }
             }
-            if !cfg.seeds.iter().any(|s| s == &seed_uri) {
-                cfg.seeds.push(seed_uri);
+            if cfg.relay.is_none()
+                && let Some(ref relay_url) = ticket.payload.relay_url
+            {
+                cfg.relay = Some(relay_url.clone());
             }
             cfg.token = None;
             enrolled_summary = Some((
-                bundle.cluster_root.cluster_id.clone(),
-                hive_auth::short_fp(&bundle.cluster_root.cluster_fp),
+                bundle.trust_chain.cluster_id().to_owned(),
+                hive_auth::short_fp(bundle.trust_chain.cluster_fp()),
                 bundle.node_cert.payload.role.as_str().to_owned(),
                 hive_auth::short_fp(identity.signing.public_key().fingerprint_hex()),
             ));
         } else if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
             eprintln!(
-                "anix-agent hive join: legacy plaintext/token `anixh://` join has been removed; generate a Post-Quantum enrollment ticket via `anix-agent hive auth invite` on the primary host and run `anix-agent hive join <anixjoin1_...>`"
+                "anix-agent hive join: legacy plaintext/token `anixh://` join has been removed; generate a Post-Quantum enrollment ticket via `anix-agent hive auth invite` on any admin node and run `anix-agent hive join <anixjoin1_...>`"
             );
             return ExitCode::from(2);
         } else {
@@ -1720,63 +1765,92 @@ fn run_revoke(node_id: String, config: Option<PathBuf>, socket: Option<PathBuf>)
         .map(identity_store_for_cfg)
         .unwrap_or_else(hive_auth::IdentityStore::default_store);
 
-    if !store.has_cluster_ca() {
+    if !store.has_enrolled_identity() {
         eprintln!(
-            "anix-agent hive revoke: no Cluster CA found in `{}` (run this command on the primary CA host)",
+            "anix-agent hive revoke: this node is not enrolled in any cluster (`{}`)",
             store.dir().display()
         );
         return ExitCode::FAILURE;
     }
-    let mut ca = match store.load_cluster_ca() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("anix-agent hive revoke: failed loading Cluster CA: {err}");
+    let (mut auth, id, cert) = match (
+        store.load_or_create_node_identity(),
+        store.load_node_cert(),
+        store.load_verifier(),
+    ) {
+        (Ok(id), Ok(cert), Ok(ver)) => {
+            let id_arc = std::sync::Arc::new(id);
+            let ver_arc = std::sync::Arc::new(ver);
+            match store.load_admin_authority(std::sync::Arc::clone(&id_arc), &cert, ver_arc) {
+                Ok(Some(a)) => (a, id_arc, cert),
+                Ok(None) => {
+                    eprintln!(
+                        "anix-agent hive revoke: this node (`{}`) is not an active admin in the Cluster Trust Ring; run on any `admin` node",
+                        cert.payload.node_id
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("anix-agent hive revoke: failed loading admin authority: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            eprintln!("anix-agent hive revoke: failed loading local PQ identity: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let crl = match ca.revoke_node(&node_id) {
-        Ok(c) => c,
+    let outcome = match auth.revoke_node(&node_id) {
+        Ok(o) => o,
         Err(err) => {
             eprintln!("anix-agent hive revoke: {err}");
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = store.save_cluster_ca(&ca) {
-        eprintln!("anix-agent hive revoke: failed saving updated CA/CRL: {err}");
+    if let Err(err) = store.save_admin_authority(&auth) {
+        eprintln!("anix-agent hive revoke: failed saving updated TrustRing/CRL: {err}");
         return ExitCode::FAILURE;
     }
-    // Hot-reload local daemon so it immediately enforces the bumped CRL.
+    // Hot-reload local daemon so it immediately enforces the bumped TrustRing & CRL.
     let _ = sync_or_start_daemon(&cfg_path, socket.clone());
 
-    // Proactively push the signed CRL to all currently online P2P peers.
+    // Proactively push updated TrustRing + signed CRL to all currently online P2P peers.
     let mut pushed = 0usize;
-    if let Ok(info) = fetch_live_daemon_info(socket)
-        && let (Ok(id), Ok(cert), Ok(ver)) = (
-            store.load_or_create_node_identity(),
-            store.load_node_cert(),
-            store.load_verifier(),
-        )
-    {
+    if let Ok(info) = fetch_live_daemon_info(socket) {
         let pq_cfg = hive_auth::PqServerConfig::new(
-            std::sync::Arc::new(id),
+            id,
             std::sync::Arc::new(cert),
-            std::sync::Arc::new(ver),
+            std::sync::Arc::clone(auth.verifier()),
         );
+        let ring_updates: Vec<_> = outcome.new_ring.iter().cloned().collect();
         for peer in &info.topology.peers {
             if !peer.id.eq_ignore_ascii_case(&node_id)
                 && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
-                && mesh_http::push_crl_to_peer(&peer.endpoint, &pq_cfg, None, &crl).is_ok()
             {
-                pushed += 1;
+                if !ring_updates.is_empty() {
+                    let _ =
+                        mesh_http::push_trust_to_peer(&peer.endpoint, &pq_cfg, None, &ring_updates);
+                }
+                if mesh_http::push_crl_to_peer(&peer.endpoint, &pq_cfg, None, &outcome.crl).is_ok()
+                {
+                    pushed += 1;
+                }
             }
         }
     }
 
     println!("◈ revoked node `{node_id}`");
+    if let Some(ref ring) = outcome.new_ring {
+        println!(
+            "  trust:   ring_epoch={} (removed from admin Trust Ring; {} admin(s) remaining)",
+            ring.payload.epoch,
+            ring.payload.admins.len()
+        );
+    }
     println!(
         "  crl_rev: {} (revoked_nodes={})",
-        crl.payload.rev,
-        crl.payload.revoked_nodes.len()
+        outcome.crl.payload.rev,
+        outcome.crl.payload.revoked_nodes.len()
     );
     println!(
         "  pushed:  {pushed} online peer(s) updated immediately (remaining peers sync on next handshake)"
@@ -1798,23 +1872,25 @@ fn run_certs(config: Option<PathBuf>) -> ExitCode {
     println!("◈ anix-agent hive certs  ({})", store.dir().display());
     if !store.has_enrolled_identity() {
         println!(
-            "  status: not enrolled (run `anix-agent hive auth invite` on primary host or `anix-agent hive join <ticket>`)"
+            "  status: not enrolled (run `anix-agent hive auth invite` on any admin node or `anix-agent hive join <ticket>`)"
         );
         return ExitCode::SUCCESS;
     }
-    if let (Ok(root), Ok(cert), Ok(crl)) = (
-        store.load_cluster_root(),
+    if let (Ok(chain), Ok(cert), Ok(crl)) = (
+        store.load_trust_chain(),
         store.load_node_cert(),
         store.load_crl(),
     ) {
+        let latest = chain.latest();
         let key_fp = cert
             .key_fingerprint()
             .map(|f| hive_auth::short_fp(&f))
             .unwrap_or_else(|_| "unknown".into());
         println!(
-            "  cluster: {} ({})",
-            root.cluster_id,
-            hive_auth::short_fp(&root.cluster_fp)
+            "  cluster: {} ({}) · ring_epoch={}",
+            chain.cluster_id(),
+            hive_auth::short_fp(chain.cluster_fp()),
+            chain.epoch()
         );
         println!(
             "  local:   node={} · role={} · serial={} · key={} · alg={}+{}",
@@ -1833,31 +1909,63 @@ fn run_certs(config: Option<PathBuf>) -> ExitCode {
             crl.payload.rev,
             crl.payload.revoked_nodes.join(", ")
         );
-    }
-
-    if store.has_cluster_ca()
-        && let Ok(ca) = store.load_cluster_ca()
-    {
         println!();
         println!(
-            "  Cluster CA issued certificates ({}):",
-            ca.issued_certs().len()
+            "  Cluster Admin Trust Ring ({} peer-equal admin(s)):",
+            latest.payload.admins.len()
         );
-        for rec in ca.issued_certs() {
-            let status = if rec.revoked { "REVOKED" } else { "active" };
-            let tags_s = if rec.tags.is_empty() {
-                String::new()
+        for adm in &latest.payload.admins {
+            let marker = if adm.node_id.eq_ignore_ascii_case(&cert.payload.node_id) {
+                " (this node)"
             } else {
-                format!(" tags=[{}]", rec.tags.join(","))
+                ""
             };
             println!(
-                "    #{:<3} {:<20} {:<8} {:<8} {}{tags_s}",
-                rec.serial,
-                rec.node_id,
-                rec.role.as_str(),
-                status,
-                hive_auth::short_fp(&rec.key_fp),
+                "    - {:<20} {}{marker}",
+                adm.node_id,
+                hive_auth::short_fp(&adm.key_fp)
             );
+        }
+    }
+
+    if let Ok(ledger) = store.load_admin_ledger()
+        && let Ok(crl) = store.load_crl()
+        && let Ok(ver) = store.load_verifier()
+        && let Ok(id) = store.load_or_create_node_identity()
+        && let Ok(cert) = store.load_node_cert()
+        && let Ok(Some(auth)) =
+            store.load_admin_authority(std::sync::Arc::new(id), &cert, std::sync::Arc::new(ver))
+    {
+        let _ = ledger;
+        if !auth.issued_certs().is_empty() {
+            println!();
+            println!(
+                "  Locally issued certificates ({}):",
+                auth.issued_certs().len()
+            );
+            for rec in auth.issued_certs() {
+                let revoked = rec.revoked
+                    || crl.payload.revoked_serials.contains(&rec.serial)
+                    || crl
+                        .payload
+                        .revoked_nodes
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&rec.node_id));
+                let status = if revoked { "REVOKED" } else { "active" };
+                let tags_s = if rec.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" tags=[{}]", rec.tags.join(","))
+                };
+                println!(
+                    "    #{:<20} {:<18} {:<8} {:<8} {}{tags_s}",
+                    rec.serial,
+                    rec.node_id,
+                    rec.role.as_str(),
+                    status,
+                    hive_auth::short_fp(&rec.key_fp),
+                );
+            }
         }
     }
     ExitCode::SUCCESS
@@ -2509,29 +2617,52 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
         }
     };
     let store = identity_store_for_cfg(&cfg);
-    if !store.has_cluster_ca() {
+    if !store.has_enrolled_identity() {
         eprintln!(
-            "anix-agent hive policy apply: no Cluster CA found in `{}` (run this on the primary CA host)",
+            "anix-agent hive policy apply: this node is not enrolled in any cluster (`{}`)",
             store.dir().display()
         );
         return ExitCode::FAILURE;
     }
-    let mut ca = match store.load_cluster_ca() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("anix-agent hive policy apply: failed loading Cluster CA: {err}");
+    let (mut auth, id, cert) = match (
+        store.load_or_create_node_identity(),
+        store.load_node_cert(),
+        store.load_verifier(),
+    ) {
+        (Ok(id), Ok(cert), Ok(ver)) => {
+            let id_arc = std::sync::Arc::new(id);
+            let ver_arc = std::sync::Arc::new(ver);
+            match store.load_admin_authority(std::sync::Arc::clone(&id_arc), &cert, ver_arc) {
+                Ok(Some(a)) => (a, id_arc, cert),
+                Ok(None) => {
+                    eprintln!(
+                        "anix-agent hive policy apply: this node (`{}`) is not an active admin in the Cluster Trust Ring; run on any `admin` node",
+                        cert.payload.node_id
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "anix-agent hive policy apply: failed loading admin authority: {err}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            eprintln!("anix-agent hive policy apply: failed loading local PQ identity: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let policy = match ca.sign_policy(cfg.acl.clone()) {
+    let policy = match auth.sign_policy(cfg.acl.clone()) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("anix-agent hive policy apply: failed signing policy: {err}");
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = store.save_cluster_ca(&ca) {
-        eprintln!("anix-agent hive policy apply: failed saving CA/policy: {err}");
+    if let Err(err) = store.save_admin_authority(&auth) {
+        eprintln!("anix-agent hive policy apply: failed saving policy: {err}");
         return ExitCode::FAILURE;
     }
     // Hot-reload local daemon so it immediately enforces the signed policy.
@@ -2540,17 +2671,11 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
     // Push SignedPolicy proactively to all online P2P peers over APQT/1.
     let mut pushed = Vec::new();
     let mut failed = Vec::new();
-    if let Ok(info) = fetch_live_daemon_info(socket)
-        && let (Ok(id), Ok(cert), Ok(ver)) = (
-            store.load_or_create_node_identity(),
-            store.load_node_cert(),
-            store.load_verifier(),
-        )
-    {
+    if let Ok(info) = fetch_live_daemon_info(socket) {
         let pq_cfg = hive_auth::PqServerConfig::new(
-            std::sync::Arc::new(id),
+            id,
             std::sync::Arc::new(cert),
-            std::sync::Arc::new(ver),
+            std::sync::Arc::clone(auth.verifier()),
         );
         for peer in &info.topology.peers {
             if peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://") {

@@ -271,7 +271,7 @@ export function SecurityModal({
                   fontSize: 11,
                   padding: '1px 6px',
                   borderRadius: 6,
-                  background: 'var(--dsw-alias-bg-secondary)',
+                  background: 'var(--dsw-alias-bg-layer-2)',
                   color: 'var(--dsw-alias-label-tertiary)',
                 }}
               >
@@ -301,7 +301,7 @@ export function SecurityModal({
             display: 'flex',
             gap: 6,
             padding: '8px 16px',
-            borderBottom: '1px solid var(--dsw-alias-border-primary)',
+            borderBottom: '1px solid var(--dsw-alias-border-l3)',
           }}
         >
           <button
@@ -351,8 +351,8 @@ export function SecurityModal({
                   style={{
                     padding: 12,
                     borderRadius: 10,
-                    border: '1px solid var(--dsw-alias-border-primary)',
-                    background: 'var(--dsw-alias-bg-secondary)',
+                    border: '1px solid var(--dsw-alias-border-l3)',
+                    background: 'var(--dsw-alias-bg-layer-2)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 10,
@@ -448,8 +448,8 @@ export function SecurityModal({
                         gap: 8,
                         padding: '8px 10px',
                         borderRadius: 8,
-                        background: 'var(--dsw-alias-bg-primary)',
-                        border: '1px solid var(--dsw-alias-border-primary)',
+                        background: 'var(--dsw-alias-bg-layer-1)',
+                        border: '1px solid var(--dsw-alias-border-l3)',
                       }}
                     >
                       <code
@@ -477,8 +477,56 @@ export function SecurityModal({
                 </div>
               ) : (
                 <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                  This node is a member node (not the primary Cluster CA). Open the primary CA
-                  host&apos;s WebUI to issue invite tickets or revoke certificates.
+                  This node is a non-admin member ({certs?.local_cert?.role ?? 'worker'}). Switch to
+                  any peer-equal <code>admin</code> node in the Cluster Trust Ring to issue invite
+                  tickets or revoke certificates.
+                </div>
+              )}
+
+              {/* Cluster Admin Trust Ring (leaderless peer-equal admins) */}
+              {(certs?.admins ?? []).length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span>Admin Trust Ring ({certs?.admins?.length ?? 0} peer-equal)</span>
+                    {certs?.ring_epoch != null && (
+                      <span
+                        style={{
+                          fontWeight: 400,
+                          fontSize: 11.5,
+                          color: 'var(--dsw-alias-label-tertiary)',
+                        }}
+                      >
+                        epoch={certs.ring_epoch}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {(certs?.admins ?? []).map((adm) => (
+                      <span
+                        key={adm.key_fp}
+                        style={{
+                          fontSize: 12,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--dsw-alias-border-l3)',
+                          background: 'var(--dsw-alias-bg-layer-2)',
+                        }}
+                      >
+                        <b>{adm.node_id}</b>{' '}
+                        <code style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
+                          {adm.key_fp}
+                        </code>
+                      </span>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -494,7 +542,7 @@ export function SecurityModal({
                   }}
                 >
                   <span>
-                    Cluster Certificates ({certs?.issued?.length ?? (certs?.local_cert ? 1 : 0)})
+                    Locally Issued Certificates ({certs?.issued?.length ?? (certs?.local_cert ? 1 : 0)})
                   </span>
                   {certs?.crl_rev != null && (
                     <span style={{ fontWeight: 400, fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
@@ -508,7 +556,7 @@ export function SecurityModal({
                     style={{
                       padding: '8px 10px',
                       borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-primary)',
+                      border: '1px solid var(--dsw-alias-border-l3)',
                       fontSize: 12.5,
                     }}
                   >
@@ -529,7 +577,7 @@ export function SecurityModal({
                         gap: 10,
                         padding: '8px 10px',
                         borderRadius: 8,
-                        border: '1px solid var(--dsw-alias-border-primary)',
+                        border: '1px solid var(--dsw-alias-border-l3)',
                         opacity: rec.revoked ? 0.55 : 1,
                       }}
                     >
@@ -543,7 +591,7 @@ export function SecurityModal({
                               fontSize: 11,
                               padding: '1px 6px',
                               borderRadius: 6,
-                              background: 'var(--dsw-alias-bg-secondary)',
+                              background: 'var(--dsw-alias-bg-layer-2)',
                             }}
                           >
                             {rec.role}
@@ -555,7 +603,7 @@ export function SecurityModal({
                                 fontSize: 11,
                                 padding: '1px 6px',
                                 borderRadius: 6,
-                                background: 'var(--dsw-alias-bg-tertiary)',
+                                background: 'var(--dsw-alias-bg-layer-3)',
                               }}
                             >
                               tag:{t}
@@ -614,7 +662,7 @@ export function SecurityModal({
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
-                  Default-Deny rules signed by Cluster CA (<code>SignedPolicy</code>) and synced over APQT/1.
+                  Default-Deny rules signed by any Admin in the Trust Ring (<code>SignedPolicy</code>) and synced over APQT/1.
                 </span>
                 {isCa && (
                   <div style={{ display: 'flex', gap: 6 }}>
@@ -648,7 +696,7 @@ export function SecurityModal({
                     textAlign: 'center',
                     fontSize: 12.5,
                     color: 'var(--dsw-alias-label-tertiary)',
-                    border: '1px dashed var(--dsw-alias-border-primary)',
+                    border: '1px dashed var(--dsw-alias-border-l3)',
                     borderRadius: 10,
                   }}
                 >
@@ -661,8 +709,8 @@ export function SecurityModal({
                     style={{
                       padding: 10,
                       borderRadius: 10,
-                      border: '1px solid var(--dsw-alias-border-primary)',
-                      background: 'var(--dsw-alias-bg-secondary)',
+                      border: '1px solid var(--dsw-alias-border-l3)',
+                      background: 'var(--dsw-alias-bg-layer-2)',
                       display: 'grid',
                       gridTemplateColumns: '1fr 1fr auto',
                       gap: 8,
@@ -809,7 +857,7 @@ export function SecurityModal({
                       gap: 10,
                       padding: '8px 10px',
                       borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-primary)',
+                      border: '1px solid var(--dsw-alias-border-l3)',
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>

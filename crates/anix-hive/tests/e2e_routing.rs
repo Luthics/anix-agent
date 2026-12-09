@@ -9,19 +9,24 @@ use anix_hive::{
     AgentSpawner, DaemonConfig, Endpoint, HiveGateway, MaildirEnvelope, MaildirHeaders, PeerCard,
     SpawnerConfig, maildir,
 };
-use hive_auth::{ClusterCa, IdentityStore, NodeRole, cert::EnrolledBundle};
+use hive_auth::{IdentityStore, NodeRole, cert::EnrolledBundle};
 use uuid::Uuid;
 
-/// Provision a test Post-Quantum Cluster CA (`ML-DSA-65` + `ML-KEM-768`) and return per-node
-/// `identity_dir` paths enrolled in the same cluster.
+/// Provision a test Leaderless Multi-Admin PQ cluster (`ML-DSA-65` + `ML-KEM-768`) and return
+/// per-node `identity_dir` paths enrolled in the same cluster.
 fn provision_pq_identities(root: &Path, nodes: &[(&str, NodeRole)]) -> Vec<PathBuf> {
-    let mut ca = ClusterCa::generate("test-cluster").unwrap();
+    let founder_dir = root.join("id-founder");
+    let founder_store = IdentityStore::new(&founder_dir);
+    let (mut auth, _, _) = founder_store
+        .bootstrap_or_load_admin("test-founder", Some("test-cluster"))
+        .unwrap();
     let mut dirs = Vec::with_capacity(nodes.len());
+    let mut issued = Vec::with_capacity(nodes.len());
     for (node_id, role) in nodes {
         let dir = root.join(format!("id-{node_id}"));
         let store = IdentityStore::new(&dir);
         let id = store.load_or_create_node_identity().unwrap();
-        let node_cert = ca
+        let (node_cert, _) = auth
             .issue_node_cert(
                 *node_id,
                 *role,
@@ -31,15 +36,21 @@ fn provision_pq_identities(root: &Path, nodes: &[(&str, NodeRole)]) -> Vec<PathB
                 365 * 24 * 3600,
             )
             .unwrap();
+        issued.push((dir.clone(), node_cert));
+        dirs.push(dir);
+    }
+    let final_chain = auth.trust_chain();
+    let final_crl = auth.crl();
+    for (dir, node_cert) in issued {
+        let store = IdentityStore::new(&dir);
         store
             .save_enrolled_bundle(&EnrolledBundle {
-                cluster_root: ca.root_pub().clone(),
+                trust_chain: final_chain.clone(),
                 node_cert,
-                crl: ca.crl().clone(),
+                crl: final_crl.clone(),
                 policy: None,
             })
             .unwrap();
-        dirs.push(dir);
     }
     dirs
 }
