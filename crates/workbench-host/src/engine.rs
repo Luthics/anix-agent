@@ -1002,6 +1002,20 @@ impl WorkbenchEngine {
             }
             changed.push("always_allowed_commands".to_owned());
         }
+        if let Some(ref cur) = req.currency {
+            let t = cur.trim();
+            if !t.is_empty() {
+                guard.host.agent_config.currency = t.to_owned();
+                changed.push(format!("currency={t}"));
+            }
+        }
+        if let Some(ref sb) = req.status_bar {
+            let t = sb.trim();
+            if !t.is_empty() {
+                guard.host.agent_config.status_bar = sb.clone();
+                changed.push("status_bar".to_owned());
+            }
+        }
         let cfg_path = guard.host.agent_config_path.clone();
         guard
             .host
@@ -1015,13 +1029,49 @@ impl WorkbenchEngine {
         }
     }
 
+    /// Hot-reload on-disk `config.json`, `models.toml`, and Layer 1 provider catalog into memory
+    /// (called after Cluster Baseline apply or rollback).
+    pub fn reload_local_configs_from_disk(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let cfg_path = guard.host.agent_config_path.clone();
+            if let Ok(cfg) = AgentConfig::load_or_init_at(&cfg_path) {
+                let allowed_set: HashSet<String> =
+                    cfg.always_allowed_commands.iter().cloned().collect();
+                guard.host.agent_config = cfg;
+                let open_ids: Vec<String> = guard
+                    .host
+                    .open_session_ids()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                for sid in open_ids {
+                    if let Some(sess) = guard.host.session_mut(&sid) {
+                        sess.approvals.always_allowed = allowed_set.clone();
+                    }
+                }
+            }
+            let models_path = guard.host.models_file_path.clone();
+            let (mf, _) = ModelsFile::load_at(&models_path);
+            guard.host.models_file = mf;
+            guard.host.refresh_active_draft_defaults();
+        }
+        let _ = self.reload_anix_providers(false);
+    }
+
     pub fn reload_anix_providers(
         &self,
         probe_network: bool,
     ) -> Result<ProviderReloadSummary, String> {
         let (anix_bin, config_file) = {
             let guard = self.inner.lock().unwrap();
-            (guard.host.anix_bin.clone(), guard.host.config_file.clone())
+            let resolved = resolve_anix_config_path(guard.host.config_file.as_deref());
+            let effective_cfg = guard
+                .host
+                .config_file
+                .clone()
+                .or_else(|| resolved.is_file().then_some(resolved));
+            (guard.host.anix_bin.clone(), effective_cfg)
         };
         let cat = query_anix_models(&anix_bin, config_file.as_deref(), None, !probe_network)
             .map_err(|e| format!("failed querying anix models: {e}"))?;

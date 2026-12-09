@@ -470,6 +470,66 @@ export interface AnixDefaultsViewDto {
   compact_threshold?: number | null;
 }
 
+export interface AnixCompactViewDto {
+  provider?: string | null;
+  model?: string | null;
+  prompt?: string | null;
+  prompt_file?: string | null;
+  bin?: string | null;
+}
+
+export interface AgentFileViewDto {
+  name: string;
+  content: string;
+  bytes: number;
+}
+
+export interface NodeSyncPolicyDto {
+  auto_sync_anix: boolean;
+  auto_sync_providers: boolean;
+  auto_sync_agent: boolean;
+  pin_local_shell: boolean;
+  pinned_providers: string[];
+  pinned_agents: string[];
+}
+
+export interface NodeSyncStateDto {
+  policy: NodeSyncPolicyDto;
+  applied_cluster_rev: number;
+  applied_from_node?: string | null;
+  last_sync_at?: string | null;
+  last_sync_summary?: string | null;
+}
+
+export interface ConfigSnapshotSummaryDto {
+  id: string;
+  ts: string;
+  reason: string;
+  source_rev?: number | null;
+}
+
+export interface ClusterBaselineViewDto {
+  rev: number;
+  updated_at: string;
+  source_node: string;
+  anix?: {
+    defaults: AnixDefaultsViewDto;
+    compact: AnixCompactViewDto;
+    models_toml?: string | null;
+  } | null;
+  providers?: ProviderConfigViewDto[] | null;
+  agent?: {
+    prefs: AgentPrefsViewDto;
+    agents: Record<string, string>;
+  } | null;
+}
+
+export interface ConfigSectionSelectionDto {
+  anix: boolean;
+  providers: boolean;
+  agent: boolean;
+}
+
 export interface AgentPrefsViewDto {
   default_mode: 'ask' | 'auto' | 'plan';
   bang_mode: 'attach' | 'trigger' | 'silent';
@@ -478,6 +538,8 @@ export interface AgentPrefsViewDto {
   replay_turns: number;
   max_turns?: number | null;
   always_allowed_commands: string[];
+  currency?: string | null;
+  status_bar?: string | null;
 }
 
 export interface HiveNodeConfigViewDto {
@@ -505,8 +567,14 @@ export interface NodeConfigSnapshotDto {
   ok: boolean;
   config_path: string;
   defaults: AnixDefaultsViewDto;
+  compact: AnixCompactViewDto;
+  models_toml: string;
   providers: ProviderConfigViewDto[];
   agent: AgentPrefsViewDto;
+  agents: AgentFileViewDto[];
+  sync_state: NodeSyncStateDto;
+  snapshots: ConfigSnapshotSummaryDto[];
+  cluster_baseline?: ClusterBaselineViewDto | null;
   hive?: HiveNodeConfigViewDto | null;
   audit_recent: ConfigAuditEntryDto[];
 }
@@ -537,6 +605,21 @@ export function fetchNodeConfig(nodeId: string | null): Promise<NodeConfigSnapsh
   return requestJson<NodeConfigSnapshotDto>(`${nodePrefix(nodeId)}/api/config/node`);
 }
 
+export function updateNodeAnixConfig(
+  nodeId: string | null,
+  req: {
+    defaults?: AnixDefaultsViewDto;
+    compact?: AnixCompactViewDto;
+    models_toml?: string;
+  },
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/anix`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
 export function updateNodeProviders(
   nodeId: string | null,
   req: ProvidersUpdateRequestDto,
@@ -561,21 +644,6 @@ export function testNodeProviders(nodeId: string | null): Promise<{
   });
 }
 
-export function syncProvidersToNodes(req: {
-  provider_names: string[];
-  target_nodes: string[];
-  sync_defaults?: boolean;
-}): Promise<{
-  ok: boolean;
-  results: Array<{ node_id: string; ok: boolean; error?: string }>;
-}> {
-  return requestJson('/api/config/providers/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
-  });
-}
-
 export function updateNodeAgentPrefs(
   nodeId: string | null,
   req: {
@@ -586,12 +654,99 @@ export function updateNodeAgentPrefs(
     replay_turns?: number;
     max_turns?: number | null;
     always_allowed_commands?: string[];
+    currency?: string;
+    status_bar?: string;
   },
 ): Promise<ConfigUpdateResponseDto> {
   return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/agent`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
+  });
+}
+
+export function saveNodeAgentFile(
+  nodeId: string | null,
+  name: string,
+  content: string,
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(
+    `${nodePrefix(nodeId)}/api/config/agents/${encodeURIComponent(name)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+    },
+  );
+}
+
+export function deleteNodeAgentFile(
+  nodeId: string | null,
+  name: string,
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(
+    `${nodePrefix(nodeId)}/api/config/agents/${encodeURIComponent(name)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export function updateNodeSyncPolicy(
+  nodeId: string | null,
+  policy: NodeSyncPolicyDto,
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/sync-policy`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(policy),
+  });
+}
+
+export function rollbackNodeConfig(
+  nodeId: string | null,
+  snapshotId: string,
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/rollback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshot_id: snapshotId }),
+  });
+}
+
+export function promoteClusterBaseline(req: {
+  source_node_id?: string | null;
+  sections: ConfigSectionSelectionDto;
+  provider_names?: string[] | null;
+  require_provider_test?: boolean;
+}): Promise<{
+  ok: boolean;
+  rev: number;
+  source_node: string;
+  baseline: ClusterBaselineViewDto;
+  results: Array<{ node_id: string; ok: boolean; applied?: boolean; summary?: string; error?: string }>;
+  config?: NodeConfigSnapshotDto | null;
+}> {
+  return requestJson('/api/config/cluster/promote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export function applyClusterBaselineToNode(
+  nodeId: string | null,
+  sections: ConfigSectionSelectionDto,
+): Promise<{
+  ok: boolean;
+  applied: boolean;
+  summary: string;
+  config: NodeConfigSnapshotDto;
+}> {
+  return requestJson(`${nodePrefix(nodeId)}/api/config/cluster/apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sections }),
   });
 }
 

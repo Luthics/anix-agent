@@ -21,6 +21,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use uuid::Uuid;
 use workbench_proto::ApprovalPolicy;
 
+use crate::cluster_config::{
+    AgentFileView, AnixCompactView, ClusterBaselineView, ConfigSnapshotSummary, NodeSyncState,
+};
 use crate::config::{AgentConfig, BangMode};
 use crate::session::{ensure_dir_0700, now_rfc3339};
 
@@ -116,6 +119,10 @@ pub struct AgentPrefsView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     pub always_allowed_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_bar: Option<String>,
 }
 
 impl From<&AgentConfig> for AgentPrefsView {
@@ -128,6 +135,8 @@ impl From<&AgentConfig> for AgentPrefsView {
             replay_turns: c.replay_turns,
             max_turns: c.max_turns,
             always_allowed_commands: c.always_allowed_commands.clone(),
+            currency: Some(c.currency.clone()),
+            status_bar: Some(c.status_bar.clone()),
         }
     }
 }
@@ -159,8 +168,20 @@ pub struct NodeConfigSnapshot {
     pub ok: bool,
     pub config_path: String,
     pub defaults: AnixDefaultsView,
+    #[serde(default)]
+    pub compact: AnixCompactView,
+    #[serde(default)]
+    pub models_toml: String,
     pub providers: Vec<ProviderConfigView>,
     pub agent: AgentPrefsView,
+    #[serde(default)]
+    pub agents: Vec<AgentFileView>,
+    #[serde(default)]
+    pub sync_state: NodeSyncState,
+    #[serde(default)]
+    pub snapshots: Vec<ConfigSnapshotSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_baseline: Option<ClusterBaselineView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hive: Option<HiveNodeConfigView>,
     pub audit_recent: Vec<ConfigAuditEntry>,
@@ -216,6 +237,10 @@ pub struct AgentPrefsUpdateRequest {
     pub max_turns: Option<Option<u32>>,
     #[serde(default)]
     pub always_allowed_commands: Option<Vec<String>>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub status_bar: Option<String>,
 }
 
 /// Request for `PUT /api/config/hive`.
@@ -250,7 +275,7 @@ pub struct ConfigAuditEntry {
 
 // ─────────────────────────────── Layer 1 Providers Read/Write ───────────────────────────────
 
-fn mask_secret_hint(secret: &str) -> Option<String> {
+pub(crate) fn mask_secret_hint(secret: &str) -> Option<String> {
     let t = secret.trim();
     if t.is_empty() {
         return None;
@@ -865,30 +890,41 @@ pub fn append_config_audit(caller: &str, section: &str, summary: &str) {
     let _ = append_config_audit_at(&path, caller, section, summary);
 }
 
+/// Maximum entries retained in `config-audit.jsonl` (strictly bounded).
+const MAX_CONFIG_AUDIT_ENTRIES: usize = 100;
+
 pub fn append_config_audit_at(
     path: &Path,
     caller: &str,
     section: &str,
     summary: &str,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_dir_0700(parent)?;
-    }
-    let entry = ConfigAuditEntry {
+    let mut entries: Vec<ConfigAuditEntry> = fs::read_to_string(path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|l| serde_json::from_str::<ConfigAuditEntry>(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.push(ConfigAuditEntry {
         ts: now_rfc3339(),
         caller: caller.to_owned(),
         section: section.to_owned(),
         summary: summary.to_owned(),
-    };
-    let line = serde_json::to_string(&entry).unwrap_or_default();
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    });
+    if entries.len() > MAX_CONFIG_AUDIT_ENTRIES {
+        let drop_n = entries.len() - MAX_CONFIG_AUDIT_ENTRIES;
+        entries.drain(..drop_n);
     }
-    writeln!(f, "{line}")?;
-    f.flush()
+    let mut buf = String::new();
+    for entry in &entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    }
+    write_file_atomic_0600(path, buf.as_bytes()).map_err(std::io::Error::other)
 }
 
 pub fn read_recent_config_audit(limit: usize) -> Vec<ConfigAuditEntry> {
@@ -910,7 +946,7 @@ pub fn read_recent_config_audit_at(path: &Path, limit: usize) -> Vec<ConfigAudit
     entries
 }
 
-fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         ensure_dir_0700(parent)
             .map_err(|e| format!("failed creating config dir `{}`: {e}", parent.display()))?;

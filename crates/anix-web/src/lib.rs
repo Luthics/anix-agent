@@ -1396,6 +1396,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
     let web_sock_run = web_sock.clone();
     let host_sock_display = sock.path().to_path_buf();
     let daemon_hive_for_web = daemon_hive_state.clone();
+    let hive_shutdown_for_sync = Arc::clone(&hive_shutdown);
     rt.block_on(async move {
         let bound_internal = match bind_internal_web_socket(&web_sock_run) {
             Ok(pair) => Some(pair),
@@ -1438,7 +1439,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             ))));
             let internal_shutdown = Arc::new(tokio::sync::Notify::new());
             let wait_shutdown = Arc::clone(&internal_shutdown);
-            let internal_app = build_router(AppState {
+            let internal_state = AppState {
                 engine: web_engine,
                 auth_required: false,
                 local_ipc: true,
@@ -1448,7 +1449,15 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 hive: daemon_hive_for_web,
                 host_cache: Arc::new(tokio::sync::RwLock::new(None)),
                 shutdown_notify: Some(internal_shutdown),
-            });
+            };
+            if internal_state.hive.is_some() {
+                let sync_state = internal_state.clone();
+                let sync_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_cluster_config_autosync_loop(sync_state, sync_stop).await;
+                });
+            }
+            let internal_app = build_router(internal_state);
             let _ = serve_with_bounded_shutdown(
                 listener,
                 internal_app,

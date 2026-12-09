@@ -2,31 +2,45 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
+  Download,
+  FileCode2,
+  History,
   KeyRound,
   Loader2,
   Network,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
-  Send,
+  RotateCcw,
   Settings,
   SlidersHorizontal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
+  applyClusterBaselineToNode,
+  deleteNodeAgentFile,
   fetchNodeConfig,
-  syncProvidersToNodes,
+  promoteClusterBaseline,
+  rollbackNodeConfig,
+  saveNodeAgentFile,
   testNodeProviders,
   updateNodeAgentPrefs,
+  updateNodeAnixConfig,
   updateNodeHiveConfig,
   updateNodeProviders,
+  updateNodeSyncPolicy,
+  type AgentFileViewDto,
   type NodeConfigSnapshotDto,
+  type NodeSyncPolicyDto,
   type ProviderConfigViewDto,
 } from '../api';
 import type { GlobalMeshNode } from '../types';
 
-export type SettingsTab = 'providers' | 'agent' | 'hive';
+export type SettingsTab = 'providers' | 'anix' | 'agent' | 'cluster';
 
 interface SettingsModalProps {
   open: boolean;
@@ -87,6 +101,15 @@ function parseLabelsText(raw: string): Record<string, string> {
   return out;
 }
 
+const DEFAULT_SYNC_POLICY: NodeSyncPolicyDto = {
+  auto_sync_anix: false,
+  auto_sync_providers: false,
+  auto_sync_agent: false,
+  pin_local_shell: true,
+  pinned_providers: [],
+  pinned_agents: [],
+};
+
 export function SettingsModal({
   open,
   initialNodeId,
@@ -102,15 +125,23 @@ export function SettingsModal({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [snap, setSnap] = useState<NodeConfigSnapshotDto | null>(null);
 
-  // Defaults draft
+  // Anix kernel draft (defaults + compact + models.toml)
   const [defProvider, setDefProvider] = useState('');
   const [defModel, setDefModel] = useState('');
+  const [defShell, setDefShell] = useState('');
   const [defMaxTurns, setDefMaxTurns] = useState('');
+  const [defMaxTokens, setDefMaxTokens] = useState('');
   const [defCompactThreshold, setDefCompactThreshold] = useState('');
-  const [savingDefaults, setSavingDefaults] = useState(false);
-  const [testingProviders, setTestingProviders] = useState(false);
+  const [compProvider, setCompProvider] = useState('');
+  const [compModel, setCompModel] = useState('');
+  const [compPrompt, setCompPrompt] = useState('');
+  const [compPromptFile, setCompPromptFile] = useState('');
+  const [compBin, setCompBin] = useState('');
+  const [modelsToml, setModelsToml] = useState('');
+  const [savingAnix, setSavingAnix] = useState(false);
 
-  // Provider editor form
+  // Providers editor
+  const [testingProviders, setTestingProviders] = useState(false);
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
   const [addingProvider, setAddingProvider] = useState(false);
   const [pName, setPName] = useState('');
@@ -122,21 +153,32 @@ export function SettingsModal({
   const [pTimeout, setPTimeout] = useState('120');
   const [savingProvider, setSavingProvider] = useState(false);
 
-  // Daemon-to-daemon provider sync (local -> selected remote nodes)
-  const [syncProviders, setSyncProviders] = useState<string[]>([]);
-  const [syncNodes, setSyncNodes] = useState<string[]>([]);
-  const [syncDefaultsFlag, setSyncDefaultsFlag] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-
-  // Agent prefs draft
+  // Agent prefs + custom .agent files
   const [agentMode, setAgentMode] = useState<'ask' | 'auto' | 'plan'>('ask');
   const [bangMode, setBangMode] = useState<'attach' | 'trigger' | 'silent'>('attach');
   const [agentMaxTurns, setAgentMaxTurns] = useState('');
-  const [replayTurns, setReplayTurns] = useState('40');
+  const [replayTurns, setReplayTurns] = useState('8');
+  const [agentCurrency, setAgentCurrency] = useState('native');
+  const [agentStatusBar, setAgentStatusBar] = useState('');
   const [expandDetails, setExpandDetails] = useState(false);
   const [autoResume, setAutoResume] = useState(false);
   const [alwaysAllowedText, setAlwaysAllowedText] = useState('');
   const [savingAgent, setSavingAgent] = useState(false);
+  const [editingAgentFile, setEditingAgentFile] = useState<string | null>(null);
+  const [addingAgentFile, setAddingAgentFile] = useState(false);
+  const [afName, setAfName] = useState('');
+  const [afContent, setAfContent] = useState('');
+  const [savingAgentFile, setSavingAgentFile] = useState(false);
+
+  // Cluster baseline promote / apply & sync policy
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [promoteAnix, setPromoteAnix] = useState(true);
+  const [promoteProviders, setPromoteProviders] = useState(true);
+  const [promoteAgent, setPromoteAgent] = useState(true);
+  const [requireProviderTest, setRequireProviderTest] = useState(true);
+  const [promoting, setPromoting] = useState(false);
+  const [applyingBaseline, setApplyingBaseline] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
 
   // Hive node draft
   const [hiveListen, setHiveListen] = useState('');
@@ -150,9 +192,11 @@ export function SettingsModal({
   const [savingHive, setSavingHive] = useState(false);
 
   const remoteGateways = useMemo(
-    () => gateways.filter((g) => !g.is_local && g.online),
+    () => gateways.filter((g) => !g.is_local && g.online && g.workbench_available !== false),
     [gateways],
   );
+
+  const syncPolicy = snap?.sync_state?.policy ?? DEFAULT_SYNC_POLICY;
 
   useEffect(() => {
     if (open) {
@@ -160,57 +204,71 @@ export function SettingsModal({
     }
   }, [open, initialNodeId]);
 
-  const hydrateFromSnapshot = useCallback((data: NodeConfigSnapshotDto) => {
-    setSnap(data);
-    setDefProvider(data.defaults.provider ?? '');
-    setDefModel(data.defaults.model ?? '');
-    setDefMaxTurns(data.defaults.max_turns != null ? String(data.defaults.max_turns) : '');
+  const hydrateFromSnapshot = useCallback((s: NodeConfigSnapshotDto) => {
+    setSnap(s);
+    setDefProvider(s.defaults.provider ?? '');
+    setDefModel(s.defaults.model ?? '');
+    setDefShell(s.defaults.shell ?? '');
+    setDefMaxTurns(s.defaults.max_turns != null ? String(s.defaults.max_turns) : '');
+    setDefMaxTokens(s.defaults.max_tokens != null ? String(s.defaults.max_tokens) : '');
     setDefCompactThreshold(
-      data.defaults.compact_threshold != null ? String(data.defaults.compact_threshold) : '',
+      s.defaults.compact_threshold != null ? String(s.defaults.compact_threshold) : '',
     );
+    setCompProvider(s.compact?.provider ?? '');
+    setCompModel(s.compact?.model ?? '');
+    setCompPrompt(s.compact?.prompt ?? '');
+    setCompPromptFile(s.compact?.prompt_file ?? '');
+    setCompBin(s.compact?.bin ?? '');
+    setModelsToml(s.models_toml ?? '');
 
-    setAgentMode(data.agent.default_mode);
-    setBangMode(data.agent.bang_mode);
-    setAgentMaxTurns(data.agent.max_turns != null ? String(data.agent.max_turns) : '');
-    setReplayTurns(String(data.agent.replay_turns));
-    setExpandDetails(data.agent.expand_details);
-    setAutoResume(data.agent.auto_resume_last);
-    setAlwaysAllowedText((data.agent.always_allowed_commands ?? []).join(', '));
+    setAgentMode(s.agent.default_mode);
+    setBangMode(s.agent.bang_mode);
+    setAgentMaxTurns(s.agent.max_turns != null ? String(s.agent.max_turns) : '');
+    setReplayTurns(String(s.agent.replay_turns));
+    setAgentCurrency(s.agent.currency ?? 'native');
+    setAgentStatusBar(s.agent.status_bar ?? '');
+    setExpandDetails(s.agent.expand_details);
+    setAutoResume(s.agent.auto_resume_last);
+    setAlwaysAllowedText((s.agent.always_allowed_commands ?? []).join(', '));
 
-    if (data.hive) {
-      setHiveListen(data.hive.listen ?? '');
-      setHiveAdvertise(data.hive.advertise ?? '');
-      setHiveRelay(data.hive.relay ?? '');
-      setHiveDirectReachable(data.hive.direct_reachable);
-      setHiveLabelsText(formatLabelsToText(data.hive.labels ?? {}));
-      setHiveTaintsText((data.hive.taints ?? []).join(', '));
-      setHiveSpawnerEnabled(data.hive.spawner_enabled);
-      setHiveSpawnerMax(String(data.hive.spawner_max_agents ?? 8));
+    if (s.hive) {
+      setHiveListen(s.hive.listen ?? '');
+      setHiveAdvertise(s.hive.advertise ?? '');
+      setHiveRelay(s.hive.relay ?? '');
+      setHiveDirectReachable(s.hive.direct_reachable);
+      setHiveLabelsText(formatLabelsToText(s.hive.labels ?? {}));
+      setHiveTaintsText((s.hive.taints ?? []).join(', '));
+      setHiveSpawnerEnabled(s.hive.spawner_enabled);
+      setHiveSpawnerMax(String(s.hive.spawner_max_agents ?? 8));
     }
   }, []);
 
-  const loadConfig = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    setEditingProvider(null);
-    setAddingProvider(false);
-    try {
-      const data = await fetchNodeConfig(targetNodeId);
-      hydrateFromSnapshot(data);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLoadError(msg);
-      setSnap(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [targetNodeId, hydrateFromSnapshot]);
+  const loadConfig = useCallback(
+    async (nodeId: string | null) => {
+      setLoading(true);
+      setLoadError(null);
+      setEditingProvider(null);
+      setAddingProvider(false);
+      setEditingAgentFile(null);
+      setAddingAgentFile(false);
+      try {
+        const res = await fetchNodeConfig(nodeId);
+        hydrateFromSnapshot(res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLoadError(msg);
+        setSnap(null);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [hydrateFromSnapshot],
+  );
 
   useEffect(() => {
-    if (open) {
-      void loadConfig();
-    }
-  }, [open, loadConfig]);
+    if (!open) return;
+    void loadConfig(targetNodeId);
+  }, [open, targetNodeId, loadConfig]);
 
   useEffect(() => {
     if (!open) return;
@@ -223,9 +281,46 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const targetLabel = targetNodeId ?? `This host (${localNodeId || 'local'})`;
+  const targetLabel = targetNodeId ?? (localNodeId ? `${localNodeId} (This Computer)` : 'This Computer');
+  const effectiveSourceNodeId = targetNodeId ?? localNodeId;
 
-  const startEditProvider = (p: ProviderConfigViewDto) => {
+  const saveSyncPolicyPatch = async (patch: Partial<NodeSyncPolicyDto>, toastLabel: string) => {
+    setSavingPolicy(true);
+    try {
+      const next: NodeSyncPolicyDto = { ...syncPolicy, ...patch };
+      const res = await updateNodeSyncPolicy(targetNodeId, next);
+      hydrateFromSnapshot(res.config);
+      onToast(toastLabel, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const togglePinProvider = (name: string) => {
+    const cur = new Set(syncPolicy.pinned_providers);
+    const wasPinned = cur.has(name);
+    if (wasPinned) cur.delete(name);
+    else cur.add(name);
+    void saveSyncPolicyPatch(
+      { pinned_providers: Array.from(cur) },
+      wasPinned ? `Unpinned provider "${name}"` : `Pinned provider "${name}" (local override)`,
+    );
+  };
+
+  const togglePinAgentFile = (name: string) => {
+    const cur = new Set(syncPolicy.pinned_agents);
+    const wasPinned = cur.has(name);
+    if (wasPinned) cur.delete(name);
+    else cur.add(name);
+    void saveSyncPolicyPatch(
+      { pinned_agents: Array.from(cur) },
+      wasPinned ? `Unpinned ${name}` : `Pinned ${name} (local override)`,
+    );
+  };
+
+  const openEditProvider = (p: ProviderConfigViewDto) => {
     setAddingProvider(false);
     setEditingProvider(p.name);
     setPName(p.name);
@@ -237,7 +332,7 @@ export function SettingsModal({
     setPTimeout(p.timeout_sec != null ? String(p.timeout_sec) : '120');
   };
 
-  const startAddProvider = () => {
+  const openAddProvider = () => {
     setEditingProvider(null);
     setAddingProvider(true);
     setPName('');
@@ -249,44 +344,25 @@ export function SettingsModal({
     setPTimeout('120');
   };
 
-  const handleSaveDefaults = async () => {
-    setSavingDefaults(true);
-    try {
-      const res = await updateNodeProviders(targetNodeId, {
-        defaults: {
-          provider: defProvider.trim(),
-          model: defModel.trim(),
-          max_turns: defMaxTurns.trim() ? Number(defMaxTurns) : undefined,
-          compact_threshold: defCompactThreshold.trim() ? Number(defCompactThreshold) : undefined,
-        },
-      });
-      hydrateFromSnapshot(res.config);
-      onConfigChanged?.(targetNodeId);
-      onToast(`Saved defaults on ${targetLabel}`, 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setSavingDefaults(false);
-    }
-  };
-
   const handleSaveProvider = async () => {
-    if (!pName.trim()) {
+    const trimmedName = pName.trim();
+    if (!trimmedName) {
       onToast('Provider name is required', 'error');
       return;
     }
     setSavingProvider(true);
     try {
+      const timeoutVal = pTimeout.trim() ? Number.parseInt(pTimeout.trim(), 10) : null;
       const res = await updateNodeProviders(targetNodeId, {
         upsert: [
           {
-            name: pName.trim(),
+            name: trimmedName,
             bin: pBin.trim(),
             base_url: pBaseUrl.trim() || null,
             api_key_env: pApiKeyEnv.trim() || null,
-            api_key: pApiKey.trim() || null,
+            api_key: pApiKey.trim() || undefined,
             clear_api_key: pClearKey,
-            timeout_sec: pTimeout.trim() ? Number(pTimeout) : null,
+            timeout_sec: timeoutVal && !Number.isNaN(timeoutVal) ? timeoutVal : null,
           },
         ],
       });
@@ -295,7 +371,7 @@ export function SettingsModal({
       setAddingProvider(false);
       setPApiKey('');
       onConfigChanged?.(targetNodeId);
-      onToast(`Saved provider "${pName.trim()}" on ${targetLabel}`, 'success');
+      onToast(`Saved provider "${trimmedName}" on ${targetLabel}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -304,7 +380,7 @@ export function SettingsModal({
   };
 
   const handleDeleteProvider = async (name: string) => {
-    if (!window.confirm(`Delete provider "${name}" from ${targetLabel}?`)) return;
+    if (!window.confirm(`Delete provider "${name}" on ${targetLabel}?`)) return;
     try {
       const res = await updateNodeProviders(targetNodeId, { delete: [name] });
       hydrateFromSnapshot(res.config);
@@ -321,7 +397,7 @@ export function SettingsModal({
       const res = await testNodeProviders(targetNodeId);
       onConfigChanged?.(targetNodeId);
       onToast(
-        `${targetLabel}: ${res.provider_count} provider(s), ${res.model_count} model(s) loaded`,
+        `${targetLabel}: ${res.provider_count} provider(s), ${res.model_count} model(s) verified`,
         'success',
       );
     } catch (err) {
@@ -331,55 +407,45 @@ export function SettingsModal({
     }
   };
 
-  const handleSyncProviders = async () => {
-    if (syncProviders.length === 0 || syncNodes.length === 0) {
-      onToast('Select at least one provider and one target node', 'error');
-      return;
-    }
-    if (
-      !window.confirm(
-        `Sync [${syncProviders.join(', ')}] (including stored API keys daemon-to-daemon) to [${syncNodes.join(', ')}]?`,
-      )
-    ) {
-      return;
-    }
-    setSyncing(true);
+  const handleSaveAnix = async () => {
+    setSavingAnix(true);
     try {
-      const res = await syncProvidersToNodes({
-        provider_names: syncProviders,
-        target_nodes: syncNodes,
-        sync_defaults: syncDefaultsFlag,
+      const mt = defMaxTurns.trim() ? Number.parseInt(defMaxTurns.trim(), 10) : null;
+      const mtok = defMaxTokens.trim() ? Number.parseInt(defMaxTokens.trim(), 10) : null;
+      const ct = defCompactThreshold.trim() ? Number.parseFloat(defCompactThreshold.trim()) : null;
+      const res = await updateNodeAnixConfig(targetNodeId, {
+        defaults: {
+          provider: defProvider.trim(),
+          model: defModel.trim(),
+          shell: defShell.trim() || null,
+          max_turns: mt && !Number.isNaN(mt) ? mt : null,
+          max_tokens: mtok && !Number.isNaN(mtok) ? mtok : null,
+          compact_threshold: ct && !Number.isNaN(ct) ? ct : null,
+        },
+        compact: {
+          provider: compProvider.trim() || null,
+          model: compModel.trim() || null,
+          prompt: compPrompt.trim() || null,
+          prompt_file: compPromptFile.trim() || null,
+          bin: compBin.trim() || null,
+        },
+        models_toml: modelsToml,
       });
-      const okNodes = res.results.filter((r) => r.ok).map((r) => r.node_id);
-      const failNodes = res.results.filter((r) => !r.ok);
-      if (failNodes.length === 0) {
-        onToast(`Synced to ${okNodes.join(', ')}`, 'success');
-      } else {
-        onToast(
-          `Synced: ${okNodes.join(', ') || 'none'}; failed: ${failNodes.map((f) => `${f.node_id} (${f.error})`).join('; ')}`,
-          'error',
-        );
-      }
-      void loadConfig();
+      hydrateFromSnapshot(res.config);
+      onConfigChanged?.(targetNodeId);
+      onToast(`Saved Anix kernel config on ${targetLabel}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setSyncing(false);
+      setSavingAnix(false);
     }
   };
 
   const handleSaveAgent = async () => {
-    if (
-      agentMode === 'auto' &&
-      snap?.agent.default_mode !== 'auto' &&
-      !window.confirm(
-        `Switch default approval mode on ${targetLabel} to AUTO? New sessions will run shell commands without prompting.`,
-      )
-    ) {
-      return;
-    }
     setSavingAgent(true);
     try {
+      const mt = agentMaxTurns.trim() ? Number.parseInt(agentMaxTurns.trim(), 10) : null;
+      const rt = replayTurns.trim() ? Number.parseInt(replayTurns.trim(), 10) : 8;
       const cmds = alwaysAllowedText
         .split(/[\n,]/)
         .map((s) => s.trim())
@@ -389,13 +455,15 @@ export function SettingsModal({
         bang_mode: bangMode,
         expand_details: expandDetails,
         auto_resume_last: autoResume,
-        replay_turns: Number(replayTurns) || 40,
-        max_turns: agentMaxTurns.trim() ? Number(agentMaxTurns) : null,
+        replay_turns: Number.isNaN(rt) ? 8 : rt,
+        max_turns: mt && !Number.isNaN(mt) ? mt : null,
         always_allowed_commands: cmds,
+        currency: agentCurrency.trim() || 'native',
+        status_bar: agentStatusBar.trim() || undefined,
       });
       hydrateFromSnapshot(res.config);
       onConfigChanged?.(targetNodeId);
-      onToast(`Saved agent preferences on ${targetLabel}`, 'success');
+      onToast(`Saved Agent config on ${targetLabel}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -403,34 +471,145 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveHive = async () => {
-    if (
-      targetNodeId &&
-      !window.confirm(
-        `Apply Hive network changes and hot-reload remote node "${targetNodeId}"?`,
-      )
-    ) {
+  const openEditAgentFile = (f: AgentFileViewDto) => {
+    setAddingAgentFile(false);
+    setEditingAgentFile(f.name);
+    setAfName(f.name);
+    setAfContent(f.content);
+  };
+
+  const openAddAgentFile = () => {
+    setEditingAgentFile(null);
+    setAddingAgentFile(true);
+    setAfName('');
+    setAfContent('# Custom agent instructions\n');
+  };
+
+  const handleSaveAgentFile = async () => {
+    const name = afName.trim();
+    if (!name.endsWith('.agent')) {
+      onToast('Filename must end with .agent (e.g. reviewer.agent)', 'error');
       return;
     }
+    setSavingAgentFile(true);
+    try {
+      const res = await saveNodeAgentFile(targetNodeId, name, afContent);
+      hydrateFromSnapshot(res.config);
+      setEditingAgentFile(null);
+      setAddingAgentFile(false);
+      onToast(`Saved ${name} on ${targetLabel}`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingAgentFile(false);
+    }
+  };
+
+  const handleDeleteAgentFile = async (name: string) => {
+    if (!window.confirm(`Delete agent file "${name}" on ${targetLabel}?`)) return;
+    try {
+      const res = await deleteNodeAgentFile(targetNodeId, name);
+      hydrateFromSnapshot(res.config);
+      onToast(`Deleted ${name}`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handlePromoteToCluster = async () => {
+    if (!promoteAnix && !promoteProviders && !promoteAgent) {
+      onToast('Select at least one section to promote', 'error');
+      return;
+    }
+    setPromoting(true);
+    try {
+      const res = await promoteClusterBaseline({
+        source_node_id: effectiveSourceNodeId,
+        sections: {
+          anix: promoteAnix,
+          providers: promoteProviders,
+          agent: promoteAgent,
+        },
+        require_provider_test: requireProviderTest,
+      });
+      const okCount = res.results.filter((r) => r.ok).length;
+      const appliedCount = res.results.filter((r) => r.applied).length;
+      const failed = res.results.filter((r) => !r.ok);
+      onToast(
+        `Promoted ${res.source_node} → Cluster Baseline rev #${res.rev} (${okCount}/${res.results.length} peer(s) notified, ${appliedCount} auto-applied${failed.length ? `, ${failed.length} failed` : ''})`,
+        failed.length ? 'info' : 'success',
+      );
+      await loadConfig(targetNodeId);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPromoting(false);
+    }
+  };
+
+  const handleApplyBaseline = async () => {
+    if (!promoteAnix && !promoteProviders && !promoteAgent) {
+      onToast('Select at least one section to apply', 'error');
+      return;
+    }
+    setApplyingBaseline(true);
+    try {
+      const res = await applyClusterBaselineToNode(targetNodeId, {
+        anix: promoteAnix,
+        providers: promoteProviders,
+        agent: promoteAgent,
+      });
+      hydrateFromSnapshot(res.config);
+      onConfigChanged?.(targetNodeId);
+      onToast(
+        res.applied
+          ? `Applied Cluster Baseline to ${targetLabel}: ${res.summary}`
+          : res.summary,
+        'success',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setApplyingBaseline(false);
+    }
+  };
+
+  const handleRollback = async (snapshotId: string, reason: string) => {
+    if (!window.confirm(`Rollback ${targetLabel} config to "${reason}" (${snapshotId})?`)) return;
+    setRollingBackId(snapshotId);
+    try {
+      const res = await rollbackNodeConfig(targetNodeId, snapshotId);
+      hydrateFromSnapshot(res.config);
+      onConfigChanged?.(targetNodeId);
+      onToast(`Rolled back ${targetLabel}: ${res.summary}`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRollingBackId(null);
+    }
+  };
+
+  const handleSaveHive = async () => {
     setSavingHive(true);
     try {
+      const labels = parseLabelsText(hiveLabelsText);
       const taints = hiveTaintsText
         .split(/[\n,]/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const maxAgents = hiveSpawnerMax.trim() ? Number.parseInt(hiveSpawnerMax.trim(), 10) : 8;
       const res = await updateNodeHiveConfig(targetNodeId, {
         listen: hiveListen.trim() || null,
         advertise: hiveAdvertise.trim() || null,
         relay: hiveRelay.trim() || null,
         direct_reachable: hiveDirectReachable,
-        labels: parseLabelsText(hiveLabelsText),
+        labels,
         taints,
         spawner_enabled: hiveSpawnerEnabled,
-        spawner_max_agents: Number(hiveSpawnerMax) || 8,
+        spawner_max_agents: Number.isNaN(maxAgents) ? 8 : maxAgents,
       });
       hydrateFromSnapshot(res.config);
-      onConfigChanged?.(targetNodeId);
-      onToast(`Saved & hot-reloaded Hive config on ${targetLabel}`, 'success');
+      onToast(`Saved Hive network config on ${targetLabel}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -438,897 +617,1216 @@ export function SettingsModal({
     }
   };
 
+  const isProviderPinned = (name: string) => syncPolicy.pinned_providers.includes(name);
+  const isAgentPinned = (name: string) => syncPolicy.pinned_agents.includes(name);
+
   return (
     <div
       className="dsh-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Node Settings"
+      aria-label="Node & Cluster Settings"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dsh-modal" style={{ maxWidth: 780, width: '94vw' }}>
-        <div className="dsh-modal-header" style={{ justifyContent: 'space-between', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <Settings size={16} />
-            <span style={{ fontWeight: 600, fontSize: 14.5 }}>Node Settings</span>
+      <div
+        className="dsh-modal-card"
+        style={{
+          width: 'min(860px, 94vw)',
+          maxHeight: '88vh',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        {/* Header */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '14px 18px',
+            borderBottom: '1px solid var(--dsw-alias-border-l2)',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <Settings size={17} style={{ color: 'var(--dsw-alias-label-secondary)', flexShrink: 0 }} />
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>Node & Cluster Config</div>
+              <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                Per-node overrides + decentralized Cluster Baseline (write-only secrets, max 5 rollback snapshots)
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <select
-              aria-label="Target Hive Node"
-              value={targetNodeId ?? ''}
-              onChange={(e) => setTargetNodeId(e.target.value || null)}
+              aria-label="Target node"
+              value={targetNodeId ?? '__local__'}
+              onChange={(e) => setTargetNodeId(e.target.value === '__local__' ? null : e.target.value)}
               style={{
                 ...INPUT_STYLE,
                 width: 'auto',
                 minWidth: 185,
-                padding: '4px 8px',
-                fontSize: 12,
+                fontWeight: 500,
               }}
             >
-              <option value="">This host ({localNodeId || 'local'})</option>
+              <option value="__local__">
+                {localNodeId ? `${localNodeId} (This Computer)` : 'This Computer'}
+              </option>
               {remoteGateways.map((g) => (
                 <option key={g.id} value={g.id}>
-                  {g.id} {g.relay_connected && !g.advertise ? '(relay)' : g.os ? `(${g.os})` : ''}
+                  {g.id} ({g.os || 'remote'})
                 </option>
               ))}
             </select>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
               className="dsh-icon-btn"
-              onClick={() => void loadConfig()}
-              title="Refresh"
-              aria-label="Refresh"
+              title="Reload config"
+              onClick={() => void loadConfig(targetNodeId)}
             >
-              <RefreshCw size={14} className={loading ? 'spin' : undefined} />
+              <RefreshCw size={15} className={loading ? 'dsh-spin' : undefined} />
             </button>
-            <button type="button" className="dsh-icon-btn" onClick={onClose} aria-label="Close">
-              <X size={15} />
+            <button type="button" className="dsh-icon-btn" title="Close" onClick={onClose}>
+              <X size={16} />
             </button>
           </div>
         </div>
 
-        {/* 3-tab bar */}
+        {/* Tabs */}
         <div
           style={{
             display: 'flex',
             gap: 6,
-            padding: '8px 16px',
-            borderBottom: '1px solid var(--dsw-alias-border-l3)',
+            padding: '10px 18px 0',
+            borderBottom: '1px solid var(--dsw-alias-border-l2)',
+            overflowX: 'auto',
           }}
         >
-          <button
-            type="button"
-            className={`dsh-btn${tab === 'providers' ? ' primary' : ''}`}
-            onClick={() => setTab('providers')}
-            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-          >
-            <KeyRound size={13} />
-            Providers ({snap?.providers.length ?? 0})
-          </button>
-          <button
-            type="button"
-            className={`dsh-btn${tab === 'agent' ? ' primary' : ''}`}
-            onClick={() => setTab('agent')}
-            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-          >
-            <SlidersHorizontal size={13} />
-            Agent Prefs
-          </button>
-          <button
-            type="button"
-            className={`dsh-btn${tab === 'hive' ? ' primary' : ''}`}
-            onClick={() => setTab('hive')}
-            style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-          >
-            <Network size={13} />
-            Hive Node
-          </button>
-        </div>
-
-        <div
-          className="dsh-modal-body"
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            maxHeight: '70vh',
-            overflowY: 'auto',
-          }}
-        >
-          {loading && !snap && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 16, fontSize: 13 }}>
-              <Loader2 size={15} className="spin" />
-              Loading configuration from {targetLabel}…
-            </div>
-          )}
-
-          {loadError && (
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                border: '1px solid var(--dsw-alias-state-error-primary)',
-                background: 'var(--dsw-alias-bg-layer-2)',
-                color: 'var(--dsw-alias-state-error-primary)',
-                fontSize: 12.5,
-              }}
-            >
-              Failed loading config from <strong>{targetLabel}</strong>: {loadError}
-            </div>
-          )}
-
-          {/* TAB 1: PROVIDERS */}
-          {snap && tab === 'providers' && (
-            <>
-              <div style={CARD_STYLE}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>Layer 1 Defaults</div>
-                    <div
-                      style={{
-                        fontSize: 11,
-                        fontFamily: 'var(--ds-font-family-code)',
-                        color: 'var(--dsw-alias-label-tertiary)',
-                      }}
-                    >
-                      {snap.config_path}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="dsh-btn"
-                      disabled={testingProviders}
-                      onClick={() => void handleTestProviders()}
-                      style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    >
-                      {testingProviders ? (
-                        <Loader2 size={12} className="spin" />
-                      ) : (
-                        <CheckCircle2 size={12} />
-                      )}
-                      Test &amp; Refresh Models
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh-btn primary"
-                      disabled={savingDefaults}
-                      onClick={() => void handleSaveDefaults()}
-                      style={{ fontSize: 12 }}
-                    >
-                      {savingDefaults ? 'Saving…' : 'Save Defaults'}
-                    </button>
-                  </div>
-                </div>
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                    gap: 8,
-                  }}
-                >
-                  <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                    Default Provider
-                    <select
-                      value={defProvider}
-                      onChange={(e) => setDefProvider(e.target.value)}
-                      style={{ ...INPUT_STYLE, marginTop: 4 }}
-                    >
-                      <option value="">(auto)</option>
-                      {snap.providers.map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                    Default Model
-                    <input
-                      value={defModel}
-                      onChange={(e) => setDefModel(e.target.value)}
-                      placeholder="e.g. deepseek-v4.1-flash"
-                      style={{ ...INPUT_STYLE, marginTop: 4 }}
-                    />
-                  </label>
-                  <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                    Max Turns
-                    <input
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={defMaxTurns}
-                      onChange={(e) => setDefMaxTurns(e.target.value)}
-                      placeholder="20"
-                      style={{ ...INPUT_STYLE, marginTop: 4 }}
-                    />
-                  </label>
-                  <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                    Compact Threshold
-                    <input
-                      type="number"
-                      step="0.05"
-                      min={0.1}
-                      max={0.99}
-                      value={defCompactThreshold}
-                      onChange={(e) => setDefCompactThreshold(e.target.value)}
-                      placeholder="0.8"
-                      style={{ ...INPUT_STYLE, marginTop: 4 }}
-                    />
-                  </label>
-                </div>
-              </div>
-
-              {/* Providers list + editor */}
-              <div style={CARD_STYLE}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>Configured Providers</div>
-                    <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
-                      API keys are write-only and never returned to the browser.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="dsh-btn"
-                    onClick={startAddProvider}
-                    style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  >
-                    <Plus size={13} />
-                    Add Provider
-                  </button>
-                </div>
-
-                {snap.providers.length === 0 && !addingProvider && (
-                  <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
-                    No providers configured on this node yet.
-                  </div>
-                )}
-
-                {snap.providers.map((p) => (
-                  <div
-                    key={p.name}
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-l3)',
-                      background: 'var(--dsw-alias-bg-layer-1)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 10,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 13 }}>{p.name}</strong>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontFamily: 'var(--ds-font-family-code)',
-                            color: 'var(--dsw-alias-label-tertiary)',
-                          }}
-                        >
-                          {p.bin}
-                        </span>
-                        {p.has_api_key && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              padding: '1px 6px',
-                              borderRadius: 5,
-                              background: 'var(--dsw-alias-bg-layer-2)',
-                              fontFamily: 'var(--ds-font-family-code)',
-                            }}
-                          >
-                            key {p.api_key_hint || 'set'}
-                          </span>
-                        )}
-                        {p.api_key_env && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              padding: '1px 6px',
-                              borderRadius: 5,
-                              background: 'var(--dsw-alias-bg-layer-2)',
-                              fontFamily: 'var(--ds-font-family-code)',
-                            }}
-                          >
-                            env:{p.api_key_env}
-                          </span>
-                        )}
-                      </div>
-                      {p.base_url && (
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--dsw-alias-label-secondary)',
-                            fontFamily: 'var(--ds-font-family-code)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {p.base_url}
-                        </div>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="dsh-icon-btn"
-                        title="Edit provider"
-                        onClick={() => startEditProvider(p)}
-                      >
-                        <Pencil size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="dsh-icon-btn"
-                        title="Delete provider"
-                        onClick={() => void handleDeleteProvider(p.name)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                {(addingProvider || editingProvider) && (
-                  <div
-                    style={{
-                      padding: 12,
-                      borderRadius: 8,
-                      border: '1px solid var(--dsw-alias-border-l3)',
-                      background: 'var(--dsw-alias-bg-layer-2)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 9,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-                      {addingProvider ? 'New Provider' : `Edit Provider: ${editingProvider}`}
-                    </div>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                        gap: 8,
-                      }}
-                    >
-                      <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                        Name
-                        <input
-                          value={pName}
-                          disabled={!addingProvider}
-                          onChange={(e) => setPName(e.target.value)}
-                          placeholder="e.g. openai-responses"
-                          style={{ ...INPUT_STYLE, marginTop: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                        Provider Binary / Dialect
-                        <select
-                          value={
-                            PROVIDER_BINS.some((b) => b.value === pBin) ? pBin : '__custom__'
-                          }
-                          onChange={(e) => {
-                            if (e.target.value !== '__custom__') setPBin(e.target.value);
-                          }}
-                          style={{ ...INPUT_STYLE, marginTop: 4 }}
-                        >
-                          {PROVIDER_BINS.map((b) => (
-                            <option key={b.value} value={b.value}>
-                              {b.label}
-                            </option>
-                          ))}
-                          <option value="__custom__">Custom binary…</option>
-                        </select>
-                      </label>
-                    </div>
-                    {!PROVIDER_BINS.some((b) => b.value === pBin) && (
-                      <input
-                        value={pBin}
-                        onChange={(e) => setPBin(e.target.value)}
-                        placeholder="anix-provider-..."
-                        style={INPUT_STYLE}
-                      />
-                    )}
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Base URL
-                      <input
-                        value={pBaseUrl}
-                        onChange={(e) => setPBaseUrl(e.target.value)}
-                        placeholder="https://api.openai.com/v1"
-                        style={{ ...INPUT_STYLE, marginTop: 4 }}
-                      />
-                    </label>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                        gap: 8,
-                      }}
-                    >
-                      <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                        API Key (write-only)
-                        <input
-                          type="password"
-                          autoComplete="new-password"
-                          value={pApiKey}
-                          onChange={(e) => {
-                            setPApiKey(e.target.value);
-                            if (e.target.value) setPClearKey(false);
-                          }}
-                          placeholder={
-                            editingProvider
-                              ? 'Leave blank to keep existing key'
-                              : 'sk-… (or leave blank & use env var)'
-                          }
-                          style={{ ...INPUT_STYLE, marginTop: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                        API Key Env Var (recommended)
-                        <input
-                          value={pApiKeyEnv}
-                          onChange={(e) => setPApiKeyEnv(e.target.value)}
-                          placeholder="OPENAI_API_KEY"
-                          style={{ ...INPUT_STYLE, marginTop: 4 }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                        Timeout (sec)
-                        <input
-                          type="number"
-                          min={5}
-                          max={3600}
-                          value={pTimeout}
-                          onChange={(e) => setPTimeout(e.target.value)}
-                          style={{ ...INPUT_STYLE, marginTop: 4 }}
-                        />
-                      </label>
-                    </div>
-                    {editingProvider && (
-                      <label
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          fontSize: 12,
-                          color: 'var(--dsw-alias-label-secondary)',
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={pClearKey}
-                          onChange={(e) => {
-                            setPClearKey(e.target.checked);
-                            if (e.target.checked) setPApiKey('');
-                          }}
-                        />
-                        Clear stored API key on disk
-                      </label>
-                    )}
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="dsh-btn"
-                        onClick={() => {
-                          setAddingProvider(false);
-                          setEditingProvider(null);
-                        }}
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="dsh-btn primary"
-                        disabled={savingProvider}
-                        onClick={() => void handleSaveProvider()}
-                      >
-                        {savingProvider ? 'Saving…' : 'Save Provider'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Daemon-to-daemon provider sync */}
-              {targetNodeId === null && snap.providers.length > 0 && remoteGateways.length > 0 && (
-                <div style={CARD_STYLE}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>
-                      Sync Providers to Hive Nodes
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
-                      Transfers providers (including stored API keys) directly daemon-to-daemon over
-                      APQT/1 or Blind-E2E Relay — secrets never pass through the browser.
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
-                    <div style={{ flex: 1, minWidth: 180 }}>
-                      <div style={{ fontSize: 11.5, marginBottom: 4, fontWeight: 500 }}>
-                        Providers
-                      </div>
-                      {snap.providers.map((p) => (
-                        <label
-                          key={p.name}
-                          style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={syncProviders.includes(p.name)}
-                            onChange={(e) =>
-                              setSyncProviders((prev) =>
-                                e.target.checked
-                                  ? [...prev, p.name]
-                                  : prev.filter((x) => x !== p.name),
-                              )
-                            }
-                          />
-                          {p.name}
-                        </label>
-                      ))}
-                    </div>
-                    <div style={{ flex: 1, minWidth: 180 }}>
-                      <div style={{ fontSize: 11.5, marginBottom: 4, fontWeight: 500 }}>
-                        Target Nodes
-                      </div>
-                      {remoteGateways.map((g) => (
-                        <label
-                          key={g.id}
-                          style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={syncNodes.includes(g.id)}
-                            onChange={(e) =>
-                              setSyncNodes((prev) =>
-                                e.target.checked
-                                  ? [...prev, g.id]
-                                  : prev.filter((x) => x !== g.id),
-                              )
-                            }
-                          />
-                          {g.id}
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: 8,
-                    }}
-                  >
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                      <input
-                        type="checkbox"
-                        checked={syncDefaultsFlag}
-                        onChange={(e) => setSyncDefaultsFlag(e.target.checked)}
-                      />
-                      Also sync default provider &amp; model
-                    </label>
-                    <button
-                      type="button"
-                      className="dsh-btn primary"
-                      disabled={syncing || syncProviders.length === 0 || syncNodes.length === 0}
-                      onClick={() => void handleSyncProviders()}
-                      style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    >
-                      {syncing ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
-                      Sync Now
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-
-          {/* TAB 2: AGENT PREFS */}
-          {snap && tab === 'agent' && (
-            <div style={CARD_STYLE}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>Agent Preferences &amp; Approvals</div>
-                <button
-                  type="button"
-                  className="dsh-btn primary"
-                  disabled={savingAgent}
-                  onClick={() => void handleSaveAgent()}
-                  style={{ fontSize: 12 }}
-                >
-                  {savingAgent ? 'Saving…' : 'Save Agent Prefs'}
-                </button>
-              </div>
-              <div
+          {(
+            [
+              ['providers', 'Providers', KeyRound],
+              ['anix', 'Anix Kernel', Cpu],
+              ['agent', 'Agent', SlidersHorizontal],
+              ['cluster', 'Cluster & Hive', Network],
+            ] as const
+          ).map(([id, label, Icon]) => {
+            const active = tab === id;
+            const autoOn =
+              (id === 'providers' && syncPolicy.auto_sync_providers) ||
+              (id === 'anix' && syncPolicy.auto_sync_anix) ||
+              (id === 'agent' && syncPolicy.auto_sync_agent);
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-                  gap: 8,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '8px 12px',
+                  fontSize: 13,
+                  fontWeight: active ? 600 : 500,
+                  color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                  background: 'transparent',
+                  border: 'none',
+                  borderBottom: active ? '2px solid var(--dsw-alias-label-primary)' : '2px solid transparent',
+                  cursor: 'pointer',
+                  marginBottom: -1,
+                  whiteSpace: 'nowrap',
                 }}
               >
-                <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                  Default Approval Mode
-                  <select
-                    value={agentMode}
-                    onChange={(e) => setAgentMode(e.target.value as 'ask' | 'auto' | 'plan')}
-                    style={{ ...INPUT_STYLE, marginTop: 4 }}
-                  >
-                    <option value="ask">ask (prompt mutating commands)</option>
-                    <option value="auto">auto (approve all commands)</option>
-                    <option value="plan">plan (read-only)</option>
-                  </select>
-                </label>
-                <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                  Inline `!` Shell Mode
-                  <select
-                    value={bangMode}
-                    onChange={(e) => setBangMode(e.target.value as 'attach' | 'trigger' | 'silent')}
-                    style={{ ...INPUT_STYLE, marginTop: 4 }}
-                  >
-                    <option value="attach">attach</option>
-                    <option value="trigger">trigger</option>
-                    <option value="silent">silent</option>
-                  </select>
-                </label>
-                <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                  Max Turns Override
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={agentMaxTurns}
-                    onChange={(e) => setAgentMaxTurns(e.target.value)}
-                    placeholder="(inherit config.toml)"
-                    style={{ ...INPUT_STYLE, marginTop: 4 }}
+                <Icon size={14} />
+                {label}
+                {autoOn && (
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: 'var(--dsw-alias-state-success-primary)',
+                    }}
+                    title="Auto-sync enabled"
                   />
-                </label>
-                <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                  Replay Turns
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={replayTurns}
-                    onChange={(e) => setReplayTurns(e.target.value)}
-                    style={{ ...INPUT_STYLE, marginTop: 4 }}
-                  />
-                </label>
-              </div>
-              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={expandDetails}
-                    onChange={(e) => setExpandDetails(e.target.checked)}
-                  />
-                  Expand thinking &amp; tool details by default
-                </label>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={autoResume}
-                    onChange={(e) => setAutoResume(e.target.checked)}
-                  />
-                  Auto-resume latest session in cwd
-                </label>
-              </div>
-              <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                Always-Allowed Command Basenames (comma or newline separated)
-                <textarea
-                  rows={3}
-                  value={alwaysAllowedText}
-                  onChange={(e) => setAlwaysAllowedText(e.target.value)}
-                  placeholder="git, cargo, bun, rg"
-                  style={{
-                    ...INPUT_STYLE,
-                    marginTop: 4,
-                    fontFamily: 'var(--ds-font-family-code)',
-                    resize: 'vertical',
-                  }}
-                />
-              </label>
-            </div>
-          )}
+                )}
+              </button>
+            );
+          })}
+        </div>
 
-          {/* TAB 3: HIVE NODE */}
-          {snap && tab === 'hive' && (
-            <div style={CARD_STYLE}>
-              {!snap.hive?.exists ? (
-                <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                  No <code>hive.toml</code> found on {targetLabel}.
-                </div>
-              ) : (
+        {/* Body */}
+        <div style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {loading && !snap ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--dsw-alias-label-secondary)' }}>
+              <Loader2 size={16} className="dsh-spin" />
+              Loading configuration from {targetLabel}...
+            </div>
+          ) : loadError ? (
+            <div
+              style={{
+                ...CARD_STYLE,
+                borderColor: 'var(--dsw-alias-state-error-primary)',
+                color: 'var(--dsw-alias-state-error-primary)',
+              }}
+            >
+              <div style={{ fontWeight: 600 }}>Failed to load node configuration</div>
+              <div style={{ fontSize: 12.5 }}>{loadError}</div>
+            </div>
+          ) : snap ? (
+            <>
+              {/* ──────────────────── TAB 1: PROVIDERS ──────────────────── */}
+              {tab === 'providers' && (
                 <>
+                  {/* Per-node auto-sync bar */}
                   <div
                     style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
+                      ...CARD_STYLE,
+                      flexDirection: 'row',
                       alignItems: 'center',
-                      gap: 8,
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      padding: '10px 12px',
                     }}
                   >
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>
-                        Hive Mesh Node ({snap.hive.node_id})
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={syncPolicy.auto_sync_providers}
+                        disabled={savingPolicy}
+                        onChange={(e) =>
+                          void saveSyncPolicyPatch(
+                            { auto_sync_providers: e.target.checked },
+                            e.target.checked
+                              ? `Enabled Providers auto-sync on ${targetLabel}`
+                              : `Switched Providers to per-node only on ${targetLabel}`,
+                          )
+                        }
+                      />
+                      <span>
+                        <b>Auto-sync Providers</b> from Cluster Baseline (skips pinned providers)
+                      </span>
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      {snap.sync_state.applied_cluster_rev > 0 && (
+                        <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                          Applied rev #{snap.sync_state.applied_cluster_rev}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="dsh-btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        disabled={testingProviders}
+                        onClick={() => void handleTestProviders()}
+                      >
+                        {testingProviders ? <Loader2 size={12} className="dsh-spin" /> : <CheckCircle2 size={12} />}
+                        Test Providers
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-btn-primary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={openAddProvider}
+                      >
+                        <Plus size={13} />
+                        Add Provider
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Provider list */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        Providers ({snap.providers.length})
                       </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        {snap.config_path}
+                      </span>
+                    </div>
+
+                    {snap.providers.length === 0 && !addingProvider && (
+                      <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)', padding: '6px 0' }}>
+                        No providers configured on this node. Add one or apply the Cluster Baseline.
+                      </div>
+                    )}
+
+                    {snap.providers.map((p) => {
+                      const pinned = isProviderPinned(p.name);
+                      return (
+                        <div
+                          key={p.name}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            border: '1px solid var(--dsw-alias-border-l2)',
+                            background: 'var(--dsw-alias-bg-layer-1)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</span>
+                              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code)' }}>
+                                {p.bin}
+                              </span>
+                              {pinned && (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 6px',
+                                    borderRadius: 99,
+                                    background: 'var(--dsw-alias-state-warn-tertiary)',
+                                    color: 'var(--dsw-alias-state-warn-primary)',
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  Local Pin
+                                </span>
+                              )}
+                              {p.has_api_key ? (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 6px',
+                                    borderRadius: 99,
+                                    background: 'var(--dsw-alias-state-success-tertiary)',
+                                    color: 'var(--dsw-alias-state-success-primary)',
+                                    fontFamily: 'var(--ds-font-family-code)',
+                                  }}
+                                >
+                                  key {p.api_key_hint || 'set'}
+                                </span>
+                              ) : p.api_key_env ? (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 6px',
+                                    borderRadius: 99,
+                                    background: 'var(--dsw-alias-bg-layer-2)',
+                                    color: 'var(--dsw-alias-label-secondary)',
+                                    fontFamily: 'var(--ds-font-family-code)',
+                                  }}
+                                >
+                                  env:${p.api_key_env}
+                                </span>
+                              ) : (
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 6px',
+                                    borderRadius: 99,
+                                    background: 'var(--dsw-alias-state-warn-tertiary)',
+                                    color: 'var(--dsw-alias-state-warn-primary)',
+                                  }}
+                                >
+                                  no key
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 2 }}>
+                              {p.base_url || '(default endpoint)'}
+                              {p.timeout_sec ? ` · timeout ${p.timeout_sec}s` : ''}
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title={pinned ? 'Unpin (allow cluster sync)' : 'Pin local override (skip cluster sync)'}
+                              disabled={savingPolicy}
+                              onClick={() => togglePinProvider(p.name)}
+                            >
+                              {pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title="Edit provider"
+                              onClick={() => openEditProvider(p)}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title="Delete provider"
+                              onClick={() => void handleDeleteProvider(p.name)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {(addingProvider || editingProvider) && (
                       <div
                         style={{
-                          fontSize: 11,
-                          fontFamily: 'var(--ds-font-family-code)',
-                          color: 'var(--dsw-alias-label-tertiary)',
+                          padding: 12,
+                          borderRadius: 8,
+                          border: '1px solid var(--dsw-alias-border-l3)',
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 9,
                         }}
                       >
-                        {snap.hive.config_path} · hot-reloads immediately without restarting daemon
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {addingProvider ? 'New Provider' : `Edit Provider: ${editingProvider}`}
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 9 }}>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                            <span>Name</span>
+                            <input
+                              style={INPUT_STYLE}
+                              value={pName}
+                              disabled={!addingProvider}
+                              onChange={(e) => setPName(e.target.value)}
+                              placeholder="openai-responses"
+                            />
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                            <span>Provider Binary</span>
+                            <select style={INPUT_STYLE} value={pBin} onChange={(e) => setPBin(e.target.value)}>
+                              {PROVIDER_BINS.map((b) => (
+                                <option key={b.value} value={b.value}>
+                                  {b.label}
+                                </option>
+                              ))}
+                              {!PROVIDER_BINS.some((b) => b.value === pBin) && pBin && (
+                                <option value={pBin}>{pBin}</option>
+                              )}
+                            </select>
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                            <span>Base URL</span>
+                            <input
+                              style={INPUT_STYLE}
+                              value={pBaseUrl}
+                              onChange={(e) => setPBaseUrl(e.target.value)}
+                              placeholder="https://api.openai.com/v1"
+                            />
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                            <span>API Key (write-only; blank keeps existing)</span>
+                            <input
+                              style={INPUT_STYLE}
+                              type="password"
+                              autoComplete="new-password"
+                              value={pApiKey}
+                              onChange={(e) => setPApiKey(e.target.value)}
+                              placeholder="sk-..."
+                            />
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                            <span>API Key Env Var</span>
+                            <input
+                              style={INPUT_STYLE}
+                              value={pApiKeyEnv}
+                              onChange={(e) => setPApiKeyEnv(e.target.value)}
+                              placeholder="OPENAI_API_KEY"
+                            />
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                            <span>Timeout (sec)</span>
+                            <input
+                              style={INPUT_STYLE}
+                              value={pTimeout}
+                              onChange={(e) => setPTimeout(e.target.value)}
+                              placeholder="120"
+                            />
+                          </label>
+                          {!addingProvider && (
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, alignSelf: 'end', paddingBottom: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={pClearKey}
+                                onChange={(e) => setPClearKey(e.target.checked)}
+                              />
+                              Clear stored inline API key
+                            </label>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="dsh-btn-secondary"
+                            onClick={() => {
+                              setAddingProvider(false);
+                              setEditingProvider(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="dsh-btn-primary"
+                            disabled={savingProvider}
+                            onClick={() => void handleSaveProvider()}
+                          >
+                            {savingProvider ? <Loader2 size={13} className="dsh-spin" /> : null}
+                            Save Provider
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="dsh-btn primary"
-                      disabled={savingHive}
-                      onClick={() => void handleSaveHive()}
-                      style={{ fontSize: 12 }}
-                    >
-                      {savingHive ? 'Applying…' : 'Save & Hot-Reload'}
-                    </button>
-                  </div>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                      gap: 8,
-                    }}
-                  >
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Relay Hub URL
-                      <input
-                        value={hiveRelay}
-                        onChange={(e) => setHiveRelay(e.target.value)}
-                        placeholder="http://vps:39777"
-                        style={{ ...INPUT_STYLE, marginTop: 4 }}
-                      />
-                    </label>
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Listen Address (host:port)
-                      <input
-                        value={hiveListen}
-                        onChange={(e) => setHiveListen(e.target.value)}
-                        placeholder="0.0.0.0:19001"
-                        style={{ ...INPUT_STYLE, marginTop: 4 }}
-                      />
-                    </label>
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Advertise Address (host:port)
-                      <input
-                        value={hiveAdvertise}
-                        onChange={(e) => setHiveAdvertise(e.target.value)}
-                        placeholder="100.64.0.1:19001"
-                        style={{ ...INPUT_STYLE, marginTop: 4 }}
-                      />
-                    </label>
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Spawner Max Agents
-                      <input
-                        type="number"
-                        min={1}
-                        max={64}
-                        value={hiveSpawnerMax}
-                        onChange={(e) => setHiveSpawnerMax(e.target.value)}
-                        style={{ ...INPUT_STYLE, marginTop: 4 }}
-                      />
-                    </label>
-                  </div>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                      <input
-                        type="checkbox"
-                        checked={hiveDirectReachable}
-                        onChange={(e) => setHiveDirectReachable(e.target.checked)}
-                      />
-                      Direct reachable from Relay peers (enable only on public/routable IPs)
-                    </label>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                      <input
-                        type="checkbox"
-                        checked={hiveSpawnerEnabled}
-                        onChange={(e) => setHiveSpawnerEnabled(e.target.checked)}
-                      />
-                      Enable Agent Spawner
-                    </label>
-                  </div>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                      gap: 8,
-                    }}
-                  >
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Labels (one <code>key=value</code> per line)
-                      <textarea
-                        rows={3}
-                        value={hiveLabelsText}
-                        onChange={(e) => setHiveLabelsText(e.target.value)}
-                        placeholder="gpu=rtx5080"
-                        style={{
-                          ...INPUT_STYLE,
-                          marginTop: 4,
-                          fontFamily: 'var(--ds-font-family-code)',
-                        }}
-                      />
-                    </label>
-                    <label style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
-                      Taints (comma separated)
-                      <textarea
-                        rows={3}
-                        value={hiveTaintsText}
-                        onChange={(e) => setHiveTaintsText(e.target.value)}
-                        placeholder="prod:NoSchedule"
-                        style={{
-                          ...INPUT_STYLE,
-                          marginTop: 4,
-                          fontFamily: 'var(--ds-font-family-code)',
-                        }}
-                      />
-                    </label>
+                    )}
                   </div>
                 </>
               )}
-            </div>
-          )}
 
-          {/* Audit Trail Footer */}
-          {snap && snap.audit_recent.length > 0 && (
-            <div style={{ ...CARD_STYLE, padding: 10 }}>
-              <div
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  color: 'var(--dsw-alias-label-secondary)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                }}
-              >
-                <Cpu size={12} />
-                Recent Config Audit ({targetLabel})
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                {snap.audit_recent.slice(0, 5).map((a, i) => (
+              {/* ──────────────────── TAB 2: ANIX KERNEL ──────────────────── */}
+              {tab === 'anix' && (
+                <>
                   <div
-                    key={`${a.ts}-${i}`}
                     style={{
-                      fontSize: 11,
-                      fontFamily: 'var(--ds-font-family-code)',
-                      color: 'var(--dsw-alias-label-tertiary)',
+                      ...CARD_STYLE,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      padding: '10px 12px',
                     }}
                   >
-                    [{a.ts.slice(0, 19).replace('T', ' ')}] {a.caller} · {a.section}: {a.summary}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={syncPolicy.auto_sync_anix}
+                        disabled={savingPolicy}
+                        onChange={(e) =>
+                          void saveSyncPolicyPatch(
+                            { auto_sync_anix: e.target.checked },
+                            e.target.checked
+                              ? `Enabled Anix kernel auto-sync on ${targetLabel}`
+                              : `Switched Anix kernel to per-node only on ${targetLabel}`,
+                          )
+                        }
+                      />
+                      <span>
+                        <b>Auto-sync Anix Kernel</b> (`[defaults]`, `[compact]`, `models.toml`)
+                      </span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={syncPolicy.pin_local_shell}
+                        disabled={savingPolicy}
+                        onChange={(e) =>
+                          void saveSyncPolicyPatch(
+                            { pin_local_shell: e.target.checked },
+                            e.target.checked ? 'Pinned local shell (recommended cross-OS)' : 'Unpinned local shell',
+                          )
+                        }
+                      />
+                      Pin local <code>shell</code>
+                    </label>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+
+                  {/* [defaults] */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[defaults]`</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Default Provider</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defProvider}
+                          onChange={(e) => setDefProvider(e.target.value)}
+                          placeholder="openai-responses"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Default Model</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defModel}
+                          onChange={(e) => setDefModel(e.target.value)}
+                          placeholder="deepseek-v4.1-flash"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Shell {syncPolicy.pin_local_shell ? '(Pinned)' : ''}</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defShell}
+                          onChange={(e) => setDefShell(e.target.value)}
+                          placeholder="msh"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Max Turns</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defMaxTurns}
+                          onChange={(e) => setDefMaxTurns(e.target.value)}
+                          placeholder="20"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Max Tokens</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defMaxTokens}
+                          onChange={(e) => setDefMaxTokens(e.target.value)}
+                          placeholder="256000"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Compact Threshold</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={defCompactThreshold}
+                          onChange={(e) => setDefCompactThreshold(e.target.value)}
+                          placeholder="0.8"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* [compact] */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[compact]`</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Compact Provider</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={compProvider}
+                          onChange={(e) => setCompProvider(e.target.value)}
+                          placeholder="(reuse session)"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Compact Model</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={compModel}
+                          onChange={(e) => setCompModel(e.target.value)}
+                          placeholder="(reuse session)"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>External Compact Bin</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={compBin}
+                          onChange={(e) => setCompBin(e.target.value)}
+                          placeholder="(builtin)"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                        <span>Compact Prompt File</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={compPromptFile}
+                          onChange={(e) => setCompPromptFile(e.target.value)}
+                          placeholder="~/.config/anix/compact.prompt.md"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                        <span>Inline Compact Prompt</span>
+                        <textarea
+                          style={{ ...INPUT_STYLE, minHeight: 54, resize: 'vertical' }}
+                          value={compPrompt}
+                          onChange={(e) => setCompPrompt(e.target.value)}
+                          placeholder="Optional inline compaction prompt..."
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* models.toml */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>`models.toml` (Pricing & Effort Profiles)</div>
+                      <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        Strictly validated before save
+                      </span>
+                    </div>
+                    <textarea
+                      style={{
+                        ...INPUT_STYLE,
+                        minHeight: 120,
+                        fontFamily: 'var(--ds-font-family-code)',
+                        fontSize: 12,
+                        resize: 'vertical',
+                      }}
+                      value={modelsToml}
+                      onChange={(e) => setModelsToml(e.target.value)}
+                      placeholder="# Optional custom model context windows, pricing & effort profiles"
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="dsh-btn-primary"
+                        disabled={savingAnix}
+                        onClick={() => void handleSaveAnix()}
+                      >
+                        {savingAnix ? <Loader2 size={13} className="dsh-spin" /> : null}
+                        Save Anix Config
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* ──────────────────── TAB 3: AGENT ──────────────────── */}
+              {tab === 'agent' && (
+                <>
+                  <div
+                    style={{
+                      ...CARD_STYLE,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '10px 12px',
+                    }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={syncPolicy.auto_sync_agent}
+                        disabled={savingPolicy}
+                        onChange={(e) =>
+                          void saveSyncPolicyPatch(
+                            { auto_sync_agent: e.target.checked },
+                            e.target.checked
+                              ? `Enabled Agent auto-sync on ${targetLabel}`
+                              : `Switched Agent config to per-node only on ${targetLabel}`,
+                          )
+                        }
+                      />
+                      <span>
+                        <b>Auto-sync Agent</b> (`config.json` + unpinned `.agent` files)
+                      </span>
+                    </label>
+                  </div>
+
+                  {/* config.json prefs */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Agent Preferences (`config.json`)</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Approval Mode</span>
+                        <select
+                          style={INPUT_STYLE}
+                          value={agentMode}
+                          onChange={(e) => setAgentMode(e.target.value as 'ask' | 'auto' | 'plan')}
+                        >
+                          <option value="ask">ask</option>
+                          <option value="auto">auto</option>
+                          <option value="plan">plan</option>
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Bang (`!`) Mode</span>
+                        <select
+                          style={INPUT_STYLE}
+                          value={bangMode}
+                          onChange={(e) => setBangMode(e.target.value as 'attach' | 'trigger' | 'silent')}
+                        >
+                          <option value="attach">attach</option>
+                          <option value="trigger">trigger</option>
+                          <option value="silent">silent</option>
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Currency</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={agentCurrency}
+                          onChange={(e) => setAgentCurrency(e.target.value)}
+                          placeholder="native / CNY / USD"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Max Turns Override</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={agentMaxTurns}
+                          onChange={(e) => setAgentMaxTurns(e.target.value)}
+                          placeholder="(defer to anix)"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        <span>Replay Turns</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={replayTurns}
+                          onChange={(e) => setReplayTurns(e.target.value)}
+                          placeholder="8"
+                        />
+                      </label>
+                      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6, fontSize: 12 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={expandDetails}
+                            onChange={(e) => setExpandDetails(e.target.checked)}
+                          />
+                          Expand tool details
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={autoResume}
+                            onChange={(e) => setAutoResume(e.target.checked)}
+                          />
+                          Auto-resume last
+                        </label>
+                      </div>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                        <span>Always Allowed Commands (comma-separated)</span>
+                        <input
+                          style={INPUT_STYLE}
+                          value={alwaysAllowedText}
+                          onChange={(e) => setAlwaysAllowedText(e.target.value)}
+                          placeholder="cargo, git, rg, ls"
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                        <span>Status Bar Template</span>
+                        <input
+                          style={{ ...INPUT_STYLE, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
+                          value={agentStatusBar}
+                          onChange={(e) => setAgentStatusBar(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="dsh-btn-primary"
+                        disabled={savingAgent}
+                        onClick={() => void handleSaveAgent()}
+                      >
+                        {savingAgent ? <Loader2 size={13} className="dsh-spin" /> : null}
+                        Save Agent Prefs
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Custom .agent files */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
+                        <FileCode2 size={14} />
+                        Custom Agent Files ({snap.agents?.length ?? 0})
+                      </div>
+                      <button
+                        type="button"
+                        className="dsh-btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={openAddAgentFile}
+                      >
+                        <Plus size={13} />
+                        New `.agent`
+                      </button>
+                    </div>
+
+                    {(snap.agents ?? []).length === 0 && !addingAgentFile && (
+                      <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        No custom `.agent` files in `~/.config/anix-agent/agents/`.
+                      </div>
+                    )}
+
+                    {(snap.agents ?? []).map((f) => {
+                      const pinned = isAgentPinned(f.name);
+                      return (
+                        <div
+                          key={f.name}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: '1px solid var(--dsw-alias-border-l2)',
+                            background: 'var(--dsw-alias-bg-layer-1)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5, fontWeight: 600 }}>
+                              {f.name}
+                            </span>
+                            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' }}>
+                              {f.bytes} B
+                            </span>
+                            {pinned && (
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '1px 6px',
+                                  borderRadius: 99,
+                                  background: 'var(--dsw-alias-state-warn-tertiary)',
+                                  color: 'var(--dsw-alias-state-warn-primary)',
+                                  fontWeight: 600,
+                                }}
+                              >
+                                Local Pin
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title={pinned ? 'Unpin' : 'Pin local override'}
+                              onClick={() => togglePinAgentFile(f.name)}
+                            >
+                              {pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title="Edit"
+                              onClick={() => openEditAgentFile(f)}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-icon-btn"
+                              title="Delete"
+                              onClick={() => void handleDeleteAgentFile(f.name)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {(addingAgentFile || editingAgentFile) && (
+                      <div
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          border: '1px solid var(--dsw-alias-border-l3)',
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <input
+                          style={{ ...INPUT_STYLE, fontFamily: 'var(--ds-font-family-code)' }}
+                          value={afName}
+                          disabled={!addingAgentFile}
+                          onChange={(e) => setAfName(e.target.value)}
+                          placeholder="reviewer.agent"
+                        />
+                        <textarea
+                          style={{
+                            ...INPUT_STYLE,
+                            minHeight: 140,
+                            fontFamily: 'var(--ds-font-family-code)',
+                            fontSize: 12,
+                            resize: 'vertical',
+                          }}
+                          value={afContent}
+                          onChange={(e) => setAfContent(e.target.value)}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="dsh-btn-secondary"
+                            onClick={() => {
+                              setAddingAgentFile(false);
+                              setEditingAgentFile(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="dsh-btn-primary"
+                            disabled={savingAgentFile}
+                            onClick={() => void handleSaveAgentFile()}
+                          >
+                            {savingAgentFile ? <Loader2 size={13} className="dsh-spin" /> : null}
+                            Save File
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* ──────────────────── TAB 4: CLUSTER & HIVE ──────────────────── */}
+              {tab === 'cluster' && (
+                <>
+                  {/* Leaderless Cluster Baseline */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                          Cluster Config Baseline (Decentralized)
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                          {snap.cluster_baseline
+                            ? `rev #${snap.cluster_baseline.rev} · promoted from ${snap.cluster_baseline.source_node} · ${snap.cluster_baseline.updated_at}`
+                            : 'No baseline published yet — validate any healthy node and promote it below.'}
+                        </div>
+                      </div>
+                      {snap.sync_state.applied_cluster_rev > 0 && (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            padding: '2px 8px',
+                            borderRadius: 99,
+                            background: 'var(--dsw-alias-state-success-tertiary)',
+                            color: 'var(--dsw-alias-state-success-primary)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          Node at rev #{snap.sync_state.applied_cluster_rev}
+                        </span>
+                      )}
+                    </div>
+
+                    {snap.cluster_baseline && (
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                          border: '1px solid var(--dsw-alias-border-l2)',
+                          fontSize: 12,
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: 12,
+                          color: 'var(--dsw-alias-label-secondary)',
+                        }}
+                      >
+                        <span>
+                          <b>Anix:</b> {snap.cluster_baseline.anix ? `${snap.cluster_baseline.anix.defaults.provider || '-'}/${snap.cluster_baseline.anix.defaults.model || '-'}` : 'not included'}
+                        </span>
+                        <span>
+                          <b>Providers:</b>{' '}
+                          {snap.cluster_baseline.providers
+                            ? snap.cluster_baseline.providers.map((p) => p.name).join(', ') || '0'
+                            : 'not included'}
+                        </span>
+                        <span>
+                          <b>Agent:</b>{' '}
+                          {snap.cluster_baseline.agent
+                            ? `${snap.cluster_baseline.agent.prefs.default_mode} · ${Object.keys(snap.cluster_baseline.agent.agents ?? {}).length} file(s)`
+                            : 'not included'}
+                        </span>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12.5 }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={promoteProviders}
+                          onChange={(e) => setPromoteProviders(e.target.checked)}
+                        />
+                        Providers
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={promoteAnix}
+                          onChange={(e) => setPromoteAnix(e.target.checked)}
+                        />
+                        Anix Kernel
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={promoteAgent}
+                          onChange={(e) => setPromoteAgent(e.target.checked)}
+                        />
+                        Agent Config
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary)' }}>
+                        <input
+                          type="checkbox"
+                          checked={requireProviderTest}
+                          onChange={(e) => setRequireProviderTest(e.target.checked)}
+                        />
+                        Pre-flight verify providers before promoting
+                      </label>
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="dsh-btn-primary"
+                        disabled={promoting}
+                        onClick={() => void handlePromoteToCluster()}
+                      >
+                        {promoting ? <Loader2 size={13} className="dsh-spin" /> : <Upload size={13} />}
+                        Promote {effectiveSourceNodeId || 'This Node'} → Cluster Baseline
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-btn-secondary"
+                        disabled={applyingBaseline}
+                        onClick={() => void handleApplyBaseline()}
+                      >
+                        {applyingBaseline ? <Loader2 size={13} className="dsh-spin" /> : <Download size={13} />}
+                        Apply Baseline → {targetLabel}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Bounded Rollback Snapshots (max 5) */}
+                  <div style={CARD_STYLE}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
+                      <History size={14} />
+                      Rollback Snapshots on {targetLabel} ({snap.snapshots?.length ?? 0}/5)
+                    </div>
+                    {(snap.snapshots ?? []).length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+                        Snapshots are captured automatically before every edit or cluster sync.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {(snap.snapshots ?? []).map((s) => (
+                          <div
+                            key={s.id}
+                            style={{
+                              padding: '7px 10px',
+                              borderRadius: 7,
+                              background: 'var(--dsw-alias-bg-layer-1)',
+                              border: '1px solid var(--dsw-alias-border-l2)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 10,
+                              fontSize: 12,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <span style={{ fontWeight: 600 }}>{s.reason}</span>
+                              <span style={{ color: 'var(--dsw-alias-label-tertiary)', marginLeft: 8 }}>
+                                {s.ts}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="dsh-btn-secondary"
+                              style={{ padding: '3px 9px', fontSize: 11.5 }}
+                              disabled={rollingBackId === s.id}
+                              onClick={() => void handleRollback(s.id, s.reason)}
+                            >
+                              {rollingBackId === s.id ? (
+                                <Loader2 size={12} className="dsh-spin" />
+                              ) : (
+                                <RotateCcw size={12} />
+                              )}
+                              Rollback
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-node Hive Network (never synced) */}
+                  {snap.hive && (
+                    <div style={CARD_STYLE}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        Hive Network (`hive.toml` · strictly per-node)
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                          <span>Listen</span>
+                          <input style={INPUT_STYLE} value={hiveListen} onChange={(e) => setHiveListen(e.target.value)} placeholder="0.0.0.0:19001" />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                          <span>Advertise</span>
+                          <input style={INPUT_STYLE} value={hiveAdvertise} onChange={(e) => setHiveAdvertise(e.target.value)} placeholder="100.64.0.1:19001" />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
+                          <span>Relay URL</span>
+                          <input style={INPUT_STYLE} value={hiveRelay} onChange={(e) => setHiveRelay(e.target.value)} placeholder="http://49.234.221.216:39777" />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                          <span>Labels (`k=v` per line)</span>
+                          <textarea
+                            style={{ ...INPUT_STYLE, minHeight: 54, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
+                            value={hiveLabelsText}
+                            onChange={(e) => setHiveLabelsText(e.target.value)}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                          <span>Taints (comma-separated)</span>
+                          <input style={INPUT_STYLE} value={hiveTaintsText} onChange={(e) => setHiveTaintsText(e.target.value)} />
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                              <input
+                                type="checkbox"
+                                checked={hiveDirectReachable}
+                                onChange={(e) => setHiveDirectReachable(e.target.checked)}
+                              />
+                              Direct reachable
+                            </label>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                              <input
+                                type="checkbox"
+                                checked={hiveSpawnerEnabled}
+                                onChange={(e) => setHiveSpawnerEnabled(e.target.checked)}
+                              />
+                              Spawner
+                            </label>
+                            <input
+                              style={{ ...INPUT_STYLE, width: 54 }}
+                              value={hiveSpawnerMax}
+                              onChange={(e) => setHiveSpawnerMax(e.target.value)}
+                              title="Max spawned agents"
+                            />
+                          </div>
+                        </label>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="dsh-btn-primary"
+                          disabled={savingHive}
+                          onClick={() => void handleSaveHive()}
+                        >
+                          {savingHive ? <Loader2 size={13} className="dsh-spin" /> : null}
+                          Save Hive Config
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Audit Trail */}
+                  {snap.audit_recent.length > 0 && (
+                    <div style={CARD_STYLE}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>Recent Config Audit</div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, fontFamily: 'var(--ds-font-family-code)' }}>
+                        {snap.audit_recent.slice(0, 8).map((a, idx) => (
+                          <div key={`${a.ts}-${idx}`} style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+                            <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>{a.ts.slice(11, 19)}</span>{' '}
+                            <b>[{a.section}]</b> {a.summary} <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>({a.caller})</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          ) : null}
         </div>
       </div>
     </div>

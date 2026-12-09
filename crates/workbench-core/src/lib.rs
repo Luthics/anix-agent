@@ -5,6 +5,7 @@
 //! session store, worktree manager, and approval protocol.
 
 pub mod approve;
+pub mod cluster_config;
 pub mod config;
 pub mod hostclient;
 pub mod import;
