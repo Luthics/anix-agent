@@ -69,11 +69,12 @@ fn install_signal_handlers() {
         sa_term.sa_flags = 0;
         libc::sigaction(libc::SIGTERM, &sa_term, std::ptr::null_mut());
 
-        #[cfg(target_os = "linux")]
-        {
-            // Ensure the kernel delivers SIGTERM immediately if the parent host dies unexpectedly.
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-        }
+        // NOTE: Do NOT call `prctl(PR_SET_PDEATHSIG, SIGTERM)` on Linux!
+        // Linux binds `PR_SET_PDEATHSIG` to the spawning OS thread (task_struct), NOT the parent
+        // TGID — so when a short-lived worker/connection thread (e.g. Tokio `spawn_blocking` after
+        // its 10s keep-alive) exits, the kernel falsely sends SIGTERM to a live bridge.
+        // Orphan cleanup is already handled at process (TGID) granularity via `--trace-fd`
+        // `BrokenPipe` and the `getppid() != initial_ppid` check in the main loop.
     }
 }
 

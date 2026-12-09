@@ -125,11 +125,22 @@ fn discard_queued_inbox_prompts(inbox_dir: &Path) -> usize {
 }
 
 #[derive(Debug)]
+struct SpawnWorkerRequest {
+    spec: WorkerSpec,
+    acp_mux_pool: Arc<anix_acp::mux::AcpMuxPool>,
+    w_tx: mpsc::Sender<WorkerMessage>,
+    reply: mpsc::SyncSender<io::Result<WorkerHandle>>,
+}
+
+#[derive(Debug)]
 struct EngineInner {
     host: WorkbenchHost,
     media_dir: PathBuf,
     media_store: HashMap<String, StoredMedia>,
     pump_tx: mpsc::Sender<PumpEvent>,
+    /// Dedicated long-lived OS thread for `Command::spawn` so child workers are never parented
+    /// to transient Tokio `spawn_blocking` or per-connection `attach` threads (critical on Linux).
+    spawn_tx: mpsc::Sender<SpawnWorkerRequest>,
     hive_mesh: Option<Arc<anix_hive::MeshSharedState>>,
     acp_mux_pool: Arc<anix_acp::mux::AcpMuxPool>,
 }
@@ -297,12 +308,29 @@ impl WorkbenchEngine {
             initial_session,
         );
 
+        let (spawn_tx, spawn_rx) = mpsc::channel::<SpawnWorkerRequest>();
+        thread::Builder::new()
+            .name("anix-worker-spawner".into())
+            .spawn(move || {
+                while let Ok(mut req) = spawn_rx.recv() {
+                    if req.spec.acp_mux_sock.is_none()
+                        && let Some(ref prof) = req.spec.acp_profile
+                        && let Ok(Some(sock)) = req.acp_mux_pool.ensure_mux_socket(prof)
+                    {
+                        req.spec.acp_mux_sock = Some(sock);
+                    }
+                    let res = WorkerHandle::spawn(req.spec, req.w_tx);
+                    let _ = req.reply.send(res);
+                }
+            })?;
+
         let (events_tx, _) = broadcast::channel(512);
         let inner = Arc::new(Mutex::new(EngineInner {
             host,
             media_dir,
             media_store: HashMap::new(),
             pump_tx,
+            spawn_tx,
             hive_mesh: None,
             acp_mux_pool,
         }));
@@ -2729,6 +2757,7 @@ impl WorkbenchEngine {
                     spec,
                     &session_id,
                     guard.pump_tx.clone(),
+                    &guard.spawn_tx,
                     &guard.acp_mux_pool,
                 )
                 .map_err(|e| {
@@ -2881,19 +2910,28 @@ impl WorkbenchEngine {
 }
 
 fn spawn_tagged_worker(
-    mut spec: WorkerSpec,
+    spec: WorkerSpec,
     session_id: &str,
     pump_tx: mpsc::Sender<PumpEvent>,
-    acp_mux_pool: &anix_acp::mux::AcpMuxPool,
+    spawn_tx: &mpsc::Sender<SpawnWorkerRequest>,
+    acp_mux_pool: &Arc<anix_acp::mux::AcpMuxPool>,
 ) -> io::Result<WorkerHandle> {
-    if spec.acp_mux_sock.is_none()
-        && let Some(ref prof) = spec.acp_profile
-        && let Ok(Some(sock)) = acp_mux_pool.ensure_mux_socket(prof)
-    {
-        spec.acp_mux_sock = Some(sock);
-    }
     let (w_tx, w_rx) = mpsc::channel::<WorkerMessage>();
-    let handle = WorkerHandle::spawn(spec, w_tx)?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<io::Result<WorkerHandle>>(1);
+    spawn_tx
+        .send(SpawnWorkerRequest {
+            spec,
+            acp_mux_pool: Arc::clone(acp_mux_pool),
+            w_tx,
+            reply: reply_tx,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "worker spawner thread stopped"))?;
+    let handle = reply_rx.recv().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "worker spawner thread exited before replying",
+        )
+    })??;
     let sid = session_id.to_owned();
     let _ = thread::Builder::new()
         .name(format!("anix-web-relay-{sid}"))
@@ -3052,7 +3090,13 @@ fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Re
         None,
         0,
     );
-    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone(), &guard.acp_mux_pool)?;
+    let handle = spawn_tagged_worker(
+        spec,
+        session_id,
+        guard.pump_tx.clone(),
+        &guard.spawn_tx,
+        &guard.acp_mux_pool,
+    )?;
     guard
         .host
         .session_mut(session_id)
@@ -3202,7 +3246,13 @@ fn respawn_worker_locked(
         guard.host.refresh_active_draft_defaults();
     }
 
-    let handle = spawn_tagged_worker(spec, session_id, guard.pump_tx.clone(), &guard.acp_mux_pool)?;
+    let handle = spawn_tagged_worker(
+        spec,
+        session_id,
+        guard.pump_tx.clone(),
+        &guard.spawn_tx,
+        &guard.acp_mux_pool,
+    )?;
     let mut runtime = WorkerRuntime::new(handle);
     runtime.plan_steps = prev_plan;
     if !prev_turn_log.is_empty() {
