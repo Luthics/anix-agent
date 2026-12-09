@@ -8,6 +8,7 @@ import { Header, type InspectorTab } from './components/Header';
 import { HiveCanvas } from './components/HiveCanvas';
 import { HiveInspector } from './components/HiveInspector';
 import { InspectorPanel } from './components/InspectorPanel';
+import { LightNodeWorkspace } from './components/LightNodeWorkspace';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
@@ -26,6 +27,8 @@ import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
+import { isLightNode } from './lib/lightNode';
+import type { GlobalMeshNode } from './types';
 
 const STARTERS = [
   'Summarize this repository architecture',
@@ -55,6 +58,8 @@ export function App() {
     window.location.hash === '#/hive' ? 'hive' : 'chat',
   );
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [activeLightNodeId, setActiveLightNodeId] = useState<string | null>(null);
+  const lastLightNodeRef = useRef<GlobalMeshNode | null>(null);
   const [selectedHiveNodeId, setSelectedHiveNodeId] = useState<string | null>(null);
   const [highlightedHiveEdge, setHighlightedHiveEdge] = useState<{
     from: string;
@@ -149,8 +154,41 @@ export function App() {
     }
   }, []);
 
+  const activeLightNode = useMemo(() => {
+    if (!activeLightNodeId) return null;
+    const found = hiveMesh.mesh?.nodes.find((n) => n.id === activeLightNodeId) ?? null;
+    if (found) {
+      lastLightNodeRef.current = found;
+      return found;
+    }
+    if (lastLightNodeRef.current?.id === activeLightNodeId) {
+      return { ...lastLightNodeRef.current, online: false };
+    }
+    return {
+      id: activeLightNodeId,
+      kind: 'gateway',
+      online: false,
+      workbench_available: false,
+      legacy_health_only: false,
+      inflight: 0,
+      capabilities: [],
+      successes: 0,
+      failures: 0,
+      pheromones: {},
+    } satisfies GlobalMeshNode;
+  }, [activeLightNodeId, hiveMesh.mesh]);
+
   const handleSwitchNode = useCallback(
     (nodeId: string | null) => {
+      if (nodeId) {
+        const targetGw = hiveMesh.mesh?.nodes.find((n) => n.id === nodeId);
+        if (isLightNode(targetGw)) {
+          setActiveLightNodeId(nodeId);
+          pushToast(`Opened IoT console → ${nodeId}`, 'info');
+          return;
+        }
+      }
+      setActiveLightNodeId(null);
       if (nodeId === activeNodeId) return;
       setActiveNodeId(nodeId);
       pushToast(
@@ -158,7 +196,7 @@ export function App() {
         'info',
       );
     },
-    [activeNodeId, pushToast],
+    [activeNodeId, hiveMesh.mesh, pushToast],
   );
 
   const handleChatOnNode = useCallback(
@@ -619,14 +657,18 @@ export function App() {
         activeView={activeView}
         onChangeView={handleChangeView}
         hiveOnlineCount={hiveOnlineCount}
-        activeNodeId={activeNodeId}
+        activeNodeId={activeLightNodeId ?? activeNodeId}
         onSwitchLocalNode={() => handleSwitchNode(null)}
         host={host}
         sessions={sessions}
-        activeSessionId={snapshot?.session_id ?? null}
+        activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
         switchingSessionId={switchingSessionId}
-        onSelectSession={selectSession}
+        onSelectSession={(id) => {
+          setActiveLightNodeId(null);
+          selectSession(id);
+        }}
         onOpenNewModal={(cwd) => {
+          setActiveLightNodeId(null);
           setNewModalTab('new');
           setNewModalCwd(cwd ?? null);
           setNewModalOpen(true);
@@ -705,6 +747,20 @@ export function App() {
             onToast={pushToast}
           />
         </>
+      ) : activeLightNode ? (
+        <main className="dsh-center">
+          <LightNodeWorkspace
+            node={activeLightNode}
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            onBackToLocal={() => setActiveLightNodeId(null)}
+            onOpenHiveTopology={(nid) => {
+              setSelectedHiveNodeId(nid);
+              handleChangeView('hive');
+            }}
+            onToast={pushToast}
+          />
+        </main>
       ) : (
         <>
           <main className="dsh-center">

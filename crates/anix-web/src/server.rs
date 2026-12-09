@@ -1,6 +1,6 @@
 //! Axum HTTP + WebSocket server exposing `WorkbenchEngine` and the embedded WebUI frontend.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 use rust_embed::Embed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use workbench_core::cluster_config::{
     AgentFileUpdateRequest, AnixConfigUpdateRequest, ClusterConfigBundle, ClusterConfigMeta,
     ConfigSectionSelection, NodeConfigPaths, NodeSyncPolicy, apply_cluster_bundle_to_node,
@@ -184,6 +184,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/revoke", post(api_hive_revoke))
         .route("/api/hive/exec", post(api_hive_exec))
         .route("/api/hive/send", post(api_hive_send))
+        .route(
+            "/api/hive/nodes/{node_id}/describe",
+            get(api_hive_node_describe),
+        )
+        .route("/api/hive/nodes/{node_id}/tool", post(api_hive_node_tool))
+        .route("/api/hive/nodes/{node_id}/chat", post(api_hive_node_chat))
+        .route("/api/hive/nodes/{node_id}/ping", post(api_hive_node_ping))
         .route("/api/hive/reconcile", post(api_hive_reconcile))
         .route("/api/hive/reload", post(api_hive_reconcile))
         .route("/api/hive/register", post(api_hive_register))
@@ -4296,7 +4303,10 @@ async fn pull_fresher_cluster_baseline_from_peers(
         .topology_snapshot()
         .peers
         .into_iter()
-        .filter(|p| p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
+        .filter(|p| {
+            (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
+                && !anix_hive::is_light_iot_peer(&p.id, &p.capabilities, &p.labels)
+        })
         .map(|p| p.id)
         .collect();
 
@@ -4377,5 +4387,683 @@ pub async fn run_cluster_config_autosync_loop(state: AppState, shutdown: Arc<Ato
         }
         let _ = pull_fresher_cluster_baseline_from_peers(&state, true).await;
         ticker.tick().await;
+    }
+}
+
+// ─────────────────────────────── Light / IoT Node Capability Protocol (Plan C) ───────────────────────────────
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_action_kind() -> String {
+    "action".to_owned()
+}
+
+fn default_node_kind() -> String {
+    "iot".to_owned()
+}
+
+fn default_tool_timeout_sec() -> u64 {
+    15
+}
+
+fn default_chat_timeout_sec() -> u64 {
+    60
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodeDescribeQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeActionUiHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    widget: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_refresh_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeCapabilityAction {
+    name: String,
+    #[serde(default = "default_action_kind")]
+    kind: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    parameters: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui: Option<NodeActionUiHint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeDescribeSchema {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default = "default_node_kind")]
+    kind: String,
+    #[serde(default)]
+    runtime: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    arch: String,
+    #[serde(default = "default_true")]
+    supports_chat: bool,
+    #[serde(default)]
+    supports_tool_direct: Option<bool>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    actions: Vec<NodeCapabilityAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HiveNodeToolRequest {
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+    #[serde(default = "default_tool_timeout_sec")]
+    timeout_sec: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HiveNodeChatRequest {
+    message: String,
+    #[serde(default)]
+    target_cap: Option<String>,
+    #[serde(default = "default_chat_timeout_sec")]
+    timeout_sec: u64,
+}
+
+fn build_fallback_node_describe(
+    node_id: &str,
+    topo: &anix_hive::TopologySnapshot,
+) -> (NodeDescribeSchema, bool, bool) {
+    let peer = topo.peers.iter().find(|p| p.id == node_id);
+    let (caps, labels, os, arch) = if let Some(p) = peer {
+        (
+            p.capabilities.clone(),
+            p.labels.clone(),
+            p.labels.get("os").cloned().unwrap_or_default(),
+            p.labels.get("arch").cloned().unwrap_or_default(),
+        )
+    } else if topo.node_id == node_id {
+        (
+            topo.capabilities.clone(),
+            topo.labels.clone(),
+            topo.os.clone(),
+            topo.arch.clone(),
+        )
+    } else {
+        (Vec::new(), BTreeMap::new(), String::new(), String::new())
+    };
+
+    let describe_cap = format!("describe.{node_id}");
+    let tool_cap = format!("tool.{node_id}");
+    let has_describe = caps.iter().any(|c| c == &describe_cap);
+    let has_tool = caps.iter().any(|c| c == &tool_cap);
+    let runtime = labels.get("runtime").cloned().unwrap_or_default();
+    let kind = labels
+        .get("node_kind")
+        .or_else(|| labels.get("kind"))
+        .cloned()
+        .unwrap_or_else(|| "iot".to_owned());
+
+    let user_caps: Vec<String> = caps
+        .iter()
+        .filter(|c| {
+            !c.starts_with("ping.")
+                && !c.starts_with("describe.")
+                && !c.starts_with("tool.")
+                && !c.starts_with("spawn.")
+                && !c.starts_with("exec.")
+                && !c.starts_with("notify.")
+        })
+        .cloned()
+        .collect();
+
+    let schema = NodeDescribeSchema {
+        schema_version: 1,
+        node_id: node_id.to_owned(),
+        kind,
+        runtime,
+        os,
+        arch,
+        supports_chat: true,
+        supports_tool_direct: Some(has_tool),
+        labels,
+        capabilities: user_caps,
+        actions: Vec::new(),
+    };
+    (schema, has_describe, has_tool)
+}
+
+fn merge_describe_with_topology(
+    mut parsed: NodeDescribeSchema,
+    node_id: &str,
+    fallback: &NodeDescribeSchema,
+    has_tool_cap: bool,
+) -> NodeDescribeSchema {
+    if parsed.node_id.is_empty() {
+        parsed.node_id = node_id.to_owned();
+    }
+    if parsed.runtime.is_empty() {
+        parsed.runtime = fallback.runtime.clone();
+    }
+    if parsed.os.is_empty() {
+        parsed.os = fallback.os.clone();
+    }
+    if parsed.arch.is_empty() {
+        parsed.arch = fallback.arch.clone();
+    }
+    if parsed.labels.is_empty() {
+        parsed.labels = fallback.labels.clone();
+    }
+    if parsed.capabilities.is_empty() {
+        parsed.capabilities = fallback.capabilities.clone();
+    }
+    if parsed.supports_tool_direct.is_none() {
+        parsed.supports_tool_direct = Some(has_tool_cap || !parsed.actions.is_empty());
+    }
+    parsed
+}
+
+async fn api_hive_node_describe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Query(q): Query<NodeDescribeQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let node_id = node_id.trim().to_owned();
+    if node_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "node_id is required" })),
+        )
+            .into_response();
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this server"
+            })),
+        )
+            .into_response();
+    };
+
+    let topo = hive.mesh_shared.topology_snapshot();
+    let (fallback_schema, has_describe, has_tool) = build_fallback_node_describe(&node_id, &topo);
+    let should_probe = has_describe || q.force.unwrap_or(false);
+
+    if !should_probe {
+        return Json(serde_json::json!({
+            "ok": true,
+            "source": "fallback",
+            "latency_ms": 0,
+            "schema": fallback_schema,
+        }))
+        .into_response();
+    }
+
+    let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
+    let target = format!("cap://describe.{node_id}");
+    let started = std::time::Instant::now();
+    let probe = tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway_with_wakeup(
+            &gateway,
+            &target,
+            "",
+            true,
+            8,
+            Some("anix-web"),
+            Some(wakeup.as_ref()),
+        )
+    })
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match probe {
+        Ok(Ok((0, reply))) => match serde_json::from_str::<NodeDescribeSchema>(reply.trim()) {
+            Ok(parsed) => {
+                let merged =
+                    merge_describe_with_topology(parsed, &node_id, &fallback_schema, has_tool);
+                Json(serde_json::json!({
+                    "ok": true,
+                    "source": "describe",
+                    "latency_ms": latency_ms,
+                    "schema": merged,
+                }))
+                .into_response()
+            }
+            Err(err) => Json(serde_json::json!({
+                "ok": true,
+                "source": "fallback",
+                "latency_ms": latency_ms,
+                "describe_error": format!("invalid describe JSON: {err}"),
+                "schema": fallback_schema,
+            }))
+            .into_response(),
+        },
+        Ok(Ok((code, reply))) => Json(serde_json::json!({
+            "ok": true,
+            "source": "fallback",
+            "latency_ms": latency_ms,
+            "describe_error": if reply.trim().is_empty() {
+                format!("describe exited with code {code}")
+            } else {
+                reply
+            },
+            "schema": fallback_schema,
+        }))
+        .into_response(),
+        Ok(Err(err)) => Json(serde_json::json!({
+            "ok": true,
+            "source": "fallback",
+            "latency_ms": latency_ms,
+            "describe_error": err,
+            "schema": fallback_schema,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_hive_node_tool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveNodeToolRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let node_id = node_id.trim().to_owned();
+    let tool_name = req.tool.trim().to_owned();
+    if node_id.is_empty() || tool_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "node_id and tool name are required"
+            })),
+        )
+            .into_response();
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this server"
+            })),
+        )
+            .into_response();
+    };
+
+    let args = if req.args.is_null() {
+        serde_json::json!({})
+    } else {
+        req.args
+    };
+    let payload = serde_json::json!({
+        "tool": tool_name,
+        "args": args,
+    })
+    .to_string();
+
+    let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
+    let target = format!("cap://tool.{node_id}");
+    let timeout_sec = req.timeout_sec.clamp(1, 60);
+    let started = std::time::Instant::now();
+    match tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway_with_wakeup(
+            &gateway,
+            &target,
+            &payload,
+            true,
+            timeout_sec,
+            Some("anix-web"),
+            Some(wakeup.as_ref()),
+        )
+    })
+    .await
+    {
+        Ok(Ok((exit_code, reply))) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let parsed = serde_json::from_str::<serde_json::Value>(reply.trim()).ok();
+            Json(serde_json::json!({
+                "ok": exit_code == 0,
+                "exit_code": exit_code,
+                "latency_ms": latency_ms,
+                "raw": reply,
+                "result": parsed,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "error": err,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_hive_node_chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveNodeChatRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let node_id = node_id.trim().to_owned();
+    let msg = req.message.trim().to_owned();
+    if node_id.is_empty() || msg.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "node_id and message are required"
+            })),
+        )
+            .into_response();
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this server"
+            })),
+        )
+            .into_response();
+    };
+
+    let target = req
+        .target_cap
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cap| {
+            if cap.starts_with("cap://") || cap.starts_with("peer://") {
+                cap.to_owned()
+            } else {
+                format!("cap://{cap}")
+            }
+        })
+        .unwrap_or_else(|| format!("peer://{node_id}"));
+
+    let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
+    let target_for_resp = target.clone();
+    let timeout_sec = req.timeout_sec.clamp(1, 120);
+    let started = std::time::Instant::now();
+    match tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway_with_wakeup(
+            &gateway,
+            &target,
+            &msg,
+            true,
+            timeout_sec,
+            Some("anix-web"),
+            Some(wakeup.as_ref()),
+        )
+    })
+    .await
+    {
+        Ok(Ok((exit_code, reply))) => Json(serde_json::json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "target": target_for_resp,
+            "reply": reply,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "target": target_for_resp,
+                "error": err,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_hive_node_ping(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let node_id = node_id.trim().to_owned();
+    if node_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "node_id is required" })),
+        )
+            .into_response();
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this server"
+            })),
+        )
+            .into_response();
+    };
+
+    let gateway = hive.gateway_inbox.clone();
+    let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
+    let target = format!("cap://ping.{node_id}");
+    let started = std::time::Instant::now();
+    match tokio::task::spawn_blocking(move || {
+        anix_hive::cli::send_via_gateway_with_wakeup(
+            &gateway,
+            &target,
+            "ping",
+            true,
+            8,
+            Some("anix-web"),
+            Some(wakeup.as_ref()),
+        )
+    })
+    .await
+    {
+        Ok(Ok((exit_code, reply))) => Json(serde_json::json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "reply": reply,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "error": err,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod light_node_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_describe_filters_internal_caps_and_reads_labels() {
+        let mut labels = BTreeMap::new();
+        labels.insert("os".into(), "espidf".into());
+        labels.insert("arch".into(), "xtensa".into());
+        labels.insert("chip".into(), "esp32s3-n16r8".into());
+        labels.insert("runtime".into(), "anix-esp32-hive".into());
+
+        let topo = anix_hive::TopologySnapshot {
+            ok: true,
+            node_id: "mac".into(),
+            listen: Some("127.0.0.1:19001".into()),
+            advertise: "127.0.0.1:19001".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            uptime_ms: 1000,
+            inflight: 0,
+            dlq_count: 0,
+            workbench_available: true,
+            relay_url: None,
+            relay_connected: true,
+            capabilities: vec!["spawn.agent".into()],
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            seeds: Vec::new(),
+            peers: vec![anix_hive::TopologyPeerView {
+                id: "esp32-s3".into(),
+                endpoint: "anixr://esp32-s3".into(),
+                scheme: "anixr".into(),
+                capabilities: vec![
+                    "esp32s3".into(),
+                    "rgb_led".into(),
+                    "gpio".into(),
+                    "device_info".into(),
+                    "ping.esp32-s3".into(),
+                    "describe.esp32-s3".into(),
+                    "tool.esp32-s3".into(),
+                ],
+                labels,
+                taints: Vec::new(),
+                is_relay: true,
+                dynamic: true,
+                enabled: true,
+                cost_tier: 2,
+                max_concurrency: 4,
+                inflight: 0,
+                ewma_latency_ms: 110.0,
+                successes: 3,
+                failures: 0,
+                pheromones: BTreeMap::new(),
+            }],
+            recent_events: Vec::new(),
+        };
+
+        let (schema, has_describe, has_tool) = build_fallback_node_describe("esp32-s3", &topo);
+        assert!(has_describe);
+        assert!(has_tool);
+        assert_eq!(schema.node_id, "esp32-s3");
+        assert_eq!(schema.os, "espidf");
+        assert_eq!(schema.arch, "xtensa");
+        assert_eq!(schema.runtime, "anix-esp32-hive");
+        assert_eq!(schema.supports_tool_direct, Some(true));
+        assert_eq!(
+            schema.capabilities,
+            vec!["esp32s3", "rgb_led", "gpio", "device_info"]
+        );
+    }
+
+    #[test]
+    fn merge_describe_hydrates_missing_metadata_from_topology() {
+        let raw = r#"{
+            "schema_version": 1,
+            "node_id": "esp32-s3",
+            "kind": "iot",
+            "supports_chat": true,
+            "actions": [
+                {
+                    "name": "rgb_led",
+                    "kind": "action",
+                    "description": "Set onboard RGB LED",
+                    "parameters": {"type": "object", "properties": {"r": {"type": "integer"}}},
+                    "ui": {"widget": "rgb_sliders"}
+                }
+            ]
+        }"#;
+        let parsed: NodeDescribeSchema = serde_json::from_str(raw).unwrap();
+        let mut labels = BTreeMap::new();
+        labels.insert("chip".into(), "esp32s3-n16r8".into());
+        let fallback = NodeDescribeSchema {
+            schema_version: 1,
+            node_id: "esp32-s3".into(),
+            kind: "iot".into(),
+            runtime: "anix-esp32-hive".into(),
+            os: "espidf".into(),
+            arch: "xtensa".into(),
+            supports_chat: true,
+            supports_tool_direct: Some(true),
+            labels,
+            capabilities: vec!["rgb_led".into()],
+            actions: Vec::new(),
+        };
+
+        let merged = merge_describe_with_topology(parsed, "esp32-s3", &fallback, true);
+        assert_eq!(merged.runtime, "anix-esp32-hive");
+        assert_eq!(merged.os, "espidf");
+        assert_eq!(
+            merged.labels.get("chip").map(String::as_str),
+            Some("esp32s3-n16r8")
+        );
+        assert_eq!(merged.supports_tool_direct, Some(true));
+        assert_eq!(merged.actions.len(), 1);
+        assert_eq!(
+            merged.actions[0]
+                .ui
+                .as_ref()
+                .and_then(|u| u.widget.as_deref()),
+            Some("rgb_sliders")
+        );
     }
 }

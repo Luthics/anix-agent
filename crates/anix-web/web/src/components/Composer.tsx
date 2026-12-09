@@ -23,6 +23,7 @@ import {
   type MentionSpan,
   type PaletteCandidate,
 } from '../lib/slash';
+import { isLightNode } from '../lib/lightNode';
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
@@ -550,18 +551,21 @@ export function Composer({
                 .filter((g) => !g.is_local)
                 .map((gw) => {
                   const selected = activeNodeId === gw.id;
-                  const disabled = !gw.online;
+                  const light = isLightNode(gw);
+                  const disabled = !gw.online && !light;
                   return (
                     <button
                       key={gw.id}
                       type="button"
                       disabled={disabled}
                       className={`dsh-menu-item${selected ? ' active' : ''}`}
-                      style={{ opacity: disabled ? 0.45 : 1 }}
+                      style={{ opacity: gw.online ? 1 : 0.55 }}
                       title={
-                        disabled
+                        !gw.online
                           ? `${gw.id} is offline`
-                          : `${gw.id} (${gw.os || 'remote'} · ${gw.advertise || ''})`
+                          : light
+                            ? `${gw.id} (IoT / Light node · ${gw.os || 'device'})`
+                            : `${gw.id} (${gw.os || 'remote'} · ${gw.advertise || ''})`
                       }
                       onClick={() => {
                         onSelectNode(gw.id);
@@ -573,6 +577,9 @@ export function Composer({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {gw.id}
                         </span>
+                        {light && (
+                          <span className="dsh-light-iot-pill">IOT</span>
+                        )}
                         {gw.ewma_latency_ms != null && gw.online && (
                           <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
                             {Math.round(gw.ewma_latency_ms)}ms

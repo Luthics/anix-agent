@@ -264,6 +264,55 @@ fn strip_mesh_scheme(endpoint: &str) -> &str {
     endpoint.strip_prefix("anixh://").unwrap_or(endpoint)
 }
 
+/// Returns `true` when a Hive peer is a lightweight / IoT / capability-only node
+/// (e.g. ESP32-S3 running `anix-esp32-hive`, MCU, WASM, or microservice) that does NOT
+/// host a desktop `workbench-host` HTTP/WS daemon.
+pub fn is_light_iot_peer(
+    peer_id: &str,
+    capabilities: &[String],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if capabilities
+        .iter()
+        .any(|c| c == "spawn.agent" || c.starts_with("spawn.") || c.starts_with("exec."))
+    {
+        return false;
+    }
+    if let Some(os) = labels.get("os")
+        && matches!(
+            os.to_ascii_lowercase().as_str(),
+            "espidf" | "freertos" | "zephyr" | "embassy" | "wasm" | "mcu" | "iot" | "rtos"
+        )
+    {
+        return true;
+    }
+    if let Some(rt) = labels.get("runtime") {
+        let low = rt.to_ascii_lowercase();
+        if low.contains("esp32")
+            || low.contains("iot")
+            || low.contains("mcu")
+            || low.contains("light")
+        {
+            return true;
+        }
+    }
+    for key in ["node_kind", "kind"] {
+        if let Some(k) = labels.get(key)
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "iot" | "light" | "edge" | "device"
+            )
+        {
+            return true;
+        }
+    }
+    let desc_cap = format!("describe.{peer_id}");
+    let tool_cap = format!("tool.{peer_id}");
+    capabilities
+        .iter()
+        .any(|c| c == &desc_cap || c == &tool_cap)
+}
+
 fn ingest_topology(
     topo: RemoteTopology,
     local_node_id: Option<&str>,
@@ -363,12 +412,15 @@ fn ingest_topology(
         );
 
         if is_mesh_peer {
+            let is_light = is_light_iot_peer(&peer.id, &peer.capabilities, &peer.labels);
             if is_relay_ep {
-                let relay_key = format!("anixr://{}", peer.id);
-                if local_node_id != Some(peer.id.as_str())
-                    && visited_addrs.insert(relay_key.clone())
-                {
-                    queue.push_back(relay_key);
+                if !is_light {
+                    let relay_key = format!("anixr://{}", peer.id);
+                    if local_node_id != Some(peer.id.as_str())
+                        && visited_addrs.insert(relay_key.clone())
+                    {
+                        queue.push_back(relay_key);
+                    }
                 }
             } else if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
                 && visited_addrs.insert(next_addr.clone())
@@ -385,6 +437,9 @@ fn ingest_topology(
                 if existing.pheromones.is_empty() && !peer.pheromones.is_empty() {
                     existing.pheromones = peer.pheromones.clone();
                 }
+                if is_light {
+                    existing.workbench_available = false;
+                }
             } else {
                 let adv = (!is_relay_ep).then(|| strip_mesh_scheme(&peer.endpoint).to_string());
                 nodes.insert(
@@ -394,7 +449,7 @@ fn ingest_topology(
                         kind: "gateway".into(),
                         online: if is_relay_ep { peer.enabled } else { false },
                         is_local: local_node_id == Some(peer.id.as_str()),
-                        workbench_available: is_relay_ep && peer.enabled,
+                        workbench_available: is_relay_ep && peer.enabled && !is_light,
                         relay_connected: is_relay_ep,
                         legacy_health_only: false,
                         host_gateway: None,
@@ -661,6 +716,14 @@ fn crawl_queue(
                     );
                 }
                 Err(err) => {
+                    if let Some(n) = nodes.get_mut(peer_id)
+                        && !n
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "spawn.agent" || c.starts_with("spawn."))
+                    {
+                        n.workbench_available = false;
+                    }
                     errors.push(format!("anixr://{peer_id}: {err}"));
                 }
             }
@@ -1133,5 +1196,75 @@ mod tests {
         assert_eq!(rev_edge.kind, "mesh");
         assert_eq!(rev_edge.scheme, "anixr");
         assert!(rev_edge.is_relay);
+    }
+
+    #[test]
+    fn light_iot_relay_peer_is_online_without_workbench_and_not_crawled() {
+        let mut nodes = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        let mut esp_labels = BTreeMap::new();
+        esp_labels.insert("os".into(), "espidf".into());
+        esp_labels.insert("arch".into(), "xtensa".into());
+        esp_labels.insert("chip".into(), "esp32s3-n16r8".into());
+        esp_labels.insert("runtime".into(), "anix-esp32-hive".into());
+
+        ingest_topology(
+            RemoteTopology {
+                node_id: "luthicszhao-mb3".into(),
+                advertise: "100.64.0.1:19001".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                uptime_ms: 1000,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: vec![RemotePeerView {
+                    id: "esp32-s3".into(),
+                    endpoint: "anixr://esp32-s3".into(),
+                    scheme: "anixr".into(),
+                    capabilities: vec![
+                        "esp32s3".into(),
+                        "rgb_led".into(),
+                        "gpio".into(),
+                        "device_info".into(),
+                        "ping.esp32-s3".into(),
+                    ],
+                    labels: esp_labels,
+                    taints: Vec::new(),
+                    dynamic: true,
+                    enabled: true,
+                    cost_tier: 2,
+                    inflight: 0,
+                    ewma_latency_ms: 115.0,
+                    successes: 4,
+                    failures: 0,
+                    pheromones: BTreeMap::new(),
+                }],
+                recent_events: Vec::new(),
+            },
+            Some("luthicszhao-mb3"),
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        let esp = nodes.get("esp32-s3").expect("esp32-s3 node present");
+        assert!(esp.online);
+        assert!(!esp.workbench_available);
+        assert_eq!(esp.os.as_deref(), Some("espidf"));
+        assert_eq!(esp.arch.as_deref(), Some("xtensa"));
+        assert!(
+            !queue.iter().any(|q| q == "anixr://esp32-s3"),
+            "light IoT node should not be queued for HTTP /v1/topology crawl"
+        );
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, Play, Send, Settings, Square, Terminal, X } from 'lucide-react';
+import { Cpu, MessageSquare, Play, Send, Settings, Square, Terminal, X } from 'lucide-react';
 import { execHiveCommand, sendHiveMessage, type HiveExecResponseDto } from '../api';
+import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshEvent, GlobalMeshNode, GlobalMeshView } from '../types';
 
 interface HiveInspectorProps {
@@ -81,12 +82,19 @@ export function HiveInspector({
 
   const selectedNode: GlobalMeshNode | null =
     mesh?.nodes.find((n) => n.id === selectedNodeId) ?? mesh?.nodes[0] ?? null;
+  const selectedIsLight = isLightNode(selectedNode);
 
   useEffect(() => {
     if (!sendTarget && selectedNode) {
       setSendTarget(`peer://${selectedNode.id}`);
     }
   }, [selectedNode, sendTarget]);
+
+  useEffect(() => {
+    if (selectedIsLight && toolMode === 'exec') {
+      setToolMode('route');
+    }
+  }, [selectedIsLight, toolMode]);
 
   const canStopSpawnedAgent = Boolean(
     selectedNode &&
@@ -210,7 +218,8 @@ export function HiveInspector({
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               {selectedNode && (
                 <span className={`dsh-hive-badge ${selectedNode.online ? 'ok' : 'err'}`}>
-                  {selectedNode.kind.toUpperCase()} · {selectedNode.online ? 'ONLINE' : 'OFFLINE'}
+                  {selectedIsLight ? 'IOT' : selectedNode.kind.toUpperCase()} ·{' '}
+                  {selectedNode.online ? 'ONLINE' : 'OFFLINE'}
                 </span>
               )}
               {isMobile && (
@@ -268,7 +277,17 @@ export function HiveInspector({
 
             {/* Action buttons */}
             <div className="dsh-hive-node-actions">
-              {selectedNode.kind === 'gateway' && selectedNode.online && (
+              {selectedNode.kind === 'gateway' && selectedIsLight && (
+                <button
+                  type="button"
+                  className="dsh-hive-btn primary"
+                  onClick={() => onChatOnNode(selectedNode.id)}
+                >
+                  <Cpu size={12} />
+                  <span>Open IoT Console</span>
+                </button>
+              )}
+              {selectedNode.kind === 'gateway' && !selectedIsLight && selectedNode.online && (
                 <>
                   <button
                     type="button"

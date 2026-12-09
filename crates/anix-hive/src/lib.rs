@@ -16,7 +16,8 @@ pub mod transport;
 
 pub use crawler::{
     GlobalMeshView, MeshEdge, MeshEvent, MeshNode, crawl_mesh, crawl_mesh_from_shared,
-    normalize_host_port, resolve_node_http_addr, subscribe_upstream_sse, subscribe_upstream_sse_pq,
+    is_light_iot_peer, normalize_host_port, resolve_node_http_addr, subscribe_upstream_sse,
+    subscribe_upstream_sse_pq,
 };
 pub use daemon::{DaemonConfig, HiveGateway};
 pub use hive_auth;

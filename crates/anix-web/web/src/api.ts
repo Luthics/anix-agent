@@ -769,3 +769,122 @@ export function updateNodeHiveConfig(
     body: JSON.stringify(req),
   });
 }
+
+// ─────────────────────────────── Light / IoT Node APIs (Plan C) ───────────────────────────────
+
+export interface NodeActionUiHintDto {
+  widget?: string;
+  auto_refresh_ms?: number;
+  confirm?: boolean;
+  icon?: string;
+}
+
+export interface NodeCapabilityActionDto {
+  name: string;
+  kind: 'query' | 'action' | 'control' | string;
+  description: string;
+  parameters?: Record<string, unknown>;
+  ui?: NodeActionUiHintDto | null;
+}
+
+export interface NodeDescribeSchemaDto {
+  schema_version: number;
+  node_id: string;
+  kind: string;
+  runtime: string;
+  os: string;
+  arch: string;
+  supports_chat: boolean;
+  supports_tool_direct?: boolean | null;
+  labels: Record<string, string>;
+  capabilities: string[];
+  actions: NodeCapabilityActionDto[];
+}
+
+export interface HiveNodeDescribeResponseDto {
+  ok: boolean;
+  source: 'describe' | 'fallback' | string;
+  latency_ms: number;
+  describe_error?: string;
+  schema: NodeDescribeSchemaDto;
+  error?: string;
+}
+
+export interface HiveNodeToolResponseDto {
+  ok: boolean;
+  exit_code?: number;
+  latency_ms: number;
+  raw?: string;
+  result?: unknown;
+  error?: string;
+}
+
+export interface HiveNodeChatResponseDto {
+  ok: boolean;
+  exit_code?: number;
+  latency_ms: number;
+  target?: string;
+  reply?: string;
+  error?: string;
+}
+
+export interface HiveNodePingResponseDto {
+  ok: boolean;
+  exit_code?: number;
+  latency_ms: number;
+  reply?: string;
+  error?: string;
+}
+
+export function fetchHiveNodeDescribe(
+  nodeId: string,
+  force = false,
+): Promise<HiveNodeDescribeResponseDto> {
+  const qs = force ? '?force=1' : '';
+  return requestJson<HiveNodeDescribeResponseDto>(
+    `/api/hive/nodes/${encodeURIComponent(nodeId)}/describe${qs}`,
+  );
+}
+
+export function invokeHiveNodeTool(
+  nodeId: string,
+  tool: string,
+  args: Record<string, unknown> = {},
+  timeoutSec = 15,
+): Promise<HiveNodeToolResponseDto> {
+  return requestJson<HiveNodeToolResponseDto>(
+    `/api/hive/nodes/${encodeURIComponent(nodeId)}/tool`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tool, args, timeout_sec: timeoutSec }),
+    },
+  );
+}
+
+export function sendHiveNodeChat(
+  nodeId: string,
+  message: string,
+  targetCap?: string | null,
+  timeoutSec = 60,
+): Promise<HiveNodeChatResponseDto> {
+  return requestJson<HiveNodeChatResponseDto>(
+    `/api/hive/nodes/${encodeURIComponent(nodeId)}/chat`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message,
+        target_cap: targetCap || null,
+        timeout_sec: timeoutSec,
+      }),
+    },
+  );
+}
+
+export function pingHiveNode(nodeId: string): Promise<HiveNodePingResponseDto> {
+  return requestJson<HiveNodePingResponseDto>(
+    `/api/hive/nodes/${encodeURIComponent(nodeId)}/ping`,
+    { method: 'POST' },
+  );
+}

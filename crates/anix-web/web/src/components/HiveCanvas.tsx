@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EdgePulse, HiveSseStatus } from '../hooks/useHiveMesh';
+import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshEdge, GlobalMeshNode, GlobalMeshView, SessionListItem } from '../types';
 
 interface HiveCanvasProps {
@@ -1575,7 +1576,7 @@ export function HiveCanvas({
                         <text y="9" textAnchor="middle" className="dsh-hive-node-arch">
                           {formatArchShort(node.arch) || 'gw'}
                         </text>
-                        {nodeAgents.length > 0 && (
+                        {nodeAgents.length > 0 ? (
                           <text
                             y="22"
                             textAnchor="middle"
@@ -1584,7 +1585,16 @@ export function HiveCanvas({
                           >
                             {nodeAgents.length} ag
                           </text>
-                        )}
+                        ) : isLightNode(node) ? (
+                          <text
+                            y="22"
+                            textAnchor="middle"
+                            className="dsh-hive-node-agent-cnt"
+                            fill="var(--dsh-hive-cyan)"
+                          >
+                            IOT
+                          </text>
+                        ) : null}
 
                         {/* Online / Offline status dot */}
                         <circle
@@ -1754,21 +1764,29 @@ export function HiveCanvas({
               <span>Inspect</span>
             </button>
           )}
-          {selectedNode && selectedNode.kind === 'gateway' && selectedNode.online && (
-            <button
-              type="button"
-              className="dsh-hive-chat-cta"
-              onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
-              title={
-                selectedNode.is_local
-                  ? 'Switch to Chat on this machine'
-                  : `Switch to Chat running on ${selectedNode.id}`
-              }
-            >
-              <MessageSquare size={13} />
-              <span>Chat on {selectedNode.is_local ? 'this host' : selectedNode.id}</span>
-            </button>
-          )}
+          {selectedNode &&
+            selectedNode.kind === 'gateway' &&
+            (selectedNode.online || isLightNode(selectedNode)) && (
+              <button
+                type="button"
+                className="dsh-hive-chat-cta"
+                onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
+                title={
+                  isLightNode(selectedNode)
+                    ? `Open IoT / Capability Console for ${selectedNode.id}`
+                    : selectedNode.is_local
+                      ? 'Switch to Chat on this machine'
+                      : `Switch to Chat running on ${selectedNode.id}`
+                }
+              >
+                <MessageSquare size={13} />
+                <span>
+                  {isLightNode(selectedNode)
+                    ? `Open ${selectedNode.id} (IoT)`
+                    : `Chat on ${selectedNode.is_local ? 'this host' : selectedNode.id}`}
+                </span>
+              </button>
+            )}
 
           <div className="dsh-hive-zoom-group">
             <button
