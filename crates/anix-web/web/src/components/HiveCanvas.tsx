@@ -364,7 +364,7 @@ export function HiveCanvas({
         const targetNode = nodeMap.get(edge.to);
         const isChannelLink = targetNode?.kind === 'channel';
         const isMesh = edge.kind === 'mesh';
-        const isRelay = Boolean(edge.is_relay);
+        const isRelay = edge.scheme === 'relay';
 
         const dx = p2.x - p1.x;
         const dy = p2.y - p1.y;
@@ -724,7 +724,8 @@ export function HiveCanvas({
                       : 'url(#dshArrowLocal)';
                   const lat = Math.round(edge.ewma_latency_ms || 0);
                   const dirHint = isChannelLink ? '⇄ ' : hasReverse ? `${edge.from}→ ` : '';
-                  const label = `${dirHint}${edge.scheme}${isRelay ? '·relay' : ''} · φ${edge.pheromone_avg.toFixed(2)} · ${lat}ms`;
+                  const transportLabel = isRelay ? 'relay' : isMesh ? 'direct' : edge.scheme;
+                  const label = `${dirHint}${transportLabel} · φ${edge.pheromone_avg.toFixed(2)} · ${lat}ms`;
 
                   return (
                     <g key={key}>
@@ -741,11 +742,11 @@ export function HiveCanvas({
                         d={d}
                         fill="none"
                         stroke={stroke}
-                        strokeOpacity={edge.enabled ? (isHighlighted ? 1 : 0.72) : 0.25}
+                        strokeOpacity={edge.enabled ? (isHighlighted ? 1 : 0.78) : 0.25}
                         strokeWidth={isHighlighted ? 3 : isMesh ? 2.2 : 1.7}
                         markerEnd={markerEnd}
                         markerStart={isChannelLink ? 'url(#dshArrowChannel)' : undefined}
-                        className={isMesh ? 'dsh-hive-edge-flow' : undefined}
+                        className={isRelay ? 'dsh-hive-edge-flow' : undefined}
                       />
                       <text
                         x={lx.toFixed(1)}

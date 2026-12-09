@@ -1376,3 +1376,194 @@ fn e2e_blind_relay_nat_admin_enrollment() {
     drop(gw_edge);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn e2e_direct_first_upgrade_from_relay_and_relay_topology_crawl() {
+    let root = temp_dir("direct-first-relay-crawl");
+    let id_a_dir = root.join("id-lan-a");
+    let id_b_dir = root.join("id-lan-b");
+    let id_c_dir = root.join("id-nat-c");
+
+    let store_a = IdentityStore::new(&id_a_dir);
+    let (mut auth, _, _) = store_a
+        .bootstrap_or_load_admin("lan-a", Some("direct-first"))
+        .unwrap();
+    let enroll = |dir: &PathBuf, node_id: &str, auth: &mut hive_auth::AdminAuthority| {
+        let st = IdentityStore::new(dir);
+        let id = st.load_or_create_node_identity().unwrap();
+        let (cert, _) = auth
+            .issue_node_cert(
+                node_id,
+                NodeRole::Admin,
+                vec![],
+                id.signing.public_key(),
+                id.kem.public_key(),
+                3600,
+            )
+            .unwrap();
+        (st, cert)
+    };
+    let (st_b, cert_b) = enroll(&id_b_dir, "lan-b", &mut auth);
+    let (st_c, cert_c) = enroll(&id_c_dir, "nat-c", &mut auth);
+    let chain = auth.trust_chain();
+    let crl = auth.crl();
+    store_a.save_admin_authority(&auth).unwrap();
+    for (st, cert) in [(st_b, cert_b), (st_c, cert_c)] {
+        st.save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            trust_chain: chain.clone(),
+            node_cert: cert,
+            crl: crl.clone(),
+            policy: None,
+        })
+        .unwrap();
+    }
+
+    // Start Blind-E2E Relay server.
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub = RelayHub::new_pq(None, format!("http://{addr}"), None);
+            let app = build_relay_router(hub);
+            let _ = addr_tx.send(addr);
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let relay_addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let relay_url = format!("http://{relay_addr}");
+
+    // `lan-a` and `lan-b`: BOTH have `direct_reachable: false` and ZERO `seeds` (Relay-only config!),
+    // yet both listen locally — simulating two Tailscale peers meeting via a public Relay.
+    let mut gw_a = HiveGateway::open(DaemonConfig {
+        node_id: "lan-a".into(),
+        inbox_dir: root.join("inbox-a"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: false,
+        identity_dir: Some(id_a_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut gw_b = HiveGateway::open(DaemonConfig {
+        node_id: "lan-b".into(),
+        inbox_dir: root.join("inbox-b"),
+        listen_addr: Some("127.0.0.1:0".into()),
+        relay_url: Some(relay_url.clone()),
+        direct_reachable: false,
+        identity_dir: Some(id_b_dir),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait for `lan-a` and `lan-b` to auto-probe and upgrade BOTH directions to Direct `anixh://`!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        let a_direct_b = gw_a
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-b" && p.card.endpoint.as_str().starts_with("anixh://"));
+        let b_direct_a = gw_b
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-a" && p.card.endpoint.as_str().starts_with("anixh://"));
+        if a_direct_b && b_direct_a {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        gw_a.router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-b" && p.card.endpoint.as_str().starts_with("anixh://")),
+        "lan-a must auto-upgrade lan-b from relay:// to direct anixh://"
+    );
+    assert!(
+        gw_b.router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-a" && p.card.endpoint.as_str().starts_with("anixh://")),
+        "lan-b must auto-upgrade lan-a from relay:// to direct anixh://"
+    );
+
+    // Now bring up pure-NAT `nat-c` (NO listener!) on Relay — triggers a fresh Relay Directory
+    // broadcast. `lan-a` <-> `lan-b` MUST NOT be downgraded back to `relay://`!
+    let mut gw_c = HiveGateway::open(DaemonConfig {
+        node_id: "nat-c".into(),
+        inbox_dir: root.join("inbox-c"),
+        listen_addr: None,
+        relay_url: Some(relay_url),
+        direct_reachable: false,
+        identity_dir: Some(id_c_dir),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline2 {
+        gw_a.step_once();
+        gw_b.step_once();
+        gw_c.step_once();
+        let a_sees_c = gw_a
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "nat-c");
+        let c_sees_a = gw_c
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-a");
+        if a_sees_c && c_sees_a {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Verify `lan-a -> lan-b` stayed Direct `anixh://` even after Relay Directory refresh!
+    assert!(
+        gw_a.router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "lan-b" && p.card.endpoint.as_str().starts_with("anixh://")),
+        "Relay Directory broadcast must NEVER downgrade active direct P2P link to relay://"
+    );
+
+    // Crawl mesh from `lan-a` -> MUST crawl BOTH direct `lan-b` AND pure-NAT `nat-c` via Relay!
+    let view = anix_hive::crawl_mesh_from_shared(&gw_a.mesh_shared().unwrap(), None);
+    assert_eq!(view.gateways_crawled, 3);
+    let edge_ab = view
+        .edges
+        .iter()
+        .find(|e| e.from == "lan-a" && e.to == "lan-b")
+        .expect("direct edge lan-a -> lan-b");
+    assert_eq!(edge_ab.scheme, "anixh");
+    assert!(!edge_ab.is_relay);
+
+    let edge_ca = view
+        .edges
+        .iter()
+        .find(|e| e.from == "nat-c" && e.to == "lan-a")
+        .expect("crawled outgoing edge nat-c -> lan-a via Blind-E2E Relay");
+    assert!(edge_ca.is_relay || edge_ca.scheme == "anixh");
+
+    let _ = stop_tx.send(());
+    let _ = relay_thread.join();
+    drop(gw_a);
+    drop(gw_b);
+    drop(gw_c);
+    let _ = fs::remove_dir_all(&root);
+}

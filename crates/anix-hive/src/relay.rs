@@ -75,25 +75,10 @@ pub struct RelayPeerInfo {
 }
 
 impl RelayPeerInfo {
-    /// Convert this relay-learned peer into a routable `PeerCard`.
-    ///
-    /// Direct-reachable nodes advertise `hive://<addr>` so Tailscale/LAN traffic flows P2P
-    /// (with automatic fallback to `relay://<node_id>` if direct HTTP fails). One-way NAT nodes
-    /// advertise `relay://<node_id>` directly.
-    pub fn to_peer_card(&self) -> PeerCard {
-        let endpoint = if self.direct_reachable
-            && let Some(ref addr) = self.advertise_addr
-            && !addr.trim().is_empty()
-        {
-            if addr.contains("://") {
-                Endpoint::from(addr.clone())
-            } else {
-                Endpoint::from(format!("anixh://{addr}"))
-            }
-        } else {
-            Endpoint::from(format!("relay://{}", self.node_id))
-        };
-
+    /// Convert this relay-learned peer into a guaranteed-reachable `relay://<node_id>` fallback
+    /// `PeerCard`. Direct P2P upgrade (`anixh://<advertise_addr>`) is performed independently per
+    /// peer pair only after an actual `APQT/1` direct gossip probe succeeds.
+    pub fn to_relay_card(&self) -> PeerCard {
         let mut caps = self.capabilities.clone();
         let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
         if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
@@ -110,16 +95,34 @@ impl RelayPeerInfo {
         }
         PeerCard {
             id: self.node_id.clone(),
-            endpoint,
+            endpoint: Endpoint::from(format!("relay://{}", self.node_id)),
             capabilities: caps,
             labels,
             taints: self.taints.clone(),
             is_relay: true,
-            cost_tier: if self.direct_reachable { 1 } else { 2 },
+            cost_tier: 2,
             max_concurrency: 16,
             timeout_ms: 60_000,
             enabled: true,
         }
+    }
+
+    /// Extract normalized `anixh://host:port` candidate direct endpoint if advertised.
+    pub fn direct_candidate_endpoint(&self) -> Option<String> {
+        let addr = self.advertise_addr.as_deref()?.trim();
+        if addr.is_empty() || addr.starts_with("local://") || addr.starts_with("relay://") {
+            return None;
+        }
+        if addr.contains("://") {
+            Some(addr.to_owned())
+        } else {
+            Some(format!("anixh://{addr}"))
+        }
+    }
+
+    /// Backwards-compatible helper returning the Relay fallback `PeerCard`.
+    pub fn to_peer_card(&self) -> PeerCard {
+        self.to_relay_card()
     }
 }
 
@@ -974,6 +977,40 @@ impl RelayClientHandle {
             .map_err(|_| "relay client outbound channel closed".to_owned())
     }
 
+    /// Blocking convenience wrapper to fetch a remote Relay peer's `/_hive/topology` JSON
+    /// end-to-end encrypted through the Blind Relay (for `crawler.rs` BFS topology discovery).
+    pub fn fetch_topology_blocking(
+        &self,
+        to_node: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let fut = self.tunnel_http(
+            to_node,
+            "GET".into(),
+            "/_hive/topology".into(),
+            Vec::new(),
+            Vec::new(),
+            timeout,
+        );
+        let resp = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(fut)?
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed building relay topology runtime: {e}"))?;
+            rt.block_on(fut)?
+        };
+        if (200..300).contains(&resp.status) {
+            Ok(resp.body)
+        } else {
+            Err(format!(
+                "relay topology fetch from `{to_node}` failed (HTTP {})",
+                resp.status
+            ))
+        }
+    }
+
     /// Forward a single Workbench HTTP request end-to-end encrypted through the Relay VPS.
     pub async fn tunnel_http(
         &self,
@@ -1824,6 +1861,28 @@ async fn handle_incoming_tunnel_http(
         .next()
         .unwrap_or("")
         .trim_start_matches('/');
+    if method.eq_ignore_ascii_case("GET") && clean_path == "_hive/topology" {
+        let target = state.local_node_target();
+        let dec =
+            state
+                .acl_engine()
+                .check_for_target(&caller, target.as_ref(), &Action::MeshTopology);
+        if !dec.allowed {
+            send_err(403, format!("ACL denied: {}", dec.reason));
+            return;
+        }
+        let body = serde_json::to_vec(&state.topology_snapshot()).unwrap_or_default();
+        let _ = relay.send_tunnel_payload(
+            &from_node,
+            &RelayTunnelPayload::HttpResponse {
+                req_id,
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body_b64: BASE64_STD.encode(&body),
+            },
+        );
+        return;
+    }
     let action = Action::for_workbench_http(&method, clean_path);
     let target = state.local_node_target();
     let dec = state

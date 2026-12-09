@@ -2239,13 +2239,15 @@ pub fn send_remote_reply(
     send_remote_reply_pq(endpoint, token, None, None, reply, timeout_ms)
 }
 
-/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware).
-pub fn gossip_with_seed_pq(
+/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware)
+/// using an explicit timeout (milliseconds).
+pub fn gossip_with_seed_pq_timeout(
     seed_endpoint: &str,
     token: Option<&str>,
     pq_cfg: Option<&PqServerConfig>,
     pq_pool: Option<&PqClientPool>,
     mine: &PeerAnnouncement,
+    timeout_ms: u64,
 ) -> Result<PeerAnnouncement, String> {
     let payload =
         serde_json::to_vec(mine).map_err(|e| format!("failed encoding gossip JSON: {e}"))?;
@@ -2256,7 +2258,7 @@ pub fn gossip_with_seed_pq(
         pq_cfg,
         pq_pool,
         &payload,
-        5_000,
+        timeout_ms,
     )?;
     if !(200..300).contains(&status) {
         return Err(format!(
@@ -2266,6 +2268,17 @@ pub fn gossip_with_seed_pq(
     }
     serde_json::from_slice::<PeerAnnouncement>(&resp_body)
         .map_err(|e| format!("invalid gossip response from `{seed_endpoint}`: {e}"))
+}
+
+/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware).
+pub fn gossip_with_seed_pq(
+    seed_endpoint: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    mine: &PeerAnnouncement,
+) -> Result<PeerAnnouncement, String> {
+    gossip_with_seed_pq_timeout(seed_endpoint, token, pq_cfg, pq_pool, mine, 5_000)
 }
 
 /// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`).

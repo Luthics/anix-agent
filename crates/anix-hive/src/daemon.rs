@@ -15,8 +15,8 @@ use hive_auth::{
 };
 use hive_router::{
     Endpoint, HiveRouter, KEY_CANCEL_TARGET, KEY_IDEMPOTENCY_KEY, KEY_MSG_KIND, KEY_TRACE_ID,
-    LogicalTarget, MaildirEnvelope, MaildirHeaders, MessageKind, ReplyAction, RouteAction,
-    RouterConfig, RoutingMeta,
+    LogicalTarget, MaildirEnvelope, MaildirHeaders, MessageKind, PeerCard, ReplyAction,
+    RouteAction, RouterConfig, RoutingMeta,
 };
 use uuid::Uuid;
 
@@ -141,6 +141,10 @@ pub struct HiveGateway {
     discovered_p2p_peers: BTreeSet<String>,
     /// Peer IDs learned dynamically from the Relay/DERP directory.
     relay_peer_ids: BTreeSet<String>,
+    /// Latest Relay fallback `PeerCard` (`relay://<node_id>`) per online Relay peer.
+    relay_peer_cards: BTreeMap<String, PeerCard>,
+    /// Cooldown timestamps for non-blocking opportunistic direct P2P probes (`anixh://<adv>`).
+    direct_probe_cooldowns: BTreeMap<String, Instant>,
     /// Local peers dynamically registered in-memory by plugins/sidecars or `HiveReconciler`.
     registered_local_peer_ids: BTreeSet<String>,
     /// Optional TTL lease deadlines for externally registered local peers (auto-evicted on expiry).
@@ -300,13 +304,19 @@ impl HiveGateway {
             shared.set_pq_auth(pq_config.clone(), admin_authority, identity_store);
         }
 
+        let effective_init_adv = cfg.advertise_addr.clone().or_else(|| {
+            mesh_shared
+                .as_ref()
+                .map(|s| s.advertise())
+                .filter(|a| !a.is_empty() && !a.starts_with("local://"))
+        });
         let relay_client = cfg.relay_url.clone().map(|url| {
             let init_self = RelaySelfInfo {
                 node_id: cfg.node_id.clone(),
-                advertise_addr: cfg.advertise_addr.clone(),
+                advertise_addr: effective_init_adv.clone(),
                 direct_reachable: effective_relay_direct_reachable(
                     cfg.direct_reachable,
-                    cfg.advertise_addr.as_deref(),
+                    effective_init_adv.as_deref(),
                     Some(&url),
                 ),
                 capabilities: vec![format!("ping.{}", cfg.node_id.to_ascii_lowercase())],
@@ -358,6 +368,8 @@ impl HiveGateway {
             dynamic_peer_last_seen: BTreeMap::new(),
             discovered_p2p_peers: BTreeSet::new(),
             relay_peer_ids: BTreeSet::new(),
+            relay_peer_cards: BTreeMap::new(),
+            direct_probe_cooldowns: BTreeMap::new(),
             registered_local_peer_ids: BTreeSet::new(),
             registered_local_peer_deadlines: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
@@ -1078,12 +1090,13 @@ impl HiveGateway {
             }
             if let Some(ref url) = self.cfg.relay_url {
                 let ann = self.current_announcement();
+                let adv = self.relay_advertise_addr();
                 let init_self = RelaySelfInfo {
                     node_id: self.cfg.node_id.clone(),
-                    advertise_addr: self.cfg.advertise_addr.clone(),
+                    advertise_addr: adv.clone(),
                     direct_reachable: effective_relay_direct_reachable(
                         self.cfg.direct_reachable,
-                        self.cfg.advertise_addr.as_deref(),
+                        adv.as_deref(),
                         Some(url),
                     ),
                     capabilities: ann.capabilities,
@@ -1325,12 +1338,13 @@ impl HiveGateway {
             }
         }
         if let Some(ref relay) = self.relay_client {
+            let adv = self.relay_advertise_addr();
             relay.update_self(RelaySelfInfo {
                 node_id: self.cfg.node_id.clone(),
-                advertise_addr: self.cfg.advertise_addr.clone(),
+                advertise_addr: adv.clone(),
                 direct_reachable: effective_relay_direct_reachable(
                     self.cfg.direct_reachable,
-                    self.cfg.advertise_addr.as_deref(),
+                    adv.as_deref(),
                     self.cfg.relay_url.as_deref(),
                 ),
                 capabilities: ann.capabilities,
@@ -1340,27 +1354,113 @@ impl HiveGateway {
         }
     }
 
+    fn relay_advertise_addr(&self) -> Option<String> {
+        self.cfg.advertise_addr.clone().or_else(|| {
+            self.mesh_advertise()
+                .filter(|a| !a.is_empty() && !a.starts_with("local://"))
+        })
+    }
+
     fn apply_relay_directory(&mut self, peers: Vec<RelayPeerInfo>) -> bool {
+        const DIRECT_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
+
         let mut changed = false;
         let mut fresh_ids = BTreeSet::new();
+        let my_adv_hp = self
+            .mesh_advertise()
+            .and_then(|a| mesh_http::parse_mesh_host_port(&a).ok());
+
         for p in peers {
             if p.node_id == self.cfg.node_id || self.registered_local_peer_ids.contains(&p.node_id)
             {
                 continue;
             }
             fresh_ids.insert(p.node_id.clone());
-            let card = p.to_peer_card();
+            let relay_card = p.to_relay_card();
+            self.relay_peer_cards
+                .insert(p.node_id.clone(), relay_card.clone());
+            self.relay_peer_ids.insert(p.node_id.clone());
+
             let prev = self
                 .router
                 .peer_states()
                 .into_iter()
-                .find(|st| st.card.id == card.id)
+                .find(|st| st.card.id == p.node_id)
                 .map(|st| st.card.clone());
-            if prev.as_ref() != Some(&card) {
-                self.router.register_peer(card);
-                changed = true;
+
+            let has_active_direct = self.dynamic_peer_ids.contains(&p.node_id)
+                && prev.as_ref().is_some_and(|c| {
+                    let ep = c.endpoint.as_str();
+                    ep.starts_with("anixh://") || ep.starts_with("hive://")
+                });
+
+            if has_active_direct {
+                // NEVER downgrade an active verified Direct P2P link to `relay://`!
+                // Refresh capabilities/labels while preserving the direct endpoint & cost_tier.
+                if let Some(mut kept) = prev {
+                    let mut updated = false;
+                    if kept.capabilities != relay_card.capabilities {
+                        kept.capabilities = relay_card.capabilities;
+                        updated = true;
+                    }
+                    if kept.labels != relay_card.labels {
+                        kept.labels = relay_card.labels;
+                        updated = true;
+                    }
+                    if kept.taints != relay_card.taints {
+                        kept.taints = relay_card.taints;
+                        updated = true;
+                    }
+                    if updated {
+                        self.router.register_peer(kept);
+                        changed = true;
+                    }
+                }
+            } else {
+                // Immediately route via Relay for 0ms connectivity, then opportunistically probe
+                // direct P2P (`anixh://<adv>`) on a background thread (Direct-First upgrade!).
+                if prev.as_ref() != Some(&relay_card) {
+                    self.router.register_peer(relay_card);
+                    changed = true;
+                }
+                if let Some(direct_ep) = p.direct_candidate_endpoint() {
+                    let is_self_ep = my_adv_hp.as_deref().is_some_and(|self_hp| {
+                        mesh_http::parse_mesh_host_port(&direct_ep).ok().as_deref() == Some(self_hp)
+                    });
+                    let on_cooldown = self
+                        .direct_probe_cooldowns
+                        .get(&direct_ep)
+                        .is_some_and(|t| t.elapsed() < DIRECT_PROBE_COOLDOWN);
+                    if !is_self_ep
+                        && !on_cooldown
+                        && let Some(ref shared) = self.mesh_shared
+                    {
+                        self.direct_probe_cooldowns
+                            .insert(direct_ep.clone(), Instant::now());
+                        let mine = self.current_announcement();
+                        let token = self.cfg.token.clone();
+                        let pq_cfg = self.pq_config.clone();
+                        let pq_pool = self.pq_pool.clone();
+                        let gossip_tx = shared.gossip_tx.clone();
+                        let wakeup = Arc::clone(&self.wakeup);
+                        let _ = std::thread::Builder::new()
+                            .name(format!("hive-probe-{}", p.node_id))
+                            .spawn(move || {
+                                if let Ok(remote) = mesh_http::gossip_with_seed_pq_timeout(
+                                    &direct_ep,
+                                    token.as_deref(),
+                                    pq_cfg.as_deref(),
+                                    pq_pool.as_deref(),
+                                    &mine,
+                                    1_500,
+                                ) {
+                                    let _ = gossip_tx.send(remote);
+                                    wakeup.notify();
+                                }
+                            });
+                    }
+                }
             }
-            self.relay_peer_ids.insert(p.node_id);
         }
         let departed: Vec<String> = self
             .relay_peer_ids
@@ -1370,6 +1470,7 @@ impl HiveGateway {
             .collect();
         for id in departed {
             self.relay_peer_ids.remove(&id);
+            self.relay_peer_cards.remove(&id);
             if !self.dynamic_peer_ids.contains(&id) && self.router.remove_peer(&id) {
                 changed = true;
             }
@@ -1442,12 +1543,13 @@ impl HiveGateway {
         {
             self.cfg.relay_url = Some(rurl.clone());
             let ann_self = self.current_announcement();
+            let adv = self.relay_advertise_addr();
             let init_self = RelaySelfInfo {
                 node_id: self.cfg.node_id.clone(),
-                advertise_addr: self.cfg.advertise_addr.clone(),
+                advertise_addr: adv.clone(),
                 direct_reachable: effective_relay_direct_reachable(
                     self.cfg.direct_reachable,
-                    self.cfg.advertise_addr.as_deref(),
+                    adv.as_deref(),
                     Some(rurl),
                 ),
                 capabilities: ann_self.capabilities,
@@ -1502,12 +1604,25 @@ impl HiveGateway {
             }
             self.dynamic_peer_last_seen.remove(&id);
             self.dynamic_peer_ids.remove(&id);
-            self.router.remove_peer(&id);
-            if self.cfg.verbose {
-                eprintln!(
-                    "[anix-hive:{}] peer lease expired (offline): `{id}`",
-                    self.cfg.node_id
-                );
+            if self.relay_peer_ids.contains(&id)
+                && let Some(fallback_card) = self.relay_peer_cards.get(&id).cloned()
+            {
+                // Seamless Direct -> Relay fallback when direct P2P drops while peer is still on Relay.
+                self.router.register_peer(fallback_card);
+                if self.cfg.verbose {
+                    eprintln!(
+                        "[anix-hive:{}] direct peer `{id}` lease expired; falling back to relay://{id}",
+                        self.cfg.node_id
+                    );
+                }
+            } else {
+                self.router.remove_peer(&id);
+                if self.cfg.verbose {
+                    eprintln!(
+                        "[anix-hive:{}] peer lease expired (offline): `{id}`",
+                        self.cfg.node_id
+                    );
+                }
             }
         }
         true

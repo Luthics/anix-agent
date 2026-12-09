@@ -10,6 +10,7 @@ use hive_auth::{PqClientPool, PqServerConfig, connect_pq_sync};
 use serde::{Deserialize, Serialize};
 
 use crate::mesh_http::{MeshSharedState, RouteEventRecord, TopologyPeerView, TopologySnapshot};
+use crate::relay::RelayClientHandle;
 
 const CRAWL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CRAWL_NODES: usize = 64;
@@ -68,8 +69,6 @@ struct RemotePeerView {
     #[serde(default)]
     taints: Vec<String>,
     #[serde(default)]
-    is_relay: bool,
-    #[serde(default)]
     dynamic: bool,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -100,7 +99,6 @@ impl From<TopologyPeerView> for RemotePeerView {
             capabilities: p.capabilities,
             labels: p.labels,
             taints: p.taints,
-            is_relay: p.is_relay,
             dynamic: p.dynamic,
             enabled: p.enabled,
             cost_tier: p.cost_tier,
@@ -283,6 +281,7 @@ fn ingest_topology(
 ) {
     let gw_id = topo.node_id.clone();
     let is_local = local_node_id == Some(gw_id.as_str());
+    visited_addrs.insert(format!("relay://{gw_id}"));
     if let Ok(adv_norm) = normalize_host_port(&topo.advertise) {
         visited_addrs.insert(adv_norm);
     }
@@ -358,7 +357,7 @@ fn ingest_topology(
                 } else {
                     peer.scheme.clone()
                 },
-                is_relay: peer.is_relay || is_relay_ep,
+                is_relay: is_relay_ep,
                 dynamic: peer.dynamic,
                 enabled: peer.enabled,
                 inflight: peer.inflight,
@@ -370,8 +369,14 @@ fn ingest_topology(
         );
 
         if is_mesh_peer {
-            if !is_relay_ep
-                && let Ok(next_addr) = normalize_host_port(&peer.endpoint)
+            if is_relay_ep {
+                let relay_key = format!("relay://{}", peer.id);
+                if local_node_id != Some(peer.id.as_str())
+                    && visited_addrs.insert(relay_key.clone())
+                {
+                    queue.push_back(relay_key);
+                }
+            } else if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
                 && visited_addrs.insert(next_addr.clone())
             {
                 queue.push_back(next_addr);
@@ -519,6 +524,7 @@ pub fn crawl_mesh_from_shared(
 
     let pq_cfg = shared.pq_config();
     let pq_pool = shared.pq_pool();
+    let relay_client = shared.relay_client();
     let mut gateways_crawled = 1usize;
     crawl_queue(
         &mut queue,
@@ -528,6 +534,7 @@ pub fn crawl_mesh_from_shared(
         token.as_deref(),
         pq_cfg.as_deref(),
         Some(pq_pool.as_ref()),
+        relay_client.as_ref(),
         &mut nodes,
         &mut edges,
         &mut events,
@@ -593,6 +600,7 @@ pub fn crawl_mesh(entry: &str, token: Option<&str>) -> GlobalMeshView {
         token,
         None,
         None,
+        None,
         &mut nodes,
         &mut edges,
         &mut events,
@@ -620,6 +628,7 @@ fn crawl_queue(
     token: Option<&str>,
     pq_cfg: Option<&PqServerConfig>,
     pq_pool: Option<&PqClientPool>,
+    relay_client: Option<&RelayClientHandle>,
     nodes: &mut BTreeMap<String, MeshNode>,
     edges: &mut BTreeMap<(String, String), MeshEdge>,
     events: &mut Vec<MeshEvent>,
@@ -628,6 +637,40 @@ fn crawl_queue(
     while let Some(host_port) = queue.pop_front() {
         if *gateways_crawled >= MAX_CRAWL_NODES {
             break;
+        }
+        if let Some(peer_id) = host_port.strip_prefix("relay://") {
+            if nodes.get(peer_id).is_some_and(|n| n.uptime_ms.is_some()) {
+                continue;
+            }
+            let Some(relay) = relay_client else {
+                continue;
+            };
+            if !relay.has_peer(peer_id) {
+                continue;
+            }
+            match relay
+                .fetch_topology_blocking(peer_id, Duration::from_secs(3))
+                .and_then(|body| {
+                    serde_json::from_slice::<RemoteTopology>(&body)
+                        .map_err(|e| format!("invalid relay topology JSON from `{peer_id}`: {e}"))
+                }) {
+                Ok(topo) => {
+                    *gateways_crawled += 1;
+                    ingest_topology(
+                        topo,
+                        local_node_id,
+                        nodes,
+                        edges,
+                        events,
+                        visited_addrs,
+                        queue,
+                    );
+                }
+                Err(err) => {
+                    errors.push(format!("relay://{peer_id}: {err}"));
+                }
+            }
+            continue;
         }
         match fetch_node_topology(&host_port, token, pq_cfg, pq_pool) {
             Ok(NodeFetch::Full(topo)) => {
@@ -1024,7 +1067,6 @@ mod tests {
                     capabilities: vec!["spawn.agent".into()],
                     labels: BTreeMap::new(),
                     taints: Vec::new(),
-                    is_relay: true,
                     dynamic: true,
                     enabled: true,
                     cost_tier: 1,
@@ -1065,7 +1107,6 @@ mod tests {
                     capabilities: vec!["spawn.agent".into()],
                     labels: BTreeMap::new(),
                     taints: Vec::new(),
-                    is_relay: true,
                     dynamic: true,
                     enabled: true,
                     cost_tier: 2,
