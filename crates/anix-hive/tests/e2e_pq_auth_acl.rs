@@ -874,8 +874,8 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
     let mut gw_nat = HiveGateway::open(DaemonConfig {
         node_id: "nat-node".into(),
         inbox_dir: root.join("inbox_nat"),
-        relay_url: Some(relay_url),
-        identity_dir: Some(id_nat_dir),
+        relay_url: Some(relay_url.clone()),
+        identity_dir: Some(id_nat_dir.clone()),
         ..Default::default()
     })
     .unwrap();
@@ -949,6 +949,47 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
         "Worker must be denied Action::ConfigAdmin over Relay tunnel"
     );
 
+    // 3. Restart `nat-node` (clearing its in-memory inbound Relay E2E session cache) while
+    //    `mac-admin` stays connected -> `session_epoch` change must auto-rekey `mac-admin`!
+    drop(gw_nat);
+    let drop_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drop_deadline && admin_relay.has_peer("nat-node") {
+        gw_admin.step_once();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let mut gw_nat2 = HiveGateway::open(DaemonConfig {
+        node_id: "nat-node".into(),
+        inbox_dir: root.join("inbox_nat"),
+        relay_url: Some(relay_url),
+        identity_dir: Some(id_nat_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    gw_nat2
+        .mesh_shared()
+        .expect("nat2 mesh_shared")
+        .set_workbench_web_sock(wb_sock.clone());
+
+    let rejoin_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < rejoin_deadline && !admin_relay.has_peer("nat-node") {
+        gw_admin.step_once();
+        gw_nat2.step_once();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(admin_relay.has_peer("nat-node"));
+
+    let post_restart_resp = rt
+        .block_on(admin_relay.tunnel_http(
+            "nat-node",
+            "GET".into(),
+            "/api/config/node".into(),
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(10),
+        ))
+        .expect("relay tunnel must auto-rekey and succeed immediately after peer restart");
+    assert_eq!(post_restart_resp.status, 200);
+
     let _ = wb_stop_tx.send(());
     let _ = wb_thread.join();
     let _ = fs::remove_file(&wb_sock);
@@ -956,6 +997,6 @@ fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
     let _ = relay_thread.join();
     drop(gw_admin);
     drop(gw_worker);
-    drop(gw_nat);
+    drop(gw_nat2);
     let _ = fs::remove_dir_all(&root);
 }

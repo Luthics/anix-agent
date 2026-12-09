@@ -1880,7 +1880,6 @@ impl HiveGateway {
                 self.cfg.direct_reachable,
                 self.relay_client.is_some(),
                 self.relay_peer_ids.contains(peer_id),
-                self.dynamic_peer_ids.contains(peer_id),
             )
         {
             envelope.headers.reply_to = Some(remote_reply_ep);
@@ -2269,13 +2268,11 @@ fn select_remote_reply_to(
     direct_reachable: bool,
     has_relay: bool,
     is_relay_peer: bool,
-    is_direct_peer: bool,
 ) -> Option<String> {
     let adv = mesh_advertise
         .map(str::trim)
         .filter(|a| !a.is_empty() && !a.starts_with("local://"));
-    let reply_via_relay =
-        has_relay && (adv.is_none() || (!direct_reachable && is_relay_peer && !is_direct_peer));
+    let reply_via_relay = has_relay && (adv.is_none() || (!direct_reachable && is_relay_peer));
     if reply_via_relay {
         Some(format!("relay-reply://{self_node_id}"))
     } else {
@@ -2296,7 +2293,7 @@ mod tests {
     #[test]
     fn select_remote_reply_to_routes_nat_to_public_peer_back_via_relay() {
         // NAT Mac (private Tailscale IP, direct_reachable=false, connected to public Relay)
-        // calling a Relay-discovered public VPS -> reply MUST return over Relay.
+        // calling a Relay peer (even if also gossiped outbound) -> reply MUST return over Relay.
         assert_eq!(
             select_remote_reply_to(
                 "luthicszhao-mb3",
@@ -2304,12 +2301,11 @@ mod tests {
                 false,
                 true,
                 true,
-                false,
             ),
             Some("relay-reply://luthicszhao-mb3".to_owned())
         );
 
-        // Same Mac calling a direct LAN/Tailscale gossip peer -> keep direct P2P reply.
+        // Same Mac calling a direct LAN/Tailscale-only peer not on Relay -> keep direct P2P reply.
         assert_eq!(
             select_remote_reply_to(
                 "luthicszhao-mb3",
@@ -2317,21 +2313,13 @@ mod tests {
                 false,
                 true,
                 false,
-                true,
             ),
             Some("anixh://100.64.0.1:19001".to_owned())
         );
 
         // Outbound-only NAT node (no listener -> advertise is `local://...`) -> always Relay.
         assert_eq!(
-            select_remote_reply_to(
-                "nat-laptop",
-                Some("local://nat-laptop"),
-                false,
-                true,
-                false,
-                false,
-            ),
+            select_remote_reply_to("nat-laptop", Some("local://nat-laptop"), false, true, false,),
             Some("relay-reply://nat-laptop".to_owned())
         );
 
@@ -2343,7 +2331,6 @@ mod tests {
                 true,
                 true,
                 true,
-                false,
             ),
             Some("anixh://49.234.221.216:39778".to_owned())
         );

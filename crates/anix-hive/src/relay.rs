@@ -64,6 +64,10 @@ pub struct RelayPeerInfo {
     pub arch: String,
     #[serde(default)]
     pub last_seen_sec: u64,
+    /// Monotonic Relay connection epoch assigned by `RelayHub` (`conn_id`) so peers detect
+    /// daemon restarts/reconnects and automatically rekey their outbound E2E sessions.
+    #[serde(default)]
+    pub session_epoch: u64,
     /// Optional CA-signed Post-Quantum `NodeCert` (advertises ML-KEM-768 pubkey for blind E2E Relay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<NodeCert>,
@@ -182,6 +186,12 @@ pub enum RelayFrame {
         from_node: String,
         to_node: String,
         sealed: Box<RelaySealedEnvelope>,
+    },
+    /// Lightweight hint instructing a peer to drop its cached outbound E2E session and rekey
+    /// (e.g. after the recipient restarted and cleared its in-memory inbound key cache).
+    RekeyRequest {
+        from_node: String,
+        to_node: String,
     },
     Deliver {
         from_node: String,
@@ -557,6 +567,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                         os,
                         arch,
                         last_seen_sec: now_unix_sec(),
+                        session_epoch: conn_id,
                         cert: Some(proof.cert),
                     };
                     hub.register_node(conn_id, info, out_tx.clone());
@@ -643,6 +654,19 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 ) {
                     let _ = out_tx.send(RelayFrame::Error { message: err });
                 }
+            }
+            RelayFrame::RekeyRequest { from_node, to_node } => {
+                let Some(ref authed_from) = registered_node else {
+                    continue;
+                };
+                let _ = from_node;
+                let _ = hub.forward_to(
+                    &to_node,
+                    RelayFrame::RekeyRequest {
+                        from_node: authed_from.clone(),
+                        to_node: to_node.clone(),
+                    },
+                );
             }
             RelayFrame::Deliver { .. } => {
                 let _ = out_tx.send(RelayFrame::Error {
@@ -1116,6 +1140,7 @@ pub fn start_relay_client_pq(
     let connected = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
     let peer_certs: Arc<RwLock<HashMap<String, NodeCert>>> = Arc::new(RwLock::new(HashMap::new()));
+    let peer_epochs: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let e2e_cache = Arc::new(RelaySessionCache::new());
     let last_challenge: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>> =
@@ -1241,19 +1266,51 @@ pub fn start_relay_client_pq(
                                                         }
                                                     }
                                                 }
+                                                if let Ok(mut epochs) = peer_epochs.lock() {
+                                                    let mut next_epochs = HashMap::with_capacity(peers.len());
+                                                    for p in &peers {
+                                                        if let Some(&prev) = epochs.get(&p.node_id)
+                                                            && prev != p.session_epoch
+                                                        {
+                                                            e2e_cache.invalidate_peer(&p.node_id);
+                                                        }
+                                                        next_epochs.insert(p.node_id.clone(), p.session_epoch);
+                                                    }
+                                                    for old_id in epochs.keys() {
+                                                        if !next_epochs.contains_key(old_id) {
+                                                            e2e_cache.invalidate_peer(old_id);
+                                                        }
+                                                    }
+                                                    *epochs = next_epochs;
+                                                }
                                                 let _ = directory_tx.send(peers);
                                                 wakeup.notify();
                                             }
+                                            RelayFrame::RekeyRequest { from_node, .. } => {
+                                                e2e_cache.invalidate_peer(&from_node);
+                                            }
                                             RelayFrame::SealedDeliver { from_node, sealed, .. } => {
                                                 let Some(ref pq) = pq_config else { continue };
-                                                let Ok((plain, caller)) = e2e_cache.open_from(
+                                                let (plain, caller) = match e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
                                                     &sealed,
                                                     &pq.verifier,
-                                                ) else {
-                                                    continue;
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(err) => {
+                                                        let msg = err.to_string();
+                                                        if msg.contains("unknown relay E2E session")
+                                                            || msg.contains("expired")
+                                                        {
+                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                                from_node: node_id.clone(),
+                                                                to_node: from_node,
+                                                            });
+                                                        }
+                                                        continue;
+                                                    }
                                                 };
                                                 let Ok(mut envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) else {
                                                     continue;
@@ -1268,14 +1325,26 @@ pub fn start_relay_client_pq(
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
                                                 let Some(ref pq) = pq_config else { continue };
-                                                let Ok((plain, _caller)) = e2e_cache.open_from(
+                                                let (plain, _caller) = match e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
                                                     &sealed,
                                                     &pq.verifier,
-                                                ) else {
-                                                    continue;
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(err) => {
+                                                        let msg = err.to_string();
+                                                        if msg.contains("unknown relay E2E session")
+                                                            || msg.contains("expired")
+                                                        {
+                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                                from_node: node_id.clone(),
+                                                                to_node: from_node,
+                                                            });
+                                                        }
+                                                        continue;
+                                                    }
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
                                                     let _ = maildir::deliver_maildir(&reply_inbox_dir, &envelope);
@@ -1284,14 +1353,26 @@ pub fn start_relay_client_pq(
                                             }
                                             RelayFrame::SealedTunnel { from_node, sealed, .. } => {
                                                 let Some(ref pq) = pq_config else { continue };
-                                                let Ok((plain, caller)) = e2e_cache.open_from(
+                                                let (plain, caller) = match e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
                                                     &sealed,
                                                     &pq.verifier,
-                                                ) else {
-                                                    continue;
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(err) => {
+                                                        let msg = err.to_string();
+                                                        if msg.contains("unknown relay E2E session")
+                                                            || msg.contains("expired")
+                                                        {
+                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                                from_node: node_id.clone(),
+                                                                to_node: from_node,
+                                                            });
+                                                        }
+                                                        continue;
+                                                    }
                                                 };
                                                 let Ok(payload) = serde_json::from_slice::<RelayTunnelPayload>(&plain) else {
                                                     continue;

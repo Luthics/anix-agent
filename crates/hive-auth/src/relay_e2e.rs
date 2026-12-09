@@ -179,6 +179,14 @@ impl RelaySessionCache {
         }
     }
 
+    /// Invalidate the cached outbound E2E session for a single peer (e.g. after that peer
+    /// restarts/reconnects to the Relay with a new connection epoch, or sends a rekey request).
+    pub fn invalidate_peer(&self, peer_node: &str) {
+        if let Ok(mut g) = self.outbound.lock() {
+            g.remove(peer_node);
+        }
+    }
+
     /// Seal plaintext bytes for `recipient_cert` using cached pairwise session key (or establishing one).
     pub fn seal_for(
         &self,
