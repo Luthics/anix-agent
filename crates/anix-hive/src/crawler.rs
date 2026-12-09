@@ -253,11 +253,16 @@ pub fn normalize_host_port(raw: &str) -> Result<String, String> {
     Ok(host_port.to_string())
 }
 
+fn is_relay_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
+    scheme.eq_ignore_ascii_case("relay") || endpoint.starts_with("relay://")
+}
+
 fn is_mesh_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
     scheme.eq_ignore_ascii_case("anixh")
         || scheme.eq_ignore_ascii_case("hive")
         || endpoint.starts_with("anixh://")
         || endpoint.starts_with("hive://")
+        || is_relay_peer_endpoint(scheme, endpoint)
 }
 
 fn strip_mesh_scheme(endpoint: &str) -> &str {
@@ -322,6 +327,7 @@ fn ingest_topology(
     );
 
     for peer in topo.peers {
+        let is_relay_ep = is_relay_peer_endpoint(&peer.scheme, &peer.endpoint);
         let is_mesh_peer = is_mesh_peer_endpoint(&peer.scheme, &peer.endpoint);
         let ph_avg = if peer.pheromones.is_empty() {
             0.50
@@ -340,7 +346,9 @@ fn ingest_topology(
                     "local".into()
                 },
                 scheme: if peer.scheme.is_empty() {
-                    if is_mesh_peer {
+                    if is_relay_ep {
+                        "relay".into()
+                    } else if is_mesh_peer {
                         "anixh".into()
                     } else {
                         "maildir".into()
@@ -350,7 +358,7 @@ fn ingest_topology(
                 } else {
                     peer.scheme.clone()
                 },
-                is_relay: peer.is_relay,
+                is_relay: peer.is_relay || is_relay_ep,
                 dynamic: peer.dynamic,
                 enabled: peer.enabled,
                 inflight: peer.inflight,
@@ -362,12 +370,13 @@ fn ingest_topology(
         );
 
         if is_mesh_peer {
-            if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
+            if !is_relay_ep
+                && let Ok(next_addr) = normalize_host_port(&peer.endpoint)
                 && visited_addrs.insert(next_addr.clone())
             {
                 queue.push_back(next_addr);
             }
-            // Merge link metrics onto an already-discovered gateway or insert an offline placeholder.
+            // Merge link metrics onto an already-discovered gateway or insert a placeholder.
             if let Some(existing) = nodes.get_mut(&peer.id) {
                 if existing.ewma_latency_ms.is_none() && peer.ewma_latency_ms > 0.0 {
                     existing.ewma_latency_ms = Some(peer.ewma_latency_ms);
@@ -378,20 +387,24 @@ fn ingest_topology(
                     existing.pheromones = peer.pheromones.clone();
                 }
             } else {
-                let adv = strip_mesh_scheme(&peer.endpoint).to_string();
+                let adv = (!is_relay_ep).then(|| strip_mesh_scheme(&peer.endpoint).to_string());
                 nodes.insert(
                     peer.id.clone(),
                     MeshNode {
                         id: peer.id.clone(),
                         kind: "gateway".into(),
-                        online: false,
+                        online: if is_relay_ep { peer.enabled } else { false },
                         is_local: local_node_id == Some(peer.id.as_str()),
                         workbench_available: false,
-                        relay_connected: false,
+                        relay_connected: is_relay_ep,
                         legacy_health_only: false,
                         host_gateway: None,
-                        advertise: Some(adv.clone()),
-                        endpoint: Some(format!("anixh://{adv}")),
+                        advertise: adv.clone(),
+                        endpoint: if is_relay_ep {
+                            Some(peer.endpoint.clone())
+                        } else {
+                            adv.map(|a| format!("anixh://{a}"))
+                        },
                         os: peer.labels.get("os").cloned(),
                         arch: peer.labels.get("arch").cloned(),
                         uptime_ms: None,
@@ -407,7 +420,10 @@ fn ingest_topology(
                     },
                 );
             }
-        } else {
+        } else if !nodes
+            .get(&peer.id)
+            .is_some_and(|existing| existing.kind == "gateway")
+        {
             let kind = classify_local_peer(&peer.id, &peer.capabilities);
             nodes.insert(
                 peer.id.clone(),
@@ -977,5 +993,110 @@ mod tests {
             classify_local_peer("review-bot", &["code.review".into()]),
             "agent"
         );
+    }
+
+    #[test]
+    fn relay_peer_report_never_overwrites_local_gateway_node() {
+        let mut nodes = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        // 1. Ingest local Mac gateway first.
+        ingest_topology(
+            RemoteTopology {
+                node_id: "luthicszhao-mb3".into(),
+                advertise: "100.64.0.1:19001".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                uptime_ms: 1000,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into(), "exec.luthicszhao-mb3".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: vec![RemotePeerView {
+                    id: "vm-0-2-centos".into(),
+                    endpoint: "anixh://49.234.221.216:39778".into(),
+                    scheme: "anixh".into(),
+                    capabilities: vec!["spawn.agent".into()],
+                    labels: BTreeMap::new(),
+                    taints: Vec::new(),
+                    is_relay: true,
+                    dynamic: true,
+                    enabled: true,
+                    cost_tier: 1,
+                    inflight: 0,
+                    ewma_latency_ms: 35.0,
+                    successes: 1,
+                    failures: 0,
+                    pheromones: BTreeMap::new(),
+                }],
+                recent_events: Vec::new(),
+            },
+            Some("luthicszhao-mb3"),
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        // 2. Remote VPS reports the Mac back as `relay://luthicszhao-mb3`.
+        ingest_topology(
+            RemoteTopology {
+                node_id: "vm-0-2-centos".into(),
+                advertise: "49.234.221.216:39778".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                uptime_ms: 500,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into(), "exec.vm-0-2-centos".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: vec![RemotePeerView {
+                    id: "luthicszhao-mb3".into(),
+                    endpoint: "relay://luthicszhao-mb3".into(),
+                    scheme: "relay".into(),
+                    capabilities: vec!["spawn.agent".into()],
+                    labels: BTreeMap::new(),
+                    taints: Vec::new(),
+                    is_relay: true,
+                    dynamic: true,
+                    enabled: true,
+                    cost_tier: 2,
+                    inflight: 0,
+                    ewma_latency_ms: 30.0,
+                    successes: 1,
+                    failures: 0,
+                    pheromones: BTreeMap::new(),
+                }],
+                recent_events: Vec::new(),
+            },
+            Some("luthicszhao-mb3"),
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        let mac = nodes.get("luthicszhao-mb3").expect("mac node present");
+        assert_eq!(mac.kind, "gateway");
+        assert!(mac.is_local);
+        assert!(mac.online);
+        assert!(mac.workbench_available);
+        assert!(mac.host_gateway.is_none());
+
+        let rev_edge = edges
+            .get(&("vm-0-2-centos".to_owned(), "luthicszhao-mb3".to_owned()))
+            .expect("reverse relay edge present");
+        assert_eq!(rev_edge.kind, "mesh");
+        assert_eq!(rev_edge.scheme, "relay");
+        assert!(rev_edge.is_relay);
     }
 }

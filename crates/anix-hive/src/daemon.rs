@@ -1817,15 +1817,17 @@ impl HiveGateway {
         timeout_ms: u64,
     ) {
         // When forwarding over `anixh://` (or `hive://`) to a remote machine, rewrite `Anix-Reply-To`
-        // to our network-reachable `anixh://<advertise>` endpoint so the remote gateway can POST back.
+        // so the remote gateway can deliver replies back over a reachable path.
         if matches!(endpoint.scheme(), Some("anixh") | Some("hive"))
-            && let Some(adv) = self.mesh_advertise()
+            && let Some(remote_reply_ep) = select_remote_reply_to(
+                &self.cfg.node_id,
+                self.mesh_advertise().as_deref(),
+                self.cfg.direct_reachable,
+                self.relay_client.is_some(),
+                self.relay_peer_ids.contains(peer_id),
+                self.dynamic_peer_ids.contains(peer_id),
+            )
         {
-            let remote_reply_ep = if adv.contains("://") {
-                adv
-            } else {
-                format!("anixh://{adv}")
-            };
             envelope.headers.reply_to = Some(remote_reply_ep);
         }
 
@@ -2173,4 +2175,97 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     })
     .to_string();
     (exit_code, body)
+}
+
+/// Choose the `Anix-Reply-To` URI stamped onto outbound `anixh://` / `hive://` hops.
+///
+/// When a NAT/private node (`!direct_reachable`, or no non-local `advertise`) has an active
+/// Relay connection and dials a Relay-discovered public peer (not a direct LAN/Tailscale peer),
+/// replies must return via `relay-reply://<node_id>` so the public peer doesn't try to dial
+/// our unreachable private IP.
+fn select_remote_reply_to(
+    self_node_id: &str,
+    mesh_advertise: Option<&str>,
+    direct_reachable: bool,
+    has_relay: bool,
+    is_relay_peer: bool,
+    is_direct_peer: bool,
+) -> Option<String> {
+    let adv = mesh_advertise
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.starts_with("local://"));
+    let reply_via_relay =
+        has_relay && (adv.is_none() || (!direct_reachable && is_relay_peer && !is_direct_peer));
+    if reply_via_relay {
+        Some(format!("relay-reply://{self_node_id}"))
+    } else {
+        adv.map(|a| {
+            if a.contains("://") {
+                a.to_owned()
+            } else {
+                format!("anixh://{a}")
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_remote_reply_to;
+
+    #[test]
+    fn select_remote_reply_to_routes_nat_to_public_peer_back_via_relay() {
+        // NAT Mac (private Tailscale IP, direct_reachable=false, connected to public Relay)
+        // calling a Relay-discovered public VPS -> reply MUST return over Relay.
+        assert_eq!(
+            select_remote_reply_to(
+                "luthicszhao-mb3",
+                Some("100.64.0.1:19001"),
+                false,
+                true,
+                true,
+                false,
+            ),
+            Some("relay-reply://luthicszhao-mb3".to_owned())
+        );
+
+        // Same Mac calling a direct LAN/Tailscale gossip peer -> keep direct P2P reply.
+        assert_eq!(
+            select_remote_reply_to(
+                "luthicszhao-mb3",
+                Some("100.64.0.1:19001"),
+                false,
+                true,
+                false,
+                true,
+            ),
+            Some("anixh://100.64.0.1:19001".to_owned())
+        );
+
+        // Outbound-only NAT node (no listener -> advertise is `local://...`) -> always Relay.
+        assert_eq!(
+            select_remote_reply_to(
+                "nat-laptop",
+                Some("local://nat-laptop"),
+                false,
+                true,
+                false,
+                false,
+            ),
+            Some("relay-reply://nat-laptop".to_owned())
+        );
+
+        // Public server (direct_reachable=true) -> direct reply to its public address.
+        assert_eq!(
+            select_remote_reply_to(
+                "vm-0-2-centos",
+                Some("49.234.221.216:39778"),
+                true,
+                true,
+                true,
+                false,
+            ),
+            Some("anixh://49.234.221.216:39778".to_owned())
+        );
+    }
 }
