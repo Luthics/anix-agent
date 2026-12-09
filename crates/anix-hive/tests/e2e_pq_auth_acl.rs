@@ -1490,18 +1490,18 @@ fn e2e_direct_first_upgrade_from_relay_and_relay_topology_crawl() {
             .peer_states()
             .iter()
             .any(|p| p.card.id == "lan-b" && p.card.endpoint.as_str().starts_with("anixh://")),
-        "lan-a must auto-upgrade lan-b from relay:// to direct anixh://"
+        "lan-a must auto-upgrade lan-b from anixr:// to direct anixh://"
     );
     assert!(
         gw_b.router()
             .peer_states()
             .iter()
             .any(|p| p.card.id == "lan-a" && p.card.endpoint.as_str().starts_with("anixh://")),
-        "lan-b must auto-upgrade lan-a from relay:// to direct anixh://"
+        "lan-b must auto-upgrade lan-a from anixr:// to direct anixh://"
     );
 
     // Now bring up pure-NAT `nat-c` (NO listener!) on Relay — triggers a fresh Relay Directory
-    // broadcast. `lan-a` <-> `lan-b` MUST NOT be downgraded back to `relay://`!
+    // broadcast. `lan-a` <-> `lan-b` MUST NOT be downgraded back to `anixr://`!
     let mut gw_c = HiveGateway::open(DaemonConfig {
         node_id: "nat-c".into(),
         inbox_dir: root.join("inbox-c"),
@@ -1539,7 +1539,7 @@ fn e2e_direct_first_upgrade_from_relay_and_relay_topology_crawl() {
             .peer_states()
             .iter()
             .any(|p| p.card.id == "lan-b" && p.card.endpoint.as_str().starts_with("anixh://")),
-        "Relay Directory broadcast must NEVER downgrade active direct P2P link to relay://"
+        "Relay Directory broadcast must NEVER downgrade active direct P2P link to anixr://"
     );
 
     // Crawl mesh from `lan-a` -> MUST crawl BOTH direct `lan-b` AND pure-NAT `nat-c` via Relay!
@@ -1692,7 +1692,7 @@ fn e2e_inbound_nat_gossip_preserves_relay_and_pq_reload_restarts_relay() {
             .router()
             .peer_states()
             .iter()
-            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "relay://nat-b");
+            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "anixr://nat-b");
         if nat_relay_ok && nat_direct_vps && vps_relay_nat {
             break;
         }
@@ -1720,11 +1720,11 @@ fn e2e_inbound_nat_gossip_preserves_relay_and_pq_reload_restarts_relay() {
             .router()
             .peer_states()
             .iter()
-            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "relay://nat-b"),
-        "vps-a -> nat-b must keep relay://nat-b and NOT be overwritten by unverified inbound gossip"
+            .any(|p| p.card.id == "nat-b" && p.card.endpoint.as_str() == "anixr://nat-b"),
+        "vps-a -> nat-b must keep anixr://nat-b and NOT be overwritten by unverified inbound gossip"
     );
 
-    // 4. Verify live ping `vps-a -> nat-b` succeeds over `relay://nat-b`!
+    // 4. Verify live ping `vps-a -> nat-b` succeeds over `anixr://nat-b`!
     let reply = send_envelope_wait(
         &mut gw_vps,
         &mut gw_nat,

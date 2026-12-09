@@ -98,8 +98,8 @@ pub fn is_public_endpoint(endpoint_or_host_port: &str) -> bool {
     let trimmed = endpoint_or_host_port.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("local://")
-        || trimmed.starts_with("relay://")
-        || trimmed.starts_with("relay-reply://")
+        || trimmed.starts_with("anixr://")
+        || trimmed.starts_with("anixr-reply://")
     {
         return false;
     }
@@ -332,6 +332,6 @@ mod tests {
         assert!(!is_public_endpoint("http://127.0.0.1:39777"));
         assert!(!is_public_endpoint("http://localhost:39777"));
         assert!(!is_public_endpoint("local://mac"));
-        assert!(!is_public_endpoint("relay://luthics-yii"));
+        assert!(!is_public_endpoint("anixr://luthics-yii"));
     }
 }

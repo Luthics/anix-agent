@@ -152,7 +152,6 @@ fn post_update_service_check(prefix: &Path, target_tag: &str) {
         "anix-agent"
     });
     if let Some(st) = anix_web::service::read_live_web_state(&sock)
-        && st.proxy_mode
         && new_exe.is_file()
     {
         match Command::new(&new_exe)

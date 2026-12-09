@@ -881,7 +881,6 @@ async fn api_hive_invite(
     let adv_clean = topo
         .advertise
         .strip_prefix("anixh://")
-        .or_else(|| topo.advertise.strip_prefix("hive://"))
         .unwrap_or(&topo.advertise)
         .to_string();
     let direct_uri = format!("anixh://{adv_clean}");
@@ -1091,7 +1090,6 @@ async fn api_hive_create_invite(
     let seed_addr = topo
         .advertise
         .strip_prefix("anixh://")
-        .or_else(|| topo.advertise.strip_prefix("hive://"))
         .unwrap_or(&topo.advertise)
         .to_owned();
     let shareable_relay = topo
@@ -1319,7 +1317,7 @@ async fn api_hive_revoke(
         let mut ok_peers = Vec::new();
         for peer in &peers {
             if !peer.id.eq_ignore_ascii_case(&target_revoked)
-                && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
+                && peer.endpoint.starts_with("anixh://")
             {
                 if !ring_push.is_empty() {
                     let _ = anix_hive::mesh_http::push_trust_to_peer(
@@ -1440,7 +1438,7 @@ async fn api_hive_apply_policy(
         let mut ok_peers = Vec::new();
         let mut err_peers = Vec::new();
         for peer in &peers {
-            if peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://") {
+            if peer.endpoint.starts_with("anixh://") {
                 match anix_hive::mesh_http::push_policy_to_peer(
                     &peer.endpoint,
                     &pq_cfg,

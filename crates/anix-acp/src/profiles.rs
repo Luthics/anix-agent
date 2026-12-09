@@ -39,9 +39,8 @@ const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("claude", include_str!("../profiles/claude.toml")),
 ];
 
-/// Load a profile from an explicit `.toml` path, `./profiles/`, `~/.config/anix-agent/profiles/`
-/// (with read-only fallback to legacy `~/.config/anix-acp/profiles/`), next to the binary, or the
-/// compiled-in default profiles (`agy`, `gemini`, `codex`, `claude`).
+/// Load a profile from an explicit `.toml` path, `./profiles/`, `~/.config/anix-agent/profiles/`,
+/// next to the binary, or the compiled-in default profiles (`agy`, `gemini`, `codex`, `claude`).
 pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     let direct = PathBuf::from(spec);
     if direct.is_file() {
@@ -60,12 +59,6 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
         candidates.push(
             home.join(".config")
                 .join("anix-agent")
-                .join("profiles")
-                .join(&filename),
-        );
-        candidates.push(
-            home.join(".config")
-                .join("anix-acp")
                 .join("profiles")
                 .join(&filename),
         );

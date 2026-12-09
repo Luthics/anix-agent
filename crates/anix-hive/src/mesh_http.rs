@@ -474,7 +474,7 @@ impl MeshSharedState {
         let endpoints: Vec<String> = topo
             .peers
             .into_iter()
-            .filter(|p| p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://"))
+            .filter(|p| p.endpoint.starts_with("anixh://"))
             .map(|p| p.endpoint)
             .collect();
         if endpoints.is_empty() {
@@ -2057,11 +2057,10 @@ async fn serve_mesh_tcp_connection(
     }
 }
 
-/// Extract `host:port` from `anixh://host:port[/...]`, `hive://host:port[/...]`, `http://host:port[/...]`, or bare `host:port`.
+/// Extract `host:port` from `anixh://host:port[/...]`, `http://host:port[/...]`, or bare `host:port`.
 pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
     let rest = endpoint
         .strip_prefix("anixh://")
-        .or_else(|| endpoint.strip_prefix("hive://"))
         .or_else(|| endpoint.strip_prefix("http://"))
         .unwrap_or(endpoint);
     let host_port = rest.split('/').next().unwrap_or("").trim();

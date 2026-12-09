@@ -434,15 +434,8 @@ impl AgentConfig {
 
     /// Load config from `path`, or materialize defaults (chmod `0600`) if missing.
     pub fn load_or_init_at(path: &Path) -> io::Result<Self> {
-        Ok(Self::load_or_init_at_with_warning(path)?.0)
-    }
-
-    /// Load config from `path`, returning an optional deprecation notice when legacy
-    /// `model_prices` / `model_effort_profiles` keys are still present in `config.json`.
-    pub fn load_or_init_at_with_warning(path: &Path) -> io::Result<(Self, Option<String>)> {
         if path.is_file() {
             let raw = fs::read_to_string(path)?;
-            let legacy_keys = detect_legacy_model_keys(&raw);
             let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -459,19 +452,11 @@ impl AgentConfig {
             } else if cfg.status_bar == PREV_PRESET_FULL || cfg.status_bar == LEGACY_PRESET_FULL {
                 cfg.status_bar = PRESET_FULL.to_owned();
             }
-            let warn = if legacy_keys.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "config.json contains deprecated key(s) `{}` — move them to ~/.config/anix-agent/models.toml",
-                    legacy_keys.join("`, `")
-                ))
-            };
-            return Ok((cfg, warn));
+            return Ok(cfg);
         }
         let cfg = Self::default();
         cfg.save_to(path)?;
-        Ok((cfg, None))
+        Ok(cfg)
     }
 
     /// Load or create the default user config file, returning `(path, config, optional_warning)`.
@@ -483,8 +468,8 @@ impl AgentConfig {
                 None,
             );
         };
-        match Self::load_or_init_at_with_warning(&path) {
-            Ok((cfg, warn)) => (path, cfg, warn),
+        match Self::load_or_init_at(&path) {
+            Ok(cfg) => (path, cfg, None),
             Err(err) => (
                 path,
                 Self::default(),
@@ -778,23 +763,6 @@ impl AgentState {
     }
 }
 
-fn detect_legacy_model_keys(raw_json: &str) -> Vec<&'static str> {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_json)
-    else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for key in ["model_prices", "model_effort_profiles"] {
-        if let Some(val) = map.get(key) {
-            let non_empty = val.as_object().is_none_or(|o| !o.is_empty());
-            if non_empty {
-                found.push(key);
-            }
-        }
-    }
-    found
-}
-
 fn parse_bool(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -842,17 +810,6 @@ mod tests {
         assert_eq!(reloaded.notify_after_secs, 0);
         assert_eq!(reloaded.currency, "CNY");
         assert_eq!(reloaded.fx_rates.get("CNY"), Some(&7.20));
-
-        fs::write(
-            &path,
-            r#"{"bang_mode":"silent","model_prices":{"ds/deepseek-chat":{"input_per_mtok":0.27,"output_per_mtok":1.1}}}"#,
-        )
-        .unwrap();
-        let (_, warn) = AgentConfig::load_or_init_at_with_warning(&path).unwrap();
-        assert!(
-            warn.as_deref()
-                .is_some_and(|w| w.contains("model_prices") && w.contains("models.toml"))
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }

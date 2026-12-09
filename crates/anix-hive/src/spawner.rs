@@ -169,11 +169,6 @@ impl AgentSpawner {
             )
         })?;
         let peer_id = format!("spawner-{}", cfg.node_id);
-        // Clean up any leftover legacy `spawner-<node>.toml` from pre-builtin daemon versions.
-        let legacy_card = cfg.peers_dir.join(format!("{peer_id}.toml"));
-        if legacy_card.is_file() {
-            let _ = fs::remove_file(&legacy_card);
-        }
         let inbox_dir = cfg.state_dir.join("inbox");
         Ok(Self {
             cfg,

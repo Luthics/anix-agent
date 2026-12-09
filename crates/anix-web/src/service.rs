@@ -652,7 +652,6 @@ pub struct WebRuntimeState {
     pub bind: String,
     pub url: String,
     pub auth_enabled: bool,
-    pub proxy_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
 }
@@ -670,7 +669,6 @@ impl WebServiceSpec {
     pub fn cli_args(&self) -> Vec<String> {
         let mut args = vec![
             "web".to_owned(),
-            "--proxy-only".to_owned(),
             "--bind".to_owned(),
             self.bind.to_string(),
             "--socket".to_owned(),
@@ -1005,8 +1003,8 @@ pub fn install_web_os_service(
 
     #[cfg(target_os = "windows")]
     {
-        // Ensure the host daemon is already listening before launching the `--proxy-only` web
-        // gateway so cold `web install` never races daemon startup.
+        // Ensure the host daemon is already listening before launching the web gateway
+        // so cold `web install` never races daemon startup.
         let _ = start_daemon(&spec.sock_path);
         let state_dir = spec
             .sock_path
@@ -1418,8 +1416,8 @@ mod tests {
             "/opt/homebrew/bin:/usr/bin:/bin",
         );
         assert!(web_plist.contains("<string>dev.anix.agent.web</string>"));
-        assert!(web_plist.contains("<string>--proxy-only</string>"));
         assert!(web_plist.contains("<string>0.0.0.0:3777</string>"));
+        assert!(!web_plist.contains("--proxy-only"));
         assert!(!web_plist.contains("--token"));
 
         let web_unit = render_linux_web_systemd_unit(
@@ -1428,7 +1426,8 @@ mod tests {
             "/usr/local/bin:/usr/bin",
         );
         assert!(web_unit.contains("After=network-online.target anix-agent.service"));
-        assert!(web_unit.contains("\"--proxy-only\""));
+        assert!(web_unit.contains("\"0.0.0.0:3777\""));
+        assert!(!web_unit.contains("--proxy-only"));
 
         let win_vbs = build_windows_hidden_launcher_vbs(
             Path::new(r"C:\Users\lenovo\.local\bin\anix-agent.exe"),
@@ -1438,6 +1437,7 @@ mod tests {
         assert!(win_vbs.contains("CreateObject(\"WScript.Shell\")"));
         assert!(win_vbs.contains("shell.CurrentDirectory = \"C:\\Users\\lenovo\""));
         assert!(win_vbs.contains(", 0, False"));
-        assert!(win_vbs.contains("\"\"--proxy-only\"\""));
+        assert!(win_vbs.contains("\"\"0.0.0.0:3777\"\""));
+        assert!(!win_vbs.contains("--proxy-only"));
     }
 }

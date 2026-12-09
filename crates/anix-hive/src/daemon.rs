@@ -57,7 +57,7 @@ pub struct DaemonConfig {
     pub identity_dir: Option<PathBuf>,
     /// Declarative P1 #4b capability ACL rules (`[[acl]]`).
     pub acl_rules: Vec<AclRule>,
-    /// Seed gateway URIs (e.g. `hive://100.64.0.1:19001`) to gossip with periodically.
+    /// Seed gateway URIs (e.g. `anixh://100.64.0.1:19001`) to gossip with periodically.
     pub seeds: Vec<String>,
     /// Optional public Relay/DERP hub URL (e.g. `https://vps:3777` or `http://vps:3777`) for
     /// outbound WebSocket directory sync and NAT/firewall traversal.
@@ -146,7 +146,7 @@ pub struct HiveGateway {
     discovered_p2p_peers: BTreeSet<String>,
     /// Peer IDs learned dynamically from the Relay/DERP directory.
     relay_peer_ids: BTreeSet<String>,
-    /// Latest Relay fallback `PeerCard` (`relay://<node_id>`) per online Relay peer.
+    /// Latest Relay fallback `PeerCard` (`anixr://<node_id>`) per online Relay peer.
     relay_peer_cards: BTreeMap<String, PeerCard>,
     /// Cooldown timestamps for non-blocking opportunistic direct P2P probes (`anixh://<adv>`).
     direct_probe_cooldowns: BTreeMap<String, Instant>,
@@ -409,8 +409,6 @@ impl HiveGateway {
             .as_ref()
             .ok_or_else(|| "cannot attach builtin spawner without mesh_shared".to_string())?;
         let sp = AgentSpawner::open_embedded(cfg, Arc::clone(shared))?;
-        let legacy_spawner_id = format!("spawner-{}", self.cfg.node_id);
-        self.router.remove_peer(&legacy_spawner_id);
         self.spawner = Some(sp);
         self.self_revision = self.self_revision.saturating_add(1);
         self.refresh_self_announcement();
@@ -1254,7 +1252,7 @@ impl HiveGateway {
                 && known_peers.len() < MAX_KNOWN_PEER_HINTS
             {
                 let ep = st.card.endpoint.as_str();
-                if ep.starts_with("anixh://") || ep.starts_with("hive://") {
+                if ep.starts_with("anixh://") {
                     known_peers.push(KnownPeerHint {
                         node_id: st.card.id.clone(),
                         advertise: ep.to_string(),
@@ -1477,13 +1475,12 @@ impl HiveGateway {
                 .map(|st| st.card.clone());
 
             let has_active_direct = self.verified_direct_peer_ids.contains(&p.node_id)
-                && prev.as_ref().is_some_and(|c| {
-                    let ep = c.endpoint.as_str();
-                    ep.starts_with("anixh://") || ep.starts_with("hive://")
-                });
+                && prev
+                    .as_ref()
+                    .is_some_and(|c| c.endpoint.as_str().starts_with("anixh://"));
 
             if has_active_direct {
-                // NEVER downgrade an active verified Direct P2P link to `relay://`!
+                // NEVER downgrade an active verified Direct P2P link to `anixr://`!
                 // Refresh capabilities/labels while preserving the direct endpoint & cost_tier.
                 if let Some(mut kept) = prev {
                     let mut updated = false;
@@ -1554,20 +1551,23 @@ impl HiveGateway {
             .find(|p| p.card.id == node_id)
             .map(|p| p.card.clone());
 
-        let is_verified_outbound = matches!(direction, "seed" | "probe");
+        let is_non_routable_local = advertise.starts_with("local://");
+        let is_verified_outbound = !is_non_routable_local && matches!(direction, "seed" | "probe");
         if is_verified_outbound {
             self.verified_direct_peer_ids.insert(node_id.clone());
         }
 
         // An inbound gossip only proves `peer -> self`, NOT `self -> peer`. When this peer is
         // already reachable via Relay and we have not yet verified outbound direct reachability,
-        // keep `relay://<node_id>` intact and probe `advertise` asynchronously on a background
+        // keep `anixr://<node_id>` intact and probe `advertise` asynchronously on a background
         // thread (Direct-First upgrade for LAN/Tailscale peers, zero regression for NAT peers).
         let defer_to_relay = !is_verified_outbound
             && !self.verified_direct_peer_ids.contains(&node_id)
             && self.relay_peer_ids.contains(&node_id);
 
-        let changed = if defer_to_relay {
+        let changed = if is_non_routable_local {
+            false
+        } else if defer_to_relay {
             self.spawn_direct_probe(&node_id, &advertise);
             false
         } else {
@@ -1696,7 +1696,7 @@ impl HiveGateway {
                 self.router.register_peer(fallback_card);
                 if self.cfg.verbose {
                     eprintln!(
-                        "[anix-hive:{}] direct peer `{id}` lease expired; falling back to relay://{id}",
+                        "[anix-hive:{}] direct peer `{id}` lease expired; falling back to anixr://{id}",
                         self.cfg.node_id
                     );
                 }
@@ -1751,7 +1751,7 @@ impl HiveGateway {
                 || (self.relay_client.is_none() && self.dynamic_peer_ids.contains(&st.card.id));
             if should_gossip {
                 let ep = st.card.endpoint.as_str();
-                if ep.starts_with("anixh://") || ep.starts_with("hive://") {
+                if ep.starts_with("anixh://") {
                     targets.insert(ep.to_string());
                 }
             }
@@ -1812,14 +1812,6 @@ impl HiveGateway {
         ) else {
             return false;
         };
-        let legacy_spawner_id = self
-            .spawner
-            .as_ref()
-            .map(|_| format!("spawner-{}", self.cfg.node_id));
-        let cards: Vec<_> = cards
-            .into_iter()
-            .filter(|c| legacy_spawner_id.as_deref() != Some(c.id.as_str()))
-            .collect();
         let mut changed = false;
         let fresh_ids: BTreeSet<String> = cards.iter().map(|c| c.id.clone()).collect();
         let existing_cards: Vec<_> = self
@@ -2127,9 +2119,9 @@ impl HiveGateway {
         mut envelope: MaildirEnvelope,
         timeout_ms: u64,
     ) {
-        // When forwarding over `anixh://` (or `hive://`) to a remote machine, rewrite `Anix-Reply-To`
+        // When forwarding over `anixh://` to a remote machine, rewrite `Anix-Reply-To`
         // so the remote gateway can deliver replies back over a reachable path.
-        if matches!(endpoint.scheme(), Some("anixh") | Some("hive"))
+        if endpoint.scheme() == Some("anixh")
             && let Some(remote_reply_ep) = select_remote_reply_to(
                 &self.cfg.node_id,
                 self.mesh_advertise().as_deref(),
@@ -2294,17 +2286,14 @@ fn deliver_reply_envelope(
         body: body.to_owned(),
     };
 
-    if let Some(target_node) = reply_to.strip_prefix("relay-reply://") {
+    if let Some(target_node) = reply_to.strip_prefix("anixr-reply://") {
         if let Some(relay) = relay_client
             && let Err(err) = relay.reply(target_node, env)
             && verbose
         {
             eprintln!("[anix-hive:{from}] failed delivering relay reply to `{target_node}`: {err}");
         }
-    } else if reply_to.starts_with("anixh://")
-        || reply_to.starts_with("hive://")
-        || reply_to.starts_with("http://")
-    {
+    } else if reply_to.starts_with("anixh://") || reply_to.starts_with("http://") {
         if let Err(err) =
             mesh_http::send_remote_reply_pq(reply_to, None, pq_config, pq_pool, &env, 10_000)
         {
@@ -2566,9 +2555,9 @@ fn effective_relay_direct_reachable(
     true
 }
 
-/// Choose the `Anix-Reply-To` URI stamped onto outbound `anixh://` / `hive://` hops.
+/// Choose the `Anix-Reply-To` URI stamped onto outbound `anixh://` hops.
 ///
-/// Replies automatically return via `relay-reply://<node_id>` when:
+/// Replies automatically return via `anixr-reply://<node_id>` when:
 /// - we have no non-local `advertise`, OR
 /// - `!direct_reachable` and the target is on the same Relay, OR
 /// - our `advertise` is a private/Tailscale IP while the target is a public IP on the same Relay
@@ -2591,7 +2580,7 @@ fn select_remote_reply_to(
             || (!direct_reachable && is_relay_peer)
             || (is_relay_peer && self_non_public && target_public));
     if reply_via_relay {
-        Some(format!("relay-reply://{self_node_id}"))
+        Some(format!("anixr-reply://{self_node_id}"))
     } else {
         adv.map(|a| {
             if a.contains("://") {
@@ -2620,7 +2609,7 @@ mod tests {
                 true,
                 true,
             ),
-            Some("relay-reply://luthicszhao-mb3".to_owned())
+            Some("anixr-reply://luthicszhao-mb3".to_owned())
         );
 
         // Private/Tailscale Windows node WITH `direct_reachable=true` calling a PUBLIC VPS on Relay
@@ -2634,7 +2623,7 @@ mod tests {
                 true,
                 true,
             ),
-            Some("relay-reply://luthics-yii".to_owned())
+            Some("anixr-reply://luthics-yii".to_owned())
         );
 
         // Private/Tailscale Windows node WITH `direct_reachable=true` calling a sibling Tailscale peer
@@ -2674,7 +2663,7 @@ mod tests {
                 true,
                 false,
             ),
-            Some("relay-reply://nat-laptop".to_owned())
+            Some("anixr-reply://nat-laptop".to_owned())
         );
 
         // Public server (direct_reachable=true) -> direct reply to its public address.

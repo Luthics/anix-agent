@@ -31,46 +31,13 @@ use crate::server::{AppState, HiveWebState, build_router};
 #[derive(Debug, Args)]
 pub struct WebCliArgs {
     /// Optional lifecycle action (`status`, `start`, `stop`, `restart`, `install`, `uninstall`).
-    /// Omit to run the WebUI server in the foreground.
+    /// Omit to run the WebUI proxy in the foreground (auto-starts `anix-agent daemon` if needed).
     #[command(subcommand)]
     pub action: Option<WebAction>,
 
     /// Listen address (`127.0.0.1:3777` by default; pass `0.0.0.0:3777` for LAN/Tailscale access).
     #[arg(long = "bind", default_value = "127.0.0.1:3777", global = true)]
     pub bind: SocketAddr,
-
-    /// Workspace directory (defaults to current directory).
-    #[arg(long = "cwd", value_name = "DIR")]
-    pub cwd: Option<PathBuf>,
-
-    /// Explicit `config.toml` forwarded to `anix --config`.
-    #[arg(long = "config", value_name = "FILE")]
-    pub config: Option<PathBuf>,
-
-    /// Underlying shell binary wrapped by `approve-wrap` (default: `msh`; pass `none` for pure-text).
-    #[arg(long = "shell")]
-    pub shell: Option<String>,
-
-    /// Initial approval policy (`ask`, `auto`, or `plan`).
-    #[arg(long = "mode", value_enum)]
-    pub mode: Option<ApprovalPolicy>,
-
-    /// Explicit path to the Layer 1 `anix` executable.
-    #[arg(long = "anix-bin", value_name = "PATH")]
-    pub anix_bin: Option<PathBuf>,
-
-    /// Explicit path to the ACP bridge executable (defaults to current `anix-agent`).
-    #[arg(long = "acp-bin", value_name = "PATH")]
-    pub acp_bin: Option<PathBuf>,
-
-    /// Enable Linux Landlock sandbox forwarded to `anix --sandbox`.
-    #[arg(
-        long = "sandbox",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "best-effort"
-    )]
-    pub sandbox: Option<String>,
 
     /// Disable browser pairing auth even on non-loopback addresses (not recommended on untrusted networks).
     #[arg(long = "no-auth", global = true)]
@@ -80,7 +47,7 @@ pub struct WebCliArgs {
     #[arg(long = "dev-ui", value_name = "DIR", global = true)]
     pub dev_ui: Option<PathBuf>,
 
-    /// Path of the local host socket that TUIs (`anix-agent --attach`) can attach to.
+    /// Path of the upstream `anix-agent daemon` host socket.
     #[arg(
         long = "socket",
         env = "ANIX_AGENT_SOCKET",
@@ -88,15 +55,6 @@ pub struct WebCliArgs {
         global = true
     )]
     pub socket: Option<PathBuf>,
-
-    /// Do not expose the local host socket (web-only mode).
-    #[arg(long = "no-socket")]
-    pub no_socket: bool,
-
-    /// Internal flag used by `anix-agent web install/start` to always proxy to `anix-agent daemon`
-    /// (ensuring the daemon stays the sole owner of `host.sock` and workers across OS reboots).
-    #[arg(long = "proxy-only", hide = true)]
-    pub proxy_only: bool,
 }
 
 /// Lifecycle subcommands for `anix-agent web`.
@@ -275,11 +233,7 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
             let daemon_live = HostClient::try_connect(&sock_path).is_some();
             if let Some(st) = service::read_live_web_state(&sock_path) {
                 println!("◈ anix-agent web: running");
-                println!(
-                    "  pid:     {} ({})",
-                    st.pid,
-                    if st.proxy_mode { "proxy" } else { "standalone" }
-                );
+                println!("  pid:     {}", st.pid);
                 println!("  url:     {}", st.url);
                 println!("  bind:    {}", st.bind);
                 println!(
@@ -1068,194 +1022,41 @@ where
 }
 
 async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = match cli.cwd {
-        Some(ref dir) => dir.clone(),
-        None => std::env::current_dir()?,
-    };
-
-    let host_sock_path = (!cli.no_socket).then(|| {
-        cli.socket
-            .clone()
-            .unwrap_or_else(HostClient::default_socket_path)
-    });
+    let host_sock_path = cli
+        .socket
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
 
     let is_loopback = cli.bind.ip().is_loopback();
     let auth_required = !cli.no_auth && !is_loopback;
-    if auth_required && cli.no_socket {
-        return Err(
-            "cannot combine `--no-socket` with a non-loopback `--bind` while pairing auth is enabled \
-             (browser pairing approval requires the local IPC socket); remove `--no-socket` or pass `--no-auth`"
-                .into(),
-        );
-    }
-    let sessions_sock = host_sock_path
-        .clone()
-        .unwrap_or_else(HostClient::default_socket_path);
     let web_auth = Arc::new(WebAuthManager::open(Some(web_sessions_path(
-        &sessions_sock,
+        &host_sock_path,
     ))));
 
-    // If a live `anix-agent daemon` (or primary `anix-agent web`) is already hosting `web.sock`,
-    // attach as a lightweight HTTP/WS proxy so TUI and WebUI share the exact same live workers
-    // regardless of which was started first.
-    if let Some(ref host_path) = host_sock_path {
-        let web_sock = HostClient::web_socket_path(host_path);
-        if is_web_socket_alive(&web_sock).await {
-            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_required, web_auth).await;
+    // `anix-agent web` is always a stateless HTTP/WS gateway backed by `anix-agent daemon`
+    // (which owns `host.sock`, `host.web.sock`, workers, and the Hive gateway).
+    // Auto-start the daemon transparently if it is not running yet.
+    let web_sock = HostClient::web_socket_path(&host_sock_path);
+    if !is_web_socket_alive(&web_sock).await {
+        let hp = host_sock_path.clone();
+        let start_res = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await?;
+        if let Err(err) = start_res {
+            return Err(format!("failed starting upstream host daemon: {err}").into());
         }
-        if cli.proxy_only {
-            let hp = host_path.clone();
-            let start_res = tokio::task::spawn_blocking(move || service::start_daemon(&hp)).await?;
-            if let Err(err) = start_res {
-                return Err(format!("failed starting upstream host daemon: {err}").into());
-            }
-            if !is_web_socket_alive(&web_sock).await {
-                return Err(format!(
-                    "upstream host daemon did not expose web IPC socket at {}",
-                    web_sock.display()
-                )
-                .into());
-            }
-            return run_web_proxy(&cli, &cwd, host_path, &web_sock, auth_required, web_auth).await;
+        if !is_web_socket_alive(&web_sock).await {
+            return Err(format!(
+                "upstream host daemon did not expose web IPC socket at {}",
+                web_sock.display()
+            )
+            .into());
         }
     }
 
-    let engine = WorkbenchEngine::start(EngineConfig {
-        cwd: cwd.clone(),
-        anix_bin: cli.anix_bin.clone(),
-        acp_bin: cli.acp_bin.clone(),
-        config_file: cli.config.clone(),
-        base_shell: cli.shell.clone(),
-        sandbox: cli.sandbox.clone(),
-        mode: cli.mode,
-    })?;
-
-    let listener = tokio::net::TcpListener::bind(cli.bind).await?;
-    let local_addr = listener.local_addr()?;
-
-    let hive_shutdown = Arc::new(AtomicBool::new(false));
-    let state_dir = host_sock_path
-        .as_ref()
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    let (hive_state, hive_threads) =
-        match start_embedded_daemon_hive(&engine, &state_dir, &hive_shutdown) {
-            Some((hs, threads)) => (Some(hs), threads),
-            None => (None, Vec::new()),
-        };
-
-    let mut internal_web_sock_path: Option<PathBuf> = None;
-    let host_socket = if let Some(ref path) = host_sock_path {
-        match attach::serve(engine.clone(), path) {
-            Ok(sock) => {
-                let web_sock = HostClient::web_socket_path(path);
-                if let Ok((uds_listener, internal_token)) = bind_internal_web_socket(&web_sock) {
-                    if let Some(ref hs) = hive_state {
-                        hs.mesh_shared.set_workbench_web_sock(web_sock.clone());
-                    }
-                    let internal_app = build_router(AppState {
-                        engine: engine.clone(),
-                        auth_required: false,
-                        local_ipc: true,
-                        web_auth: Arc::clone(&web_auth),
-                        internal_ipc_token: internal_token.map(Arc::new),
-                        dev_ui_dir: None,
-                        hive: hive_state.clone(),
-                        host_cache: Arc::new(tokio::sync::RwLock::new(None)),
-                        shutdown_notify: None,
-                    });
-                    tokio::spawn(async move {
-                        let _ = axum::serve(uds_listener, internal_app).await;
-                    });
-                    internal_web_sock_path = Some(web_sock);
-                }
-                Some(sock)
-            }
-            Err(err) => {
-                eprintln!(
-                    "  warn: host socket `{}` unavailable ({err}); TUI attach disabled",
-                    path.display()
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let state = AppState {
-        engine: engine.clone(),
-        auth_required,
-        local_ipc: false,
-        web_auth: Arc::clone(&web_auth),
-        internal_ipc_token: None,
-        dev_ui_dir: cli.dev_ui.clone(),
-        hive: hive_state.clone(),
-        host_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        shutdown_notify: None,
-    };
-    let app = build_router(state);
-
-    print_web_banner(
-        local_addr,
-        auth_required,
-        &cwd,
-        hive_state.as_ref(),
-        host_socket.as_ref().map(|s| s.path()),
-        false,
-        cli.dev_ui.as_deref(),
-    );
-
-    let state_sock = host_sock_path
-        .clone()
-        .unwrap_or_else(HostClient::default_socket_path);
-    service::write_web_runtime_state(
-        &state_sock,
-        &service::WebRuntimeState {
-            pid: std::process::id(),
-            bind: local_addr.to_string(),
-            url: format_web_url(local_addr),
-            auth_enabled: auth_required,
-            proxy_mode: false,
-            socket: host_socket.as_ref().map(|s| s.path().display().to_string()),
-        },
-    );
-
-    let shutdown_engine = engine.clone();
-    let shutdown_hive = Arc::clone(&hive_shutdown);
-    serve_with_bounded_shutdown(
-        listener,
-        app,
-        async move {
-            shutdown_signal().await;
-            eprintln!("\n◈ anix-agent web shutting down...");
-            shutdown_hive.store(true, Ordering::SeqCst);
-            shutdown_engine.shutdown();
-        },
-        GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
-    )
-    .await?;
-
-    service::clear_web_runtime_state_if_owned(&state_sock);
-
-    hive_shutdown.store(true, Ordering::SeqCst);
-    for h in hive_threads {
-        let _ = h.join();
-    }
-    if let Some(ref sock) = host_socket {
-        let _ = std::fs::remove_file(sock.path());
-    }
-    if let Some(ref wsock) = internal_web_sock_path {
-        let _ = std::fs::remove_file(wsock);
-    }
-
-    Ok(())
+    run_web_proxy(&cli, &host_sock_path, &web_sock, auth_required, web_auth).await
 }
 
 async fn run_web_proxy(
     cli: &WebCliArgs,
-    cwd: &Path,
     host_sock: &Path,
     web_sock: &Path,
     auth_required: bool,
@@ -1271,15 +1072,7 @@ async fn run_web_proxy(
         dev_ui_dir: cli.dev_ui.clone(),
     });
 
-    print_web_banner(
-        local_addr,
-        auth_required,
-        cwd,
-        None,
-        Some(host_sock),
-        true,
-        cli.dev_ui.as_deref(),
-    );
+    print_web_banner(local_addr, auth_required, host_sock, cli.dev_ui.as_deref());
 
     service::write_web_runtime_state(
         host_sock,
@@ -1288,7 +1081,6 @@ async fn run_web_proxy(
             bind: local_addr.to_string(),
             url: format_web_url(local_addr),
             auth_enabled: auth_required,
-            proxy_mode: true,
             socket: Some(host_sock.display().to_string()),
         },
     );
@@ -1471,10 +1263,7 @@ fn start_embedded_daemon_hive(
 fn print_web_banner(
     local_addr: SocketAddr,
     auth_enabled: bool,
-    cwd: &Path,
-    hive_state: Option<&HiveWebState>,
-    host_sock: Option<&Path>,
-    attached_proxy: bool,
+    host_sock: &Path,
     dev_ui: Option<&Path>,
 ) {
     let display_host = if local_addr.ip().is_unspecified() {
@@ -1491,22 +1280,7 @@ fn print_web_banner(
             "  auth: device pairing + HttpOnly cookie (`anix-agent web approve <code>` or `anix-agent web login`)"
         );
     }
-    eprintln!("  cwd:  {}", cwd.display());
-    if let Some(hs) = hive_state {
-        eprintln!(
-            "  hive: node={} advertise={} inbox={}",
-            hs.mesh_shared.node_id,
-            hs.mesh_shared.advertise(),
-            hs.gateway_inbox.display()
-        );
-    }
-    if let Some(sock) = host_sock {
-        if attached_proxy {
-            eprintln!("  host: attached to running daemon ({})", sock.display());
-        } else {
-            eprintln!("  host: {} (attach: anix-agent)", sock.display());
-        }
-    }
+    eprintln!("  host: attached to daemon ({})", host_sock.display());
     if let Some(dev_dir) = dev_ui {
         eprintln!("  ui:   dev ({})", dev_dir.display());
     }

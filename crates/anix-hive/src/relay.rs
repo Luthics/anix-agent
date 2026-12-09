@@ -75,7 +75,7 @@ pub struct RelayPeerInfo {
 }
 
 impl RelayPeerInfo {
-    /// Convert this relay-learned peer into a guaranteed-reachable `relay://<node_id>` fallback
+    /// Convert this relay-learned peer into a guaranteed-reachable `anixr://<node_id>` fallback
     /// `PeerCard`. Direct P2P upgrade (`anixh://<advertise_addr>`) is performed independently per
     /// peer pair only after an actual `APQT/1` direct gossip probe succeeds.
     pub fn to_relay_card(&self) -> PeerCard {
@@ -95,7 +95,7 @@ impl RelayPeerInfo {
         }
         PeerCard {
             id: self.node_id.clone(),
-            endpoint: Endpoint::from(format!("relay://{}", self.node_id)),
+            endpoint: Endpoint::from(format!("anixr://{}", self.node_id)),
             capabilities: caps,
             labels,
             taints: self.taints.clone(),
@@ -110,7 +110,7 @@ impl RelayPeerInfo {
     /// Extract normalized `anixh://host:port` candidate direct endpoint if advertised.
     pub fn direct_candidate_endpoint(&self) -> Option<String> {
         let addr = self.advertise_addr.as_deref()?.trim();
-        if addr.is_empty() || addr.starts_with("local://") || addr.starts_with("relay://") {
+        if addr.is_empty() || addr.starts_with("local://") || addr.starts_with("anixr://") {
             return None;
         }
         if addr.contains("://") {
@@ -133,14 +133,9 @@ impl RelayPeerInfo {
             && self.session_epoch == other.session_epoch
             && self.cert == other.cert
     }
-
-    /// Backwards-compatible helper returning the Relay fallback `PeerCard`.
-    pub fn to_peer_card(&self) -> PeerCard {
-        self.to_relay_card()
-    }
 }
 
-/// Wire protocol exchanged over `/v1/relay/ws`.
+/// Wire protocol exchanged over `/v1/relay/ws` (strict Post-Quantum & Blind-E2E only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayFrame {
@@ -151,24 +146,6 @@ pub enum RelayFrame {
     /// Authenticated post-quantum node registration proving ML-DSA-65 ownership of `cert.node_id`.
     RegisterAuth {
         proof: Box<RelayRegisterProof>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        advertise_addr: Option<String>,
-        #[serde(default)]
-        direct_reachable: bool,
-        #[serde(default)]
-        capabilities: Vec<String>,
-        #[serde(default)]
-        labels: BTreeMap<String, String>,
-        #[serde(default)]
-        taints: Vec<String>,
-        #[serde(default)]
-        os: String,
-        #[serde(default)]
-        arch: String,
-    },
-    /// Legacy unauthenticated registration (accepted only when Relay is not enforcing PQ auth).
-    Register {
-        node_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         advertise_addr: Option<String>,
         #[serde(default)]
@@ -221,16 +198,6 @@ pub enum RelayFrame {
         req_id: String,
         status: u16,
         body: String,
-    },
-    Deliver {
-        from_node: String,
-        to_node: String,
-        envelope: Box<MaildirEnvelope>,
-    },
-    Reply {
-        from_node: String,
-        to_node: String,
-        envelope: Box<MaildirEnvelope>,
     },
     Error {
         message: String,
@@ -366,8 +333,6 @@ pub struct RelayHub {
     pub advertise_url: String,
     /// Optional Cluster CA verifier if the Relay is dedicated to a single cluster.
     pub verifier: Option<Arc<CertVerifier>>,
-    /// When `true`, reject legacy plaintext `Register` / `Deliver` frames (enforce PQ challenge + E2E).
-    pub require_pq_auth: bool,
     next_conn_id: AtomicU64,
     nodes: RwLock<HashMap<String, ConnectedNode>>,
     pending_enrolls: Mutex<HashMap<String, oneshot::Sender<(u16, String)>>>,
@@ -388,7 +353,6 @@ impl RelayHub {
             token,
             advertise_url,
             verifier,
-            require_pq_auth: true,
             next_conn_id: AtomicU64::new(1),
             nodes: RwLock::new(HashMap::new()),
             pending_enrolls: Mutex::new(HashMap::new()),
@@ -710,12 +674,6 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     break;
                 }
             },
-            RelayFrame::Register { .. } => {
-                let _ = out_tx.try_send(RelayFrame::Error {
-                    message: "relay requires RegisterAuth (ML-DSA-65 challenge-response)".into(),
-                });
-                continue;
-            }
             RelayFrame::SealedDeliver {
                 from_node,
                 to_node,
@@ -812,18 +770,6 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 {
                     let _ = tx.send((status, body));
                 }
-            }
-            RelayFrame::Deliver { .. } => {
-                let _ = out_tx.try_send(RelayFrame::Error {
-                    message: "relay requires E2E SealedDeliver frames".into(),
-                });
-                continue;
-            }
-            RelayFrame::Reply { .. } => {
-                let _ = out_tx.try_send(RelayFrame::Error {
-                    message: "relay requires E2E SealedReply frames".into(),
-                });
-                continue;
             }
             RelayFrame::Challenge { .. }
             | RelayFrame::Directory { .. }
@@ -1167,37 +1113,32 @@ impl RelayClientHandle {
                 self.relay_url
             ));
         }
-        if let Some(ref pq) = self.pq_config {
-            let peer_cert = self
-                .peer_certs
-                .read()
-                .ok()
-                .and_then(|g| g.get(to_node).cloned())
-                .ok_or_else(|| {
-                    format!(
-                        "cannot E2E-encrypt relay message to `{to_node}`: peer certificate not in relay directory"
-                    )
-                })?;
-            let plain = serde_json::to_vec(&envelope)
-                .map_err(|e| format!("encode envelope for relay E2E: {e}"))?;
-            let sealed = self
-                .e2e_cache
-                .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
-                .map_err(|e| format!("relay E2E seal failed for `{to_node}`: {e}"))?;
-            return self
-                .out_tx
-                .send(RelayFrame::SealedDeliver {
-                    from_node: self.node_id.clone(),
-                    to_node: to_node.to_owned(),
-                    sealed: Box::new(sealed),
-                })
-                .map_err(|_| "relay client outbound channel closed".to_owned());
-        }
+        let Some(ref pq) = self.pq_config else {
+            return Err(
+                "anixr:// relay delivery requires an enrolled Post-Quantum identity".into(),
+            );
+        };
+        let peer_cert = self
+            .peer_certs
+            .read()
+            .ok()
+            .and_then(|g| g.get(to_node).cloned())
+            .ok_or_else(|| {
+                format!(
+                    "cannot E2E-encrypt relay message to `{to_node}`: peer certificate not in relay directory"
+                )
+            })?;
+        let plain = serde_json::to_vec(&envelope)
+            .map_err(|e| format!("encode envelope for relay E2E: {e}"))?;
+        let sealed = self
+            .e2e_cache
+            .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
+            .map_err(|e| format!("relay E2E seal failed for `{to_node}`: {e}"))?;
         self.out_tx
-            .send(RelayFrame::Deliver {
+            .send(RelayFrame::SealedDeliver {
                 from_node: self.node_id.clone(),
                 to_node: to_node.to_owned(),
-                envelope: Box::new(envelope),
+                sealed: Box::new(sealed),
             })
             .map_err(|_| "relay client outbound channel closed".to_owned())
     }
@@ -1209,37 +1150,30 @@ impl RelayClientHandle {
                 self.relay_url
             ));
         }
-        if let Some(ref pq) = self.pq_config {
-            let peer_cert = self
-                .peer_certs
-                .read()
-                .ok()
-                .and_then(|g| g.get(to_node).cloned())
-                .ok_or_else(|| {
-                    format!(
-                        "cannot E2E-encrypt relay reply to `{to_node}`: peer certificate not in relay directory"
-                    )
-                })?;
-            let plain = serde_json::to_vec(&envelope)
-                .map_err(|e| format!("encode reply for relay E2E: {e}"))?;
-            let sealed = self
-                .e2e_cache
-                .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
-                .map_err(|e| format!("relay E2E reply seal failed for `{to_node}`: {e}"))?;
-            return self
-                .out_tx
-                .send(RelayFrame::SealedReply {
-                    from_node: self.node_id.clone(),
-                    to_node: to_node.to_owned(),
-                    sealed: Box::new(sealed),
-                })
-                .map_err(|_| "relay client outbound channel closed".to_owned());
-        }
+        let Some(ref pq) = self.pq_config else {
+            return Err("anixr:// relay reply requires an enrolled Post-Quantum identity".into());
+        };
+        let peer_cert = self
+            .peer_certs
+            .read()
+            .ok()
+            .and_then(|g| g.get(to_node).cloned())
+            .ok_or_else(|| {
+                format!(
+                    "cannot E2E-encrypt relay reply to `{to_node}`: peer certificate not in relay directory"
+                )
+            })?;
+        let plain = serde_json::to_vec(&envelope)
+            .map_err(|e| format!("encode reply for relay E2E: {e}"))?;
+        let sealed = self
+            .e2e_cache
+            .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
+            .map_err(|e| format!("relay E2E reply seal failed for `{to_node}`: {e}"))?;
         self.out_tx
-            .send(RelayFrame::Reply {
+            .send(RelayFrame::SealedReply {
                 from_node: self.node_id.clone(),
                 to_node: to_node.to_owned(),
-                envelope: Box::new(envelope),
+                sealed: Box::new(sealed),
             })
             .map_err(|_| "relay client outbound channel closed".to_owned())
     }
@@ -1254,22 +1188,11 @@ fn build_register_frame(
     pq_config: Option<&PqServerConfig>,
     challenge_nonce: Option<&str>,
 ) -> Option<RelayFrame> {
-    if let Some(pq) = pq_config {
-        let nonce = challenge_nonce?;
-        let proof = RelayRegisterProof::create(&pq.identity, &pq.cert, nonce);
-        return Some(RelayFrame::RegisterAuth {
-            proof: Box::new(proof),
-            advertise_addr: info.advertise_addr.clone(),
-            direct_reachable: info.direct_reachable,
-            capabilities: info.capabilities.clone(),
-            labels: info.labels.clone(),
-            taints: info.taints.clone(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-        });
-    }
-    Some(RelayFrame::Register {
-        node_id: info.node_id.clone(),
+    let pq = pq_config?;
+    let nonce = challenge_nonce?;
+    let proof = RelayRegisterProof::create(&pq.identity, &pq.cert, nonce);
+    Some(RelayFrame::RegisterAuth {
+        proof: Box::new(proof),
         advertise_addr: info.advertise_addr.clone(),
         direct_reachable: info.direct_reachable,
         capabilities: info.capabilities.clone(),
@@ -1280,7 +1203,7 @@ fn build_register_frame(
     })
 }
 
-/// Convert `http(s)://host:port` / `ws(s)://host:port` / `host:port` into a Relay WS URI.
+/// Convert `http(s)://host:port` / `ws(s)://host:port` / `anixh://host:port` / `host:port` into a Relay WS URI.
 pub fn relay_ws_uri(raw: &str, token: Option<&str>) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     let base = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -1289,10 +1212,7 @@ pub fn relay_ws_uri(raw: &str, token: Option<&str>) -> String {
         format!("ws://{rest}")
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         trimmed.to_owned()
-    } else if let Some(rest) = trimmed
-        .strip_prefix("anixh://")
-        .or_else(|| trimmed.strip_prefix("hive://"))
-    {
+    } else if let Some(rest) = trimmed.strip_prefix("anixh://") {
         format!("ws://{rest}")
     } else {
         format!("ws://{trimmed}")
@@ -1307,31 +1227,6 @@ pub fn relay_ws_uri(raw: &str, token: Option<&str>) -> String {
         Some(tok) => format!("{endpoint}?token={tok}"),
         None => endpoint,
     }
-}
-
-/// Start an auto-reconnecting outbound WebSocket Relay client in a background thread.
-#[allow(clippy::too_many_arguments)]
-pub fn start_relay_client(
-    relay_url: String,
-    token: Option<String>,
-    initial_self: RelaySelfInfo,
-    inbox_dir: PathBuf,
-    reply_inbox_dir: PathBuf,
-    wakeup: Arc<WakeSignal>,
-    directory_tx: std_mpsc::Sender<Vec<RelayPeerInfo>>,
-) -> RelayClientHandle {
-    start_relay_client_pq(
-        relay_url,
-        token,
-        None,
-        initial_self,
-        inbox_dir,
-        reply_inbox_dir,
-        wakeup,
-        directory_tx,
-        None,
-        None,
-    )
 }
 
 /// Start a PQ-authenticated, blind-E2E outbound WebSocket Relay client in a background thread.
@@ -1400,18 +1295,7 @@ pub fn start_relay_client_pq(
                             if let Ok(mut ch) = last_challenge.write() {
                                 *ch = None;
                             }
-                            connected.store(true, Ordering::Release);
                             let (mut tx, mut rx) = ws_stream.split();
-
-                            // In legacy non-PQ mode, register immediately. In PQ mode, wait for `Challenge`
-                            // frame so we sign the server's random nonce with ML-DSA-65.
-                            if pq_config.is_none()
-                                && let Ok(info) = self_info.read().map(|g| g.clone())
-                                && let Some(reg) = build_register_frame(&info, None, None)
-                                && let Ok(s) = serde_json::to_string(&reg)
-                            {
-                                let _ = tx.send(TungMsg::Text(s.into())).await;
-                            }
 
                             let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
                             heartbeat.tick().await; // consume immediate tick
@@ -1471,6 +1355,9 @@ pub fn start_relay_client_pq(
                                                 }
                                             }
                                             RelayFrame::Directory { peers } => {
+                                                // Mark connected only after PQ Challenge -> RegisterAuth
+                                                // has been accepted and the Hub confirmed registration.
+                                                connected.store(true, Ordering::Release);
                                                 if let Ok(mut map) = peer_certs.write() {
                                                     map.clear();
                                                     for p in &peers {
@@ -1528,7 +1415,7 @@ pub fn start_relay_client_pq(
                                                 let Ok(mut envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) else {
                                                     continue;
                                                 };
-                                                envelope.headers.reply_to = Some(format!("relay-reply://{from_node}"));
+                                                envelope.headers.reply_to = Some(format!("anixr-reply://{from_node}"));
                                                 if let Some(ref rtx) = remote_envelope_tx {
                                                     let _ = rtx.send((caller, envelope));
                                                 } else {
@@ -1794,24 +1681,7 @@ pub fn start_relay_client_pq(
                                                     body,
                                                 });
                                             }
-                                            RelayFrame::Deliver { from_node, mut envelope, .. } => {
-                                                if pq_config.is_some() {
-                                                    // Reject unencrypted Relay payloads when PQ identity is active!
-                                                    continue;
-                                                }
-                                                envelope.headers.reply_to = Some(format!("relay-reply://{from_node}"));
-                                                let _ = maildir::deliver_maildir(&inbox_dir, &envelope);
-                                                wakeup.notify();
-                                            }
-                                            RelayFrame::Reply { envelope, .. } => {
-                                                if pq_config.is_some() {
-                                                    continue;
-                                                }
-                                                let _ = maildir::deliver_maildir(&reply_inbox_dir, &envelope);
-                                                wakeup.notify();
-                                            }
-                                            RelayFrame::Register { .. }
-                                            | RelayFrame::RegisterAuth { .. }
+                                            RelayFrame::RegisterAuth { .. }
                                             | RelayFrame::EnrollReply { .. }
                                             | RelayFrame::Error { .. } => {}
                                         }

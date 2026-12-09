@@ -387,8 +387,8 @@ impl HiveStackConfig {
     }
 }
 
-/// Locate the default `hive.toml` path (`$ANIX_HIVE_CONFIG`, `./hive.toml`,
-/// `~/.config/anix-agent/hive.toml`, or legacy `~/.config/anix-hive/hive.toml` if present).
+/// Locate the default `hive.toml` path (`$ANIX_HIVE_CONFIG`, `./hive.toml`, or
+/// `${XDG_CONFIG_HOME:-~/.config}/anix-agent/hive.toml`).
 pub fn resolve_default_config_path() -> PathBuf {
     if let Ok(p) = env::var("ANIX_HIVE_CONFIG")
         && !p.trim().is_empty()
@@ -402,9 +402,7 @@ pub fn resolve_default_config_path() -> PathBuf {
     user_config_path()
 }
 
-/// Default user-level config location (`${XDG_CONFIG_HOME:-~/.config}/anix-agent/hive.toml`),
-/// transparently preserving an existing legacy `~/.config/anix-hive/hive.toml` if the new path
-/// has not been created yet.
+/// Default user-level config location (`${XDG_CONFIG_HOME:-~/.config}/anix-agent/hive.toml`).
 pub fn user_config_path() -> PathBuf {
     let config_root = if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
@@ -414,15 +412,7 @@ pub fn user_config_path() -> PathBuf {
         home_dir().map(|h| h.join(".config"))
     };
     if let Some(root) = config_root {
-        let primary = root.join("anix-agent/hive.toml");
-        if primary.is_file() {
-            return primary;
-        }
-        let legacy = root.join("anix-hive/hive.toml");
-        if legacy.is_file() {
-            return legacy;
-        }
-        return primary;
+        return root.join("anix-agent/hive.toml");
     }
     PathBuf::from("hive.toml")
 }
@@ -762,7 +752,6 @@ fn normalize_http_entry(raw: &str) -> String {
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .or_else(|| trimmed.strip_prefix("anixh://"))
-        .or_else(|| trimmed.strip_prefix("hive://"))
         .unwrap_or(trimmed);
     let host_port = if let Some(port) = stripped.strip_prefix("0.0.0.0:") {
         format!("127.0.0.1:{port}")
@@ -865,7 +854,7 @@ mod tests {
 node_id = "mac-host"
 state_dir = "/tmp/hive-unit"
 listen = "0.0.0.0:19001"
-seeds = ["hive://100.64.0.5:19001"]
+seeds = ["anixh://100.64.0.5:19001"]
 
 [spawner]
 enabled = true

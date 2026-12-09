@@ -368,7 +368,7 @@ fn e2e_cross_machine_http_mesh_gossip_ping_and_join_md() {
         inbox_dir: pc_inbox.clone(),
         listen_addr: Some("127.0.0.1:0".into()),
         identity_dir: Some(id_dirs[1].clone()),
-        seeds: vec![format!("hive://{mac_addr}")],
+        seeds: vec![format!("anixh://{mac_addr}")],
         ..Default::default()
     })
     .unwrap();
@@ -695,7 +695,7 @@ fn e2e_relay_derp_cross_nat_routing_and_reply() {
         gw_b.step_once();
         if gw_a.router().peer_states().iter().any(|p| {
             p.card.id == "linux-nat"
-                && p.card.endpoint.as_str() == "relay://linux-nat"
+                && p.card.endpoint.as_str() == "anixr://linux-nat"
                 && p.card.capabilities.iter().any(|c| c == "nat.echo")
         }) {
             discovered = true;

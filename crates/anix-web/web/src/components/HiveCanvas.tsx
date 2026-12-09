@@ -595,7 +595,7 @@ export function HiveCanvas({
       const [a, b] = edge.from < edge.to ? [edge.from, edge.to] : [edge.to, edge.from];
       const pk = `${a}::${b}`;
       const cur = pairTypes.get(pk) ?? { direct: false, relay: false };
-      if (edge.scheme === 'relay') cur.relay = true;
+      if (edge.scheme === 'anixr') cur.relay = true;
       else cur.direct = true;
       pairTypes.set(pk, cur);
 
@@ -702,8 +702,8 @@ export function HiveCanvas({
       if (!touchesFocus) {
         // Overview OR background dimmed edge: collapse pair {a, b} into 1 crisp primary link
         if (!straightAB) continue;
-        const abRelay = pair.ab?.scheme === 'relay';
-        const baRelay = pair.ba?.scheme === 'relay';
+        const abRelay = pair.ab?.scheme === 'anixr';
+        const baRelay = pair.ba?.scheme === 'anixr';
         const hasRelay = abRelay || baRelay;
         const isHi =
           isEdgeHighlighted(pair.a, pair.b) || isEdgeHighlighted(pair.b, pair.a);
@@ -731,8 +731,8 @@ export function HiveCanvas({
       const outEdge = pair.a === selectedNodeId ? pair.ab : pair.ba;
       const inEdge = pair.a === selectedNodeId ? pair.ba : pair.ab;
 
-      const outIsRelay = outEdge?.scheme === 'relay';
-      const inIsRelay = inEdge?.scheme === 'relay';
+      const outIsRelay = outEdge?.scheme === 'anixr';
+      const inIsRelay = inEdge?.scheme === 'anixr';
       const symmetric = Boolean(outEdge && inEdge && outIsRelay === inIsRelay);
 
       if (symmetric && outEdge && inEdge) {
@@ -776,7 +776,7 @@ export function HiveCanvas({
             const latStr = isMeasuredLatency(outEdge)
               ? ` · ${Math.round(outEdge.ewma_latency_ms)}ms`
               : '';
-            const isRelay = outEdge.scheme === 'relay';
+            const isRelay = outEdge.scheme === 'anixr';
             out.push({
               key: `focus-out:${selectedNodeId}->${peerId}`,
               from: selectedNodeId,
@@ -803,7 +803,7 @@ export function HiveCanvas({
             const latStr = isMeasuredLatency(inEdge)
               ? ` · ${Math.round(inEdge.ewma_latency_ms)}ms`
               : '';
-            const isRelay = inEdge.scheme === 'relay';
+            const isRelay = inEdge.scheme === 'anixr';
             out.push({
               key: `focus-in:${peerId}->${selectedNodeId}`,
               from: peerId,

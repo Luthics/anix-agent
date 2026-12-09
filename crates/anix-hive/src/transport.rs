@@ -1,7 +1,7 @@
 //! Pluggable transport dispatcher:
 //! - Built-in `maildir://` (or bare path, including Windows `C:\...`)
-//! - Built-in `anixh://host:port` (or legacy `hive://host:port`) direct HTTP/1.1 P2P Mesh link
-//! - Built-in `relay://<node_id>` outbound WebSocket DERP tunnel
+//! - Built-in `anixh://host:port` direct APQT/1 P2P Mesh link
+//! - Built-in `anixr://<node_id>` outbound WebSocket DERP tunnel
 //! - External executable plugins (`anix-hive-transport-<scheme>[.exe]`) speaking JSON over stdio
 
 use std::io::Write;
@@ -113,7 +113,7 @@ impl TransportDispatcher {
     }
 
     /// Deliver an envelope to `peer_id` at `endpoint`, automatically falling back from direct
-    /// `hive://` P2P HTTP to the Relay/DERP WebSocket tunnel if direct HTTP fails.
+    /// `anixh://` P2P to the `anixr://` Relay/DERP WebSocket tunnel if direct delivery fails.
     pub fn deliver_to_peer(
         &self,
         peer_id: &str,
@@ -129,7 +129,7 @@ impl TransportDispatcher {
                 })?;
                 Ok(DeliveryOutcome::AsyncAccepted)
             }
-            Some("relay") => {
+            Some("anixr") => {
                 let target_node = if !endpoint.target().is_empty() {
                     endpoint.target()
                 } else {
@@ -137,13 +137,13 @@ impl TransportDispatcher {
                 };
                 let Some(ref relay) = self.relay else {
                     return Err(format!(
-                        "cannot deliver to `relay://{target_node}`: relay client not configured"
+                        "cannot deliver to `anixr://{target_node}`: relay client not configured"
                     ));
                 };
                 relay.deliver(target_node, envelope.clone())?;
                 Ok(DeliveryOutcome::AsyncAccepted)
             }
-            Some("anixh") | Some("hive") => {
+            Some("anixh") => {
                 match mesh_http::send_remote_envelope_pq(
                     endpoint.as_str(),
                     self.mesh_token.as_deref(),

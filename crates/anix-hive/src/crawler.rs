@@ -184,7 +184,7 @@ pub struct MeshNode {
 pub struct MeshEdge {
     pub from: String,
     pub to: String,
-    /// `"mesh"` (cross-machine `anixh://` / `hive://`) or `"local"` (`maildir://` / plugin)
+    /// `"mesh"` (cross-machine `anixh://` / `anixr://`) or `"local"` (`maildir://` / plugin)
     pub kind: String,
     pub scheme: String,
     #[serde(default)]
@@ -233,12 +233,11 @@ pub struct GlobalMeshView {
     pub events: Vec<MeshEvent>,
 }
 
-/// Extract canonical `host:port` from `anixh://host:port`, `hive://host:port`, `http://host:port`, or bare `host:port`.
+/// Extract canonical `host:port` from `anixh://host:port`, `http://host:port`, or bare `host:port`.
 pub fn normalize_host_port(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("anixh://")
-        .or_else(|| trimmed.strip_prefix("hive://"))
         .or_else(|| trimmed.strip_prefix("http://"))
         .or_else(|| trimmed.strip_prefix("https://"))
         .unwrap_or(trimmed);
@@ -252,22 +251,17 @@ pub fn normalize_host_port(raw: &str) -> Result<String, String> {
 }
 
 fn is_relay_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
-    scheme.eq_ignore_ascii_case("relay") || endpoint.starts_with("relay://")
+    scheme.eq_ignore_ascii_case("anixr") || endpoint.starts_with("anixr://")
 }
 
 fn is_mesh_peer_endpoint(scheme: &str, endpoint: &str) -> bool {
     scheme.eq_ignore_ascii_case("anixh")
-        || scheme.eq_ignore_ascii_case("hive")
         || endpoint.starts_with("anixh://")
-        || endpoint.starts_with("hive://")
         || is_relay_peer_endpoint(scheme, endpoint)
 }
 
 fn strip_mesh_scheme(endpoint: &str) -> &str {
-    endpoint
-        .strip_prefix("anixh://")
-        .or_else(|| endpoint.strip_prefix("hive://"))
-        .unwrap_or(endpoint)
+    endpoint.strip_prefix("anixh://").unwrap_or(endpoint)
 }
 
 fn ingest_topology(
@@ -281,7 +275,7 @@ fn ingest_topology(
 ) {
     let gw_id = topo.node_id.clone();
     let is_local = local_node_id == Some(gw_id.as_str());
-    visited_addrs.insert(format!("relay://{gw_id}"));
+    visited_addrs.insert(format!("anixr://{gw_id}"));
     if let Ok(adv_norm) = normalize_host_port(&topo.advertise) {
         visited_addrs.insert(adv_norm);
     }
@@ -370,7 +364,7 @@ fn ingest_topology(
 
         if is_mesh_peer {
             if is_relay_ep {
-                let relay_key = format!("relay://{}", peer.id);
+                let relay_key = format!("anixr://{}", peer.id);
                 if local_node_id != Some(peer.id.as_str())
                     && visited_addrs.insert(relay_key.clone())
                 {
@@ -638,7 +632,7 @@ fn crawl_queue(
         if *gateways_crawled >= MAX_CRAWL_NODES {
             break;
         }
-        if let Some(peer_id) = host_port.strip_prefix("relay://") {
+        if let Some(peer_id) = host_port.strip_prefix("anixr://") {
             if nodes.get(peer_id).is_some_and(|n| n.uptime_ms.is_some()) {
                 continue;
             }
@@ -667,7 +661,7 @@ fn crawl_queue(
                     );
                 }
                 Err(err) => {
-                    errors.push(format!("relay://{peer_id}: {err}"));
+                    errors.push(format!("anixr://{peer_id}: {err}"));
                 }
             }
             continue;
@@ -1002,13 +996,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_anixh_hive_http_and_bare_addresses() {
+    fn normalizes_anixh_http_and_bare_addresses() {
         assert_eq!(
             normalize_host_port("anixh://100.64.0.1:19001").unwrap(),
             "100.64.0.1:19001"
         );
         assert_eq!(
-            normalize_host_port("hive://100.64.0.1:19001/v1/topology").unwrap(),
+            normalize_host_port("anixh://100.64.0.1:19001/v1/topology").unwrap(),
             "100.64.0.1:19001"
         );
         assert_eq!(
@@ -1086,7 +1080,7 @@ mod tests {
             &mut queue,
         );
 
-        // 2. Remote VPS reports the Mac back as `relay://luthicszhao-mb3`.
+        // 2. Remote VPS reports the Mac back as `anixr://luthicszhao-mb3`.
         ingest_topology(
             RemoteTopology {
                 node_id: "vm-0-2-centos".into(),
@@ -1102,8 +1096,8 @@ mod tests {
                 taints: Vec::new(),
                 peers: vec![RemotePeerView {
                     id: "luthicszhao-mb3".into(),
-                    endpoint: "relay://luthicszhao-mb3".into(),
-                    scheme: "relay".into(),
+                    endpoint: "anixr://luthicszhao-mb3".into(),
+                    scheme: "anixr".into(),
                     capabilities: vec!["spawn.agent".into()],
                     labels: BTreeMap::new(),
                     taints: Vec::new(),
@@ -1137,7 +1131,7 @@ mod tests {
             .get(&("vm-0-2-centos".to_owned(), "luthicszhao-mb3".to_owned()))
             .expect("reverse relay edge present");
         assert_eq!(rev_edge.kind, "mesh");
-        assert_eq!(rev_edge.scheme, "relay");
+        assert_eq!(rev_edge.scheme, "anixr");
         assert!(rev_edge.is_relay);
     }
 }

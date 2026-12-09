@@ -1196,7 +1196,6 @@ fn extract_port_from_addr(addr: &str) -> Option<u16> {
     let stripped = addr
         .trim()
         .strip_prefix("anixh://")
-        .or_else(|| addr.trim().strip_prefix("hive://"))
         .or_else(|| addr.trim().strip_prefix("http://"))
         .unwrap_or(addr.trim());
     let host_port = stripped.split('/').next().unwrap_or("");
@@ -1604,7 +1603,7 @@ fn run_join(
                 bundle.node_cert.payload.role.as_str().to_owned(),
                 hive_auth::short_fp(identity.signing.public_key().fingerprint_hex()),
             ));
-        } else if trimmed.starts_with("anixh://") || trimmed.starts_with("hive://") {
+        } else if trimmed.starts_with("anixh://") {
             eprintln!(
                 "anix-agent hive join: legacy plaintext/token `anixh://` join has been removed; generate a Post-Quantum enrollment ticket via `anix-agent hive auth invite` on any admin node and run `anix-agent hive join <anixjoin1_...>`"
             );
@@ -1626,7 +1625,6 @@ fn run_join(
         let bare_adv = adv
             .trim()
             .strip_prefix("anixh://")
-            .or_else(|| adv.trim().strip_prefix("hive://"))
             .unwrap_or(adv.trim())
             .to_owned();
         if listen.is_none()
@@ -1834,9 +1832,7 @@ fn run_revoke(node_id: String, config: Option<PathBuf>, socket: Option<PathBuf>)
         );
         let ring_updates: Vec<_> = outcome.new_ring.iter().cloned().collect();
         for peer in &info.topology.peers {
-            if !peer.id.eq_ignore_ascii_case(&node_id)
-                && (peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://"))
-            {
+            if !peer.id.eq_ignore_ascii_case(&node_id) && peer.endpoint.starts_with("anixh://") {
                 if !ring_updates.is_empty() {
                     let _ =
                         mesh_http::push_trust_to_peer(&peer.endpoint, &pq_cfg, None, &ring_updates);
@@ -2087,9 +2083,9 @@ fn run_ping(target: String, count: u32, timeout: u64, socket: Option<PathBuf>) -
     let path_desc = if peer_id == info.topology.node_id {
         "local-self".to_string()
     } else if let Some(p) = info.topology.peers.iter().find(|p| p.id == peer_id) {
-        let mode = if p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://") {
+        let mode = if p.endpoint.starts_with("anixh://") {
             "direct"
-        } else if p.endpoint.starts_with("relay://") {
+        } else if p.endpoint.starts_with("anixr://") {
             "relay/DERP"
         } else {
             p.scheme.as_str()
@@ -2229,12 +2225,12 @@ fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
             let direct_n = t
                 .peers
                 .iter()
-                .filter(|p| p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("hive://"))
+                .filter(|p| p.endpoint.starts_with("anixh://"))
                 .count();
             let relay_n = t
                 .peers
                 .iter()
-                .filter(|p| p.endpoint.starts_with("relay://"))
+                .filter(|p| p.endpoint.starts_with("anixr://"))
                 .count();
             let local_n = t.peers.len().saturating_sub(direct_n + relay_n);
             println!(
@@ -2688,7 +2684,7 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
             std::sync::Arc::clone(auth.verifier()),
         );
         for peer in &info.topology.peers {
-            if peer.endpoint.starts_with("anixh://") || peer.endpoint.starts_with("hive://") {
+            if peer.endpoint.starts_with("anixh://") {
                 match mesh_http::push_policy_to_peer(&peer.endpoint, &pq_cfg, None, &policy) {
                     Ok(()) => pushed.push(peer.id.clone()),
                     Err(err) => failed.push(format!("{}: {err}", peer.id)),
