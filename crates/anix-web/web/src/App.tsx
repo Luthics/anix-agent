@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
@@ -21,6 +21,7 @@ import {
   fetchHiveNotifications,
   type NotificationRecordDto,
 } from './api';
+import { useHiveAgents } from './hooks/useHiveAgents';
 import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
@@ -89,6 +90,14 @@ export function App() {
   } = useWorkbench(activeNodeId);
 
   const hiveMesh = useHiveMesh(!authRequired);
+  const { agentsByNode, totalActiveAgents, refreshAgents } = useHiveAgents(
+    hiveMesh.gateways,
+    !authRequired && activeView === 'hive',
+    selectedHiveNodeId,
+    sessions,
+    activeNodeId,
+  );
+  const pendingAgentSessionRef = useRef<{ nodeId: string | null; sessionId: string } | null>(null);
 
   const refreshNotifications = useCallback(async () => {
     if (authRequired) return;
@@ -137,6 +146,30 @@ export function App() {
     },
     [handleSwitchNode, handleChangeView],
   );
+
+  const handleOpenAgentSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      if (hostNodeId === activeNodeId) {
+        selectSession(sessionId);
+        handleChangeView('chat');
+      } else {
+        pendingAgentSessionRef.current = { nodeId: hostNodeId, sessionId };
+        handleSwitchNode(hostNodeId);
+        handleChangeView('chat');
+      }
+    },
+    [activeNodeId, selectSession, handleSwitchNode, handleChangeView],
+  );
+
+  useEffect(() => {
+    const pending = pendingAgentSessionRef.current;
+    if (!pending) return;
+    if (pending.nodeId !== activeNodeId) return;
+    if (sessions.some((s) => s.id === pending.sessionId)) {
+      pendingAgentSessionRef.current = null;
+      selectSession(pending.sessionId);
+    }
+  }, [activeNodeId, sessions, selectSession]);
 
   const recentDirs = useMemo(() => {
     const seen = new Set<string>();
@@ -605,11 +638,17 @@ export function App() {
               onChangeEntry={hiveMesh.setEntry}
               sseStatus={hiveMesh.sseStatus}
               refreshing={hiveMesh.refreshing}
-              onRefresh={() => void hiveMesh.refresh()}
+              onRefresh={() => {
+                void hiveMesh.refresh();
+                void refreshAgents();
+              }}
               selectedNodeId={selectedHiveNodeId}
               onSelectNode={setSelectedHiveNodeId}
               highlightedEdge={highlightedHiveEdge}
               pulses={hiveMesh.pulses}
+              agentsByNode={agentsByNode}
+              totalActiveAgents={totalActiveAgents}
+              onOpenAgentSession={handleOpenAgentSession}
               onOpenSpawnModal={() => setSpawnModalOpen(true)}
               onOpenSecurity={(initial = 'nodes') => {
                 setSecurityInitialTab(initial);

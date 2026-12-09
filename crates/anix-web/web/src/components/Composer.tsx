@@ -902,7 +902,7 @@ export function Composer({
                 setPaletteDismissed(true);
                 return;
               }
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
                 const cand = paletteCandidates[paletteIndex];
                 if (cand) {
@@ -912,7 +912,7 @@ export function Composer({
               }
             }
 
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               handleSend();
             }
@@ -1182,7 +1182,11 @@ export function Composer({
               className="dsh-circle-send"
               disabled={!canSend}
               onClick={handleSend}
-              title={isBusy ? 'Queue / Steer prompt' : 'Send message (Enter)'}
+              title={
+                isBusy
+                  ? 'Queue / Steer prompt (Ctrl/⌘+Enter)'
+                  : 'Send message (Ctrl/⌘+Enter)'
+              }
             >
               <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
                 <path
