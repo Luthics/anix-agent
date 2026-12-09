@@ -13,28 +13,36 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::{SinkExt, StreamExt};
 use hive_auth::{
-    CertVerifier, NodeCert, PqServerConfig, RelayChallenge, RelayRegisterProof,
+    Action, CertVerifier, NodeCert, PqServerConfig, RelayChallenge, RelayRegisterProof,
     RelaySealedEnvelope, RelaySessionCache, VerifiedCaller, ct_eq,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
+use uuid::Uuid;
 
 use crate::maildir;
-use crate::mesh_http::WakeSignal;
+use crate::mesh_http::{
+    MeshSharedState, WakeSignal, append_internal_token_query, connect_local_workbench,
+    is_hop_by_hop_header,
+};
 
 /// Directory record describing one node connected to the Relay hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +177,12 @@ pub enum RelayFrame {
         to_node: String,
         sealed: Box<RelaySealedEnvelope>,
     },
+    /// Blind E2E-encrypted Workbench HTTP/WS tunnel frame forwarded opaquely by the Relay VPS.
+    SealedTunnel {
+        from_node: String,
+        to_node: String,
+        sealed: Box<RelaySealedEnvelope>,
+    },
     Deliver {
         from_node: String,
         to_node: String,
@@ -182,6 +196,106 @@ pub enum RelayFrame {
     Error {
         message: String,
     },
+}
+
+/// Decrypted payload carried inside [`RelayFrame::SealedTunnel`] (never visible to Relay VPS).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RelayTunnelPayload {
+    HttpRequest {
+        req_id: String,
+        method: String,
+        path_and_query: String,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    HttpResponse {
+        req_id: String,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    WsOpen {
+        stream_id: String,
+        query: String,
+    },
+    WsOpened {
+        stream_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    WsClientText {
+        stream_id: String,
+        text: String,
+    },
+    WsServerText {
+        stream_id: String,
+        text: String,
+    },
+    WsClose {
+        stream_id: String,
+    },
+}
+
+/// Decrypted HTTP response returned by [`RelayClientHandle::tunnel_http`].
+#[derive(Debug, Clone)]
+pub struct RelayHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Events delivered to a locally-opened [`RelayWsClientStream`].
+#[derive(Debug)]
+enum RelayWsClientEvent {
+    Opened { ok: bool, error: Option<String> },
+    Text(String),
+    Closed,
+}
+
+/// Live client-side WebSocket stream tunneled end-to-end encrypted through the Relay VPS.
+#[derive(Debug)]
+pub struct RelayWsClientStream {
+    stream_id: String,
+    to_node: String,
+    handle: RelayClientHandle,
+    rx: tokio_mpsc::UnboundedReceiver<RelayWsClientEvent>,
+}
+
+impl RelayWsClientStream {
+    pub fn send_text(&self, text: String) -> Result<(), String> {
+        self.handle.send_tunnel_payload(
+            &self.to_node,
+            &RelayTunnelPayload::WsClientText {
+                stream_id: self.stream_id.clone(),
+                text,
+            },
+        )
+    }
+
+    pub async fn recv_text(&mut self) -> Option<String> {
+        while let Some(ev) = self.rx.recv().await {
+            match ev {
+                RelayWsClientEvent::Text(t) => return Some(t),
+                RelayWsClientEvent::Closed => return None,
+                RelayWsClientEvent::Opened { .. } => continue,
+            }
+        }
+        None
+    }
+
+    pub fn close(self) {
+        let _ = self.handle.send_tunnel_payload(
+            &self.to_node,
+            &RelayTunnelPayload::WsClose {
+                stream_id: self.stream_id.clone(),
+            },
+        );
+        if let Ok(mut map) = self.handle.client_ws_streams.lock() {
+            map.remove(&self.stream_id);
+        }
+    }
 }
 
 // ─────────────────────────────── Relay Server (DERP Hub) ───────────────────────────────
@@ -507,6 +621,29 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                     let _ = out_tx.send(RelayFrame::Error { message: err });
                 }
             }
+            RelayFrame::SealedTunnel {
+                from_node,
+                to_node,
+                sealed,
+            } => {
+                let Some(ref authed_from) = registered_node else {
+                    let _ = out_tx.send(RelayFrame::Error {
+                        message: "must complete RegisterAuth before sending frames".into(),
+                    });
+                    continue;
+                };
+                let _ = from_node;
+                if let Err(err) = hub.forward_to(
+                    &to_node,
+                    RelayFrame::SealedTunnel {
+                        from_node: authed_from.clone(),
+                        to_node: to_node.clone(),
+                        sealed,
+                    },
+                ) {
+                    let _ = out_tx.send(RelayFrame::Error { message: err });
+                }
+            }
             RelayFrame::Deliver { .. } => {
                 let _ = out_tx.send(RelayFrame::Error {
                     message: "relay requires E2E SealedDeliver frames".into(),
@@ -601,6 +738,8 @@ pub struct RelayClientHandle {
     peer_certs: Arc<RwLock<HashMap<String, NodeCert>>>,
     e2e_cache: Arc<RelaySessionCache>,
     last_challenge: Arc<RwLock<Option<String>>>,
+    pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
+    client_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<RelayWsClientEvent>>>>,
 }
 
 impl RelayClientHandle {
@@ -612,8 +751,158 @@ impl RelayClientHandle {
         self.connected.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if the Relay is connected and `node_id` has an active PQ certificate in the
+    /// Relay directory (so blind-E2E HTTP/WS tunneling is available).
+    pub fn has_peer(&self, node_id: &str) -> bool {
+        self.is_connected()
+            && self.pq_config.is_some()
+            && self
+                .peer_certs
+                .read()
+                .ok()
+                .is_some_and(|g| g.contains_key(node_id))
+    }
+
     pub fn clear_e2e_sessions(&self) {
         self.e2e_cache.clear();
+    }
+
+    fn send_tunnel_payload(
+        &self,
+        to_node: &str,
+        payload: &RelayTunnelPayload,
+    ) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err(format!(
+                "relay `{}` is currently disconnected",
+                self.relay_url
+            ));
+        }
+        let Some(ref pq) = self.pq_config else {
+            return Err(
+                "blind-E2E Relay tunnel requires enrolled Post-Quantum identity".to_owned(),
+            );
+        };
+        let peer_cert = self
+            .peer_certs
+            .read()
+            .ok()
+            .and_then(|g| g.get(to_node).cloned())
+            .ok_or_else(|| {
+                format!(
+                    "node `{to_node}` is not connected to relay `{}`",
+                    self.relay_url
+                )
+            })?;
+        let plain =
+            serde_json::to_vec(payload).map_err(|e| format!("encode relay tunnel payload: {e}"))?;
+        let sealed = self
+            .e2e_cache
+            .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
+            .map_err(|e| format!("relay tunnel E2E seal failed for `{to_node}`: {e}"))?;
+        self.out_tx
+            .send(RelayFrame::SealedTunnel {
+                from_node: self.node_id.clone(),
+                to_node: to_node.to_owned(),
+                sealed: Box::new(sealed),
+            })
+            .map_err(|_| "relay client outbound channel closed".to_owned())
+    }
+
+    /// Forward a single Workbench HTTP request end-to-end encrypted through the Relay VPS.
+    pub async fn tunnel_http(
+        &self,
+        to_node: &str,
+        method: String,
+        path_and_query: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<RelayHttpResponse, String> {
+        let req_id = Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending_http.lock() {
+            guard.insert(req_id.clone(), tx);
+        }
+        let payload = RelayTunnelPayload::HttpRequest {
+            req_id: req_id.clone(),
+            method,
+            path_and_query,
+            headers,
+            body_b64: BASE64_STD.encode(body),
+        };
+        if let Err(err) = self.send_tunnel_payload(to_node, &payload) {
+            if let Ok(mut guard) = self.pending_http.lock() {
+                guard.remove(&req_id);
+            }
+            return Err(err);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(format!(
+                "relay HTTP tunnel to `{to_node}` closed unexpectedly"
+            )),
+            Err(_) => {
+                if let Ok(mut guard) = self.pending_http.lock() {
+                    guard.remove(&req_id);
+                }
+                Err(format!(
+                    "timed out waiting for relay HTTP response from `{to_node}`"
+                ))
+            }
+        }
+    }
+
+    /// Open a persistent end-to-end encrypted Workbench WebSocket stream through the Relay VPS.
+    pub async fn open_ws_tunnel(
+        &self,
+        to_node: &str,
+        query: String,
+        timeout: Duration,
+    ) -> Result<RelayWsClientStream, String> {
+        let stream_id = Uuid::new_v4().simple().to_string();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        if let Ok(mut guard) = self.client_ws_streams.lock() {
+            guard.insert(stream_id.clone(), tx);
+        }
+        if let Err(err) = self.send_tunnel_payload(
+            to_node,
+            &RelayTunnelPayload::WsOpen {
+                stream_id: stream_id.clone(),
+                query,
+            },
+        ) {
+            if let Ok(mut guard) = self.client_ws_streams.lock() {
+                guard.remove(&stream_id);
+            }
+            return Err(err);
+        }
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(RelayWsClientEvent::Opened { ok: true, .. })) => Ok(RelayWsClientStream {
+                stream_id,
+                to_node: to_node.to_owned(),
+                handle: self.clone(),
+                rx,
+            }),
+            Ok(Some(RelayWsClientEvent::Opened { ok: false, error })) => {
+                if let Ok(mut guard) = self.client_ws_streams.lock() {
+                    guard.remove(&stream_id);
+                }
+                Err(error.unwrap_or_else(|| format!("node `{to_node}` rejected WS tunnel")))
+            }
+            Ok(_) => {
+                if let Ok(mut guard) = self.client_ws_streams.lock() {
+                    guard.remove(&stream_id);
+                }
+                Err(format!("relay WS tunnel to `{to_node}` closed during open"))
+            }
+            Err(_) => {
+                if let Ok(mut guard) = self.client_ws_streams.lock() {
+                    guard.remove(&stream_id);
+                }
+                Err(format!("timed out opening relay WS tunnel to `{to_node}`"))
+            }
+        }
     }
 
     pub fn update_self(&self, info: RelaySelfInfo) {
@@ -804,6 +1093,7 @@ pub fn start_relay_client(
         wakeup,
         directory_tx,
         None,
+        None,
     )
 }
 
@@ -819,6 +1109,7 @@ pub fn start_relay_client_pq(
     wakeup: Arc<WakeSignal>,
     directory_tx: std_mpsc::Sender<Vec<RelayPeerInfo>>,
     remote_envelope_tx: Option<std_mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>,
+    mesh_shared: Option<Arc<MeshSharedState>>,
 ) -> RelayClientHandle {
     let node_id = initial_self.node_id.clone();
     let self_info = Arc::new(RwLock::new(initial_self));
@@ -827,6 +1118,13 @@ pub fn start_relay_client_pq(
     let peer_certs: Arc<RwLock<HashMap<String, NodeCert>>> = Arc::new(RwLock::new(HashMap::new()));
     let e2e_cache = Arc::new(RelaySessionCache::new());
     let last_challenge: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let client_ws_streams: Arc<
+        Mutex<HashMap<String, tokio_mpsc::UnboundedSender<RelayWsClientEvent>>>,
+    > = Arc::new(Mutex::new(HashMap::new()));
+    let server_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<RelayFrame>();
 
     let handle = RelayClientHandle {
@@ -840,7 +1138,10 @@ pub fn start_relay_client_pq(
         peer_certs: Arc::clone(&peer_certs),
         e2e_cache: Arc::clone(&e2e_cache),
         last_challenge: Arc::clone(&last_challenge),
+        pending_http: Arc::clone(&pending_http),
+        client_ws_streams: Arc::clone(&client_ws_streams),
     };
+    let handle_bg = handle.clone();
 
     let ws_uri = relay_ws_uri(&relay_url, token.as_deref());
     let _ = thread::Builder::new()
@@ -981,6 +1282,122 @@ pub fn start_relay_client_pq(
                                                     wakeup.notify();
                                                 }
                                             }
+                                            RelayFrame::SealedTunnel { from_node, sealed, .. } => {
+                                                let Some(ref pq) = pq_config else { continue };
+                                                let Ok((plain, caller)) = e2e_cache.open_from(
+                                                    &pq.identity,
+                                                    &node_id,
+                                                    &from_node,
+                                                    &sealed,
+                                                    &pq.verifier,
+                                                ) else {
+                                                    continue;
+                                                };
+                                                let Ok(payload) = serde_json::from_slice::<RelayTunnelPayload>(&plain) else {
+                                                    continue;
+                                                };
+                                                match payload {
+                                                    RelayTunnelPayload::HttpResponse {
+                                                        req_id,
+                                                        status,
+                                                        headers,
+                                                        body_b64,
+                                                    } => {
+                                                        let body = BASE64_STD.decode(&body_b64).unwrap_or_default();
+                                                        if let Ok(mut map) = pending_http.lock()
+                                                            && let Some(tx) = map.remove(&req_id)
+                                                        {
+                                                            let _ = tx.send(RelayHttpResponse {
+                                                                status,
+                                                                headers,
+                                                                body,
+                                                            });
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::WsOpened {
+                                                        stream_id,
+                                                        ok,
+                                                        error,
+                                                    } => {
+                                                        if let Ok(map) = client_ws_streams.lock()
+                                                            && let Some(tx) = map.get(&stream_id)
+                                                        {
+                                                            let _ = tx.send(RelayWsClientEvent::Opened { ok, error });
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::WsServerText { stream_id, text } => {
+                                                        if let Ok(map) = client_ws_streams.lock()
+                                                            && let Some(tx) = map.get(&stream_id)
+                                                        {
+                                                            let _ = tx.send(RelayWsClientEvent::Text(text));
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::WsClose { stream_id } => {
+                                                        if let Ok(mut map) = client_ws_streams.lock()
+                                                            && let Some(tx) = map.remove(&stream_id)
+                                                        {
+                                                            let _ = tx.send(RelayWsClientEvent::Closed);
+                                                        }
+                                                        if let Ok(mut map) = server_ws_streams.lock() {
+                                                            map.remove(&stream_id);
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::HttpRequest {
+                                                        req_id,
+                                                        method,
+                                                        path_and_query,
+                                                        headers,
+                                                        body_b64,
+                                                    } => {
+                                                        if let Some(ref shared) = mesh_shared {
+                                                            let shared_c = Arc::clone(shared);
+                                                            let h_c = handle_bg.clone();
+                                                            let from_c = from_node.clone();
+                                                            tokio::spawn(async move {
+                                                                handle_incoming_tunnel_http(
+                                                                    shared_c,
+                                                                    h_c,
+                                                                    from_c,
+                                                                    caller,
+                                                                    req_id,
+                                                                    method,
+                                                                    path_and_query,
+                                                                    headers,
+                                                                    body_b64,
+                                                                )
+                                                                .await;
+                                                            });
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::WsOpen { stream_id, query } => {
+                                                        if let Some(ref shared) = mesh_shared {
+                                                            let shared_c = Arc::clone(shared);
+                                                            let h_c = handle_bg.clone();
+                                                            let from_c = from_node.clone();
+                                                            let srv_map = Arc::clone(&server_ws_streams);
+                                                            tokio::spawn(async move {
+                                                                handle_incoming_tunnel_ws(
+                                                                    shared_c,
+                                                                    h_c,
+                                                                    from_c,
+                                                                    caller,
+                                                                    stream_id,
+                                                                    query,
+                                                                    srv_map,
+                                                                )
+                                                                .await;
+                                                            });
+                                                        }
+                                                    }
+                                                    RelayTunnelPayload::WsClientText { stream_id, text } => {
+                                                        if let Ok(map) = server_ws_streams.lock()
+                                                            && let Some(tx) = map.get(&stream_id)
+                                                        {
+                                                            let _ = tx.send(text);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             RelayFrame::Deliver { from_node, mut envelope, .. } => {
                                                 if pq_config.is_some() {
                                                     // Reject unencrypted Relay payloads when PQ identity is active!
@@ -1005,9 +1422,31 @@ pub fn start_relay_client_pq(
                                 }
                             }
                             connected.store(false, Ordering::Release);
+                            if let Ok(mut map) = pending_http.lock() {
+                                map.clear();
+                            }
+                            if let Ok(mut map) = client_ws_streams.lock() {
+                                for (_, tx) in map.drain() {
+                                    let _ = tx.send(RelayWsClientEvent::Closed);
+                                }
+                            }
+                            if let Ok(mut map) = server_ws_streams.lock() {
+                                map.clear();
+                            }
                         }
                         Err(_) => {
                             connected.store(false, Ordering::Release);
+                            if let Ok(mut map) = pending_http.lock() {
+                                map.clear();
+                            }
+                            if let Ok(mut map) = client_ws_streams.lock() {
+                                for (_, tx) in map.drain() {
+                                    let _ = tx.send(RelayWsClientEvent::Closed);
+                                }
+                            }
+                            if let Ok(mut map) = server_ws_streams.lock() {
+                                map.clear();
+                            }
                         }
                     }
 
@@ -1028,4 +1467,285 @@ fn now_unix_sec() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming_tunnel_http(
+    state: Arc<MeshSharedState>,
+    relay: RelayClientHandle,
+    from_node: String,
+    caller: VerifiedCaller,
+    req_id: String,
+    method: String,
+    path_and_query: String,
+    headers: Vec<(String, String)>,
+    body_b64: String,
+) {
+    let send_err = |status: u16, msg: String| {
+        let body = serde_json::json!({ "ok": false, "error": msg }).to_string();
+        let _ = relay.send_tunnel_payload(
+            &from_node,
+            &RelayTunnelPayload::HttpResponse {
+                req_id: req_id.clone(),
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body_b64: BASE64_STD.encode(body.as_bytes()),
+            },
+        );
+    };
+
+    let clean_path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let action = Action::for_workbench_http(&method, clean_path);
+    let target = state.local_node_target();
+    let dec = state
+        .acl_engine()
+        .check_for_target(&caller, target.as_ref(), &action);
+    if !dec.allowed {
+        send_err(403, format!("ACL denied: {}", dec.reason));
+        return;
+    }
+
+    let Some(web_sock) = state.workbench_web_sock() else {
+        send_err(404, "workbench bridge not enabled on this node".into());
+        return;
+    };
+    let (stream, upstream_token) = match connect_local_workbench(&web_sock).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            send_err(502, format!("local workbench socket unavailable: {err}"));
+            return;
+        }
+    };
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            send_err(502, format!("local workbench handshake failed: {err}"));
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let normalized_pq = if path_and_query.starts_with('/') {
+        path_and_query
+    } else {
+        format!("/{path_and_query}")
+    };
+    let authed_pq = append_internal_token_query(&normalized_pq, upstream_token.as_deref());
+    let Ok(upstream_uri) = authed_pq.parse::<Uri>() else {
+        send_err(400, "invalid workbench path".into());
+        return;
+    };
+    let Ok(http_method) = Method::from_bytes(method.as_bytes()) else {
+        send_err(400, "invalid HTTP method".into());
+        return;
+    };
+    let body_bytes = BASE64_STD.decode(&body_b64).unwrap_or_default();
+
+    let mut builder = hyper::Request::builder()
+        .method(http_method)
+        .uri(upstream_uri);
+    if let Some(hdrs) = builder.headers_mut() {
+        for (k, v) in headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) && !is_hop_by_hop_header(&hn)
+                && hn != header::HOST
+                && hn != header::AUTHORIZATION
+                && hn.as_str() != "x-hive-token"
+                && !hn.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+            {
+                hdrs.append(hn, hv);
+            }
+        }
+        if let Ok(hv) = HeaderValue::from_str(caller.display_id()) {
+            hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), hv);
+        }
+        if let Some(ref tok) = upstream_token
+            && let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}"))
+        {
+            hdrs.insert(header::AUTHORIZATION, hv);
+        }
+        hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    let Ok(out_req) = builder.body(Full::new(Bytes::from(body_bytes))) else {
+        send_err(500, "failed building local workbench request".into());
+        return;
+    };
+    let upstream_resp = match sender.send_request(out_req).await {
+        Ok(r) => r,
+        Err(err) => {
+            send_err(502, format!("local workbench request failed: {err}"));
+            return;
+        }
+    };
+    let status = upstream_resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = upstream_resp
+        .headers()
+        .iter()
+        .filter(|(k, _)| !is_hop_by_hop_header(k))
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|vs| (k.as_str().to_owned(), vs.to_owned()))
+        })
+        .collect();
+    let resp_bytes = upstream_resp
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes().to_vec())
+        .unwrap_or_default();
+
+    let _ = relay.send_tunnel_payload(
+        &from_node,
+        &RelayTunnelPayload::HttpResponse {
+            req_id,
+            status,
+            headers: resp_headers,
+            body_b64: BASE64_STD.encode(resp_bytes),
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming_tunnel_ws(
+    state: Arc<MeshSharedState>,
+    relay: RelayClientHandle,
+    from_node: String,
+    caller: VerifiedCaller,
+    stream_id: String,
+    query: String,
+    server_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<String>>>>,
+) {
+    let send_open_err = |msg: String| {
+        let _ = relay.send_tunnel_payload(
+            &from_node,
+            &RelayTunnelPayload::WsOpened {
+                stream_id: stream_id.clone(),
+                ok: false,
+                error: Some(msg),
+            },
+        );
+    };
+
+    let target = state.local_node_target();
+    let dec = state
+        .acl_engine()
+        .check_for_target(&caller, target.as_ref(), &Action::WorkbenchRead);
+    if !dec.allowed {
+        send_open_err(format!("ACL denied: {}", dec.reason));
+        return;
+    }
+
+    let Some(web_sock) = state.workbench_web_sock() else {
+        send_open_err("workbench bridge not enabled on this node".into());
+        return;
+    };
+    let (stream, upstream_token) = match connect_local_workbench(&web_sock).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            send_open_err(format!("local workbench socket unavailable: {err}"));
+            return;
+        }
+    };
+    let pq = if query.is_empty() {
+        "/ws".to_owned()
+    } else {
+        format!("/ws?{query}")
+    };
+    let authed_pq = append_internal_token_query(&pq, upstream_token.as_deref());
+    let ws_url = format!("ws://localhost{authed_pq}");
+    let (ws_stream, _) = match tokio_tungstenite::client_async(ws_url, stream).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            send_open_err(format!("local workbench WS handshake failed: {err}"));
+            return;
+        }
+    };
+
+    let (client_tx, mut client_rx) = tokio_mpsc::unbounded_channel::<String>();
+    if let Ok(mut map) = server_ws_streams.lock() {
+        map.insert(stream_id.clone(), client_tx);
+    }
+    if relay
+        .send_tunnel_payload(
+            &from_node,
+            &RelayTunnelPayload::WsOpened {
+                stream_id: stream_id.clone(),
+                ok: true,
+                error: None,
+            },
+        )
+        .is_err()
+    {
+        if let Ok(mut map) = server_ws_streams.lock() {
+            map.remove(&stream_id);
+        }
+        return;
+    }
+
+    let (mut up_tx, mut up_rx) = ws_stream.split();
+    loop {
+        tokio::select! {
+            maybe_client = client_rx.recv() => {
+                let Some(text) = maybe_client else { break };
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(cmd_type) = v.get("type").and_then(|t| t.as_str())
+                {
+                    let act = Action::for_workbench_ws_command(cmd_type);
+                    let d = state.acl_engine().check_for_target(&caller, target.as_ref(), &act);
+                    if !d.allowed {
+                        let err_ev = serde_json::json!({
+                            "type": "error",
+                            "message": format!("ACL denied for `{cmd_type}`: {}", d.reason),
+                        })
+                        .to_string();
+                        let _ = relay.send_tunnel_payload(
+                            &from_node,
+                            &RelayTunnelPayload::WsServerText {
+                                stream_id: stream_id.clone(),
+                                text: err_ev,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                if up_tx.send(TungMsg::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_up = up_rx.next() => {
+                let Some(Ok(msg)) = maybe_up else { break };
+                match msg {
+                    TungMsg::Text(t) => {
+                        if relay.send_tunnel_payload(
+                            &from_node,
+                            &RelayTunnelPayload::WsServerText {
+                                stream_id: stream_id.clone(),
+                                text: t.to_string(),
+                            },
+                        ).is_err() {
+                            break;
+                        }
+                    }
+                    TungMsg::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Ok(mut map) = server_ws_streams.lock() {
+        map.remove(&stream_id);
+    }
+    let _ = relay.send_tunnel_payload(&from_node, &RelayTunnelPayload::WsClose { stream_id });
 }

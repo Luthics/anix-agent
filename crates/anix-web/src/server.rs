@@ -14,12 +14,18 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 use rust_embed::Embed;
 use serde::Deserialize;
+use workbench_core::node_config::{
+    AgentPrefsUpdateRequest, AnixDefaultsView, HiveNodeConfigUpdateRequest, NodeConfigSnapshot,
+    ProvidersUpdateRequest, append_config_audit, read_anix_config_view, read_hive_node_config,
+    read_provider_for_daemon_sync, read_recent_config_audit, update_anix_config,
+    update_hive_node_config,
+};
 use workbench_proto::{ClientCommand, CreateSessionRequest, HostInfo, ServerEvent};
 
 use crate::engine::WorkbenchEngine;
@@ -189,6 +195,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/nodes/{node_id}/{*rest}", any(api_node_http_proxy))
         .route("/ws/nodes/{node_id}", get(ws_node_proxy_handler))
+        .route("/api/config/node", get(api_config_get_node))
+        .route("/api/config/providers", put(api_config_update_providers))
+        .route(
+            "/api/config/providers/test",
+            post(api_config_test_providers),
+        )
+        .route(
+            "/api/config/providers/sync",
+            post(api_config_sync_providers),
+        )
+        .route("/api/config/agent", put(api_config_update_agent))
+        .route("/api/config/hive", put(api_config_update_hive))
         .route("/api/external-sessions", get(api_external_sessions))
         .route(
             "/api/sessions",
@@ -1737,157 +1755,245 @@ async fn api_node_http_proxy(
 
     let shared = Arc::clone(&hive.mesh_shared);
     let target_node = node_id.clone();
-    let addr = match tokio::task::spawn_blocking(move || {
+    let direct_addr = tokio::task::spawn_blocking(move || {
         anix_hive::resolve_node_http_addr(&shared, &target_node)
     })
     .await
-    {
-        Ok(Some(a)) => a,
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("remote node `{node_id}` not found or unreachable in Hive mesh")
-                })),
-            )
-                .into_response();
-        }
-    };
+    .ok()
+    .flatten();
+    let relay_fallback = hive
+        .mesh_shared
+        .relay_client()
+        .filter(|r| r.has_peer(&node_id));
 
-    let tcp = match tokio::time::timeout(
-        Duration::from_secs(6),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("cannot connect to node `{node_id}` ({addr}): {err}"),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("timed out connecting to node `{node_id}` ({addr})"),
-            )
-                .into_response();
-        }
-    };
-
-    let mut sender: hyper::client::conn::http1::SendRequest<Body> =
-        if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
-            let pq_stream =
-                match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
-                    .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(err)) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
-                        )
-                            .into_response();
-                    }
-                    Err(_) => {
-                        return (
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
-                        )
-                            .into_response();
-                    }
-                };
-            let io = hyper_util::rt::TokioIo::new(pq_stream);
-            let (s, conn) = match hyper::client::conn::http1::handshake(io).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        format!("HTTP handshake with node `{node_id}` failed: {err}"),
-                    )
-                        .into_response();
-                }
-            };
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            s
-        } else {
-            let io = hyper_util::rt::TokioIo::new(tcp);
-            let (s, conn) = match hyper::client::conn::http1::handshake(io).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        format!("handshake with node `{node_id}` failed: {err}"),
-                    )
-                        .into_response();
-                }
-            };
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            s
-        };
+    if direct_addr.is_none() && relay_fallback.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("remote node `{node_id}` not found or unreachable in Hive mesh")
+            })),
+        )
+            .into_response();
+    }
 
     let (parts, body) = req.into_parts();
     let clean_rest = rest.trim_start_matches('/');
-    let path_and_query = match parts.uri.query() {
-        Some(q) if !q.is_empty() => format!("/v1/workbench/{clean_rest}?{q}"),
-        _ => format!("/v1/workbench/{clean_rest}"),
-    };
-    let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
-        return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
-    };
+    let query_str = parts.uri.query().map(ToOwned::to_owned);
 
-    let mut out_req = hyper::Request::builder()
-        .method(parts.method)
-        .uri(upstream_uri);
-    if let Some(hdrs) = out_req.headers_mut() {
-        for (name, val) in &parts.headers {
-            if !is_hop_by_hop_hdr(name)
-                && name != header::HOST
-                && name != header::AUTHORIZATION
-                && name.as_str() != "x-hive-token"
-            {
-                hdrs.append(name.clone(), val.clone());
+    // 1. Try direct TCP (+ APQT/1) when a direct address is known; fall back cleanly to Relay
+    //    on connect/handshake failure so mixed Tailscale/NAT topologies never stall.
+    let mut direct_err: Option<(StatusCode, String)> = None;
+    if let Some(ref addr) = direct_addr {
+        let connect_timeout = if relay_fallback.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(6)
+        };
+        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let sender_res: Result<
+                    hyper::client::conn::http1::SendRequest<Body>,
+                    (StatusCode, String),
+                > = if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
+                    match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        connect_pq_async(tcp, &pq_cfg),
+                    )
+                    .await
+                    {
+                        Ok(Ok(pq_stream)) => {
+                            let io = hyper_util::rt::TokioIo::new(pq_stream);
+                            match hyper::client::conn::http1::handshake(io).await {
+                                Ok((s, conn)) => {
+                                    tokio::spawn(async move {
+                                        let _ = conn.await;
+                                    });
+                                    Ok(s)
+                                }
+                                Err(err) => Err((
+                                    StatusCode::BAD_GATEWAY,
+                                    format!("HTTP handshake with node `{node_id}` failed: {err}"),
+                                )),
+                            }
+                        }
+                        Ok(Err(err)) => Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                        )),
+                        Err(_) => Err((
+                            StatusCode::GATEWAY_TIMEOUT,
+                            format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                        )),
+                    }
+                } else {
+                    let io = hyper_util::rt::TokioIo::new(tcp);
+                    match hyper::client::conn::http1::handshake(io).await {
+                        Ok((s, conn)) => {
+                            tokio::spawn(async move {
+                                let _ = conn.await;
+                            });
+                            Ok(s)
+                        }
+                        Err(err) => Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("handshake with node `{node_id}` failed: {err}"),
+                        )),
+                    }
+                };
+
+                match sender_res {
+                    Ok(mut sender) => {
+                        let path_and_query = match query_str.as_deref() {
+                            Some(q) if !q.is_empty() => format!("/v1/workbench/{clean_rest}?{q}"),
+                            _ => format!("/v1/workbench/{clean_rest}"),
+                        };
+                        let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
+                            return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
+                        };
+                        let mut out_req = hyper::Request::builder()
+                            .method(parts.method)
+                            .uri(upstream_uri);
+                        if let Some(hdrs) = out_req.headers_mut() {
+                            for (name, val) in &parts.headers {
+                                if !is_hop_by_hop_hdr(name)
+                                    && name != header::HOST
+                                    && name != header::AUTHORIZATION
+                                    && name.as_str() != "x-hive-token"
+                                {
+                                    hdrs.append(name.clone(), val.clone());
+                                }
+                            }
+                            if let Ok(hv) = HeaderValue::from_str(addr) {
+                                hdrs.insert(header::HOST, hv);
+                            }
+                            if let Some(tok) = hive.mesh_shared.token() {
+                                if let Ok(hv) = HeaderValue::from_str(&tok) {
+                                    hdrs.insert(HeaderName::from_static("x-hive-token"), hv);
+                                }
+                                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                                    hdrs.insert(header::AUTHORIZATION, hv);
+                                }
+                            }
+                            hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
+                        }
+                        let Ok(out_req) = out_req.body(body) else {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
+                                .into_response();
+                        };
+                        let upstream_resp = match sender.send_request(out_req).await {
+                            Ok(r) => r,
+                            Err(err) => {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    format!("remote node `{node_id}` request failed: {err}"),
+                                )
+                                    .into_response();
+                            }
+                        };
+                        let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+                        resp_parts
+                            .headers
+                            .retain(|name, _| !is_hop_by_hop_hdr(name));
+                        return Response::from_parts(resp_parts, Body::new(resp_body));
+                    }
+                    Err(e) => direct_err = Some(e),
+                }
+            }
+            Ok(Err(err)) => {
+                direct_err = Some((
+                    StatusCode::BAD_GATEWAY,
+                    format!("cannot connect to node `{node_id}` ({addr}): {err}"),
+                ));
+            }
+            Err(_) => {
+                direct_err = Some((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("timed out connecting to node `{node_id}` ({addr})"),
+                ));
             }
         }
-        if let Ok(hv) = HeaderValue::from_str(&addr) {
-            hdrs.insert(header::HOST, hv);
-        }
-        if let Some(tok) = hive.mesh_shared.token() {
-            if let Ok(hv) = HeaderValue::from_str(&tok) {
-                hdrs.insert(HeaderName::from_static("x-hive-token"), hv);
-            }
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                hdrs.insert(header::AUTHORIZATION, hv);
-            }
-        }
-        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
 
-    let Ok(out_req) = out_req.body(body) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed").into_response();
-    };
-    let upstream_resp = match sender.send_request(out_req).await {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("remote node `{node_id}` request failed: {err}"),
+    // 2. Blind-E2E Relay Tunnel fallback (handles one-way NAT nodes with zero inbound ports).
+    if let Some(relay) = relay_fallback {
+        let body_bytes = match axum::body::to_bytes(body, 26 * 1024 * 1024).await {
+            Ok(b) => b.to_vec(),
+            Err(err) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body too large for relay tunnel: {err}"),
+                )
+                    .into_response();
+            }
+        };
+        let fwd_headers: Vec<(String, String)> = parts
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !is_hop_by_hop_hdr(name)
+                    && *name != header::HOST
+                    && *name != header::AUTHORIZATION
+                    && name.as_str() != "x-hive-token"
+            })
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|vs| (k.as_str().to_owned(), vs.to_owned()))
+            })
+            .collect();
+        let path_and_query = match query_str.as_deref() {
+            Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
+            _ => format!("/{clean_rest}"),
+        };
+        return match relay
+            .tunnel_http(
+                &node_id,
+                parts.method.as_str().to_owned(),
+                path_and_query,
+                fwd_headers,
+                body_bytes,
+                Duration::from_secs(30),
             )
-                .into_response();
-        }
-    };
-    let (mut resp_parts, resp_body) = upstream_resp.into_parts();
-    resp_parts
-        .headers
-        .retain(|name, _| !is_hop_by_hop_hdr(name));
-    Response::from_parts(resp_parts, Body::new(resp_body))
+            .await
+        {
+            Ok(resp) => {
+                let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                let mut builder = Response::builder().status(status);
+                if let Some(hdrs) = builder.headers_mut() {
+                    for (k, v) in resp.headers {
+                        if let (Ok(hn), Ok(hv)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(&v),
+                        ) && !is_hop_by_hop_hdr(&hn)
+                        {
+                            hdrs.append(hn, hv);
+                        }
+                    }
+                }
+                builder.body(Body::from(resp.body)).unwrap_or_else(|_| {
+                    (StatusCode::BAD_GATEWAY, "relay response build failed").into_response()
+                })
+            }
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("relay tunnel to `{node_id}` failed: {err}")
+                })),
+            )
+                .into_response(),
+        };
+    }
+
+    match direct_err {
+        Some((code, msg)) => (code, msg).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("remote node `{node_id}` not found in Hive mesh"),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_node_proxy_handler(
@@ -1909,20 +2015,24 @@ async fn ws_node_proxy_handler(
     };
     let shared = Arc::clone(&hive.mesh_shared);
     let target_node = node_id.clone();
-    let addr = match tokio::task::spawn_blocking(move || {
+    let direct_addr = tokio::task::spawn_blocking(move || {
         anix_hive::resolve_node_http_addr(&shared, &target_node)
     })
     .await
-    {
-        Ok(Some(a)) => a,
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                format!("remote node `{node_id}` not found in Hive mesh"),
-            )
-                .into_response();
-        }
-    };
+    .ok()
+    .flatten();
+    let relay_fallback = hive
+        .mesh_shared
+        .relay_client()
+        .filter(|r| r.has_peer(&node_id));
+
+    if direct_addr.is_none() && relay_fallback.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("remote node `{node_id}` not found in Hive mesh"),
+        )
+            .into_response();
+    }
     let hive_token = hive.mesh_shared.token();
     let pq_cfg = hive.mesh_shared.pq_config();
     let forward_query = uri
@@ -1934,56 +2044,108 @@ async fn ws_node_proxy_handler(
                 .join("&")
         })
         .filter(|q| !q.is_empty());
-    let ws_url = match forward_query {
-        Some(q) => format!("ws://{addr}/v1/workbench/ws?{q}"),
-        None => format!("ws://{addr}/v1/workbench/ws"),
-    };
     ws.on_upgrade(move |client_ws| {
-        bridge_remote_node_ws(client_ws, addr, ws_url, hive_token, pq_cfg)
+        bridge_remote_node_ws(
+            client_ws,
+            node_id,
+            direct_addr,
+            forward_query,
+            hive_token,
+            pq_cfg,
+            relay_fallback,
+        )
     })
 }
 
 async fn bridge_remote_node_ws(
     client_ws: WebSocket,
-    addr: String,
-    ws_url: String,
+    node_id: String,
+    direct_addr: Option<String>,
+    forward_query: Option<String>,
     hive_token: Option<String>,
     pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
+    relay_fallback: Option<anix_hive::RelayClientHandle>,
 ) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    let Ok(mut req) = ws_url.into_client_request() else {
-        return;
-    };
-    if pq_cfg.is_none()
-        && let Some(tok) = hive_token
-    {
-        if let Ok(hv) = HeaderValue::from_str(&tok) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-hive-token"), hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-            req.headers_mut().insert(header::AUTHORIZATION, hv);
+    if let Some(addr) = direct_addr {
+        let ws_url = match forward_query.as_deref() {
+            Some(q) => format!("ws://{addr}/v1/workbench/ws?{q}"),
+            None => format!("ws://{addr}/v1/workbench/ws"),
+        };
+        if let Ok(mut req) = ws_url.into_client_request() {
+            if pq_cfg.is_none()
+                && let Some(ref tok) = hive_token
+            {
+                if let Ok(hv) = HeaderValue::from_str(tok) {
+                    req.headers_mut()
+                        .insert(HeaderName::from_static("x-hive-token"), hv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    req.headers_mut().insert(header::AUTHORIZATION, hv);
+                }
+            }
+            let connect_timeout = if relay_fallback.is_some() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(8)
+            };
+            if let Some(ref cfg) = pq_cfg {
+                if let Ok(Ok(tcp)) =
+                    tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
+                        .await
+                {
+                    let _ = tcp.set_nodelay(true);
+                    if let Ok(Ok(pq_stream)) =
+                        tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, cfg))
+                            .await
+                        && let Ok((upstream_ws, _)) =
+                            tokio_tungstenite::client_async(req, pq_stream).await
+                    {
+                        pump_remote_ws(client_ws, upstream_ws).await;
+                        return;
+                    }
+                }
+            } else if let Ok(Ok((upstream_ws, _))) =
+                tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(req)).await
+            {
+                pump_remote_ws(client_ws, upstream_ws).await;
+                return;
+            }
         }
     }
 
-    if let Some(cfg) = pq_cfg {
-        let Ok(tcp) = tokio::net::TcpStream::connect(&addr).await else {
-            return;
-        };
-        let _ = tcp.set_nodelay(true);
-        let Ok(pq_stream) = connect_pq_async(tcp, &cfg).await else {
-            return;
-        };
-        let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(req, pq_stream).await else {
-            return;
-        };
-        pump_remote_ws(client_ws, upstream_ws).await;
-    } else {
-        let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(req).await else {
-            return;
-        };
-        pump_remote_ws(client_ws, upstream_ws).await;
+    if let Some(relay) = relay_fallback {
+        let query = forward_query.unwrap_or_default();
+        if let Ok(mut tunnel) = relay
+            .open_ws_tunnel(&node_id, query, Duration::from_secs(12))
+            .await
+        {
+            let (mut client_tx, mut client_rx) = client_ws.split();
+            loop {
+                tokio::select! {
+                    maybe_client = client_rx.next() => {
+                        let Some(Ok(msg)) = maybe_client else { break };
+                        match msg {
+                            Message::Text(t) => {
+                                if tunnel.send_text(t.to_string()).is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    maybe_up = tunnel.recv_text() => {
+                        let Some(text) = maybe_up else { break };
+                        if client_tx.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            tunnel.close();
+        }
     }
 }
 
@@ -2607,5 +2769,484 @@ async fn handle_ws_client(
                 }
             }
         }
+    }
+}
+
+// ─────────────────────────────── Node Configuration Management APIs ───────────────────────────────
+
+fn verified_audit_caller(state: &AppState, headers: &HeaderMap) -> (String, bool) {
+    if state.local_ipc
+        && let Some(raw) = headers
+            .get("x-anix-verified-caller")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let is_remote = raw != "local:admin";
+        return (raw.to_owned(), is_remote);
+    }
+    ("local:web".to_owned(), false)
+}
+
+fn build_node_config_snapshot(state: &AppState) -> Result<NodeConfigSnapshot, String> {
+    let config_path = state.engine.anix_config_path();
+    let (defaults, providers) = read_anix_config_view(&config_path)?;
+    let agent = state.engine.agent_prefs_view();
+    let hive = state.hive.as_ref().map(|h| {
+        let hive_path = anix_hive::resolve_default_config_path();
+        let fallback_id = h.mesh_shared.node_id.as_str();
+        read_hive_node_config(&hive_path, fallback_id).unwrap_or_else(|_| {
+            workbench_core::node_config::HiveNodeConfigView {
+                config_path: hive_path.display().to_string(),
+                exists: false,
+                node_id: fallback_id.to_owned(),
+                spawner_enabled: true,
+                spawner_max_agents: 8,
+                ..Default::default()
+            }
+        })
+    });
+    let audit_recent = read_recent_config_audit(15);
+    Ok(NodeConfigSnapshot {
+        ok: true,
+        config_path: config_path.display().to_string(),
+        defaults,
+        providers,
+        agent,
+        hive,
+        audit_recent,
+    })
+}
+
+async fn api_config_get_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || build_node_config_snapshot(&st)).await {
+        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_config_update_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ProvidersUpdateRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (caller, _) = verified_audit_caller(&state, &headers);
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let cfg_path = st.engine.anix_config_path();
+        let summary = update_anix_config(&cfg_path, &req)?;
+        append_config_audit(&caller, "providers", &summary);
+        let _ = st.engine.reload_anix_providers(false);
+        let snap = build_node_config_snapshot(&st)?;
+        Ok::<_, String>((summary, snap))
+    })
+    .await;
+
+    *state.host_cache.write().await = None;
+    match res {
+        Ok(Ok((summary, snap))) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+            "config": snap,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_config_test_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let eng = state.engine.clone();
+    let res = tokio::task::spawn_blocking(move || eng.reload_anix_providers(true)).await;
+    *state.host_cache.write().await = None;
+    match res {
+        Ok(Ok(summary)) => Json(serde_json::json!({
+            "ok": true,
+            "provider_count": summary.provider_count,
+            "model_count": summary.known_models.len(),
+            "known_models": summary.known_models,
+            "default_provider": summary.default_provider,
+            "default_model": summary.default_model,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderSyncRequest {
+    provider_names: Vec<String>,
+    target_nodes: Vec<String>,
+    #[serde(default)]
+    sync_defaults: bool,
+}
+
+async fn send_internal_json_to_remote_node(
+    hive: &HiveWebState,
+    node_id: &str,
+    method: &str,
+    api_path: &str,
+    payload: &[u8],
+) -> Result<(), String> {
+    let shared = Arc::clone(&hive.mesh_shared);
+    let target = node_id.to_owned();
+    let direct_addr =
+        tokio::task::spawn_blocking(move || anix_hive::resolve_node_http_addr(&shared, &target))
+            .await
+            .ok()
+            .flatten();
+    let relay_fallback = hive
+        .mesh_shared
+        .relay_client()
+        .filter(|r| r.has_peer(node_id));
+
+    if direct_addr.is_none() && relay_fallback.is_none() {
+        return Err(format!("node `{node_id}` is unreachable"));
+    }
+
+    let clean_path = api_path.trim_start_matches('/');
+    if let Some(ref addr) = direct_addr {
+        let timeout = if relay_fallback.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(6)
+        };
+        if let Ok(Ok(tcp)) =
+            tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await
+        {
+            let sender_opt = if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
+                if let Ok(Ok(pq_stream)) =
+                    tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
+                        .await
+                    && let Ok((s, conn)) = hyper::client::conn::http1::handshake(
+                        hyper_util::rt::TokioIo::new(pq_stream),
+                    )
+                    .await
+                {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    Some(s)
+                } else {
+                    None
+                }
+            } else if let Ok((s, conn)) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await
+            {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Some(s)
+            } else {
+                None
+            };
+
+            if let Some(mut sender) = sender_opt {
+                let uri = format!("/v1/workbench/{clean_path}")
+                    .parse::<Uri>()
+                    .map_err(|e| format!("invalid URI: {e}"))?;
+                let mut builder = hyper::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONNECTION, "close");
+                if let Ok(hv) = HeaderValue::from_str(addr) {
+                    builder = builder.header(header::HOST, hv);
+                }
+                if let Some(tok) = hive.mesh_shared.token() {
+                    if let Ok(hv) = HeaderValue::from_str(&tok) {
+                        builder = builder.header("x-hive-token", hv);
+                    }
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                        builder = builder.header(header::AUTHORIZATION, hv);
+                    }
+                }
+                let req = builder
+                    .body(Body::from(payload.to_vec()))
+                    .map_err(|e| format!("build request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("request failed: {e}"))?;
+                let status = resp.status();
+                let body_bytes = axum::body::to_bytes(Body::new(resp.into_body()), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if status.is_success() {
+                    return Ok(());
+                }
+                let msg = String::from_utf8_lossy(&body_bytes);
+                return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+            }
+        }
+    }
+
+    if let Some(relay) = relay_fallback {
+        let resp = relay
+            .tunnel_http(
+                node_id,
+                method.to_owned(),
+                format!("/{clean_path}"),
+                vec![("content-type".into(), "application/json".into())],
+                payload.to_vec(),
+                Duration::from_secs(20),
+            )
+            .await?;
+        if (200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        let msg = String::from_utf8_lossy(&resp.body);
+        return Err(format!("HTTP {}: {}", resp.status, msg.trim()));
+    }
+
+    Err(format!("failed connecting to `{node_id}`"))
+}
+
+/// Daemon-to-daemon provider sync: reads secrets from THIS daemon's `config.toml` and ships them
+/// directly to target Hive nodes over APQT/1 or Blind-E2E Relay Tunnel (secrets never enter browser).
+async fn api_config_sync_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ProviderSyncRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hive Mesh is not enabled on this host"
+            })),
+        )
+            .into_response();
+    };
+    if req.provider_names.is_empty() || req.target_nodes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "select at least one provider and one target node"
+            })),
+        )
+            .into_response();
+    }
+
+    let (caller, _) = verified_audit_caller(&state, &headers);
+    let cfg_path = state.engine.anix_config_path();
+    let names = req.provider_names.clone();
+    let sync_defaults = req.sync_defaults;
+    let payload_res = tokio::task::spawn_blocking(move || {
+        let mut upserts = Vec::new();
+        for name in &names {
+            upserts.push(read_provider_for_daemon_sync(&cfg_path, name.trim())?);
+        }
+        let defaults = if sync_defaults {
+            let (defs, _) = read_anix_config_view(&cfg_path)?;
+            Some(AnixDefaultsView {
+                provider: defs.provider,
+                model: defs.model,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        serde_json::to_vec(&ProvidersUpdateRequest {
+            defaults,
+            upsert: upserts,
+            delete: Vec::new(),
+        })
+        .map_err(|e| format!("encode sync payload: {e}"))
+    })
+    .await;
+
+    let payload = match payload_res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut results = Vec::new();
+    let mut all_ok = true;
+    for target in &req.target_nodes {
+        let node = target.trim();
+        if node.is_empty() || node == hive.mesh_shared.node_id {
+            continue;
+        }
+        match send_internal_json_to_remote_node(hive, node, "PUT", "api/config/providers", &payload)
+            .await
+        {
+            Ok(()) => results.push(serde_json::json!({ "node_id": node, "ok": true })),
+            Err(err) => {
+                all_ok = false;
+                results.push(serde_json::json!({ "node_id": node, "ok": false, "error": err }));
+            }
+        }
+    }
+
+    let summary = format!(
+        "sync [{}] -> [{}]",
+        req.provider_names.join(","),
+        req.target_nodes.join(",")
+    );
+    append_config_audit(&caller, "providers_sync", &summary);
+
+    Json(serde_json::json!({
+        "ok": all_ok,
+        "results": results,
+    }))
+    .into_response()
+}
+
+async fn api_config_update_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<AgentPrefsUpdateRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (caller, _) = verified_audit_caller(&state, &headers);
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let summary = st.engine.update_agent_prefs(&req)?;
+        append_config_audit(&caller, "agent", &summary);
+        let snap = build_node_config_snapshot(&st)?;
+        Ok::<_, String>((summary, snap))
+    })
+    .await;
+
+    *state.host_cache.write().await = None;
+    match res {
+        Ok(Ok((summary, snap))) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+            "config": snap,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_config_update_hive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<HiveNodeConfigUpdateRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "embedded Hive is not active on this node"
+            })),
+        )
+            .into_response();
+    };
+    let (caller, is_remote) = verified_audit_caller(&state, &headers);
+    let reconcile_tx = hive.reconcile_tx.clone();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let hive_path = anix_hive::resolve_default_config_path();
+        let summary = update_hive_node_config(&hive_path, &req, is_remote)?;
+        append_config_audit(&caller, "hive", &summary);
+        if let Some(ref tx) = reconcile_tx {
+            let _ = tx.send(Some(hive_path));
+        }
+        let snap = build_node_config_snapshot(&st)?;
+        Ok::<_, String>((summary, snap))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((summary, snap))) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+            "config": snap,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }

@@ -749,3 +749,213 @@ fn e2e_signed_policy_exec_and_untrusted_notify_inbox() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_blind_pq_relay_workbench_tunnel_and_config_admin_acl() {
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+
+    let root = temp_dir("relay-tunnel-acl");
+    let id_admin_dir = root.join("id_admin");
+    let id_worker_dir = root.join("id_worker");
+    let id_nat_dir = root.join("id_nat");
+
+    let store_admin = IdentityStore::new(&id_admin_dir);
+    let (mut ca, _, _) = store_admin
+        .bootstrap_primary_admin("mac-admin", Some("relay-tunnel"))
+        .unwrap();
+
+    let enroll_role =
+        |dir: &PathBuf, node_id: &str, role: NodeRole, ca: &mut hive_auth::ClusterCa| {
+            let st = IdentityStore::new(dir);
+            let id = st.load_or_create_node_identity().unwrap();
+            let cert = ca
+                .issue_node_cert(
+                    node_id,
+                    role,
+                    vec![],
+                    id.signing.public_key(),
+                    id.kem.public_key(),
+                    3600,
+                )
+                .unwrap();
+            st.save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+                cluster_root: ca.root_pub().clone(),
+                node_cert: cert,
+                crl: ca.crl().clone(),
+                policy: None,
+            })
+            .unwrap();
+        };
+    enroll_role(&id_worker_dir, "win-worker", NodeRole::Worker, &mut ca);
+    enroll_role(&id_nat_dir, "nat-node", NodeRole::Admin, &mut ca);
+
+    // Start blind PQ Relay server.
+    let verifier =
+        Arc::new(hive_auth::CertVerifier::new(ca.root_pub().clone(), ca.crl().clone()).unwrap());
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub = RelayHub::new_pq(None, format!("http://{addr}"), Some(verifier));
+            let app = build_relay_router(hub);
+            let _ = addr_tx.send(addr);
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let relay_addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let relay_url = format!("http://{relay_addr}");
+
+    // Start a mock local workbench UDS HTTP server for `nat-node` echoing `x-anix-verified-caller`.
+    let wb_sock = PathBuf::from(format!(
+        "/tmp/anix-wb-tunnel-{}.sock",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let _ = fs::remove_file(&wb_sock);
+    let wb_sock_srv = wb_sock.clone();
+    let (wb_ready_tx, wb_ready_rx) = std::sync::mpsc::channel();
+    let (wb_stop_tx, wb_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let wb_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::UnixListener::bind(&wb_sock_srv).unwrap();
+            let app = axum::Router::new().route(
+                "/api/config/node",
+                get(|headers: HeaderMap| async move {
+                    let caller = headers
+                        .get("x-anix-verified-caller")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_owned();
+                    axum::Json(serde_json::json!({ "ok": true, "caller": caller }))
+                }),
+            );
+            let _ = wb_ready_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = wb_stop_rx.await;
+                })
+                .await;
+        });
+    });
+    wb_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // All three nodes are outbound-only NAT nodes (zero inbound TCP ports!).
+    let mut gw_admin = HiveGateway::open(DaemonConfig {
+        node_id: "mac-admin".into(),
+        inbox_dir: root.join("inbox_admin"),
+        relay_url: Some(relay_url.clone()),
+        identity_dir: Some(id_admin_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut gw_worker = HiveGateway::open(DaemonConfig {
+        node_id: "win-worker".into(),
+        inbox_dir: root.join("inbox_worker"),
+        relay_url: Some(relay_url.clone()),
+        identity_dir: Some(id_worker_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut gw_nat = HiveGateway::open(DaemonConfig {
+        node_id: "nat-node".into(),
+        inbox_dir: root.join("inbox_nat"),
+        relay_url: Some(relay_url),
+        identity_dir: Some(id_nat_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    gw_nat
+        .mesh_shared()
+        .expect("nat mesh_shared")
+        .set_workbench_web_sock(wb_sock.clone());
+
+    let admin_relay = gw_admin
+        .mesh_shared()
+        .unwrap()
+        .relay_client()
+        .expect("admin relay");
+    let worker_relay = gw_worker
+        .mesh_shared()
+        .unwrap()
+        .relay_client()
+        .expect("worker relay");
+
+    // Wait for Relay directory propagation.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        gw_admin.step_once();
+        gw_worker.step_once();
+        gw_nat.step_once();
+        if admin_relay.has_peer("nat-node") && worker_relay.has_peer("nat-node") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(admin_relay.has_peer("nat-node"));
+    assert!(worker_relay.has_peer("nat-node"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Admin -> NAT node `/api/config/node` via Blind-E2E Relay MUST succeed & propagate verified caller!
+    let admin_resp = rt
+        .block_on(admin_relay.tunnel_http(
+            "nat-node",
+            "GET".into(),
+            "/api/config/node".into(),
+            vec![("x-anix-verified-caller".into(), "spoofed".into())],
+            Vec::new(),
+            Duration::from_secs(10),
+        ))
+        .expect("admin relay tunnel");
+    assert_eq!(admin_resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&admin_resp.body).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(
+        body["caller"], "mac-admin",
+        "spoofed header must be stripped and replaced with cryptographically verified caller"
+    );
+
+    // 2. Worker -> NAT node `/api/config/node` via Blind-E2E Relay MUST be denied (403)!
+    let worker_resp = rt
+        .block_on(worker_relay.tunnel_http(
+            "nat-node",
+            "GET".into(),
+            "/api/config/node".into(),
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(10),
+        ))
+        .expect("worker relay tunnel response");
+    assert_eq!(
+        worker_resp.status, 403,
+        "Worker must be denied Action::ConfigAdmin over Relay tunnel"
+    );
+
+    let _ = wb_stop_tx.send(());
+    let _ = wb_thread.join();
+    let _ = fs::remove_file(&wb_sock);
+    let _ = stop_tx.send(());
+    let _ = relay_thread.join();
+    drop(gw_admin);
+    drop(gw_worker);
+    drop(gw_nat);
+    let _ = fs::remove_dir_all(&root);
+}

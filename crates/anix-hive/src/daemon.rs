@@ -319,8 +319,12 @@ impl HiveGateway {
                 Arc::clone(&wakeup),
                 relay_dir_tx.clone(),
                 Some(remote_envelope_tx.clone()),
+                mesh_shared.clone(),
             )
         });
+        if let Some(ref shared) = mesh_shared {
+            shared.set_relay_client(relay_client.clone());
+        }
 
         let dispatcher = TransportDispatcher::new(cfg.plugins_dir.clone(), cfg.token.clone())
             .with_pq(pq_config.clone(), pq_pool.clone())
@@ -1084,7 +1088,11 @@ impl HiveGateway {
                     Arc::clone(&self.wakeup),
                     self.relay_dir_tx.clone(),
                     Some(self.remote_envelope_tx.clone()),
+                    self.mesh_shared.clone(),
                 ));
+            }
+            if let Some(ref shared) = self.mesh_shared {
+                shared.set_relay_client(self.relay_client.clone());
             }
         }
 
@@ -1168,7 +1176,8 @@ impl HiveGateway {
                 for c in &st.card.capabilities {
                     caps.insert(c.to_ascii_lowercase());
                 }
-            } else if self.dynamic_peer_ids.contains(&st.card.id)
+            } else if (self.dynamic_peer_ids.contains(&st.card.id)
+                || self.relay_peer_ids.contains(&st.card.id))
                 && known_peers.len() < MAX_KNOWN_PEER_HINTS
             {
                 let ep = st.card.endpoint.as_str();
@@ -1180,6 +1189,12 @@ impl HiveGateway {
                 }
             }
         }
+        let advertised_relay = self
+            .cfg
+            .relay_url
+            .as_deref()
+            .filter(|u| is_shareable_relay_url(u))
+            .map(str::to_owned);
         PeerAnnouncement {
             node_id: self.cfg.node_id.clone(),
             advertise: self
@@ -1192,6 +1207,7 @@ impl HiveGateway {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             known_peers,
+            relay_url: advertised_relay,
         }
     }
 
@@ -1288,6 +1304,7 @@ impl HiveGateway {
                 ann.labels.clone(),
                 ann.taints.clone(),
                 ann.known_peers.clone(),
+                ann.relay_url.clone(),
             );
             if let Some(ref path) = self.cfg.join_md_path
                 && let Ok(md) = fs::read_to_string(path)
@@ -1354,6 +1371,7 @@ impl HiveGateway {
         let advertise = ann.advertise.clone();
         let revision = ann.revision;
         let known_peers = ann.known_peers.clone();
+        let learned_relay = ann.relay_url.clone();
         let new_card = ann.into_peer_card();
         let prev = self
             .router
@@ -1397,6 +1415,43 @@ impl HiveGateway {
                     new_hints = true;
                 }
             }
+        }
+
+        // Auto-adopt a cluster Relay Hub learned from an authenticated peer if this node
+        // doesn't already have a Relay configured locally.
+        if self.cfg.relay_url.is_none()
+            && self.relay_client.is_none()
+            && let Some(ref rurl) = learned_relay
+            && is_shareable_relay_url(rurl)
+        {
+            self.cfg.relay_url = Some(rurl.clone());
+            let ann_self = self.current_announcement();
+            let init_self = RelaySelfInfo {
+                node_id: self.cfg.node_id.clone(),
+                advertise_addr: self.cfg.advertise_addr.clone(),
+                direct_reachable: self.cfg.direct_reachable && self.cfg.advertise_addr.is_some(),
+                capabilities: ann_self.capabilities,
+                labels: ann_self.labels,
+                taints: ann_self.taints,
+            };
+            let handle = start_relay_client_pq(
+                rurl.clone(),
+                self.cfg.token.clone(),
+                self.pq_config.clone(),
+                init_self,
+                self.cfg.inbox_dir.clone(),
+                self.reply_inbox_dir.clone(),
+                Arc::clone(&self.wakeup),
+                self.relay_dir_tx.clone(),
+                Some(self.remote_envelope_tx.clone()),
+                self.mesh_shared.clone(),
+            );
+            self.dispatcher = self.dispatcher.clone().with_relay(Some(handle.clone()));
+            if let Some(ref shared) = self.mesh_shared {
+                shared.set_relay_client(Some(handle.clone()));
+            }
+            self.relay_client = Some(handle);
+            new_hints = true;
         }
         (changed, new_hints)
     }
@@ -2175,6 +2230,31 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     })
     .to_string();
     (exit_code, body)
+}
+
+/// Returns `true` if `url` is a valid non-loopback Relay URL safe to propagate to cluster peers.
+fn is_shareable_relay_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port)
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    !host.is_empty()
+        && host != "localhost"
+        && host != "127.0.0.1"
+        && host != "::1"
+        && host != "0.0.0.0"
 }
 
 /// Choose the `Anix-Reply-To` URI stamped onto outbound `anixh://` / `hive://` hops.

@@ -10,6 +10,7 @@ pub mod hostclient;
 pub mod import;
 pub mod lockfile;
 pub mod models;
+pub mod node_config;
 pub mod platform;
 pub mod pricing;
 pub mod session;

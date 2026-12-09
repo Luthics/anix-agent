@@ -395,7 +395,7 @@ fn ingest_topology(
                         kind: "gateway".into(),
                         online: if is_relay_ep { peer.enabled } else { false },
                         is_local: local_node_id == Some(peer.id.as_str()),
-                        workbench_available: false,
+                        workbench_available: is_relay_ep && peer.enabled,
                         relay_connected: is_relay_ep,
                         legacy_health_only: false,
                         host_gateway: None,

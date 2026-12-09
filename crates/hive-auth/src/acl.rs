@@ -57,6 +57,9 @@ pub enum Action {
     WorkbenchWrite,
     /// Resolve Human-in-the-Loop approval prompts (`hitl:resolve`).
     HitlResolve,
+    /// Read/write node base configuration (`/api/config/*`: providers, agent prefs, hive.toml).
+    /// **HARD LOCKED TO `LocalAdmin` OR `RemoteNode { role: NodeRole::Admin }` ONLY.**
+    ConfigAdmin,
 }
 
 impl Action {
@@ -71,6 +74,7 @@ impl Action {
             Self::WorkbenchRead => "workbench:read".into(),
             Self::WorkbenchWrite => "workbench:write".into(),
             Self::HitlResolve => "hitl:resolve".into(),
+            Self::ConfigAdmin => "config:admin".into(),
         }
     }
 
@@ -92,6 +96,9 @@ impl Action {
             || clean.starts_with("api/auth/sessions")
         {
             return Self::InternalAdmin;
+        }
+        if clean == "api/config" || clean.starts_with("api/config/") {
+            return Self::ConfigAdmin;
         }
         if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
             Self::WorkbenchRead
@@ -207,6 +214,23 @@ impl AclEngine {
                 action.canonical_name()
             ));
         }
+        // Node base configuration (`api/config/*`) is strictly restricted to `LocalAdmin` or
+        // `NodeRole::Admin` peers (cannot be escalated to `worker` / `readonly` via wildcard ACL).
+        if matches!(action, Action::ConfigAdmin)
+            && !matches!(
+                caller,
+                VerifiedCaller::RemoteNode {
+                    role: NodeRole::Admin,
+                    ..
+                }
+            )
+        {
+            return AclDecision::deny(format!(
+                "action `{}` requires cluster `admin` role (`{}` is not admin)",
+                action.canonical_name(),
+                caller.display_id()
+            ));
+        }
 
         let action_name = action.canonical_name();
 
@@ -263,6 +287,7 @@ fn role_baseline_allows(caller: &VerifiedCaller, action: &Action) -> bool {
                 | Action::WorkbenchRead
                 | Action::WorkbenchWrite
                 | Action::HitlResolve
+                | Action::ConfigAdmin
         ),
         NodeRole::Worker => match action {
             Action::MeshGossip | Action::MeshTopology => true,
@@ -484,6 +509,29 @@ mod tests {
         assert_eq!(
             Action::for_workbench_http("POST", "/api/sessions"),
             Action::WorkbenchWrite
+        );
+        assert_eq!(
+            Action::for_workbench_http("GET", "/api/config/node"),
+            Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("PUT", "api/config/providers"),
+            Action::ConfigAdmin
+        );
+        let engine = AclEngine::new(vec![AclRule {
+            src: vec!["*".into()],
+            dst: vec![],
+            allow: vec!["*".into()],
+            deny: vec![],
+        }]);
+        let worker = remote("win-worker", NodeRole::Worker, &["dev"]);
+        let admin = remote("mac-admin", NodeRole::Admin, &["dev"]);
+        assert!(!engine.check(&worker, &Action::ConfigAdmin).allowed);
+        assert!(engine.check(&admin, &Action::ConfigAdmin).allowed);
+        assert!(
+            engine
+                .check(&VerifiedCaller::LocalAdmin, &Action::ConfigAdmin)
+                .allowed
         );
     }
 

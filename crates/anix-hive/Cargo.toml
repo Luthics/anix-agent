@@ -8,10 +8,12 @@ license = "Apache-2.0"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hive-auth = { path = "../hive-auth" }
 hive-router = { path = "../hive-router" }
+http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
 serde = { version = "1", features = ["derive"] }

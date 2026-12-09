@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, Play, Send, Square, Terminal, X } from 'lucide-react';
+import { MessageSquare, Play, Send, Settings, Square, Terminal, X } from 'lucide-react';
 import { execHiveCommand, sendHiveMessage, type HiveExecResponseDto } from '../api';
 import type { GlobalMeshEvent, GlobalMeshNode, GlobalMeshView } from '../types';
 
@@ -16,6 +16,7 @@ interface HiveInspectorProps {
   onTriggerPulse: (from: string, to: string, kind?: string) => void;
   onRefreshMesh: () => void;
   onChatOnNode: (nodeId: string | null) => void;
+  onConfigureNode: (nodeId: string | null) => void;
   onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
 }
 
@@ -48,6 +49,7 @@ export function HiveInspector({
   onTriggerPulse,
   onRefreshMesh,
   onChatOnNode,
+  onConfigureNode,
   onToast,
 }: HiveInspectorProps) {
   const [dragging, setDragging] = useState(false);
@@ -267,14 +269,24 @@ export function HiveInspector({
             {/* Action buttons */}
             <div className="dsh-hive-node-actions">
               {selectedNode.kind === 'gateway' && selectedNode.online && (
-                <button
-                  type="button"
-                  className="dsh-hive-btn primary"
-                  onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
-                >
-                  <MessageSquare size={12} />
-                  <span>Chat on {selectedNode.is_local ? 'this host' : selectedNode.id}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="dsh-hive-btn primary"
+                    onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
+                  >
+                    <MessageSquare size={12} />
+                    <span>Chat on {selectedNode.is_local ? 'this host' : selectedNode.id}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-hive-btn"
+                    onClick={() => onConfigureNode(selectedNode.is_local ? null : selectedNode.id)}
+                  >
+                    <Settings size={12} />
+                    <span>Configure</span>
+                  </button>
+                </>
               )}
               <button
                 type="button"

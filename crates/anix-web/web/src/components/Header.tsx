@@ -7,6 +7,7 @@ import {
   Menu,
   Network,
   PanelRight,
+  Settings,
   ShieldCheck,
   WifiOff,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ interface HeaderProps {
   unreadNotifications: number;
   onOpenNotifications: () => void;
   onOpenSecurity: () => void;
+  onOpenSettings: () => void;
 }
 
 function folderBaseName(path: string | undefined): string {
@@ -49,6 +51,7 @@ export function Header({
   unreadNotifications,
   onOpenNotifications,
   onOpenSecurity,
+  onOpenSettings,
 }: HeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
@@ -155,6 +158,14 @@ export function Header({
       </div>
 
       <div className="dsh-header-utils">
+        <button
+          type="button"
+          className="dsh-icon-btn"
+          onClick={onOpenSettings}
+          title="Node Settings (Providers, Agent Prefs & Hive Config)"
+        >
+          <Settings size={15} />
+        </button>
         <button
           type="button"
           className="dsh-icon-btn"

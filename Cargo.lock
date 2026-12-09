@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acp-codec"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -29,7 +29,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "anix-acp"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "acp-codec",
  "anix-proto",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "anix-agent"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "acp-codec",
  "anix-acp",
@@ -74,13 +74,15 @@ dependencies = [
 
 [[package]]
 name = "anix-hive"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "axum",
+ "base64",
  "clap",
  "futures-util",
  "hive-auth",
  "hive-router",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
@@ -106,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "anix-web"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anix-hive",
  "anix-proto",
@@ -746,7 +748,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hive-auth"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -765,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "hive-router"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde",
  "thiserror",
@@ -2182,7 +2184,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workbench-client"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -2191,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "workbench-core"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anix-proto",
  "libc",
@@ -2201,6 +2203,7 @@ dependencies = [
  "thiserror",
  "time",
  "toml",
+ "toml_edit",
  "uuid",
  "windows-sys 0.59.0",
  "workbench-client",
@@ -2209,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "workbench-host"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anix-acp",
  "anix-hive",
@@ -2224,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "workbench-proto"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anix-proto",
  "clap",

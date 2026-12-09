@@ -427,3 +427,169 @@ export function execHiveCommand(req: {
     body: JSON.stringify(req),
   });
 }
+
+// ─────────────────────────────── Node Configuration APIs ───────────────────────────────
+
+export interface ProviderConfigViewDto {
+  name: string;
+  bin: string;
+  base_url?: string | null;
+  api_key_env?: string | null;
+  has_api_key: boolean;
+  api_key_hint?: string | null;
+  timeout_sec?: number | null;
+}
+
+export interface AnixDefaultsViewDto {
+  provider?: string | null;
+  model?: string | null;
+  shell?: string | null;
+  max_turns?: number | null;
+  max_tokens?: number | null;
+  compact_threshold?: number | null;
+}
+
+export interface AgentPrefsViewDto {
+  default_mode: 'ask' | 'auto' | 'plan';
+  bang_mode: 'attach' | 'trigger' | 'silent';
+  expand_details: boolean;
+  auto_resume_last: boolean;
+  replay_turns: number;
+  max_turns?: number | null;
+  always_allowed_commands: string[];
+}
+
+export interface HiveNodeConfigViewDto {
+  config_path: string;
+  exists: boolean;
+  node_id: string;
+  listen?: string | null;
+  advertise?: string | null;
+  relay?: string | null;
+  direct_reachable: boolean;
+  labels: Record<string, string>;
+  taints: string[];
+  spawner_enabled: boolean;
+  spawner_max_agents: number;
+}
+
+export interface ConfigAuditEntryDto {
+  ts: string;
+  caller: string;
+  section: string;
+  summary: string;
+}
+
+export interface NodeConfigSnapshotDto {
+  ok: boolean;
+  config_path: string;
+  defaults: AnixDefaultsViewDto;
+  providers: ProviderConfigViewDto[];
+  agent: AgentPrefsViewDto;
+  hive?: HiveNodeConfigViewDto | null;
+  audit_recent: ConfigAuditEntryDto[];
+}
+
+export interface ProviderUpsertDto {
+  name: string;
+  bin: string;
+  base_url?: string | null;
+  api_key_env?: string | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  timeout_sec?: number | null;
+}
+
+export interface ProvidersUpdateRequestDto {
+  defaults?: AnixDefaultsViewDto;
+  upsert?: ProviderUpsertDto[];
+  delete?: string[];
+}
+
+export interface ConfigUpdateResponseDto {
+  ok: boolean;
+  summary: string;
+  config: NodeConfigSnapshotDto;
+}
+
+export function fetchNodeConfig(nodeId: string | null): Promise<NodeConfigSnapshotDto> {
+  return requestJson<NodeConfigSnapshotDto>(`${nodePrefix(nodeId)}/api/config/node`);
+}
+
+export function updateNodeProviders(
+  nodeId: string | null,
+  req: ProvidersUpdateRequestDto,
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/providers`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export function testNodeProviders(nodeId: string | null): Promise<{
+  ok: boolean;
+  provider_count: number;
+  model_count: number;
+  known_models: string[];
+  default_provider?: string | null;
+  default_model?: string | null;
+}> {
+  return requestJson(`${nodePrefix(nodeId)}/api/config/providers/test`, {
+    method: 'POST',
+  });
+}
+
+export function syncProvidersToNodes(req: {
+  provider_names: string[];
+  target_nodes: string[];
+  sync_defaults?: boolean;
+}): Promise<{
+  ok: boolean;
+  results: Array<{ node_id: string; ok: boolean; error?: string }>;
+}> {
+  return requestJson('/api/config/providers/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export function updateNodeAgentPrefs(
+  nodeId: string | null,
+  req: {
+    default_mode?: 'ask' | 'auto' | 'plan';
+    bang_mode?: 'attach' | 'trigger' | 'silent';
+    expand_details?: boolean;
+    auto_resume_last?: boolean;
+    replay_turns?: number;
+    max_turns?: number | null;
+    always_allowed_commands?: string[];
+  },
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/agent`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}
+
+export function updateNodeHiveConfig(
+  nodeId: string | null,
+  req: {
+    listen?: string | null;
+    advertise?: string | null;
+    relay?: string | null;
+    direct_reachable?: boolean;
+    labels?: Record<string, string>;
+    taints?: string[];
+    spawner_enabled?: boolean;
+    spawner_max_agents?: number;
+  },
+): Promise<ConfigUpdateResponseDto> {
+  return requestJson<ConfigUpdateResponseDto>(`${nodePrefix(nodeId)}/api/config/hive`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}

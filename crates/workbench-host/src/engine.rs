@@ -21,6 +21,9 @@ use workbench_core::models::{
     ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money, query_anix_models,
     resolve_context_window,
 };
+use workbench_core::node_config::{
+    AgentPrefsUpdateRequest, AgentPrefsView, resolve_anix_config_path,
+};
 use workbench_core::session::{
     CustomSlashKind, SessionStore, effective_import_source, format_provider_model,
     inspect_acp_session_telemetry, now_rfc3339, parse_provider_model_spec, resolve_anix_acp_bin,
@@ -57,6 +60,15 @@ pub struct EngineConfig {
     pub base_shell: Option<String>,
     pub sandbox: Option<String>,
     pub mode: Option<ApprovalPolicy>,
+}
+
+/// Summary returned by [`WorkbenchEngine::reload_anix_providers`].
+#[derive(Debug, Clone)]
+pub struct ProviderReloadSummary {
+    pub provider_count: usize,
+    pub known_models: Vec<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
 }
 
 /// Metadata for an image/file uploaded via `POST /api/media`.
@@ -895,6 +907,114 @@ impl WorkbenchEngine {
             configured_providers,
             custom_commands,
         }
+    }
+
+    pub fn anix_config_path(&self) -> PathBuf {
+        let guard = self.inner.lock().unwrap();
+        resolve_anix_config_path(guard.host.config_file.as_deref())
+    }
+
+    pub fn agent_prefs_view(&self) -> AgentPrefsView {
+        let guard = self.inner.lock().unwrap();
+        AgentPrefsView::from(&guard.host.agent_config)
+    }
+
+    pub fn update_agent_prefs(&self, req: &AgentPrefsUpdateRequest) -> Result<String, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let mut changed = Vec::new();
+        if let Some(mode) = req.default_mode {
+            guard.host.agent_config.default_mode = mode;
+            changed.push(format!("default_mode={mode:?}").to_ascii_lowercase());
+        }
+        if let Some(bm) = req.bang_mode {
+            guard.host.agent_config.bang_mode = bm;
+            changed.push(format!("bang_mode={}", bm.as_str()));
+        }
+        if let Some(exp) = req.expand_details {
+            guard.host.agent_config.expand_details = exp;
+            changed.push(format!("expand_details={exp}"));
+        }
+        if let Some(ar) = req.auto_resume_last {
+            guard.host.agent_config.auto_resume_last = ar;
+            changed.push(format!("auto_resume_last={ar}"));
+        }
+        if let Some(rt) = req.replay_turns {
+            let clamped = rt.clamp(1, 500);
+            guard.host.agent_config.replay_turns = clamped;
+            changed.push(format!("replay_turns={clamped}"));
+        }
+        if let Some(mt) = req.max_turns {
+            guard.host.agent_config.max_turns = mt.map(|n| n.clamp(1, 500));
+            changed.push(format!("max_turns={:?}", guard.host.agent_config.max_turns));
+        }
+        if let Some(ref cmds) = req.always_allowed_commands {
+            let mut dedup = Vec::new();
+            let mut seen = HashSet::new();
+            for raw in cmds {
+                let t = raw.trim();
+                if !t.is_empty() && seen.insert(t.to_owned()) {
+                    dedup.push(t.to_owned());
+                }
+            }
+            guard.host.agent_config.always_allowed_commands = dedup.clone();
+            let allowed_set: HashSet<String> = dedup.into_iter().collect();
+            let open_ids: Vec<String> = guard
+                .host
+                .open_session_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for sid in open_ids {
+                if let Some(sess) = guard.host.session_mut(&sid) {
+                    sess.approvals.always_allowed = allowed_set.clone();
+                }
+            }
+            changed.push("always_allowed_commands".to_owned());
+        }
+        let cfg_path = guard.host.agent_config_path.clone();
+        guard
+            .host
+            .agent_config
+            .save_to(&cfg_path)
+            .map_err(|e| format!("failed saving `{}`: {e}", cfg_path.display()))?;
+        if changed.is_empty() {
+            Ok("no-op".to_owned())
+        } else {
+            Ok(changed.join(", "))
+        }
+    }
+
+    pub fn reload_anix_providers(
+        &self,
+        probe_network: bool,
+    ) -> Result<ProviderReloadSummary, String> {
+        let (anix_bin, config_file) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.host.anix_bin.clone(), guard.host.config_file.clone())
+        };
+        let cat = query_anix_models(&anix_bin, config_file.as_deref(), None, !probe_network)
+            .map_err(|e| format!("failed querying anix models: {e}"))?;
+        let configured = cat.to_configured_providers();
+        let provider_count = configured.len();
+        let default_provider = cat.default_provider.clone();
+        let default_model = cat.default_model.clone();
+        let known_models = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.host.configured_providers = configured;
+            guard.host.kernel_default_provider = default_provider.clone();
+            guard.host.kernel_default_model = default_model.clone();
+            if probe_network {
+                guard.host.models_cache = ModelsCacheFile::load_default();
+            }
+            guard.host.refresh_active_draft_defaults();
+            collect_known_models(&guard.host)
+        };
+        Ok(ProviderReloadSummary {
+            provider_count,
+            known_models,
+            default_provider,
+            default_model,
+        })
     }
 
     pub fn list_workspace_files(

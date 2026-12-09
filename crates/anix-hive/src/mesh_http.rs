@@ -40,6 +40,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::maildir;
 use crate::notifications::NotificationStore;
+use crate::relay::RelayClientHandle;
 
 /// Transport security classification attached to every HTTP request by the listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +190,10 @@ pub struct PeerAnnouncement {
     pub arch: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_peers: Vec<KnownPeerHint>,
+    /// Optional non-loopback cluster Relay Hub URL propagated via authenticated gossip so
+    /// P2P peers without an explicit `relay` setting automatically join the cluster Relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 impl PeerAnnouncement {
@@ -334,6 +339,8 @@ pub struct MeshSharedState {
     pq_pool: Arc<PqClientPool>,
     /// Dedicated channel carrying network-received envelopes with cryptographically verified `VerifiedCaller`.
     remote_envelope_tx: RwLock<Option<mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>>,
+    /// Optional active outbound Relay client handle (enables blind-E2E workbench tunnels through Relay).
+    relay_client: RwLock<Option<RelayClientHandle>>,
 }
 
 impl MeshSharedState {
@@ -364,6 +371,7 @@ impl MeshSharedState {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             known_peers: Vec::new(),
+            relay_url: None,
         };
 
         let initial_topology = TopologySnapshot {
@@ -415,6 +423,7 @@ impl MeshSharedState {
             notifications: Arc::new(NotificationStore::open(Some(notif_path))),
             pq_pool: Arc::new(PqClientPool::new()),
             remote_envelope_tx: RwLock::new(None),
+            relay_client: RwLock::new(None),
         })
     }
 
@@ -539,6 +548,16 @@ impl MeshSharedState {
             .is_some_and(|g| g.is_some())
     }
 
+    pub fn set_relay_client(&self, handle: Option<RelayClientHandle>) {
+        if let Ok(mut slot) = self.relay_client.write() {
+            *slot = handle;
+        }
+    }
+
+    pub fn relay_client(&self) -> Option<RelayClientHandle> {
+        self.relay_client.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn advertise(&self) -> String {
         self.advertise
             .read()
@@ -597,6 +616,7 @@ impl MeshSharedState {
         self.wakeup.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_capabilities(
         &self,
         revision: u64,
@@ -605,6 +625,7 @@ impl MeshSharedState {
         labels: BTreeMap<String, String>,
         taints: Vec<String>,
         known_peers: Vec<KnownPeerHint>,
+        relay_url: Option<String>,
     ) {
         if let Ok(mut ann) = self.self_announcement.write() {
             ann.revision = revision;
@@ -613,6 +634,7 @@ impl MeshSharedState {
             ann.labels = labels;
             ann.taints = taints;
             ann.known_peers = known_peers;
+            ann.relay_url = relay_url;
         }
     }
 
@@ -1363,7 +1385,7 @@ async fn handle_reply(
     }
 }
 
-fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "connection"
@@ -1383,7 +1405,7 @@ type WorkbenchUpstream = tokio::net::UnixStream;
 type WorkbenchUpstream = tokio::net::TcpStream;
 
 #[cfg(unix)]
-async fn connect_local_workbench(
+pub(crate) async fn connect_local_workbench(
     web_sock: &std::path::Path,
 ) -> std::io::Result<(WorkbenchUpstream, Option<String>)> {
     let stream = tokio::net::UnixStream::connect(web_sock).await?;
@@ -1391,7 +1413,7 @@ async fn connect_local_workbench(
 }
 
 #[cfg(not(unix))]
-async fn connect_local_workbench(
+pub(crate) async fn connect_local_workbench(
     web_sock: &std::path::Path,
 ) -> std::io::Result<(WorkbenchUpstream, Option<String>)> {
     let raw = std::fs::read_to_string(web_sock)?;
@@ -1407,7 +1429,7 @@ async fn connect_local_workbench(
     Ok((stream, Some(tok.to_owned())))
 }
 
-fn append_internal_token_query(path_and_query: &str, token: Option<&str>) -> String {
+pub(crate) fn append_internal_token_query(path_and_query: &str, token: Option<&str>) -> String {
     let Some(tok) = token else {
         return path_and_query.to_owned();
     };
@@ -1479,6 +1501,10 @@ async fn handle_workbench_http(
         let _ = conn.await;
     });
 
+    let verified_caller_id = caller_ext
+        .as_ref()
+        .map(|c| c.display_id().to_owned())
+        .unwrap_or_else(|| "local:admin".to_owned());
     let (parts, body) = req.into_parts();
     let clean_rest = rest.trim_start_matches('/');
     let path_and_query = match parts.uri.query() {
@@ -1499,9 +1525,13 @@ async fn handle_workbench_http(
                 && name != header::HOST
                 && name != header::AUTHORIZATION
                 && name.as_str() != "x-hive-token"
+                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
             {
                 hdrs.append(name.clone(), val.clone());
             }
+        }
+        if let Ok(val) = HeaderValue::from_str(&verified_caller_id) {
+            hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
         }
         if let Some(ref tok) = upstream_token
             && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
@@ -1820,6 +1850,7 @@ impl MeshHttpServer {
             labels,
             taints,
             known_peers,
+            None,
         );
     }
 

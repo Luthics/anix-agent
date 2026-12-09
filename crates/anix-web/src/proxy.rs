@@ -395,7 +395,11 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
 
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in &parts.headers {
-            if !is_hop_by_hop(name) && name != header::HOST && name != header::AUTHORIZATION {
+            if !is_hop_by_hop(name)
+                && name != header::HOST
+                && name != header::AUTHORIZATION
+                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+            {
                 hdrs.append(name.clone(), val.clone());
             }
         }

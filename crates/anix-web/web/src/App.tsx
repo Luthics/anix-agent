@@ -11,6 +11,7 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
+import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
@@ -62,6 +63,8 @@ export function App() {
   const [inboxModalOpen, setInboxModalOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [securityInitialTab, setSecurityInitialTab] = useState<SecurityTab>('nodes');
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsTargetNodeId, setSettingsTargetNodeId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
@@ -634,6 +637,10 @@ export function App() {
             onTriggerPulse={hiveMesh.triggerPulse}
             onRefreshMesh={() => void hiveMesh.refresh()}
             onChatOnNode={handleChatOnNode}
+            onConfigureNode={(nid) => {
+              setSettingsTargetNodeId(nid);
+              setSettingsModalOpen(true);
+            }}
             onToast={pushToast}
           />
         </>
@@ -672,6 +679,10 @@ export function App() {
               onOpenSecurity={() => {
                 setSecurityInitialTab('nodes');
                 setSecurityModalOpen(true);
+              }}
+              onOpenSettings={() => {
+                setSettingsTargetNodeId(activeNodeId);
+                setSettingsModalOpen(true);
               }}
             />
 
@@ -901,6 +912,18 @@ export function App() {
         open={securityModalOpen}
         initialTab={securityInitialTab}
         onClose={() => setSecurityModalOpen(false)}
+        onToast={pushToast}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        initialNodeId={settingsTargetNodeId}
+        localNodeId={hiveMesh.mesh?.local_node_id ?? null}
+        gateways={hiveMesh.gateways}
+        onClose={() => setSettingsModalOpen(false)}
+        onConfigChanged={() => {
+          void hiveMesh.refresh();
+        }}
         onToast={pushToast}
       />
 
