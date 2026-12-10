@@ -21,6 +21,65 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Place a child command in its own process group (Unix) and hide console windows (Windows)
+/// so shutdowns / cancellations terminate the entire child subtree cleanly.
+pub(crate) fn configure_child_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Terminate a child process and every grandchild in its process group cleanly.
+pub(crate) fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            // SAFETY: child was spawned with `process_group(0)` so its PGID equals its PID.
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child_process_group(&mut tk);
+        let _ = tk.status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 const TIMEOUT_ERROR: &str = "timed out waiting for ACP server response";
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -483,6 +542,7 @@ impl TerminalManager {
         for e in env {
             cmd.env(&e.name, &e.value);
         }
+        configure_child_process_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -560,14 +620,13 @@ impl TerminalManager {
             .terminals
             .get_mut(terminal_id)
             .ok_or_else(|| format!("unknown terminalId `{terminal_id}`"))?;
-        let _ = term.child.kill();
+        kill_child_tree(&mut term.child);
         Ok(json!({}))
     }
 
     fn release(&mut self, terminal_id: &str) -> Result<Value, String> {
         if let Some(mut term) = self.terminals.remove(terminal_id) {
-            let _ = term.child.kill();
-            let _ = term.child.wait();
+            kill_child_tree(&mut term.child);
         }
         Ok(json!({}))
     }
@@ -652,12 +711,14 @@ impl AcpProcess {
         raw_trace: bool,
     ) -> Result<Self, String> {
         let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let mut child = Command::new(command)
-            .args(args)
+        let mut cmd = Command::new(command);
+        cmd.args(args)
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_child_process_group(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed spawning ACP server `{command}`: {e}"))?;
 
@@ -1616,12 +1677,21 @@ impl AcpProcess {
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
+                    #[cfg(unix)]
+                    {
+                        let pgid = child.id() as libc::pid_t;
+                        if pgid > 0 {
+                            // Clean up any straggler grandchildren left in the process group.
+                            unsafe {
+                                libc::killpg(pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
                     return;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_tree(&mut child);
         }
     }
 }

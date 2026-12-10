@@ -538,6 +538,7 @@ impl AgentSpawner {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log_file));
+                crate::daemon::configure_child_process_group(&mut cmd);
 
                 let child = cmd
                     .spawn()
@@ -585,6 +586,7 @@ impl AgentSpawner {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log_file));
+                crate::daemon::configure_child_process_group(&mut cmd);
 
                 let child = cmd
                     .spawn()
@@ -672,8 +674,7 @@ impl AgentSpawner {
             let _ = fs::remove_file(p);
         }
         if let ManagedRuntime::Process(ref mut child) = agent.runtime {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::daemon::kill_child_tree(child);
         }
         if self.cfg.verbose {
             eprintln!("[anix-spawner:{}] stopped agent `{id}`", self.cfg.node_id);

@@ -235,14 +235,28 @@ impl MuxState {
         if let Some(mut up) = self.upstream.take() {
             drop(up.stdin_tx);
             let deadline = Instant::now() + Duration::from_secs(2);
+            let mut exited = false;
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = up.child.try_wait() {
+                    exited = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            let _ = up.child.kill();
-            let _ = up.child.wait();
+            if exited {
+                #[cfg(unix)]
+                {
+                    let pgid = up.child.id() as libc::pid_t;
+                    if pgid > 0 {
+                        // Ensure any straggler grandchildren (e.g. MCP servers / app-servers) exit.
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            } else {
+                crate::client::kill_child_tree(&mut up.child);
+            }
         }
         self.init_result = None;
         self.session_owner.clear();
@@ -339,12 +353,14 @@ impl MuxServer {
         // Spawn shared upstream ACP server process.
         let canonical_cwd =
             fs::canonicalize(&self.spec.cwd).unwrap_or_else(|_| self.spec.cwd.clone());
-        let mut child = Command::new(&self.spec.command)
-            .args(&self.spec.args)
+        let mut cmd = Command::new(&self.spec.command);
+        cmd.args(&self.spec.args)
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::client::configure_child_process_group(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed spawning shared ACP `{}`: {e}", self.spec.command))?;
 
