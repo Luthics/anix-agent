@@ -146,6 +146,9 @@ pub struct SessionListItem {
     pub has_pending_elicitation: bool,
     #[serde(default)]
     pub has_unread: bool,
+    /// Bounded (~140-char) plain-text snippet of the most recent assistant reply for Priority Triage cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preview: Option<String>,
 }
 
 /// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.

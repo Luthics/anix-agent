@@ -2349,7 +2349,12 @@ struct SessionGetQuery {
 
 #[derive(Debug, Deserialize)]
 struct SendSessionMessageRequest {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    worker_id: Option<String>,
+    #[serde(default)]
+    media_ids: Vec<String>,
     #[serde(default)]
     from_session: Option<String>,
     #[serde(default)]
@@ -2423,7 +2428,7 @@ async fn api_send_session_message(
         return resp;
     }
     let text = req.text.trim();
-    if text.is_empty() {
+    if text.is_empty() && req.media_ids.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": "message text must not be empty" })),
@@ -2525,9 +2530,9 @@ async fn api_send_session_message(
     };
     let cmd = ClientCommand::SendPrompt {
         session_id: id,
-        worker_id: None,
+        worker_id: req.worker_id,
         text: formatted,
-        media_ids: Vec::new(),
+        media_ids: req.media_ids,
         local_media: Vec::new(),
     };
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {

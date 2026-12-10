@@ -263,6 +263,7 @@ export interface SessionListItem {
   has_pending_approval: boolean;
   has_pending_elicitation?: boolean;
   has_unread?: boolean;
+  last_preview?: string | null;
 }
 
 export interface CustomSlashCommandDto {

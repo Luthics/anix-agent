@@ -66,6 +66,9 @@ pub struct SessionMeta {
     /// Last `reply_seq` acknowledged as read by any connected client (WebUI / TUI).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub read_seq: u64,
+    /// Bounded (~140-char) plain-text snippet of the latest assistant reply (O(1) storage in `meta.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preview: Option<String>,
     /// Parent Workbench session ID when this session was delegated as a child subagent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
@@ -94,6 +97,55 @@ impl SessionMeta {
     /// Returns `true` when the main worker has produced a reply not yet acknowledged as read.
     pub fn has_unread(&self) -> bool {
         self.reply_seq > self.read_seq
+    }
+}
+
+/// Maximum Unicode scalar characters stored in `SessionMeta::last_preview`.
+pub const MAX_REPLY_PREVIEW_CHARS: usize = 140;
+
+/// Compress raw assistant markdown/text into a clean, single-line bounded preview (`<= 140` chars)
+/// suitable for Priority Triage cards without inflating `meta.json` or doing WAL scans on list.
+pub fn summarize_reply_preview(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut in_fence = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        // Strip common leading markdown block markers (`#`, `>`, `- `, `* `, `1. `).
+        let mut s = trimmed.trim_start_matches(['#', '>', ' ', '\t']);
+        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = rest.trim_start();
+        }
+        let cleaned = s.replace("**", "").replace('`', "");
+        let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        total_chars += collapsed.chars().count() + 1;
+        parts.push(collapsed);
+        if total_chars > MAX_REPLY_PREVIEW_CHARS + 16 {
+            break;
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let char_count = joined.chars().count();
+    if char_count <= MAX_REPLY_PREVIEW_CHARS {
+        Some(joined)
+    } else {
+        let truncated: String = joined.chars().take(MAX_REPLY_PREVIEW_CHARS - 1).collect();
+        Some(format!("{}…", truncated.trim_end()))
     }
 }
 
@@ -436,6 +488,7 @@ impl SessionStore {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            last_preview: None,
             parent_session_id: None,
             delegated_by: None,
             workspace_mode: None,
@@ -1449,6 +1502,7 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            last_preview: None,
             parent_session_id: None,
             delegated_by: None,
             workspace_mode: None,

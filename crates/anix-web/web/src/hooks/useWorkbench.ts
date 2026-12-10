@@ -7,6 +7,7 @@ import {
   fetchHost,
   fetchSessions,
   markSessionRead,
+  sendSessionPrompt,
   setActiveApiNode,
 } from '../api';
 import type {
@@ -147,10 +148,14 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const [authEpoch, setAuthEpoch] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
+  const [sendingPrompt, setSendingPrompt] = useState(false);
   const [nodeError, setNodeError] = useState<{ status: number; message: string } | null>(null);
   const [retryEpoch, setRetryEpoch] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const activeNodeIdRef = useRef<string | null>(activeNodeId);
+  const nodeEpochRef = useRef<number>(0);
+  const primedTargetRef = useRef<{ nodeId: string | null; sessionId: string } | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const expandedSessionsRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef<number>(0);
@@ -158,8 +163,11 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const rafRef = useRef<number | null>(null);
   const toastSeqRef = useRef(1);
   const refreshTimerRef = useRef<number | null>(null);
+  const sendingPromptRef = useRef(false);
+  const forceReconnectRef = useRef<(() => void) | null>(null);
 
   // Keep global api.ts prefix synchronized before any requests fire
+  activeNodeIdRef.current = activeNodeId;
   setActiveApiNode(activeNodeId);
 
   const pushToast = useCallback((text: string, kind: ToastMessage['kind'] = 'info') => {
@@ -198,20 +206,29 @@ export function useWorkbench(activeNodeId: string | null = null) {
     setRetryEpoch((n) => n + 1);
   }, []);
 
+  const primeTargetSession = useCallback((nodeId: string | null, sessionId: string) => {
+    primedTargetRef.current = { nodeId, sessionId };
+  }, []);
+
   const refreshSessions = useCallback(async () => {
+    const epoch = nodeEpochRef.current;
+    const targetNode = activeNodeId;
     try {
       const [list, info] = await Promise.all([
-        fetchSessions(activeNodeId),
-        fetchHost(activeNodeId),
+        fetchSessions(targetNode),
+        fetchHost(targetNode),
       ]);
+      // Discard stale responses if user already switched to another node or retried.
+      if (nodeEpochRef.current !== epoch) return;
       setSessions(list);
       setHost(info);
       setAuthRequired(false);
       setNodeError(null);
     } catch (err) {
+      if (nodeEpochRef.current !== epoch) return;
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
-      } else if (err instanceof ApiError) {
+      } else if (err instanceof ApiError && err.status !== 0 && err.status !== 408) {
         setNodeError({ status: err.status, message: err.message });
       }
     }
@@ -289,7 +306,11 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
   const selectSession = useCallback(
     (sessionId: string) => {
-      if (activeSessionIdRef.current === sessionId && snapshot?.session_id === sessionId) {
+      if (
+        activeSessionIdRef.current === sessionId &&
+        snapshot?.session_id === sessionId &&
+        switchingSessionId === null
+      ) {
         return;
       }
       activeSessionIdRef.current = sessionId;
@@ -297,9 +318,100 @@ export function useWorkbench(activeNodeId: string | null = null) {
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(sessionId);
       const limit = expandedSessionsRef.current.has(sessionId) ? undefined : DEFAULT_TURN_WINDOW;
-      sendCommand({ type: 'subscribe', session_id: sessionId, limit_turns: limit });
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId, limit_turns: limit }));
+      } else {
+        // WS is still connecting or reconnecting; `ws.onopen` will automatically subscribe to
+        // `activeSessionIdRef.current` without dropping the user's selection.
+        forceReconnectRef.current?.();
+      }
     },
-    [sendCommand, snapshot?.session_id],
+    [snapshot?.session_id, switchingSessionId],
+  );
+
+  /**
+   * Reliable, server-acknowledged prompt delivery over HTTP (`POST /api/sessions/{id}/send`)
+   * with 1 automatic retry on transient network timeout/drop. Never discards user input until
+   * the server confirms receipt (`200 OK`).
+   */
+  const sendPrompt = useCallback(
+    async (
+      sessionId: string,
+      workerId: string | undefined,
+      text: string,
+      mediaIds: string[] = [],
+    ): Promise<boolean> => {
+      if (sendingPromptRef.current) return false;
+      sendingPromptRef.current = true;
+      setSendingPrompt(true);
+      const targetNode = activeNodeIdRef.current;
+
+      const isTransientErr = (err: unknown) =>
+        err instanceof ApiError &&
+        (err.status === 0 ||
+          err.status === 408 ||
+          err.status === 502 ||
+          err.status === 503 ||
+          err.status === 504);
+
+      const attemptHttp = () =>
+        sendSessionPrompt(
+          sessionId,
+          { text, worker_id: workerId ?? null, media_ids: mediaIds },
+          targetNode,
+        );
+
+      try {
+        try {
+          await attemptHttp();
+        } catch (firstErr) {
+          if (firstErr instanceof ApiError && firstErr.status === 401) {
+            setAuthRequired(true);
+            return false;
+          }
+          // Legacy pre-media HTTP fallback when sending image-only prompt to an older node.
+          if (
+            firstErr instanceof ApiError &&
+            (firstErr.status === 400 || firstErr.status === 404) &&
+            mediaIds.length > 0 &&
+            wsRef.current?.readyState === WebSocket.OPEN
+          ) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'send_prompt',
+                session_id: sessionId,
+                worker_id: workerId,
+                text,
+                media_ids: mediaIds,
+              }),
+            );
+            return true;
+          }
+          if (isTransientErr(firstErr)) {
+            await new Promise((r) => window.setTimeout(r, 650));
+            await attemptHttp();
+          } else {
+            throw firstErr;
+          }
+        }
+
+        // If WS was momentarily disconnected during a mobile wake, nudge reconnect so live
+        // streaming patches resume right away.
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          forceReconnectRef.current?.();
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error';
+        pushToast(`Send failed (${msg}) — draft kept, tap Send to retry`, 'error');
+        return false;
+      } finally {
+        sendingPromptRef.current = false;
+        setSendingPrompt(false);
+      }
+    },
+    [pushToast],
   );
 
   const loadFullHistory = useCallback(() => {
@@ -311,9 +423,36 @@ export function useWorkbench(activeNodeId: string | null = null) {
     sendCommand({ type: 'subscribe', session_id: sid });
   }, [sendCommand]);
 
+  // Watchdog for slow/lossy networks: if switching sessions stalls waiting for snapshot,
+  // re-send `subscribe` after 4s and force a clean WS reconnect after 9s.
+  useEffect(() => {
+    if (!switchingSessionId) return;
+    const sid = switchingSessionId;
+    const retryTimer = window.setTimeout(() => {
+      if (activeSessionIdRef.current !== sid) return;
+      const ws = wsRef.current;
+      const limit = expandedSessionsRef.current.has(sid) ? undefined : DEFAULT_TURN_WINDOW;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'subscribe', session_id: sid, limit_turns: limit }));
+      } else {
+        forceReconnectRef.current?.();
+      }
+    }, 4000);
+    const healTimer = window.setTimeout(() => {
+      if (activeSessionIdRef.current !== sid) return;
+      forceReconnectRef.current?.();
+    }, 9000);
+    return () => {
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(healTimer);
+    };
+  }, [switchingSessionId]);
+
   const createNewSession = useCallback(
     async (req: CreateSessionRequest) => {
+      const epoch = nodeEpochRef.current;
       const created = await apiCreateSession(req);
+      if (nodeEpochRef.current !== epoch) return created;
       activeSessionIdRef.current = created.session_id;
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
@@ -341,11 +480,19 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
   // Reset state & reload metadata when target device changes
   useEffect(() => {
+    const epoch = ++nodeEpochRef.current;
     setActiveApiNode(activeNodeId);
-    activeSessionIdRef.current = null;
+    const primed =
+      primedTargetRef.current && primedTargetRef.current.nodeId === activeNodeId
+        ? primedTargetRef.current.sessionId
+        : null;
+    if (primed) {
+      primedTargetRef.current = null;
+    }
+    activeSessionIdRef.current = primed;
     lastSeqRef.current = 0;
     pendingPatchesRef.current.clear();
-    setSwitchingSessionId(null);
+    setSwitchingSessionId(primed);
     setSnapshot(null);
     setSessions([]);
     setHost(null);
@@ -353,7 +500,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
 
     let cancelled = false;
     const handleNodeFetchError = (err: unknown) => {
-      if (cancelled) return;
+      if (cancelled || nodeEpochRef.current !== epoch) return;
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
       } else if (err instanceof ApiError) {
@@ -364,7 +511,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
     };
     void fetchHost(activeNodeId)
       .then((info) => {
-        if (!cancelled) {
+        if (!cancelled && nodeEpochRef.current === epoch) {
           setHost(info);
           setAuthRequired(false);
           setNodeError(null);
@@ -373,7 +520,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
       .catch(handleNodeFetchError);
     void fetchSessions(activeNodeId)
       .then((list) => {
-        if (!cancelled) {
+        if (!cancelled && nodeEpochRef.current === epoch) {
           setSessions(list);
           setNodeError(null);
         }
@@ -588,9 +735,34 @@ export function useWorkbench(activeNodeId: string | null = null) {
       };
     };
 
+    const forceReconnect = () => {
+      if (closed) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      attempt = 0;
+      connect();
+    };
+    forceReconnectRef.current = forceReconnect;
+
+    const onOnlineOrWake = () => {
+      if (closed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const cur = wsRef.current;
+      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+        forceReconnect();
+      }
+    };
+    window.addEventListener('online', onOnlineOrWake);
+    document.addEventListener('visibilitychange', onOnlineOrWake);
+
     connect();
     return () => {
       closed = true;
+      forceReconnectRef.current = null;
+      window.removeEventListener('online', onOnlineOrWake);
+      document.removeEventListener('visibilitychange', onOnlineOrWake);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
@@ -626,7 +798,10 @@ export function useWorkbench(activeNodeId: string | null = null) {
     retryNode,
     toasts,
     switchingSessionId,
+    sendingPrompt,
+    primeTargetSession,
     sendCommand,
+    sendPrompt,
     selectSession,
     markRead,
     loadFullHistory,

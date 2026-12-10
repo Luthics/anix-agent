@@ -45,7 +45,8 @@ interface ComposerProps {
   onSelectDirectory: (dir: string) => void;
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
-  onSend: (text: string, mediaIds: string[]) => boolean;
+  sending?: boolean;
+  onSend: (text: string, mediaIds: string[]) => Promise<boolean> | boolean;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
@@ -109,6 +110,7 @@ export function Composer({
   onSelectDirectory,
   onOpenHiveView,
   onOpenNewModal,
+  sending = false,
   onSend,
   onSlashCommand,
   onInterrupt,
@@ -388,7 +390,7 @@ export function Composer({
       setCursor(0);
       setPaletteDismissed(false);
       if (!handled && snapshot) {
-        onSend(cand.insertValue.trim(), []);
+        void onSend(cand.insertValue.trim(), []);
       }
       return;
     }
@@ -422,8 +424,8 @@ export function Composer({
     }
   };
 
-  const handleSend = () => {
-    if (!snapshot) return;
+  const handleSend = async () => {
+    if (!snapshot || sending || uploading) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -438,10 +440,8 @@ export function Composer({
       }
     }
 
-    const sent = onSend(
-      trimmed,
-      attachments.map((a) => a.id),
-    );
+    const mediaIds = attachments.map((a) => a.id);
+    const sent = await onSend(trimmed, mediaIds);
     if (!sent) return;
     setText('');
     setCursor(0);
@@ -480,7 +480,9 @@ export function Composer({
   const ttftMs = focusedWorker?.last_ttft_ms;
   const costDisplay = ctxBreakdown?.cost_display || fmtCost(focusedWorker?.session_cost_usd);
 
-  const canSend = Boolean(snapshot && (text.trim().length > 0 || attachments.length > 0));
+  const canSend = Boolean(
+    snapshot && !sending && !uploading && (text.trim().length > 0 || attachments.length > 0),
+  );
   const planSteps = focusedWorker?.plan_steps ?? [];
   const activeStep = planSteps.find((s) => s.status === 'in_progress');
   const doneSteps = planSteps.filter((s) => s.status === 'done').length;
@@ -921,7 +923,7 @@ export function Composer({
 
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
-              handleSend();
+              void handleSend();
             }
           }}
         />
@@ -1188,19 +1190,25 @@ export function Composer({
               type="button"
               className="dsh-circle-send"
               disabled={!canSend}
-              onClick={handleSend}
+              onClick={() => void handleSend()}
               title={
-                isBusy
-                  ? 'Queue / Steer prompt (Ctrl/⌘+Enter)'
-                  : 'Send message (Ctrl/⌘+Enter)'
+                sending
+                  ? 'Sending message…'
+                  : isBusy
+                    ? 'Queue / Steer prompt (Ctrl/⌘+Enter)'
+                    : 'Send message (Ctrl/⌘+Enter)'
               }
             >
-              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                <path
-                  d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
-                  fill="currentColor"
-                />
-              </svg>
+              {sending ? (
+                <Loader2 size={15} className="dsh-spin" />
+              ) : (
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <path
+                    d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
+                    fill="currentColor"
+                  />
+                </svg>
+              )}
             </button>
           </div>
         </div>

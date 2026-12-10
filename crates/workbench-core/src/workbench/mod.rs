@@ -406,6 +406,7 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            last_preview: None,
             parent_session_id: None,
             delegated_by: None,
             workspace_mode: None,

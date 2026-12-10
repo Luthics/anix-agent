@@ -1139,6 +1139,7 @@ impl WorkbenchEngine {
             has_pending_approval: bool,
             has_pending_elicitation: bool,
             has_unread: bool,
+            last_preview: Option<String>,
         }
         let (store, open_meta, drafts) = {
             let guard = self.inner.lock().unwrap();
@@ -1159,6 +1160,7 @@ impl WorkbenchEngine {
                             has_pending_approval: has_apr,
                             has_pending_elicitation: has_elc,
                             has_unread,
+                            last_preview: sess.meta.last_preview.clone(),
                         },
                     );
                     if !sess.persisted {
@@ -1191,6 +1193,7 @@ impl WorkbenchEngine {
                             has_pending_approval: has_apr,
                             has_pending_elicitation: has_elc,
                             has_unread,
+                            last_preview: sess.meta.last_preview.clone(),
                         });
                     }
                 }
@@ -1230,6 +1233,9 @@ impl WorkbenchEngine {
                 has_pending_approval: open.is_some_and(|o| o.has_pending_approval),
                 has_pending_elicitation: open.is_some_and(|o| o.has_pending_elicitation),
                 has_unread: open.map(|o| o.has_unread).unwrap_or(disk_unread),
+                last_preview: open
+                    .and_then(|o| o.last_preview.clone())
+                    .or(item.meta.last_preview),
             });
         }
         out

@@ -91,11 +91,36 @@ export async function pollDevicePairing(
   return (await res.json()) as { status: 'pending' | 'approved' | 'denied' | 'expired' };
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    credentials: 'same-origin',
-  });
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const timeoutMs = init?.timeoutMs ?? 25_000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timer: number | null = null;
+  if (controller && timeoutMs > 0 && !init?.signal) {
+    timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      signal: init?.signal ?? controller?.signal,
+      credentials: 'same-origin',
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError('Request timed out (slow or unreachable network)', 408);
+    }
+    const msg = err instanceof Error ? err.message : 'Network error';
+    throw new ApiError(msg, 0);
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     try {
@@ -162,6 +187,26 @@ export function deleteSession(
     `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}`,
     {
       method: 'DELETE',
+    },
+  );
+}
+
+export function sendSessionPrompt(
+  sessionId: string,
+  payload: {
+    text: string;
+    worker_id?: string | null;
+    media_ids?: string[];
+  },
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/send`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 20_000,
     },
   );
 }
@@ -974,5 +1019,6 @@ export function pushFleetUpgrade(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
+    timeoutMs: 180_000,
   });
 }

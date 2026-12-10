@@ -617,10 +617,14 @@ impl SessionRuntime {
         );
         let mut timeline = TimelineProjection::new();
         let mut effective_acp_replay_pending = acp_replay_pending;
+        let mut meta = meta;
         if persisted && meta.acp_profile.is_some() {
             let journal_path = session_dir.join(TIMELINE_JOURNAL_FILE);
             if timeline.hydrate_from_journal(&journal_path) {
                 effective_acp_replay_pending = false;
+                if meta.last_preview.is_none() {
+                    meta.last_preview = latest_assistant_preview_from_timeline(&timeline);
+                }
             }
         }
         Self {
@@ -1452,6 +1456,16 @@ impl SessionRuntime {
                     if produced_reply {
                         self.meta.reply_seq = self.meta.reply_seq.saturating_add(1);
                     }
+                    let fresh_preview = self
+                        .workers
+                        .get("main")
+                        .and_then(|st| {
+                            crate::session::summarize_reply_preview(&st.last_assistant_reply)
+                        })
+                        .or_else(|| latest_assistant_preview_from_timeline(&self.timeline));
+                    if fresh_preview.is_some() {
+                        self.meta.last_preview = fresh_preview;
+                    }
                     self.meta.updated_at = now_rfc3339();
                     let _ = save_session_meta(&self.session_dir, &self.meta);
                     self.timeline.compact_journal_if_needed();
@@ -1652,6 +1666,19 @@ impl SessionRuntime {
     }
 }
 
+fn latest_assistant_preview_from_timeline(timeline: &TimelineProjection) -> Option<String> {
+    timeline
+        .items()
+        .iter()
+        .rev()
+        .find_map(|item| match &item.kind {
+            workbench_proto::timeline::TimelineItemKind::AssistantMessage { text, .. } => {
+                crate::session::summarize_reply_preview(text)
+            }
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,6 +1714,7 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            last_preview: None,
             parent_session_id: None,
             delegated_by: None,
             workspace_mode: None,
@@ -1834,5 +1862,15 @@ mod tests {
         // Marking read catches `read_seq` up to `reply_seq` with O(1) fixed storage.
         sess.meta.read_seq = sess.meta.reply_seq;
         assert!(!sess.meta.has_unread());
+
+        // Markdown reply text is compressed into a clean, bounded `last_preview`.
+        let preview = crate::session::summarize_reply_preview(
+            "## Summary\n\n```rust\nfn hidden() {}\n```\n- **Spark** finished at `05:06` cleanly.\nSecond line of detail.",
+        )
+        .expect("preview generated");
+        assert!(preview.contains("Summary"));
+        assert!(preview.contains("Spark finished at 05:06 cleanly."));
+        assert!(!preview.contains("fn hidden"));
+        assert!(preview.chars().count() <= crate::session::MAX_REPLY_PREVIEW_CHARS);
     }
 }

@@ -23,11 +23,15 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { fetchSessions } from '../api';
+import {
+  type ClusterSessionEntry,
+  isSessionPriority,
+  sessionPriorityRank,
+} from '../hooks/useClusterSessions';
 import type { ThemePref } from '../hooks/useTheme';
 import { fmtRelativeTime } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
-import type { GlobalMeshNode, SessionListItem } from '../types';
+import type { GlobalMeshNode } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
 
@@ -39,9 +43,10 @@ interface CommandPaletteModalProps {
   activeView: 'chat' | 'hive';
   activeNodeId: string | null;
   activeSessionId: string | null;
-  localNodeId: string | null;
   gateways: GlobalMeshNode[];
-  currentSessions: SessionListItem[];
+  clusterSessions: ClusterSessionEntry[];
+  syncProgress: { done: number; total: number } | null;
+  onRefreshSessions: () => Promise<void>;
   unreadNotifications: number;
   themePref: ThemePref;
   supportsWalTree: boolean;
@@ -60,13 +65,6 @@ interface CommandPaletteModalProps {
   onChangeTheme: (pref: ThemePref) => void;
 }
 
-interface IndexedSession {
-  hostNodeId: string | null;
-  nodeLabel: string;
-  isLocal: boolean;
-  session: SessionListItem;
-}
-
 interface PaletteItem {
   id: string;
   group: 'Attention' | 'Sessions' | 'Nodes' | 'Actions';
@@ -82,9 +80,6 @@ interface PaletteItem {
   onSelect: () => void;
 }
 
-// Persisted in-memory cache across palette opens so reopening Cmd+K is instantaneous (0ms).
-const remoteSessionCache: Record<string, SessionListItem[]> = {};
-
 function cleanSessionTitle(raw: string): string {
   const stripped = raw.replace(/^\[acp:[^\]]+\]\s*/, '').trim();
   return stripped || 'New session';
@@ -94,20 +89,6 @@ function folderBaseName(path: string | undefined): string {
   if (!path) return '';
   const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || path;
-}
-
-function isAttentionSession(s: SessionListItem): boolean {
-  return Boolean(
-    s.has_pending_approval || s.has_pending_elicitation || s.has_unread || s.is_busy,
-  );
-}
-
-function attentionRank(s: SessionListItem): number {
-  if (s.has_pending_approval) return 400;
-  if (s.has_pending_elicitation) return 350;
-  if (s.has_unread) return 250;
-  if (s.is_busy) return 180;
-  return 0;
 }
 
 /**
@@ -162,9 +143,10 @@ export function CommandPaletteModal({
   activeView,
   activeNodeId,
   activeSessionId,
-  localNodeId,
   gateways,
-  currentSessions,
+  clusterSessions,
+  syncProgress,
+  onRefreshSessions,
   unreadNotifications,
   themePref,
   supportsWalTree,
@@ -185,80 +167,22 @@ export function CommandPaletteModal({
   const [rawQuery, setRawQuery] = useState('');
   const [manualScope, setManualScope] = useState<PaletteScope>('all');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [remoteByNode, setRemoteByNode] = useState<Record<string, SessionListItem[]>>(() => ({
-    ...remoteSessionCache,
-  }));
-  const [syncProgress, setSyncProgress] = useState<{ done: number; total: number } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const fetchSeqRef = useRef(0);
-
-  const localGatewayId = useMemo(
-    () => gateways.find((g) => g.is_local)?.id ?? localNodeId ?? 'local',
-    [gateways, localNodeId],
-  );
-
-  // Sync cross-node sessions across online workbench-capable gateways with bounded concurrency.
-  const refreshRemoteSessions = useCallback(async () => {
-    const seq = ++fetchSeqRef.current;
-    const targets = gateways
-      .filter((g) => g.online && g.workbench_available !== false && !isLightNode(g))
-      .filter((g) => !((g.is_local && activeNodeId === null) || (!g.is_local && activeNodeId === g.id)))
-      .slice(0, 24);
-
-    if (targets.length === 0) {
-      setSyncProgress(null);
-      return;
-    }
-
-    setSyncProgress({ done: 0, total: targets.length });
-    let completed = 0;
-    let cursor = 0;
-    const CONCURRENCY = 4;
-
-    const worker = async () => {
-      while (cursor < targets.length) {
-        if (fetchSeqRef.current !== seq) return;
-        const gw = targets[cursor++];
-        try {
-          const list = await fetchSessions(gw.is_local ? null : gw.id);
-          if (fetchSeqRef.current !== seq) return;
-          remoteSessionCache[gw.id] = list;
-          setRemoteByNode((prev) => ({ ...prev, [gw.id]: list }));
-        } catch {
-          // Keep cached sessions on transient peer errors.
-        } finally {
-          completed++;
-          if (fetchSeqRef.current === seq) {
-            setSyncProgress({ done: completed, total: targets.length });
-          }
-        }
-      }
-    };
-
-    await Promise.all(
-      Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()),
-    );
-    if (fetchSeqRef.current === seq) {
-      setSyncProgress(null);
-    }
-  }, [gateways, activeNodeId]);
 
   useEffect(() => {
     if (!open) return;
     setRawQuery('');
     setManualScope('all');
     setSelectedIndex(0);
-    setRemoteByNode({ ...remoteSessionCache });
-    void refreshRemoteSessions();
+    void onRefreshSessions();
     const raf = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
     return () => {
       window.cancelAnimationFrame(raf);
-      fetchSeqRef.current++;
     };
-  }, [open, refreshRemoteSessions]);
+  }, [open, onRefreshSessions]);
 
   // Parse optional keyboard scope prefix (`>`, `@`, `!`) cleanly.
   const { effectiveScope, queryText } = useMemo(() => {
@@ -284,61 +208,27 @@ export function CommandPaletteModal({
     [queryText],
   );
 
-  // Merge live sessions from the attached node + cached/fresh sessions from all online Hive peers.
-  const allIndexedSessions = useMemo<IndexedSession[]>(() => {
-    const out: IndexedSession[] = [];
-    const seenNodeIds = new Set<string>();
-    const liveHostKey = activeNodeId ?? localGatewayId;
-    const liveIsLocal = activeNodeId === null;
-
-    // 1. Live currently-attached node sessions (freshest via WS)
-    seenNodeIds.add(liveHostKey);
-    for (const session of currentSessions) {
-      out.push({
-        hostNodeId: activeNodeId,
-        nodeLabel: liveIsLocal ? `${localGatewayId}` : liveHostKey,
-        isLocal: liveIsLocal,
-        session,
-      });
-    }
-
-    // 2. Other online workbench gateways
-    for (const gw of gateways) {
-      if (!gw.online || isLightNode(gw) || gw.workbench_available === false) continue;
-      if (seenNodeIds.has(gw.id)) continue;
-      seenNodeIds.add(gw.id);
-      const list = remoteByNode[gw.id] ?? [];
-      for (const session of list) {
-        out.push({
-          hostNodeId: gw.is_local ? null : gw.id,
-          nodeLabel: gw.id,
-          isLocal: Boolean(gw.is_local),
-          session,
-        });
-      }
-    }
-
-    out.sort((a, b) => {
-      const ar = attentionRank(a.session);
-      const br = attentionRank(b.session);
+  const allIndexedSessions = useMemo(() => {
+    return [...clusterSessions].sort((a, b) => {
+      const ar = sessionPriorityRank(a.session);
+      const br = sessionPriorityRank(b.session);
       if (ar !== br) return br - ar;
       return b.session.updated_at.localeCompare(a.session.updated_at);
     });
-    return out;
-  }, [activeNodeId, localGatewayId, currentSessions, gateways, remoteByNode]);
+  }, [clusterSessions]);
 
   const attentionCount = useMemo(
-    () => allIndexedSessions.filter((x) => isAttentionSession(x.session)).length,
+    () => allIndexedSessions.filter((x) => isSessionPriority(x.session)).length,
     [allIndexedSessions],
   );
 
   const sessionCountByNode = useMemo(() => {
     const counts: Record<string, { total: number; active: number }> = {};
     for (const item of allIndexedSessions) {
-      const key = item.nodeLabel;
+      const key = item.nodeId;
       if (!counts[key]) counts[key] = { total: 0, active: 0 };
       counts[key].total++;
-      if (isAttentionSession(item.session)) counts[key].active++;
+      if (isSessionPriority(item.session)) counts[key].active++;
     }
     return counts;
   }, [allIndexedSessions]);
@@ -369,7 +259,7 @@ export function CommandPaletteModal({
         const dir = folderBaseName(s.cwd);
         const isCurrent =
           idx.hostNodeId === activeNodeId && activeSessionId !== null && s.id === activeSessionId;
-        const attn = isAttentionSession(s);
+        const attn = isSessionPriority(s);
 
         const badges: PaletteItem['badges'] = [];
         if (s.has_pending_approval) {
@@ -396,7 +286,8 @@ export function CommandPaletteModal({
 
         const searchParts = [
           title,
-          idx.nodeLabel,
+          s.last_preview ?? '',
+          idx.nodeId,
           idx.isLocal ? 'local this computer' : 'remote',
           s.id,
           s.cwd,
@@ -415,16 +306,17 @@ export function CommandPaletteModal({
         const matchScore = scoreMatch(queryTokens, titleLower, searchLower);
         if (matchScore < 0) continue;
 
-        const subtitlePieces = [dir || s.cwd];
-        if (s.model) subtitlePieces.push(s.model);
+        const subtitlePieces = [s.last_preview || dir || s.cwd];
+        if (s.last_preview && dir) subtitlePieces.unshift(dir);
+        else if (s.model) subtitlePieces.push(s.model);
         if (s.delegated_by) subtitlePieces.push(`by ${s.delegated_by}`);
 
         const paletteItem: PaletteItem = {
-          id: `sess:${idx.nodeLabel}:${s.id}`,
+          id: `sess:${idx.nodeId}:${s.id}`,
           group: attn && wantAttention ? 'Attention' : 'Sessions',
           title,
           subtitle: subtitlePieces.filter(Boolean).join(' · '),
-          nodeTag: idx.isLocal ? `${idx.nodeLabel} (local)` : idx.nodeLabel,
+          nodeTag: idx.isLocal ? `${idx.nodeId} (local)` : idx.nodeId,
           badges,
           meta: fmtRelativeTime(s.updated_at),
           icon: s.has_pending_approval ? (
@@ -436,7 +328,7 @@ export function CommandPaletteModal({
           ) : (
             <MessageSquare size={15} />
           ),
-          scoreBoost: matchScore + (attn ? attentionRank(s) * 0.2 : 0) + (idx.isLocal ? 4 : 0),
+          scoreBoost: matchScore + (attn ? sessionPriorityRank(s) * 0.2 : 0) + (idx.isLocal ? 4 : 0),
           searchText: searchLower,
           onSelect: () => runAndClose(() => onOpenSession(idx.hostNodeId, s.id)),
         };
@@ -824,7 +716,7 @@ export function CommandPaletteModal({
               type="button"
               className="dsh-icon-btn"
               title="Refresh sessions across all online Hive nodes"
-              onClick={() => void refreshRemoteSessions()}
+              onClick={() => void onRefreshSessions()}
             >
               <RefreshCw size={13} />
             </button>

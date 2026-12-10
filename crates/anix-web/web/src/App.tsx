@@ -14,16 +14,17 @@ import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, type SidebarViewMode } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
 import {
   ackHiveNotification,
   deleteHiveNotification,
+  deleteSession,
   fetchHiveNotifications,
   type NotificationRecordDto,
 } from './api';
-import { useHiveAgents } from './hooks/useHiveAgents';
+import { useClusterSessions } from './hooks/useClusterSessions';
 import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
@@ -74,6 +75,21 @@ export function App() {
   const [settingsTargetNodeId, setSettingsTargetNodeId] = useState<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('providers');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarNodeScope, setSidebarNodeScope] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('anix.sidebar.nodeScope') || '__all__';
+    } catch {
+      return '__all__';
+    }
+  });
+  const [sidebarViewMode, setSidebarViewMode] = useState<SidebarViewMode>(() => {
+    try {
+      const v = window.localStorage.getItem('anix.sidebar.viewMode');
+      return v === 'priority' ? 'priority' : 'projects';
+    } catch {
+      return 'projects';
+    }
+  });
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
@@ -88,7 +104,10 @@ export function App() {
     retryNode,
     toasts,
     switchingSessionId,
+    sendingPrompt,
+    primeTargetSession,
     sendCommand,
+    sendPrompt,
     selectSession,
     markRead,
     loadFullHistory,
@@ -99,14 +118,48 @@ export function App() {
   } = useWorkbench(activeNodeId);
 
   const hiveMesh = useHiveMesh(!authRequired);
-  const { agentsByNode, totalActiveAgents, refreshAgents } = useHiveAgents(
+  const needsClusterPolling =
+    !authRequired &&
+    (activeView === 'hive' ||
+      commandPaletteOpen ||
+      sidebarNodeScope === '__all__' ||
+      sidebarViewMode === 'priority');
+  const {
+    localGatewayId,
+    allClusterSessions,
+    activeAgentsByNode: agentsByNode,
+    totalActiveAgents,
+    syncProgress: clusterSyncProgress,
+    refreshClusterSessions: refreshAgents,
+  } = useClusterSessions(
     hiveMesh.gateways,
-    !authRequired && activeView === 'hive',
+    needsClusterPolling,
     selectedHiveNodeId,
     sessions,
     activeNodeId,
+    hiveMesh.mesh?.local_node_id ?? null,
   );
-  const pendingAgentSessionRef = useRef<{ nodeId: string | null; sessionId: string } | null>(null);
+  const handleChangeSidebarViewMode = useCallback((mode: SidebarViewMode) => {
+    setSidebarViewMode(mode);
+    try {
+      window.localStorage.setItem('anix.sidebar.viewMode', mode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const handleDeleteClusterSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      if (hostNodeId === activeNodeId) {
+        void removeSession(sessionId).catch((e: Error) => pushToast(e.message, 'error'));
+      } else {
+        void deleteSession(sessionId, hostNodeId)
+          .then(() => refreshAgents())
+          .catch((e: Error) => pushToast(e.message, 'error'));
+      }
+    },
+    [activeNodeId, removeSession, refreshAgents, pushToast],
+  );
 
   const refreshNotifications = useCallback(async () => {
     if (authRequired) return;
@@ -202,6 +255,22 @@ export function App() {
     [activeNodeId, hiveMesh.mesh, pushToast],
   );
 
+  const handleChangeSidebarNodeScope = useCallback(
+    (scope: string) => {
+      setSidebarNodeScope(scope);
+      try {
+        window.localStorage.setItem('anix.sidebar.nodeScope', scope);
+      } catch {
+        // ignore storage quota errors
+      }
+      if (scope !== '__all__') {
+        const nextNodeId = scope === localGatewayId ? null : scope;
+        handleSwitchNode(nextNodeId);
+      }
+    },
+    [localGatewayId, handleSwitchNode],
+  );
+
   const handleChatOnNode = useCallback(
     (nodeId: string | null) => {
       handleSwitchNode(nodeId);
@@ -216,23 +285,15 @@ export function App() {
         selectSession(sessionId);
         handleChangeView('chat');
       } else {
-        pendingAgentSessionRef.current = { nodeId: hostNodeId, sessionId };
+        // Prime the exact target session BEFORE switching nodes so `ws.onopen` subscribes
+        // directly to `sessionId` without flashing the node's default session first.
+        primeTargetSession(hostNodeId, sessionId);
         handleSwitchNode(hostNodeId);
         handleChangeView('chat');
       }
     },
-    [activeNodeId, selectSession, handleSwitchNode, handleChangeView],
+    [activeNodeId, selectSession, primeTargetSession, handleSwitchNode, handleChangeView],
   );
-
-  useEffect(() => {
-    const pending = pendingAgentSessionRef.current;
-    if (!pending) return;
-    if (pending.nodeId !== activeNodeId) return;
-    if (sessions.some((s) => s.id === pending.sessionId)) {
-      pendingAgentSessionRef.current = null;
-      selectSession(pending.sessionId);
-    }
-  }, [activeNodeId, sessions, selectSession]);
 
   const recentDirs = useMemo(() => {
     const seen = new Set<string>();
@@ -334,17 +395,11 @@ export function App() {
   ]);
 
   const handleSend = useCallback(
-    (text: string, mediaIds: string[] = []): boolean => {
+    async (text: string, mediaIds: string[] = []): Promise<boolean> => {
       if (!snapshot) return false;
-      return sendCommand({
-        type: 'send_prompt',
-        session_id: snapshot.session_id,
-        worker_id: snapshot.focused_worker,
-        text,
-        media_ids: mediaIds,
-      });
+      return sendPrompt(snapshot.session_id, snapshot.focused_worker, text, mediaIds);
     },
-    [sendCommand, snapshot],
+    [sendPrompt, snapshot],
   );
 
   const isHero = Boolean(
@@ -616,6 +671,7 @@ export function App() {
         setNewModalTab('new');
         setNewModalOpen(true);
       }}
+      sending={sendingPrompt}
       onSend={handleSend}
       onSlashCommand={handleSlashCommand}
       onInterrupt={() => {
@@ -669,24 +725,33 @@ export function App() {
         onChangeView={handleChangeView}
         hiveOnlineCount={hiveOnlineCount}
         activeNodeId={activeLightNodeId ?? activeNodeId}
+        localGatewayId={localGatewayId}
+        gateways={hiveMesh.gateways}
+        sidebarNodeScope={sidebarNodeScope}
+        onChangeSidebarNodeScope={handleChangeSidebarNodeScope}
+        sidebarViewMode={sidebarViewMode}
+        onChangeSidebarViewMode={handleChangeSidebarViewMode}
+        clusterSessions={allClusterSessions}
+        syncProgress={clusterSyncProgress}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onSwitchLocalNode={() => handleSwitchNode(null)}
         host={host}
-        sessions={sessions}
         activeSessionId={activeLightNode ? null : (snapshot?.session_id ?? null)}
         switchingSessionId={switchingSessionId}
-        onSelectSession={(id) => {
+        onSelectClusterSession={(hostNodeId, sid) => {
           setActiveLightNodeId(null);
-          selectSession(id);
+          handleOpenAgentSession(hostNodeId, sid);
         }}
-        onOpenNewModal={(cwd) => {
+        onOpenNewModal={(cwd, hostNodeId) => {
           setActiveLightNodeId(null);
+          if (hostNodeId !== undefined && hostNodeId !== activeNodeId) {
+            handleSwitchNode(hostNodeId);
+          }
           setNewModalTab('new');
           setNewModalCwd(cwd ?? null);
           setNewModalOpen(true);
         }}
-        onDeleteSession={(id) => {
-          void removeSession(id).catch((e: Error) => pushToast(e.message, 'error'));
-        }}
+        onDeleteClusterSession={handleDeleteClusterSession}
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
@@ -817,6 +882,20 @@ export function App() {
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             />
 
+            {(switchingSessionId !== null || wsStatus === 'reconnecting') && snapshot && (
+              <div className="dsh-loading-strip" role="status" aria-live="polite">
+                <div className="dsh-loading-bar" />
+                <div className="dsh-switching-pill">
+                  <Loader2 size={12} className="dsh-spin" />
+                  <span>
+                    {switchingSessionId
+                      ? `Loading session${activeNodeId ? ` on ${activeNodeId}` : ''}…`
+                      : `Reconnecting${activeNodeId ? ` to ${activeNodeId}` : ''}…`}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {!snapshot ? (
               <div className="dsh-hero-root">
                 {nodeError ? (
@@ -899,13 +978,20 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--dsw-alias-label-tertiary)' }}>
-                    <Loader2 size={16} className="dsh-spin" />
-                    <span>
-                      {activeNodeId
-                        ? `Connecting to ${activeNodeId}…`
-                        : 'Connecting to Anix Workbench…'}
-                    </span>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, color: 'var(--dsw-alias-label-tertiary)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Loader2 size={16} className="dsh-spin" />
+                      <span>
+                        {switchingSessionId
+                          ? `Loading session${activeNodeId ? ` on ${activeNodeId}` : ''}…`
+                          : activeNodeId
+                            ? `Connecting to ${activeNodeId}…`
+                            : 'Connecting to Anix Workbench…'}
+                      </span>
+                    </div>
+                    {wsStatus === 'reconnecting' && (
+                      <span style={{ fontSize: 11.5 }}>Network slow or reconnecting — retrying automatically…</span>
+                    )}
                   </div>
                 )}
               </div>
@@ -1067,9 +1153,10 @@ export function App() {
         activeView={activeView}
         activeNodeId={activeNodeId}
         activeSessionId={snapshot?.session_id ?? null}
-        localNodeId={hiveMesh.mesh?.local_node_id ?? null}
         gateways={hiveMesh.gateways}
-        currentSessions={sessions}
+        clusterSessions={allClusterSessions}
+        syncProgress={clusterSyncProgress}
+        onRefreshSessions={refreshAgents}
         unreadNotifications={unreadNotifications}
         themePref={themePref}
         supportsWalTree={Boolean(snapshot?.capabilities.supports_wal_tree)}
