@@ -35,6 +35,19 @@ pub struct ActiveToolSnapshot {
     pub elapsed_ms: u64,
 }
 
+/// Serializable snapshot of a running sub-agent (`asub` or legacy supervisor) for WebUI / Desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSubagentSnapshot {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub agent: String,
+    pub model: String,
+    pub task: String,
+    pub is_async: bool,
+    pub elapsed_ms: u64,
+}
+
 /// Serializable telemetry & status snapshot for one supervised worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerSnapshot {
@@ -65,6 +78,8 @@ pub struct WorkerSnapshot {
     pub queued_steering_count: usize,
     pub active_holds_count: usize,
     pub active_subagents_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_subagents: Vec<ActiveSubagentSnapshot>,
 }
 
 /// Complete serializable snapshot of one open workbench session.
@@ -86,6 +101,14 @@ pub struct SessionSnapshot {
     pub draft_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
     pub workers: Vec<WorkerSnapshot>,
     pub pending_approvals: Vec<ApprovalSummary>,
     #[serde(default)]
@@ -107,6 +130,14 @@ pub struct SessionListItem {
     pub acp_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
     pub turn_count: usize,
     pub is_open: bool,
     pub is_busy: bool,
@@ -154,6 +185,8 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub acp_profile: Option<String>,
     #[serde(default)]
     pub acp_resume_session: Option<String>,
@@ -163,6 +196,19 @@ pub struct CreateSessionRequest {
     pub policy: Option<ApprovalPolicy>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub delegated_by: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_repo_root: Option<String>,
+    /// When `true`, open the session in the background without changing the host's focused session.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// Discovered external agent session (Antigravity / Claude Code / Codex) for native ACP `session/load`.

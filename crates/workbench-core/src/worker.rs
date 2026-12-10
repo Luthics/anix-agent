@@ -73,6 +73,7 @@ pub struct WorkerSpec {
     pub acp_mux_sock: Option<PathBuf>,
     /// Optional local Hive gateway inbox injected as `ANIX_HIVE` into every spawned worker.
     pub hive_inbox: Option<PathBuf>,
+    pub host_web_sock: Option<PathBuf>,
 }
 
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.
@@ -600,6 +601,9 @@ impl WorkerHandle {
         if let Some(ref hive_inbox) = spec.hive_inbox {
             cmd.env("ANIX_HIVE", hive_inbox);
         }
+        if let Some(ref web_sock) = spec.host_web_sock {
+            cmd.env("ANIX_HOST_WEB_SOCK", web_sock);
+        }
 
         #[cfg(windows)]
         {
@@ -917,6 +921,7 @@ impl WorkerHandle {
                 acp_mode: None,
                 acp_mux_sock: None,
                 hive_inbox: None,
+                host_web_sock: None,
             },
             child: None,
             child_tree: None,
@@ -1445,6 +1450,7 @@ mod tests {
             acp_mode: None,
             acp_mux_sock: None,
             hive_inbox: None,
+            host_web_sock: None,
         };
         let main_spec = base_spec(
             "main",

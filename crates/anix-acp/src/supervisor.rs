@@ -1039,6 +1039,19 @@ impl Supervisor {
         self.shutdown.store(true, Ordering::SeqCst);
         self.cancel_all();
         let _ = fs::remove_file(&self.ctl_sock_path);
+        let has_worktree = self
+            .state
+            .0
+            .lock()
+            .map(|g| {
+                g.children
+                    .values()
+                    .any(|c| c.workspace == WorkspaceMode::Worktree)
+            })
+            .unwrap_or(false);
+        if !has_worktree {
+            let _ = fs::remove_dir_all(&self.runs_dir);
+        }
     }
 
     fn emit_subagent_trace(&self, payload: Value) {
@@ -1231,6 +1244,7 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
         false,
         false,
     )?;
+    *params.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = proc.pid();
 
     // In `worktree` mode, forward permissions to the human via `approve.sock` (tagged with child_id).
     // In `readonly` mode, enforce ReadOnly directly without nagging the user.

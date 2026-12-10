@@ -972,6 +972,8 @@ export function App() {
             onChangeTab={setInspectorTab}
             onClose={() => setInspectorTab(null)}
             snapshot={snapshot}
+            sessions={sessions}
+            onSelectSession={selectSession}
             onOpenFullHive={() => handleChangeView('hive')}
             onRewindLeaf={(leaf_id) => {
               if (!snapshot) return;

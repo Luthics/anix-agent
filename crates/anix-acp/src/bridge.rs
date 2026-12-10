@@ -231,55 +231,78 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(12);
+    let host_web_sock = std::env::var("ANIX_HOST_WEB_SOCK")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let supervisor = if opts.enable_orchestrator_mcp && depth < max_depth {
-        let trace_sub = trace.clone();
-        match Supervisor::start(SupervisorConfig {
-            root_worker_id: opts.worker_id.clone(),
-            cwd: opts.cwd.clone(),
-            approve_ipc: opts.approve_ipc.clone(),
-            depth,
-            max_depth,
-            max_concurrency,
-            max_spawns,
-            on_trace: Some(Arc::new(move |payload| {
-                trace_sub.emit("subagent_update", payload);
-            })),
-        }) {
-            Ok(sup) => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut mcp_env = vec![
-                        EnvVarSpec {
-                            name: "ANIX_ACP_CTL".to_owned(),
-                            value: sup.ctl_socket_path().display().to_string(),
-                        },
-                        EnvVarSpec {
-                            name: "ANIX_ACP_DEPTH".to_owned(),
-                            value: depth.to_string(),
-                        },
-                    ];
-                    if let Ok(sid) = std::env::var("ANIX_SESSION_ID")
-                        && !sid.trim().is_empty()
-                    {
-                        mcp_env.push(EnvVarSpec {
-                            name: "ANIX_SESSION_ID".to_owned(),
-                            value: sid.trim().to_owned(),
+        if let Some(web_sock) = host_web_sock {
+            // Daemon-backed static MCP server: identical command/args/env across EVERY session
+            // sharing `AcpMuxPool`, preventing `agy` from hashing duplicate `anix_<hex>` servers
+            // and routing all delegations into first-class Workbench sessions visible in WebUI/Hive.
+            if let Ok(exe) = std::env::current_exe() {
+                effective_mcp_servers.push(McpServerSpec {
+                    name: "anix".to_owned(),
+                    command: exe.display().to_string(),
+                    args: vec!["acp".to_owned(), "mcp".to_owned()],
+                    env: vec![EnvVarSpec {
+                        name: "ANIX_HOST_WEB_SOCK".to_owned(),
+                        value: web_sock,
+                    }],
+                });
+            }
+            None
+        } else {
+            let trace_sub = trace.clone();
+            match Supervisor::start(SupervisorConfig {
+                root_worker_id: opts.worker_id.clone(),
+                cwd: opts.cwd.clone(),
+                approve_ipc: opts.approve_ipc.clone(),
+                depth,
+                max_depth,
+                max_concurrency,
+                max_spawns,
+                on_trace: Some(Arc::new(move |payload| {
+                    trace_sub.emit("subagent_update", payload);
+                })),
+            }) {
+                Ok(sup) => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let mut mcp_env = vec![
+                            EnvVarSpec {
+                                name: "ANIX_ACP_CTL".to_owned(),
+                                value: sup.ctl_socket_path().display().to_string(),
+                            },
+                            EnvVarSpec {
+                                name: "ANIX_ACP_DEPTH".to_owned(),
+                                value: depth.to_string(),
+                            },
+                        ];
+                        if let Ok(sid) = std::env::var("ANIX_SESSION_ID")
+                            && !sid.trim().is_empty()
+                        {
+                            mcp_env.push(EnvVarSpec {
+                                name: "ANIX_SESSION_ID".to_owned(),
+                                value: sid.trim().to_owned(),
+                            });
+                        }
+                        effective_mcp_servers.push(McpServerSpec {
+                            name: "anix".to_owned(),
+                            command: exe.display().to_string(),
+                            args: vec!["acp".to_owned(), "mcp".to_owned()],
+                            env: mcp_env,
                         });
                     }
-                    effective_mcp_servers.push(McpServerSpec {
-                        name: "anix".to_owned(),
-                        command: exe.display().to_string(),
-                        args: vec!["acp".to_owned(), "mcp".to_owned()],
-                        env: mcp_env,
-                    });
+                    Some(sup)
                 }
-                Some(sup)
-            }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("orchestrator supervisor disabled: {err}") }),
-                );
-                None
+                Err(err) => {
+                    trace.emit(
+                        "warning",
+                        json!({ "message": format!("orchestrator supervisor disabled: {err}") }),
+                    );
+                    None
+                }
             }
         }
     } else {

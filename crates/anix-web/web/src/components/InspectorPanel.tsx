@@ -21,6 +21,7 @@ import type {
   ContextBreakdownDto,
   DiffResponse,
   HiveStatusResponse,
+  SessionListItem,
   SessionSnapshot,
   WalTreeNodeDto,
   WalTreeResponse,
@@ -35,6 +36,8 @@ interface InspectorPanelProps {
   onChangeTab: (tab: InspectorTab) => void;
   onClose: () => void;
   snapshot: SessionSnapshot | null;
+  sessions?: SessionListItem[];
+  onSelectSession?: (id: string) => void;
   onRewindLeaf: (leafId: number) => void;
   onForkLeaf: (leafId?: number) => void;
   onSpawnWorker: (prompt: string, worktree: boolean, fork: boolean) => void;
@@ -58,6 +61,8 @@ export function InspectorPanel({
   onChangeTab,
   onClose,
   snapshot,
+  sessions = [],
+  onSelectSession,
   onRewindLeaf,
   onForkLeaf,
   onSpawnWorker,
@@ -675,6 +680,140 @@ export function InspectorPanel({
                       )}
                     </div>
                   )}
+
+                  {snapshot && (() => {
+                    const childSessions = sessions.filter(
+                      (s) => s.parent_session_id === snapshot.session_id,
+                    );
+                    const liveSubs = snapshot.workers.flatMap((w) => w.active_subagents ?? []);
+                    const parentId = snapshot.parent_session_id;
+                    if (!parentId && childSessions.length === 0 && liveSubs.length === 0) {
+                      return null;
+                    }
+                    return (
+                      <div
+                        style={{
+                          padding: 14,
+                          borderRadius: 'var(--dsw-radius-lg)',
+                          border: '0.5px solid var(--dsw-alias-border-l2)',
+                          background: 'var(--dsw-alias-markdown-code-block)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 13, fontWeight: 500 }}>
+                          Subagents &amp; Lineage ({childSessions.length + liveSubs.length})
+                        </div>
+                        {parentId && (
+                          <button
+                            type="button"
+                            className="dsh-starter-pill"
+                            style={{ alignSelf: 'flex-start', fontSize: 12 }}
+                            onClick={() => onSelectSession?.(parentId)}
+                          >
+                            ← Parent: {parentId}
+                          </button>
+                        )}
+                        {snapshot.worktree_branch && (
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              fontFamily: 'var(--ds-font-family-code)',
+                              color: 'var(--dsw-alias-label-secondary)',
+                            }}
+                          >
+                            worktree: {snapshot.worktree_branch}
+                          </div>
+                        )}
+                        {childSessions.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => onSelectSession?.(c.id)}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              padding: '6px 8px',
+                              borderRadius: 'var(--dsw-radius-sm)',
+                              border: '0.5px solid var(--dsw-alias-border-l2)',
+                              background: 'var(--dsw-alias-bg-base)',
+                              color: 'var(--dsw-alias-label-primary)',
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {c.title}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontFamily: 'var(--ds-font-family-code)',
+                                color: c.is_busy
+                                  ? 'var(--dsw-alias-state-business-primary)'
+                                  : 'var(--dsw-alias-label-tertiary)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {c.is_busy ? 'running' : c.acp_profile || 'anix'}
+                            </span>
+                          </button>
+                        ))}
+                        {liveSubs.map((sub) => (
+                          <div
+                            key={sub.id}
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 2,
+                              padding: '6px 8px',
+                              borderRadius: 'var(--dsw-radius-sm)',
+                              border: '0.5px solid var(--dsw-alias-border-l2)',
+                              background: 'var(--dsw-alias-bg-base)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                fontFamily: 'var(--ds-font-family-code)',
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <span>
+                                {sub.id} · {sub.agent}
+                              </span>
+                              <span style={{ color: 'var(--dsw-alias-state-business-primary)' }}>
+                                {Math.round(sub.elapsed_ms / 1000)}s
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: 'var(--dsw-alias-label-secondary)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {sub.task}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
 
                   {snapshot?.capabilities.supports_worktree_isolation && (
                     <div

@@ -15,10 +15,10 @@ pub use paths::{
     resolve_command_on_path, resolve_exe_candidate,
 };
 pub use protocol::{
-    ActiveToolSnapshot, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
-    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HOST_CAPABILITIES,
-    HostFrame, HostInfo, PROTOCOL_VERSION, ServerEvent, SessionListItem, SessionSnapshot,
-    UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
+    ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,
+    CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto,
+    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, ServerEvent, SessionListItem,
+    SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,

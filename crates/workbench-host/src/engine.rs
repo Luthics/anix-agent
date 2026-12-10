@@ -370,6 +370,14 @@ impl WorkbenchEngine {
         }
     }
 
+    /// Record the daemon's internal `host.web.sock` path so all spawned ACP bridges inherit
+    /// `ANIX_HOST_WEB_SOCK` and advertise one static, session-invariant `"anix"` MCP server.
+    pub fn set_host_web_sock(&self, web_sock: PathBuf) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.host.host_web_sock = Some(web_sock);
+        }
+    }
+
     /// Resolved `anix` binary path configured on this engine.
     pub fn anix_bin(&self) -> PathBuf {
         self.inner
@@ -1173,6 +1181,10 @@ impl WorkbenchEngine {
                             acp_profile: sess.meta.acp_profile.clone(),
                             acp_session_id: sess.meta.acp_session_id.clone(),
                             import_source: effective_import_source(&sess.meta),
+                            parent_session_id: sess.meta.parent_session_id.clone(),
+                            delegated_by: sess.meta.delegated_by.clone(),
+                            workspace_mode: sess.meta.workspace_mode.clone(),
+                            worktree_branch: sess.meta.worktree_branch.clone(),
                             turn_count: 0,
                             is_open: true,
                             is_busy,
@@ -1208,6 +1220,10 @@ impl WorkbenchEngine {
                 acp_profile: item.meta.acp_profile,
                 acp_session_id: item.meta.acp_session_id,
                 import_source,
+                parent_session_id: item.meta.parent_session_id,
+                delegated_by: item.meta.delegated_by,
+                workspace_mode: item.meta.workspace_mode,
+                worktree_branch: item.meta.worktree_branch,
                 turn_count: item.turn_count,
                 is_open: open.is_some(),
                 is_busy: open.is_some_and(|o| o.is_busy),
@@ -1482,7 +1498,8 @@ impl WorkbenchEngine {
         };
 
         let is_acp = req.acp_profile.is_some();
-        let (dir, mut meta, persisted) = if is_acp {
+        let is_delegated = req.parent_session_id.is_some() || req.delegated_by.is_some();
+        let (dir, mut meta, persisted) = if is_acp || is_delegated {
             let (d, m) = guard
                 .host
                 .store
@@ -1502,6 +1519,44 @@ impl WorkbenchEngine {
                 meta.cwd = p;
             }
         }
+        if let Some(eff) = req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        {
+            meta.reasoning_effort = Some(eff.to_owned());
+        }
+        meta.parent_session_id = req
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.delegated_by = req
+            .delegated_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.workspace_mode = req
+            .workspace_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.worktree_branch = req
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.worktree_repo_root = req
+            .worktree_repo_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             meta.title = t;
         }
@@ -1536,9 +1591,14 @@ impl WorkbenchEngine {
             if meta.title == "New session" {
                 meta.title = format!("[acp:{prof}] New session");
             }
+        }
+        if persisted {
             let _ = save_session_meta(&dir, &meta);
         }
 
+        let prev_active_id = req
+            .background
+            .then(|| guard.host.active_session_id().to_owned());
         let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
         let init_max = meta
             .last_context_max_tokens
@@ -1554,7 +1614,7 @@ impl WorkbenchEngine {
             always_allowed,
             acp_replay_pending,
         );
-        let id = guard.host.open_session(sess, true);
+        let id = guard.host.open_session(sess, !req.background);
         guard.host.refresh_active_draft_defaults();
         if let Some(ref prof) = req.acp_profile {
             let s = guard.host.session_mut(&id).unwrap();
@@ -1566,6 +1626,9 @@ impl WorkbenchEngine {
             }
             s.draft_max_tokens = s.meta.last_context_max_tokens.unwrap_or(0);
             if let Err(err) = spawn_main_worker_locked(&mut guard, &id) {
+                if let Some(ref prev) = prev_active_id {
+                    guard.host.focus_session(prev);
+                }
                 return Err(format!("failed to start ACP `{prof}` worker: {err}"));
             }
             if let Some(ref tel) = acp_telemetry
@@ -1582,6 +1645,9 @@ impl WorkbenchEngine {
                     w.total_turns = tel.turn_count as u64;
                 }
             }
+        }
+        if let Some(ref prev) = prev_active_id {
+            guard.host.focus_session(prev);
         }
         let snap = guard.host.session(&id).unwrap().snapshot(Instant::now());
         drop(guard);
@@ -1631,7 +1697,19 @@ impl WorkbenchEngine {
         if let Some(mut closed) = guard.host.close_session(session_id) {
             closed.shutdown_all_workers();
         }
-        if let Some((dir, _)) = guard.host.store.find_session(session_id) {
+        if let Some((dir, meta)) = guard.host.store.find_session(session_id) {
+            if meta.worktree_branch.is_some()
+                && let Some(ref repo_root) = meta.worktree_repo_root
+                && meta.cwd != *repo_root
+                && meta.cwd.is_dir()
+            {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo_root)
+                    .args(["worktree", "remove", "--force"])
+                    .arg(&meta.cwd)
+                    .output();
+            }
             guard
                 .host
                 .store
@@ -1641,6 +1719,102 @@ impl WorkbenchEngine {
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(())
+    }
+
+    /// Look up the `(cwd, approval_policy)` of an existing session (open or on disk).
+    pub fn session_cwd_and_policy(&self, session_id: &str) -> Option<(PathBuf, ApprovalPolicy)> {
+        let guard = self.inner.lock().unwrap();
+        if let Some(sess) = guard.host.session(session_id) {
+            return Some((sess.meta.cwd.clone(), sess.approvals.policy));
+        }
+        guard
+            .host
+            .store
+            .find_session(session_id)
+            .map(|(_, meta)| (meta.cwd, meta.approval_policy))
+    }
+
+    /// Return a structured delegation status snapshot for a managed Workbench session
+    /// (used by MCP `delegate` / `send` / `wait` / `cancel` and `anix-agent session wait`).
+    pub fn session_delegation_status(&self, session_id: &str) -> Result<serde_json::Value, String> {
+        let now = Instant::now();
+        let snap = self.open_or_get_session(session_id)?;
+        let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
+        let is_busy = main_w.is_some_and(|w| w.busy);
+        let turns = main_w.map(|w| w.total_turns).unwrap_or(0);
+        let last_exit = main_w.and_then(|w| w.last_exit_code);
+        let profile = match &snap.capabilities.kind {
+            workbench_proto::BackendKind::Acp { profile } => profile.clone(),
+            workbench_proto::BackendKind::NativeAnix => "anix".to_owned(),
+        };
+        let model = main_w
+            .map(|w| w.model.clone())
+            .filter(|m| !m.is_empty() && m != "default")
+            .unwrap_or_else(|| snap.draft_model.clone());
+        let status = if is_busy {
+            "running"
+        } else if last_exit.is_some_and(|c| c != 0) {
+            "error"
+        } else {
+            "done"
+        };
+
+        // Extract latest assistant message text for concise parent consumption.
+        let mut summary: Option<String> = None;
+        for item in snap.timeline.items.iter().rev() {
+            if let workbench_proto::TimelineItemKind::AssistantMessage { text, .. } = &item.kind
+                && !text.trim().is_empty()
+            {
+                let trimmed = text.trim();
+                let max_chars = 12_000;
+                let out = if trimmed.chars().count() > max_chars {
+                    let prefix: String = trimmed.chars().take(max_chars).collect();
+                    format!(
+                        "{prefix}\n… [truncated; read full session `{}`]",
+                        snap.session_id
+                    )
+                } else {
+                    trimmed.to_owned()
+                };
+                summary = Some(out);
+                break;
+            }
+        }
+
+        let diffstat = if snap.workspace_mode.as_deref() == Some("worktree") && snap.cwd.is_dir() {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&snap.cwd)
+                .args(["diff", "--stat", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let _ = now;
+        Ok(serde_json::json!({
+            "id": snap.session_id,
+            "profile": profile,
+            "workspace": snap.workspace_mode.clone().unwrap_or_else(|| "readonly".to_owned()),
+            "status": status,
+            "turns": turns,
+            "resumable": true,
+            "session_id": snap.session_id,
+            "acp_session_id": snap.capabilities.external_session_id,
+            "parent_session_id": snap.parent_session_id,
+            "cwd": snap.cwd.display().to_string(),
+            "branch": snap.worktree_branch,
+            "model": model,
+            "summary": summary,
+            "diffstat": diffstat,
+            "has_pending_approval": !snap.pending_approvals.is_empty(),
+            "has_pending_elicitation": !snap.pending_elicitations.is_empty(),
+            "usage": main_w.map(|w| w.session_usage),
+        }))
     }
 
     pub fn get_wal_tree(

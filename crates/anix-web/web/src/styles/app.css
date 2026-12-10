@@ -5040,3 +5040,66 @@ body[data-ds-dark-theme] {
     max-width: 96%;
   }
 }
+
+
+/* ─────────────────────────────── Sidebar Tree Sub-Sessions ─────────────────────────────── */
+
+.dsh-session-tree-node {
+  display: flex;
+  flex-direction: column;
+}
+
+.dsh-session-children {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--dsw-alias-border-l2);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dsh-session-row.child {
+  font-size: 12.5px;
+  min-height: 30px;
+}
+
+.dsh-tree-caret-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dsh-tree-caret-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.dsh-sub-chip,
+.dsh-sub-count-chip {
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: var(--ds-font-family-code);
+  padding: 1px 5px;
+  border-radius: var(--dsw-radius-xs);
+  flex-shrink: 0;
+}
+
+.dsh-sub-chip {
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.dsh-sub-count-chip {
+  background: var(--dsw-alias-markdown-code-block);
+  color: var(--dsw-alias-label-secondary);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+}

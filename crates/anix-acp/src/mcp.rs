@@ -4,8 +4,9 @@
 //! Acts purely as a thin JSON-RPC 2.0 stdio <-> `ANIX_ACP_CTL` UDS proxy to the parent
 //! `anix-acp bridge` Supervisor. Never writes diagnostics to `stdout` (JSON-RPC only).
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -21,6 +22,11 @@ pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
     });
+    let host_web_sock = if ctl_sock.is_none() {
+        resolve_host_web_sock()
+    } else {
+        None
+    };
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -77,7 +83,8 @@ pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let (text, is_error) = handle_tool_call(ctl_sock.as_deref(), name, args);
+                let (text, is_error) =
+                    handle_tool_call(host_web_sock.as_deref(), ctl_sock.as_deref(), name, args);
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -116,9 +123,9 @@ fn build_mcp_instructions() -> String {
         .unwrap_or_default();
     format!(
         "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
-         - Local heterogeneous subagents: use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `cancel`).\n\
+         - Delegated subagents (local or remote Hive node): use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `cancel`). Delegated agents run as first-class Workbench sessions visible in WebUI/Hive; pass `cwd` explicitly when working in a specific repo, and optional `node` for cross-machine delegation.\n\
          - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
-         - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send <id> \"<msg>\"` (use `--notify` to report passively without interrupting)."
+         - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send <id> \"<msg>\"` (use `--notify` to report passively without interrupting), `anix-agent session [--node <peer>] create|wait|cancel`."
     )
 }
 
@@ -126,7 +133,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_agents",
-            "description": "List available heterogeneous coding agents managed by Anix (e.g. `codex`, `agy`, `claude`, `gemini`, and native `anix`), including installation status, native models, remaining delegation budget, and supported workspace modes. Use this before delegating across different CLI agents.",
+            "description": "List available coding agents (`codex`, `agy`, `claude`, `gemini`, native `anix`) and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -135,7 +142,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "delegate",
-            "description": "Start a new delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`). Use this for cross-vendor / heterogeneous delegation (use your own native subagent tool for same-vendor tasks). Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}`. Once finished, you can continue the SAME conversation (preserving full history & worktree) via `send(id, message)`.",
+            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as a first-class Anix Workbench session visible in WebUI, CLI, and Hive topology. Supports local or remote Hive `node`. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -146,6 +153,22 @@ fn tool_definitions() -> Value {
                     "task": {
                         "type": "string",
                         "description": "Self-contained task instructions (goal, constraints, expected output)."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Target working directory path (recommended: pass the repository/project root explicitly)."
+                    },
+                    "node": {
+                        "type": "string",
+                        "description": "Optional remote Hive node ID (from `list_agents`) to run this subagent on another machine."
+                    },
+                    "parent_session_id": {
+                        "type": "string",
+                        "description": "Optional parent Workbench session ID (auto-inferred when omitted)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short title shown in WebUI sidebar tree."
                     },
                     "workspace": {
                         "type": "string",
@@ -175,13 +198,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `main.1`), resuming its exact prior conversation history (via ACP `session/load` or native `anix` Tree WAL) and reusing its same worktree/workspace. Waits up to `wait_s` seconds (default 45s).",
+            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), resuming its exact conversation history and workspace. Waits up to `wait_s` seconds (default 45s).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "Existing subagent ID returned by `delegate` (e.g. `main.1`)."
+                        "description": "Existing subagent ID returned by `delegate` (local `s-...` or remote `<node>:s-...`)."
                     },
                     "message": {
                         "type": "string",
@@ -197,14 +220,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "wait",
-            "description": "Wait for one or more delegated Anix subagents to finish (returns as soon as any completes or when `timeout_s` elapses).",
+            "description": "Wait for one or more delegated Anix subagents to finish (supports both local `s-...` and remote `<node>:s-...` IDs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "ids": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Subagent IDs returned by `delegate` (omit or pass [] to wait on any active subagent)."
+                        "description": "Subagent IDs returned by `delegate` (omit or pass [] to wait on any active delegated session)."
                     },
                     "timeout_s": {
                         "type": "integer",
@@ -216,7 +239,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "cancel",
-            "description": "Cancel a running delegated Anix subagent by ID.",
+            "description": "Cancel/interrupt a running delegated Anix subagent by ID (local `s-...` or remote `<node>:s-...`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -231,7 +254,87 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn handle_tool_call(ctl_sock: Option<&Path>, name: &str, args: Value) -> (String, bool) {
+fn resolve_host_web_sock() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("ANIX_HOST_WEB_SOCK") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| workbench_proto::discover_home_dir().map(|h| h.join(".local").join("state")))?;
+    let default_sock = state_home.join("anix-agent").join("host.web.sock");
+    default_sock.exists().then_some(default_sock)
+}
+
+fn parse_node_target(raw_id: &str) -> (Option<&str>, &str) {
+    let trimmed = raw_id.trim();
+    if let Some((node, sid)) = trimmed.split_once(':')
+        && node.len() >= 2
+        && !sid.is_empty()
+        && !node.contains('/')
+        && !node.contains('\\')
+        && !node.chars().any(char::is_whitespace)
+    {
+        return (Some(node), sid);
+    }
+    (None, trimmed)
+}
+
+fn daemon_node_prefix(node: Option<&str>) -> String {
+    match node
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+    {
+        Some(n) => format!("/api/nodes/{n}"),
+        None => String::new(),
+    }
+}
+
+fn decorate_remote_snapshot(val: &mut Value, node: Option<&str>) {
+    let Some(n) = node
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+    else {
+        return;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(sid) = obj.get("id").and_then(Value::as_str).map(str::to_owned)
+            && !sid.contains(':')
+        {
+            obj.insert("id".to_owned(), json!(format!("{n}:{sid}")));
+        }
+        obj.insert("node".to_owned(), json!(n));
+    }
+}
+
+fn handle_tool_call(
+    host_web_sock: Option<&Path>,
+    ctl_sock: Option<&Path>,
+    name: &str,
+    args: Value,
+) -> (String, bool) {
+    // 1. Preferred: daemon-backed Workbench delegation (first-class sessions + cross-node Hive).
+    if let Some(web_sock) = host_web_sock {
+        match handle_daemon_tool_call(web_sock, name, args.clone()) {
+            Ok(val) => {
+                return (
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
+                    false,
+                );
+            }
+            Err(err) => {
+                // Only fall back when the local daemon socket itself is unreachable.
+                if !err.starts_with("IPC_CONNECT:") {
+                    return (err, true);
+                }
+            }
+        }
+    }
+
+    // 2. Legacy per-bridge Supervisor UDS (used by standalone `anix-acp bridge` & tests).
     if let Some(sock) = ctl_sock {
         match query_supervisor_uds(sock, name, args.clone()) {
             Ok(val) => {
@@ -342,6 +445,286 @@ fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, S
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid supervisor response: {e}"))
 }
 
+fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "list_agents" => {
+            let mut nodes = Vec::new();
+            if let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/hive/mesh", None, 10)
+                && let Ok(mesh) = serde_json::from_str::<Value>(&body)
+                && let Some(arr) = mesh.get("nodes").and_then(Value::as_array)
+            {
+                for n in arr {
+                    let kind = n.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let online = n.get("online").and_then(Value::as_bool).unwrap_or(false);
+                    let wb = n
+                        .get("workbench_available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if kind == "gateway" && online && wb {
+                        nodes.push(json!({
+                            "id": n.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "is_local": n.get("is_local").and_then(Value::as_bool).unwrap_or(false),
+                            "os": n.get("os").and_then(Value::as_str),
+                            "arch": n.get("arch").and_then(Value::as_str),
+                            "latency_ms": n.get("ewma_latency_ms").and_then(Value::as_f64).map(|v| v.round() as u64),
+                        }));
+                    }
+                }
+            }
+            Ok(json!({
+                "mode": "workbench_daemon",
+                "agents": discover_agents(),
+                "nodes": nodes,
+                "workspace_modes": ["readonly", "worktree"],
+            }))
+        }
+        "delegate" => {
+            let node = args
+                .get("node")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+            let wait_s = args
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(45)
+                .clamp(1, 120);
+            let mut payload = args.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("delegated_by".to_owned(), json!("mcp:anix"));
+            }
+            let prefix = daemon_node_prefix(node);
+            let path = format!("{prefix}/api/sessions/delegate");
+            let body_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            let (status, resp_body) =
+                daemon_ipc_json(web_sock, "POST", &path, Some(&body_str), wait_s + 25)?;
+            let mut parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            decorate_remote_snapshot(&mut parsed, node);
+            Ok(parsed)
+        }
+        "send" => {
+            let raw_id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`id` is required".to_owned())?;
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`message` must not be empty".to_owned())?;
+            let wait_s = args
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(45)
+                .clamp(1, 120);
+            let (node, sid) = parse_node_target(raw_id);
+            let prefix = daemon_node_prefix(node);
+            let path = format!("{prefix}/api/sessions/{sid}/send");
+            let payload = json!({
+                "text": message,
+                "wait_s": wait_s,
+            })
+            .to_string();
+            let (status, resp_body) =
+                daemon_ipc_json(web_sock, "POST", &path, Some(&payload), wait_s + 25)?;
+            let mut parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            decorate_remote_snapshot(&mut parsed, node);
+            Ok(parsed)
+        }
+        "wait" => {
+            let timeout_s = args
+                .get("timeout_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(45)
+                .clamp(1, 120);
+            let mut ids: Vec<String> = args
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty()
+                && let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 10)
+                && let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body)
+            {
+                for item in arr {
+                    let is_busy = item
+                        .get("is_busy")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_del = item.get("delegated_by").is_some_and(|v| !v.is_null())
+                        || item.get("parent_session_id").is_some_and(|v| !v.is_null());
+                    if is_busy
+                        && is_del
+                        && let Some(sid) = item.get("id").and_then(Value::as_str)
+                    {
+                        ids.push(sid.to_owned());
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return Ok(json!({ "children": [], "note": "no active delegated sessions" }));
+            }
+            let deadline = Instant::now() + Duration::from_secs(timeout_s);
+            let mut children = Vec::with_capacity(ids.len());
+            for raw_id in ids {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
+                let (node, sid) = parse_node_target(&raw_id);
+                let prefix = daemon_node_prefix(node);
+                let path = format!("{prefix}/api/sessions/{sid}/wait");
+                let payload = json!({ "timeout_s": rem }).to_string();
+                let (status, resp_body) =
+                    daemon_ipc_json(web_sock, "POST", &path, Some(&payload), rem + 20)?;
+                let mut parsed: Value = serde_json::from_str(&resp_body).unwrap_or_else(
+                    |_| json!({ "ok": status < 300, "id": raw_id, "raw": resp_body }),
+                );
+                decorate_remote_snapshot(&mut parsed, node);
+                children.push(parsed);
+            }
+            Ok(json!({ "children": children }))
+        }
+        "cancel" => {
+            let raw_id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`id` is required".to_owned())?;
+            let (node, sid) = parse_node_target(raw_id);
+            let prefix = daemon_node_prefix(node);
+            let path = format!("{prefix}/api/sessions/{sid}/cancel");
+            let (status, resp_body) = daemon_ipc_json(web_sock, "POST", &path, None, 20)?;
+            let mut parsed: Value = serde_json::from_str(&resp_body)
+                .unwrap_or_else(|_| json!({ "ok": status < 300, "raw": resp_body }));
+            if status >= 400 || parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or(resp_body.trim())
+                    .to_owned();
+                return Err(err);
+            }
+            decorate_remote_snapshot(&mut parsed, node);
+            Ok(parsed)
+        }
+        other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+fn daemon_ipc_json(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, String), String> {
+    #[cfg(unix)]
+    let (mut stream, auth_header) = {
+        let s = std::os::unix::net::UnixStream::connect(web_sock)
+            .map_err(|e| format!("IPC_CONNECT: connect `{}` failed: {e}", web_sock.display()))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+        (s, String::new())
+    };
+    #[cfg(not(unix))]
+    let (mut stream, auth_header) = {
+        let raw = std::fs::read_to_string(web_sock)
+            .map_err(|e| format!("IPC_CONNECT: read `{}` failed: {e}", web_sock.display()))?;
+        let mut parts = raw.split_whitespace();
+        let (Some(addr), Some(tok)) = (parts.next(), parts.next()) else {
+            return Err(format!(
+                "IPC_CONNECT: malformed descriptor `{}`",
+                web_sock.display()
+            ));
+        };
+        let s = std::net::TcpStream::connect(addr)
+            .map_err(|e| format!("IPC_CONNECT: connect `{addr}` failed: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+        (s, format!("Authorization: Bearer {tok}\r\n"))
+    };
+
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.write_all(body_bytes))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("daemon IPC write failed: {e}"))?;
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("daemon IPC read failed: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed daemon IPC HTTP response".to_owned())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded = if is_chunked {
+        decode_http_chunked(resp_body)
+    } else {
+        resp_body.to_owned()
+    };
+    Ok((status, decoded))
+}
+
+fn decode_http_chunked(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((size_hex, after)) = rest.split_once("\r\n") {
+        let Ok(n) = usize::from_str_radix(size_hex.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            break;
+        };
+        if n == 0 || after.len() < n {
+            break;
+        }
+        out.push_str(&after[..n]);
+        rest = after[n..].strip_prefix("\r\n").unwrap_or(&after[n..]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +741,25 @@ mod tests {
         assert!(!instr.contains("--body"));
         assert!(instr.contains("anix-agent session"));
         assert!(instr.contains("--node <peer>"));
+    }
+
+    #[test]
+    fn parses_local_and_remote_node_session_targets() {
+        assert_eq!(parse_node_target("s-abc123"), (None, "s-abc123"));
+        assert_eq!(
+            parse_node_target("luthics-yii:s-abc123"),
+            (Some("luthics-yii"), "s-abc123")
+        );
+        assert_eq!(
+            daemon_node_prefix(Some("luthics-yii")),
+            "/api/nodes/luthics-yii"
+        );
+        assert_eq!(daemon_node_prefix(Some("local")), "");
+        assert_eq!(daemon_node_prefix(None), "");
+
+        let mut val = json!({ "id": "s-abc123", "status": "done" });
+        decorate_remote_snapshot(&mut val, Some("luthics-yii"));
+        assert_eq!(val["id"], "luthics-yii:s-abc123");
+        assert_eq!(val["node"], "luthics-yii");
     }
 }

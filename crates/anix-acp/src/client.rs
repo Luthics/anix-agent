@@ -286,23 +286,62 @@ fn select_reject(req: &PermissionRequest) -> PermissionOutcome {
 fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
     const TOOLS: &[&str] = &["list_agents", "delegate", "send", "wait", "cancel"];
     let tc = &req.tool_call;
-    if let Some(name) = tc.get("name").and_then(Value::as_str) {
-        let low = name.to_ascii_lowercase();
-        if TOOLS
-            .iter()
-            .any(|t| low == format!("mcp_anix_{t}") || low == format!("mcp__anix__{t}"))
-        {
-            return true;
-        }
-    }
-    if let Some(title) = tc.get("title").and_then(Value::as_str) {
-        let low = title.to_ascii_lowercase();
-        if TOOLS.iter().any(|t| {
-            low == format!("run mcp_anix_{t}")
+    let matches_anix_tool = |s: &str| -> bool {
+        let low = s.to_ascii_lowercase();
+        for t in TOOLS {
+            if low == format!("mcp_anix_{t}")
+                || low == format!("mcp__anix__{t}")
+                || low == format!("run mcp_anix_{t}")
                 || low == format!("anix: {t}")
-                || low == format!("mcp_anix_{t}")
-        }) {
-            return true;
+                || low == format!("mcp tool {t}")
+            {
+                return true;
+            }
+            // Also accept hash-suffixed server names (e.g. `mcp_anix_022820ae_delegate`).
+            if let Some(rest) = low
+                .strip_prefix("mcp_anix_")
+                .or_else(|| low.strip_prefix("run mcp_anix_"))
+                && let Some((hash, tool)) = rest.split_once('_')
+                && !hash.is_empty()
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+                && tool == *t
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if let Some(name) = tc.get("name").and_then(Value::as_str)
+        && matches_anix_tool(name)
+    {
+        return true;
+    }
+    if let Some(title) = tc.get("title").and_then(Value::as_str)
+        && matches_anix_tool(title)
+    {
+        return true;
+    }
+    // Antigravity lazy MCP wrapper: `call_mcp_tool(ServerName="anix"|"anix_<hex>", ToolName=...)`
+    for container in [tc.get("rawInput"), tc.get("args")] {
+        if let Some(obj) = container.and_then(Value::as_object)
+            && let Some(server) = obj
+                .get("ServerName")
+                .or_else(|| obj.get("serverName"))
+                .and_then(Value::as_str)
+            && let Some(tool) = obj
+                .get("ToolName")
+                .or_else(|| obj.get("toolName"))
+                .and_then(Value::as_str)
+        {
+            let srv = server.to_ascii_lowercase();
+            let is_anix_srv = srv == "anix"
+                || srv
+                    .strip_prefix("anix_")
+                    .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
+            if is_anix_srv && TOOLS.iter().any(|t| tool.eq_ignore_ascii_case(t)) {
+                return true;
+            }
         }
     }
     false
@@ -598,6 +637,11 @@ impl std::fmt::Debug for AcpProcess {
 }
 
 impl AcpProcess {
+    /// Return the OS PID of the spawned ACP child process (`None` when connected via `AcpMuxPool`).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     pub fn spawn(
         command: &str,
         args: &[String],
@@ -1754,5 +1798,29 @@ done
 
         proc.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognizes_standard_and_hashed_anix_orchestrator_mcp_tools() {
+        let mk = |tc: Value| PermissionRequest {
+            session_id: "s".into(),
+            tool_call: tc,
+            options: Vec::new(),
+            raw: Value::Null,
+        };
+        assert!(is_anix_orchestrator_tool(&mk(json!({
+            "name": "mcp_anix_delegate"
+        }))));
+        assert!(is_anix_orchestrator_tool(&mk(json!({
+            "name": "mcp_anix_022820ae_delegate"
+        }))));
+        assert!(is_anix_orchestrator_tool(&mk(json!({
+            "title": "MCP Tool cancel",
+            "args": { "ServerName": "anix_022820ae", "ToolName": "cancel" }
+        }))));
+        assert!(!is_anix_orchestrator_tool(&mk(json!({
+            "name": "run_command",
+            "title": "rm -rf /tmp/foo"
+        }))));
     }
 }

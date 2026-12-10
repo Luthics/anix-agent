@@ -53,6 +53,16 @@ export interface ActiveToolSnapshot {
   elapsed_ms: number;
 }
 
+export interface ActiveSubagentSnapshot {
+  id: string;
+  pid?: number | null;
+  agent: string;
+  model: string;
+  task: string;
+  is_async: boolean;
+  elapsed_ms: number;
+}
+
 export interface WorkerSnapshot {
   worker_id: string;
   alive: boolean;
@@ -75,6 +85,7 @@ export interface WorkerSnapshot {
   queued_steering_count: number;
   active_holds_count: number;
   active_subagents_count: number;
+  active_subagents?: ActiveSubagentSnapshot[];
 }
 
 export interface ApprovalSummary {
@@ -221,6 +232,10 @@ export interface SessionSnapshot {
   draft_provider?: string;
   draft_effort?: string | null;
   import_source?: string | null;
+  parent_session_id?: string | null;
+  delegated_by?: string | null;
+  workspace_mode?: string | null;
+  worktree_branch?: string | null;
   workers: WorkerSnapshot[];
   pending_approvals: ApprovalSummary[];
   pending_elicitations?: ElicitationSummary[];
@@ -238,6 +253,10 @@ export interface SessionListItem {
   acp_profile?: string | null;
   acp_session_id?: string | null;
   import_source?: string | null;
+  parent_session_id?: string | null;
+  delegated_by?: string | null;
+  workspace_mode?: string | null;
+  worktree_branch?: string | null;
   turn_count: number;
   is_open: boolean;
   is_busy: boolean;

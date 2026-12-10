@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Copy,
@@ -105,6 +105,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [pinnedProjects, setPinnedProjects] = useState<string[]>(() => loadPinnedProjects());
   const [openMenuCwd, setOpenMenuCwd] = useState<string | null>(null);
@@ -141,8 +142,10 @@ export function Sidebar({
     });
   };
 
-  // Group sessions by workspace directory just like DSH Desktop's WorkspaceBrowser
-  const workspaceGroups = useMemo(() => {
+  // Group top-level sessions by workspace directory and attach delegated child sessions
+  // directly beneath their parent session as a collapsible tree (even when the child runs
+  // in an isolated git worktree cwd).
+  const { workspaceGroups, childrenByParent } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = q
       ? sessions.filter(
@@ -150,16 +153,35 @@ export function Sidebar({
             s.title.toLowerCase().includes(q) ||
             s.id.toLowerCase().includes(q) ||
             (s.acp_profile && s.acp_profile.toLowerCase().includes(q)) ||
+            (s.worktree_branch && s.worktree_branch.toLowerCase().includes(q)) ||
             s.cwd.toLowerCase().includes(q),
         )
       : sessions;
+
+    const filteredById = new Map<string, SessionListItem>();
+    for (const s of filtered) {
+      filteredById.set(s.id, s);
+    }
+
+    const childrenMap = new Map<string, SessionListItem[]>();
+    const roots: SessionListItem[] = [];
+    for (const s of filtered) {
+      const pid = s.parent_session_id;
+      if (pid && pid !== s.id && filteredById.has(pid)) {
+        const list = childrenMap.get(pid);
+        if (list) list.push(s);
+        else childrenMap.set(pid, [s]);
+      } else {
+        roots.push(s);
+      }
+    }
 
     const map = new Map<
       string,
       { cwd: string; name: string; isCurrent: boolean; isPinned: boolean; items: SessionListItem[] }
     >();
     const pinnedSet = new Set(pinnedProjects);
-    for (const s of filtered) {
+    for (const s of roots) {
       const key = s.cwd || host?.cwd || 'Workspace';
       let grp = map.get(key);
       if (!grp) {
@@ -175,12 +197,168 @@ export function Sidebar({
       if (s.is_current_project) grp.isCurrent = true;
       grp.items.push(s);
     }
-    return Array.from(map.values()).sort((a, b) => {
+    const sorted = Array.from(map.values()).sort((a, b) => {
       if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
+    return { workspaceGroups: sorted, childrenByParent: childrenMap };
   }, [sessions, query, host?.cwd, pinnedProjects]);
+
+  const renderSessionNode = (
+    s: SessionListItem,
+    depth: number,
+    visited: Set<string>,
+  ): ReactNode => {
+    if (visited.has(s.id)) return null;
+    const nextVisited = new Set(visited);
+    nextVisited.add(s.id);
+
+    const children = childrenByParent.get(s.id) ?? [];
+    const hasChildren = children.length > 0;
+    const isParentCollapsed = Boolean(collapsedParents[s.id]);
+    const isSelected = s.id === activeSessionId || s.id === switchingSessionId;
+    const isUnread = Boolean(s.has_unread) && !s.is_busy;
+    const isSub = depth > 0 || Boolean(s.parent_session_id || s.delegated_by);
+    const cleanTitle = s.title
+      .replace(/^\[acp:[^\]]+\]\s*/, '')
+      .replace(/^\[(agy|claude|codex|sub)\]\s*/i, '');
+    const tooltipLines = [
+      s.title,
+      isUnread ? 'Unread reply' : null,
+      s.parent_session_id ? `Parent: ${s.parent_session_id}` : null,
+      s.workspace_mode ? `Workspace: ${s.workspace_mode}` : null,
+      s.worktree_branch ? `Branch: ${s.worktree_branch}` : null,
+      s.model ? `Model: ${s.model}` : null,
+      s.import_source ? `Imported static WAL (${s.import_source})` : null,
+      s.cwd,
+    ].filter(Boolean);
+
+    return (
+      <div key={s.id} className={depth > 0 ? 'dsh-session-tree-node child' : 'dsh-session-tree-node'}>
+        <div
+          className={`dsh-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${depth > 0 ? ' child' : ''}`}
+          onClick={() => {
+            onChangeView('chat');
+            onSelectSession(s.id);
+            if (isMobile) onCloseMobile();
+          }}
+          title={tooltipLines.join('\n')}
+        >
+          {hasChildren && (
+            <button
+              type="button"
+              className="dsh-tree-caret-btn"
+              title={isParentCollapsed ? `Expand ${children.length} sub-session(s)` : 'Collapse sub-sessions'}
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsedParents((prev) => ({ ...prev, [s.id]: !isParentCollapsed }));
+              }}
+            >
+              <ChevronRight
+                size={12}
+                style={{
+                  transform: isParentCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
+                  transition: 'transform 120ms ease',
+                }}
+              />
+            </button>
+          )}
+
+          {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy || isUnread) && (
+            <span className="dsh-session-slot">
+              <span
+                className={`dsh-state-dot ${
+                  s.has_pending_approval
+                    ? 'approval'
+                    : s.has_pending_elicitation
+                      ? 'elicitation'
+                      : s.is_busy
+                        ? 'busy'
+                        : 'unread'
+                }`}
+                title={
+                  s.has_pending_approval
+                    ? 'Pending approval'
+                    : s.has_pending_elicitation
+                      ? 'Waiting for input'
+                      : s.is_busy
+                        ? 'Running'
+                        : 'Unread reply'
+                }
+              />
+            </span>
+          )}
+
+          <span className="dsh-session-title">{cleanTitle || 'New session'}</span>
+
+          {isUnread && (
+            <span className="dsh-unread-chip" title="New unread reply">
+              new
+            </span>
+          )}
+
+          {hasChildren && isParentCollapsed && (
+            <span className="dsh-sub-count-chip" title={`${children.length} delegated sub-session(s)`}>
+              +{children.length}
+            </span>
+          )}
+
+          {isSub && (
+            <span
+              className="dsh-sub-chip"
+              title={
+                s.worktree_branch
+                  ? `Delegated worktree (${s.worktree_branch})`
+                  : 'Delegated subagent session'
+              }
+            >
+              {s.workspace_mode === 'worktree' ? 'wt' : 'sub'}
+            </span>
+          )}
+
+          {s.acp_profile ? (
+            <span className="dsh-acp-chip" title={`Live ACP (${s.acp_profile})`}>
+              {s.acp_profile}
+            </span>
+          ) : s.import_source ? (
+            <span
+              className="dsh-import-chip"
+              title={`Static WAL snapshot imported from ${s.import_source}`}
+            >
+              import
+            </span>
+          ) : null}
+
+          <span className="dsh-session-time">{fmtRelativeTime(s.updated_at)}</span>
+
+          {s.id !== activeSessionId && (
+            <span className="dsh-session-actions">
+              <button
+                type="button"
+                className="dsh-row-action-btn danger"
+                title="Delete session"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (window.confirm(`Delete session "${cleanTitle}"?`)) {
+                    onDeleteSession(s.id);
+                  }
+                }}
+              >
+                <Trash2 size={13} />
+              </button>
+            </span>
+          )}
+        </div>
+
+        {hasChildren && !isParentCollapsed && (
+          <div className="dsh-session-children">
+            {children.map((child) => renderSessionNode(child, depth + 1, nextVisited))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const cycleTheme = () => {
     const order: ThemePref[] = ['light', 'dark', 'system'];
@@ -552,105 +730,7 @@ export function Sidebar({
                 )}
 
                 {!isClosed &&
-                  visibleItems.map((s) => {
-                    const isSelected = s.id === activeSessionId || s.id === switchingSessionId;
-                    const isUnread = Boolean(s.has_unread) && !s.is_busy;
-                    const cleanTitle = s.title
-                      .replace(/^\[acp:[^\]]+\]\s*/, '')
-                      .replace(/^\[(agy|claude|codex)\]\s*/i, '');
-                    const tooltipLines = [
-                      s.title,
-                      isUnread ? 'Unread reply' : null,
-                      s.model ? `Model: ${s.model}` : null,
-                      s.import_source ? `Imported static WAL (${s.import_source})` : null,
-                      s.cwd,
-                    ].filter(Boolean);
-                    return (
-                      <div
-                        key={s.id}
-                        className={`dsh-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}`}
-                        onClick={() => {
-                          onChangeView('chat');
-                          onSelectSession(s.id);
-                          if (isMobile) onCloseMobile();
-                        }}
-                        title={tooltipLines.join('\n')}
-                      >
-                        {(s.has_pending_approval ||
-                          s.has_pending_elicitation ||
-                          s.is_busy ||
-                          isUnread) && (
-                          <span className="dsh-session-slot">
-                            <span
-                              className={`dsh-state-dot ${
-                                s.has_pending_approval
-                                  ? 'approval'
-                                  : s.has_pending_elicitation
-                                    ? 'elicitation'
-                                    : s.is_busy
-                                      ? 'busy'
-                                      : 'unread'
-                              }`}
-                              title={
-                                s.has_pending_approval
-                                  ? 'Pending approval'
-                                  : s.has_pending_elicitation
-                                    ? 'Waiting for input'
-                                    : s.is_busy
-                                      ? 'Running'
-                                      : 'Unread reply'
-                              }
-                            />
-                          </span>
-                        )}
-
-                        <span className="dsh-session-title">
-                          {cleanTitle || 'New session'}
-                        </span>
-
-                        {isUnread && (
-                          <span className="dsh-unread-chip" title="New unread reply">
-                            new
-                          </span>
-                        )}
-
-                        {s.acp_profile ? (
-                          <span className="dsh-acp-chip" title={`Live ACP (${s.acp_profile})`}>
-                            {s.acp_profile}
-                          </span>
-                        ) : s.import_source ? (
-                          <span
-                            className="dsh-import-chip"
-                            title={`Static WAL snapshot imported from ${s.import_source}`}
-                          >
-                            import
-                          </span>
-                        ) : null}
-
-                        <span className="dsh-session-time">
-                          {fmtRelativeTime(s.updated_at)}
-                        </span>
-
-                        {s.id !== activeSessionId && (
-                          <span className="dsh-session-actions">
-                            <button
-                              type="button"
-                              className="dsh-row-action-btn danger"
-                              title="Delete session"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (window.confirm(`Delete session "${cleanTitle}"?`)) {
-                                  onDeleteSession(s.id);
-                                }
-                              }}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
+                  visibleItems.map((s) => renderSessionNode(s, 0, new Set()))}
 
                 {!isClosed && !hasQuery && grp.items.length > DEFAULT_VISIBLE_PER_PROJECT && (
                   <button

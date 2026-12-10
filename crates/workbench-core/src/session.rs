@@ -66,6 +66,21 @@ pub struct SessionMeta {
     /// Last `reply_seq` acknowledged as read by any connected client (WebUI / TUI).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub read_seq: u64,
+    /// Parent Workbench session ID when this session was delegated as a child subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Originator label (e.g. `"mcp:anix"` or `"cli:session"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
+    /// Workspace mode for delegated child sessions (`"readonly"` or `"worktree"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<String>,
+    /// Git branch created when `workspace_mode == "worktree"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// Parent git repository root used to safely clean up a managed worktree on session delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_repo_root: Option<PathBuf>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -421,6 +436,11 @@ impl SessionStore {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            parent_session_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -888,6 +908,9 @@ fn read_sessions_in_dir(
 /// branch WALs, and no active ACP session state (e.g. a freshly opened workbench where the user
 /// immediately ran `/resume` or quit).
 pub fn is_session_empty(session_dir: &Path, meta: &SessionMeta) -> bool {
+    if meta.parent_session_id.is_some() || meta.delegated_by.is_some() {
+        return false;
+    }
     if meta.acp_profile.is_some() {
         if meta
             .acp_session_id
@@ -1426,6 +1449,11 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            parent_session_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

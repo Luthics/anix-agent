@@ -251,12 +251,16 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions",
             get(api_list_sessions).post(api_create_session),
         )
+        .route("/api/sessions/delegate", post(api_delegate_session))
         .route(
             "/api/sessions/{id}",
             get(api_get_session).delete(api_delete_session),
         )
         .route("/api/sessions/{id}/read", post(api_mark_session_read))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
+        .route("/api/sessions/{id}/status", get(api_session_status))
+        .route("/api/sessions/{id}/wait", post(api_session_wait))
+        .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))
@@ -2344,6 +2348,9 @@ struct SendSessionMessageRequest {
     notify: bool,
     #[serde(default)]
     hop: u8,
+    /// Optional hybrid-wait seconds after delivering prompt (used by MCP `send`).
+    #[serde(default)]
+    wait_s: Option<u64>,
 }
 
 const MAX_CROSS_SESSION_HOPS: u8 = 2;
@@ -2490,6 +2497,22 @@ async fn api_send_session_message(
 
     let engine = state.engine.clone();
     let target_sid = id.clone();
+    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 120));
+    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
+    let initial_turns = if wait_s.is_some() {
+        let eng = state.engine.clone();
+        let sid_q = target_sid.clone();
+        tokio::task::spawn_blocking(move || {
+            eng.session_delegation_status(&sid_q)
+                .ok()
+                .and_then(|v| v.get("turns").and_then(serde_json::Value::as_u64))
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let cmd = ClientCommand::SendPrompt {
         session_id: id,
         worker_id: None,
@@ -2498,16 +2521,523 @@ async fn api_send_session_message(
         local_media: Vec::new(),
     };
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
-        Ok(Ok(_)) => Json(serde_json::json!({
-            "ok": true,
-            "mode": "prompt",
-            "session_id": target_sid,
-            "hop": next_hop,
-        }))
-        .into_response(),
+        Ok(Ok(_)) => {
+            if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
+                match wait_for_session_turn_end(
+                    &state.engine,
+                    &target_sid,
+                    event_rx,
+                    true,
+                    initial_turns,
+                    Duration::from_secs(secs),
+                )
+                .await
+                {
+                    Ok(mut snap) => {
+                        if let Some(obj) = snap.as_object_mut() {
+                            obj.insert("ok".to_owned(), serde_json::json!(true));
+                            obj.insert("mode".to_owned(), serde_json::json!("prompt"));
+                            obj.insert("hop".to_owned(), serde_json::json!(next_hop));
+                        }
+                        return Json(snap).into_response();
+                    }
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "ok": false, "error": err })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "mode": "prompt",
+                "session_id": target_sid,
+                "hop": next_hop,
+            }))
+            .into_response()
+        }
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DelegateSessionApiRequest {
+    profile: String,
+    task: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    context_files: Vec<String>,
+    #[serde(default)]
+    wait_s: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WaitSessionApiRequest {
+    #[serde(default)]
+    timeout_s: Option<u64>,
+}
+
+fn create_managed_worktree(
+    base_cwd: &std::path::Path,
+) -> Result<(PathBuf, String, PathBuf), String> {
+    let top = std::process::Command::new("git")
+        .arg("-C")
+        .arg(base_cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|e| format!("failed checking git repository: {e}"))?;
+    if !top.status.success() {
+        return Err(
+            "`workspace: worktree` requires a git repository (use `readonly` for non-git directories)"
+                .to_owned(),
+        );
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| workbench_proto::discover_home_dir().map(|h| h.join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir);
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let wt_dir = data_home
+        .join("anix")
+        .join("worktrees")
+        .join(format!("sub-{short}"));
+    if let Some(parent) = wt_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let branch = format!("anix/sub-{short}");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&wt_dir)
+        .arg("HEAD")
+        .output()
+        .map_err(|e| format!("failed spawning `git worktree add`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`git worktree add` failed: {}", stderr.trim()));
+    }
+    Ok((wt_dir, branch, repo_root))
+}
+
+fn build_delegated_prompt(
+    task: &str,
+    workspace_mode: &str,
+    cwd: &std::path::Path,
+    parent_session_id: Option<&str>,
+    context_files: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str("[Anix Delegated Subagent]\n");
+    if let Some(pid) = parent_session_id {
+        out.push_str(&format!("- parent_session: {pid}\n"));
+    }
+    out.push_str(&format!("- workspace_mode: {workspace_mode}\n"));
+    out.push_str(&format!("- cwd: {}\n", cwd.display()));
+    if workspace_mode == "worktree" {
+        out.push_str(
+            "- constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n",
+        );
+    } else {
+        out.push_str(
+            "- constraint: READ-ONLY mode. Do NOT modify files or run mutating commands.\n",
+        );
+    }
+    if !context_files.is_empty() {
+        out.push_str("- context_files:\n");
+        for f in context_files {
+            out.push_str(&format!("  - {f}\n"));
+        }
+    }
+    out.push_str("\nTask:\n");
+    out.push_str(task.trim());
+    out
+}
+
+async fn wait_for_session_turn_end(
+    engine: &WorkbenchEngine,
+    session_id: &str,
+    rx: &mut tokio::sync::broadcast::Receiver<(u64, workbench_proto::ServerEvent)>,
+    require_busy_or_turn_advance: bool,
+    initial_turns: u64,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut saw_busy = false;
+    loop {
+        let eng = engine.clone();
+        let sid = session_id.to_owned();
+        let snap = tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid))
+            .await
+            .map_err(|e| e.to_string())??;
+        let is_busy = snap
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s == "running");
+        let turns = snap
+            .get("turns")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if is_busy {
+            saw_busy = true;
+        } else if !require_busy_or_turn_advance || saw_busy || turns > initial_turns {
+            return Ok(snap);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(snap);
+        }
+        let step = (deadline - now).min(Duration::from_millis(400));
+        let _ = tokio::time::timeout(step, rx.recv()).await;
+    }
+}
+
+async fn api_delegate_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<DelegateSessionApiRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let profile = req.profile.trim().to_owned();
+    let task = req.task.trim().to_owned();
+    if profile.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "`profile` is required (e.g. `codex`, `agy`, `claude`, `gemini`, or `anix`)"
+            })),
+        )
+            .into_response();
+    }
+    if task.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "`task` must not be empty" })),
+        )
+            .into_response();
+    }
+    let workspace_mode = match req
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("readonly")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "readonly" | "read-only" | "ro" => "readonly".to_owned(),
+        "worktree" | "wt" => "worktree".to_owned(),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("unknown workspace mode `{other}` (expected `readonly` or `worktree`)")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let explicit_parent = req
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let explicit_cwd = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    // When called via the static shared `"anix"` MCP server without an explicit `parent_session_id`,
+    // infer the busy parent session (preferring one whose cwd matches the requested `cwd`).
+    let parent_sid = explicit_parent.or_else(|| {
+        let busy: Vec<workbench_proto::SessionListItem> = state
+            .engine
+            .list_sessions()
+            .into_iter()
+            .filter(|s| s.is_busy)
+            .collect();
+        if let Some(ref want_cwd) = explicit_cwd {
+            let want_str = want_cwd.display().to_string();
+            if let Some(m) = busy.iter().find(|s| s.cwd == want_str) {
+                return Some(m.id.clone());
+            }
+        }
+        (busy.len() == 1).then(|| busy[0].id.clone())
+    });
+
+    let parent_info = parent_sid
+        .as_deref()
+        .and_then(|pid| state.engine.session_cwd_and_policy(pid));
+
+    let base_cwd = explicit_cwd
+        .or_else(|| parent_info.as_ref().map(|(c, _)| c.clone()))
+        .unwrap_or_else(|| PathBuf::from(state.engine.host_info().cwd));
+
+    let (exec_cwd, wt_branch, wt_repo_root) = if workspace_mode == "worktree" {
+        match tokio::task::spawn_blocking(move || create_managed_worktree(&base_cwd)).await {
+            Ok(Ok((wt, br, root))) => (wt, Some(br), Some(root)),
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
+    } else {
+        (base_cwd, None, None)
+    };
+
+    let is_native = profile.eq_ignore_ascii_case("anix");
+    let policy = if workspace_mode == "readonly" {
+        workbench_proto::ApprovalPolicy::Plan
+    } else {
+        parent_info
+            .map(|(_, p)| p)
+            .unwrap_or(workbench_proto::ApprovalPolicy::Ask)
+    };
+    let short_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let line = task.lines().next().unwrap_or(&task).trim();
+            let preview: String = line.chars().take(48).collect();
+            if is_native {
+                format!("[sub] {preview}")
+            } else {
+                format!("[acp:{profile}] {preview}")
+            }
+        });
+
+    let create_req = CreateSessionRequest {
+        model: req.model.clone(),
+        provider: None,
+        effort: req.effort.clone(),
+        acp_profile: (!is_native).then(|| profile.clone()),
+        acp_resume_session: None,
+        cwd: Some(exec_cwd.display().to_string()),
+        policy: Some(policy),
+        title: Some(short_title),
+        parent_session_id: parent_sid.clone(),
+        delegated_by: Some(
+            req.delegated_by
+                .clone()
+                .unwrap_or_else(|| "mcp:anix".to_owned()),
+        ),
+        workspace_mode: Some(workspace_mode.clone()),
+        worktree_branch: wt_branch,
+        worktree_repo_root: wt_repo_root.map(|p| p.display().to_string()),
+        background: true,
+    };
+
+    let mut rx = state.engine.subscribe_events();
+    let eng_create = state.engine.clone();
+    let created = match tokio::task::spawn_blocking(move || eng_create.create_session(create_req))
+        .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    let sid = created.session_id.clone();
+    let prompt_text = build_delegated_prompt(
+        &task,
+        &workspace_mode,
+        &exec_cwd,
+        parent_sid.as_deref(),
+        &req.context_files,
+    );
+    let eng_send = state.engine.clone();
+    let sid_send = sid.clone();
+    let send_res = tokio::task::spawn_blocking(move || {
+        eng_send.execute_command(ClientCommand::SendPrompt {
+            session_id: sid_send,
+            worker_id: None,
+            text: prompt_text,
+            media_ids: Vec::new(),
+            local_media: Vec::new(),
+        })
+    })
+    .await;
+    match send_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "id": sid, "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+
+    let wait_s = req.wait_s.unwrap_or(45).clamp(1, 120);
+    match wait_for_session_turn_end(
+        &state.engine,
+        &sid,
+        &mut rx,
+        true,
+        0,
+        Duration::from_secs(wait_s),
+    )
+    .await
+    {
+        Ok(mut snap) => {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::json!(true));
+            }
+            Json(snap).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "id": sid, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_session_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let eng = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.session_delegation_status(&id)).await {
+        Ok(Ok(mut snap)) => {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::json!(true));
+            }
+            Json(snap).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_session_wait(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let req: WaitSessionApiRequest = if body.is_empty() {
+        WaitSessionApiRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let timeout_s = req.timeout_s.unwrap_or(45).clamp(1, 120);
+    let mut rx = state.engine.subscribe_events();
+    match wait_for_session_turn_end(
+        &state.engine,
+        &id,
+        &mut rx,
+        false,
+        0,
+        Duration::from_secs(timeout_s),
+    )
+    .await
+    {
+        Ok(mut snap) => {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::json!(true));
+            }
+            Json(snap).into_response()
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_session_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let eng = state.engine.clone();
+    let sid = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        eng.execute_command(ClientCommand::Interrupt {
+            session_id: sid,
+            worker_id: None,
+        })
+    })
+    .await;
+    let eng2 = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng2.session_delegation_status(&id)).await {
+        Ok(Ok(mut snap)) => {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::json!(true));
+                obj.insert("cancelled".to_owned(), serde_json::json!(true));
+            }
+            Json(snap).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err })),
         )
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),

@@ -494,6 +494,19 @@ impl WorkerRuntime {
             queued_steering_count: self.queued_steering.len(),
             active_holds_count: self.handle.holds.len(),
             active_subagents_count: self.active_subagents.len(),
+            active_subagents: self
+                .active_subagents
+                .iter()
+                .map(|s| workbench_proto::ActiveSubagentSnapshot {
+                    id: s.id.clone(),
+                    pid: s.pid,
+                    agent: s.agent.clone(),
+                    model: s.model.clone(),
+                    task: s.task.clone(),
+                    is_async: s.is_async,
+                    elapsed_ms: now.saturating_duration_since(s.started_at).as_millis() as u64,
+                })
+                .collect(),
         }
     }
 }
@@ -723,6 +736,10 @@ impl SessionRuntime {
             draft_provider: self.draft_provider.clone(),
             draft_effort: self.meta.reasoning_effort.clone(),
             import_source: effective_import_source(&self.meta),
+            parent_session_id: self.meta.parent_session_id.clone(),
+            delegated_by: self.meta.delegated_by.clone(),
+            workspace_mode: self.meta.workspace_mode.clone(),
+            worktree_branch: self.meta.worktree_branch.clone(),
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
             pending_elicitations: self.elicitations.summaries(),
@@ -1670,6 +1687,11 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            parent_session_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

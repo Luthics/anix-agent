@@ -421,6 +421,58 @@ pub enum SessionAction {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
+    /// Create and delegate a new first-class Workbench session (local or `--node <peer>`).
+    Create {
+        /// Target agent backend (`agy`, `codex`, `claude`, `gemini`, or `anix`).
+        #[arg(long = "profile", default_value = "anix")]
+        profile: String,
+        /// Target working directory (defaults to current working directory on local node).
+        #[arg(long = "cwd")]
+        cwd: Option<String>,
+        /// Workspace isolation mode (`readonly` or `worktree`).
+        #[arg(long = "workspace", default_value = "readonly")]
+        workspace: String,
+        /// Optional model override.
+        #[arg(long = "model")]
+        model: Option<String>,
+        /// Optional reasoning effort override.
+        #[arg(long = "effort")]
+        effort: Option<String>,
+        /// Optional parent session ID (defaults to `$ANIX_SESSION_ID`).
+        #[arg(long = "parent")]
+        parent: Option<String>,
+        /// Optional short title shown in WebUI sidebar tree.
+        #[arg(long = "title")]
+        title: Option<String>,
+        /// Seconds to wait synchronously for the first turn (default 45, max 120).
+        #[arg(long = "wait", default_value_t = 45)]
+        wait: u64,
+        /// Output raw JSON response.
+        #[arg(long = "json")]
+        json: bool,
+        /// Initial task prompt.
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
+    },
+    /// Wait for a running session to complete its current turn.
+    Wait {
+        /// Target session ID or unique prefix (e.g. `s-7130`).
+        id: String,
+        /// Max seconds to wait (default 45, max 120).
+        #[arg(long = "timeout", default_value_t = 45)]
+        timeout: u64,
+        /// Output raw JSON response.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Cancel/interrupt a running session turn.
+    Cancel {
+        /// Target session ID or unique prefix (e.g. `s-7130`).
+        id: String,
+        /// Output raw JSON response.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 /// Entry point for `anix-agent session`.
@@ -454,6 +506,35 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             hop,
             &message.join(" "),
         ),
+        SessionAction::Create {
+            profile,
+            cwd,
+            workspace,
+            model,
+            effort,
+            parent,
+            title,
+            wait,
+            json,
+            task,
+        } => run_session_create(
+            &web_sock,
+            node,
+            &profile,
+            cwd.as_deref(),
+            &workspace,
+            model.as_deref(),
+            effort.as_deref(),
+            parent.as_deref(),
+            title.as_deref(),
+            wait,
+            json,
+            &task.join(" "),
+        ),
+        SessionAction::Wait { id, timeout, json } => {
+            run_session_wait(&web_sock, node, &id, timeout, json)
+        }
+        SessionAction::Cancel { id, json } => run_session_cancel(&web_sock, node, &id, json),
     }
 }
 
@@ -733,11 +814,170 @@ fn run_session_send(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_session_create(
+    web_sock: &Path,
+    node: Option<&str>,
+    profile: &str,
+    cwd: Option<&str>,
+    workspace: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    parent: Option<&str>,
+    title: Option<&str>,
+    wait: u64,
+    as_json: bool,
+    task: &str,
+) -> ExitCode {
+    let resolved_cwd = cwd.map(str::to_owned).or_else(|| {
+        node.is_none()
+            .then(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .flatten()
+    });
+    let resolved_parent = parent.map(str::to_owned).or_else(|| {
+        std::env::var("ANIX_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+    let wait_s = wait.clamp(1, 120);
+    let payload = serde_json::json!({
+        "profile": profile,
+        "task": task,
+        "cwd": resolved_cwd,
+        "workspace": workspace,
+        "model": model,
+        "effort": effort,
+        "parent_session_id": resolved_parent,
+        "delegated_by": "cli:session",
+        "title": title,
+        "wait_s": wait_s,
+    })
+    .to_string();
+    let path = format!("{}/api/sessions/delegate", session_api_prefix(node));
+    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), wait_s + 25) {
+        Ok((status, body)) if status < 300 => {
+            if as_json {
+                println!("{body}");
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+                println!("◈ session {id} ({profile}, status={st})");
+                if let Some(summary) = v.get("summary").and_then(|x| x.as_str()) {
+                    println!("\n{summary}");
+                }
+            } else {
+                println!("{body}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session create: HTTP {status}: {}", body.trim());
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session create: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_session_wait(
+    web_sock: &Path,
+    node: Option<&str>,
+    raw_id: &str,
+    timeout: u64,
+    as_json: bool,
+) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("anix-agent session wait: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let timeout_s = timeout.clamp(1, 120);
+    let payload = serde_json::json!({ "timeout_s": timeout_s }).to_string();
+    let path = format!("{}/api/sessions/{sid}/wait", session_api_prefix(node));
+    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), timeout_s + 20) {
+        Ok((status, body)) if status < 300 => {
+            if as_json {
+                println!("{body}");
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+                println!("◈ session {sid} (status={st})");
+                if let Some(summary) = v.get("summary").and_then(|x| x.as_str()) {
+                    println!("\n{summary}");
+                }
+            } else {
+                println!("{body}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session wait: HTTP {status}: {}", body.trim());
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session wait: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_session_cancel(
+    web_sock: &Path,
+    node: Option<&str>,
+    raw_id: &str,
+    as_json: bool,
+) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("anix-agent session cancel: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = format!("{}/api/sessions/{sid}/cancel", session_api_prefix(node));
+    match local_web_ipc_json(web_sock, "POST", &path, None) {
+        Ok((status, body)) if status < 300 => {
+            if as_json {
+                println!("{body}");
+            } else {
+                println!("◈ cancelled session {sid}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session cancel: HTTP {status}: {}", body.trim());
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session cancel: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn local_web_ipc_json(
     web_sock: &Path,
     method: &str,
     path: &str,
     body: Option<&str>,
+) -> Result<(u16, String), String> {
+    local_web_ipc_json_timeout(web_sock, method, path, body, 15)
+}
+
+fn local_web_ipc_json_timeout(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout_secs: u64,
 ) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
 
@@ -749,7 +989,7 @@ fn local_web_ipc_json(
                 web_sock.display()
             )
         })?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
         (s, String::new())
     };
     #[cfg(not(unix))]
@@ -763,7 +1003,7 @@ fn local_web_ipc_json(
             })?;
         let s = std::net::TcpStream::connect(&addr)
             .map_err(|e| format!("cannot connect to local daemon `{addr}` ({e})"))?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
         (s, format!("Authorization: Bearer {tok}\r\n"))
     };
 
@@ -1431,6 +1671,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         eprintln!("  press Ctrl+C to stop");
 
         if let Some((listener, internal_token)) = bound_internal {
+            web_engine.set_host_web_sock(web_sock_run.clone());
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
             }

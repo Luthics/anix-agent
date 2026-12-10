@@ -74,6 +74,7 @@ pub struct WorkbenchHost {
     pub models_refreshing: bool,
     /// Optional embedded Hive gateway Maildir injected as `ANIX_HIVE` into every worker.
     pub hive_inbox: Option<PathBuf>,
+    pub host_web_sock: Option<PathBuf>,
 
     sessions: BTreeMap<String, SessionRuntime>,
     active_session_id: String,
@@ -124,6 +125,7 @@ impl WorkbenchHost {
             kernel_default_model,
             models_refreshing: false,
             hive_inbox: None,
+            host_web_sock: None,
             sessions,
             active_session_id,
         }
@@ -360,6 +362,7 @@ impl WorkbenchHost {
             },
             acp_mux_sock: None,
             hive_inbox: self.hive_inbox.clone(),
+            host_web_sock: self.host_web_sock.clone(),
         }
     }
 
@@ -403,6 +406,11 @@ mod tests {
             last_context_max_tokens: None,
             reply_seq: 0,
             read_seq: 0,
+            parent_session_id: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));
