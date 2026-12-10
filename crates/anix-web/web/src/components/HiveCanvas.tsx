@@ -43,6 +43,7 @@ interface HiveCanvasProps {
   onOpenSecurity: (tab?: 'nodes' | 'policy' | 'sessions') => void;
   unreadNotifications: number;
   onOpenNotifications: () => void;
+  onOpenCommandPalette: () => void;
   onChatOnNode: (nodeId: string | null) => void;
 }
 
@@ -303,6 +304,7 @@ export function HiveCanvas({
   onOpenSecurity,
   unreadNotifications,
   onOpenNotifications,
+  onOpenCommandPalette,
   onChatOnNode,
 }: HiveCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -961,6 +963,16 @@ export function HiveCanvas({
           >
             <Link2 size={13} />
             <span className="dsh-hide-xs">Invite</span>
+          </button>
+
+          <button
+            type="button"
+            className="dsh-hive-btn"
+            onClick={onOpenCommandPalette}
+            title="Cross-node Command Palette (⌘K / Ctrl+K)"
+          >
+            <Search size={13} />
+            <span className="dsh-hide-xs">⌘K</span>
           </button>
 
           <button

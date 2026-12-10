@@ -7,6 +7,7 @@ import {
   Menu,
   Network,
   PanelRight,
+  Search,
   Settings,
   ShieldCheck,
   WifiOff,
@@ -30,6 +31,7 @@ interface HeaderProps {
   onOpenNotifications: () => void;
   onOpenSecurity: () => void;
   onOpenSettings: () => void;
+  onOpenCommandPalette: () => void;
 }
 
 function folderBaseName(path: string | undefined): string {
@@ -52,6 +54,7 @@ export function Header({
   onOpenNotifications,
   onOpenSecurity,
   onOpenSettings,
+  onOpenCommandPalette,
 }: HeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
@@ -158,6 +161,28 @@ export function Header({
       </div>
 
       <div className="dsh-header-utils">
+        {isMobile ? (
+          <button
+            type="button"
+            className="dsh-icon-btn"
+            onClick={onOpenCommandPalette}
+            title="Command Palette (⌘K)"
+            aria-label="Global search and commands"
+          >
+            <Search size={15} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="dsh-cmdk-trigger"
+            onClick={onOpenCommandPalette}
+            title="Cross-node Command Palette (⌘K / Ctrl+K)"
+          >
+            <Search size={13} />
+            <span>Search…</span>
+            <kbd className="dsh-cmdk-kbd">⌘K</kbd>
+          </button>
+        )}
         <button
           type="button"
           className="dsh-icon-btn"

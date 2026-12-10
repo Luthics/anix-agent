@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { AuthTokenModal } from './components/AuthTokenModal';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ElicitationBanner } from './components/ElicitationBanner';
 import { Composer } from './components/Composer';
 import { Header, type InspectorTab } from './components/Header';
@@ -12,7 +13,7 @@ import { LightNodeWorkspace } from './components/LightNodeWorkspace';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
@@ -71,6 +72,8 @@ export function App() {
   const [securityInitialTab, setSecurityInitialTab] = useState<SecurityTab>('nodes');
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsTargetNodeId, setSettingsTargetNodeId] = useState<string | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('providers');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
@@ -312,15 +315,23 @@ export function App() {
         }
       } else if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setNewModalOpen((v) => !v);
-      } else if (e.key === 'Escape' && (newModalOpen || spawnModalOpen)) {
+        setCommandPaletteOpen((v) => !v);
+      } else if (e.key === 'Escape' && (commandPaletteOpen || newModalOpen || spawnModalOpen)) {
+        setCommandPaletteOpen(false);
         setNewModalOpen(false);
         setSpawnModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, handleChangeView, newModalOpen, spawnModalOpen, snapshot?.capabilities.supports_wal_tree]);
+  }, [
+    activeView,
+    commandPaletteOpen,
+    handleChangeView,
+    newModalOpen,
+    spawnModalOpen,
+    snapshot?.capabilities.supports_wal_tree,
+  ]);
 
   const handleSend = useCallback(
     (text: string, mediaIds: string[] = []): boolean => {
@@ -723,6 +734,7 @@ export function App() {
                 setInboxModalOpen(true);
                 void refreshNotifications();
               }}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
               onChatOnNode={handleChatOnNode}
             />
           </main>
@@ -799,8 +811,10 @@ export function App() {
               }}
               onOpenSettings={() => {
                 setSettingsTargetNodeId(activeNodeId);
+                setSettingsInitialTab('providers');
                 setSettingsModalOpen(true);
               }}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             />
 
             {!snapshot ? (
@@ -1037,6 +1051,7 @@ export function App() {
       <SettingsModal
         open={settingsModalOpen}
         initialNodeId={settingsTargetNodeId}
+        initialTab={settingsInitialTab}
         localNodeId={hiveMesh.mesh?.local_node_id ?? null}
         gateways={hiveMesh.gateways}
         onClose={() => setSettingsModalOpen(false)}
@@ -1044,6 +1059,56 @@ export function App() {
           void hiveMesh.refresh();
         }}
         onToast={pushToast}
+      />
+
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        activeView={activeView}
+        activeNodeId={activeNodeId}
+        activeSessionId={snapshot?.session_id ?? null}
+        localNodeId={hiveMesh.mesh?.local_node_id ?? null}
+        gateways={hiveMesh.gateways}
+        currentSessions={sessions}
+        unreadNotifications={unreadNotifications}
+        themePref={themePref}
+        supportsWalTree={Boolean(snapshot?.capabilities.supports_wal_tree)}
+        onOpenSession={handleOpenAgentSession}
+        onSwitchNode={(nid) => handleChatOnNode(nid)}
+        onFocusNodeInHive={(nid) => {
+          setSelectedHiveNodeId(nid);
+          handleChangeView('hive');
+        }}
+        onChangeView={handleChangeView}
+        onOpenNewSession={() => {
+          setActiveLightNodeId(null);
+          setNewModalTab('new');
+          setNewModalCwd(null);
+          setNewModalOpen(true);
+        }}
+        onOpenExternalImport={() => {
+          setActiveLightNodeId(null);
+          setNewModalTab('external');
+          setNewModalCwd(null);
+          setNewModalOpen(true);
+        }}
+        onOpenSpawnModal={() => setSpawnModalOpen(true)}
+        onOpenSettings={(nid, tab = 'providers') => {
+          setSettingsTargetNodeId(nid);
+          setSettingsInitialTab(tab);
+          setSettingsModalOpen(true);
+        }}
+        onOpenSecurity={() => {
+          setSecurityInitialTab('nodes');
+          setSecurityModalOpen(true);
+        }}
+        onOpenNotifications={() => {
+          setInboxModalOpen(true);
+          void refreshNotifications();
+        }}
+        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleInspector={toggleInspector}
+        onChangeTheme={setThemePref}
       />
 
       <NotificationInboxModal

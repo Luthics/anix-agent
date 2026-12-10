@@ -51,6 +51,7 @@ export type SettingsTab = 'providers' | 'anix' | 'agent' | 'cluster';
 interface SettingsModalProps {
   open: boolean;
   initialNodeId: string | null;
+  initialTab?: SettingsTab;
   localNodeId: string | null;
   gateways: GlobalMeshNode[];
   onClose: () => void;
@@ -119,6 +120,7 @@ const DEFAULT_SYNC_POLICY: NodeSyncPolicyDto = {
 export function SettingsModal({
   open,
   initialNodeId,
+  initialTab = 'providers',
   localNodeId,
   gateways,
   onClose,
@@ -126,7 +128,7 @@ export function SettingsModal({
   onToast,
 }: SettingsModalProps) {
   const [targetNodeId, setTargetNodeId] = useState<string | null>(initialNodeId);
-  const [tab, setTab] = useState<SettingsTab>('providers');
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [snap, setSnap] = useState<NodeConfigSnapshotDto | null>(null);
@@ -221,8 +223,9 @@ export function SettingsModal({
   useEffect(() => {
     if (open) {
       setTargetNodeId(initialNodeId);
+      setTab(initialTab);
     }
-  }, [open, initialNodeId]);
+  }, [open, initialNodeId, initialTab]);
 
   const hydrateFromSnapshot = useCallback((s: NodeConfigSnapshotDto) => {
     setSnap(s);
