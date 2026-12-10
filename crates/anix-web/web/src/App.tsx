@@ -214,6 +214,52 @@ export function App() {
     };
   }, [authRequired, activeView, snapshot?.session_id, sessions, markRead]);
 
+  // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
+  useEffect(() => {
+    let unreadOrActionCount = unreadNotifications;
+    let hasUrgentAction = false;
+    for (const entry of allClusterSessions) {
+      const s = entry.session;
+      if (s.has_pending_approval || s.has_pending_elicitation) {
+        unreadOrActionCount += 1;
+        hasUrgentAction = true;
+      } else if (s.has_unread) {
+        unreadOrActionCount += 1;
+      }
+    }
+
+    const contextTitle =
+      activeView === 'hive'
+        ? selectedHiveNodeId
+          ? `Hive · ${selectedHiveNodeId}`
+          : 'Hive'
+        : activeLightNodeId
+          ? activeLightNodeId
+          : snapshot?.title
+            ? snapshot.title.replace(/^\[acp:[^\]]+\]\s*/, '').trim()
+            : '';
+
+    const baseTitle = contextTitle ? `${contextTitle} · Anix` : 'Anix';
+    document.title =
+      unreadOrActionCount > 0 ? `(${unreadOrActionCount}) ${baseTitle}` : baseTitle;
+
+    const iconLink = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (iconLink) {
+      const dot =
+        unreadOrActionCount > 0
+          ? `<circle cx='26' cy='6' r='5' fill='${hasUrgentAction ? '%23ef4444' : '%233b82f6'}' stroke='%230f1115' stroke-width='1.8'/>`
+          : '';
+      iconLink.href = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230f1115'/><path d='M16 7l8.5 18h-4.2l-1.8-4h-5l-1.8 4H7.5L16 7zm0 7.1L14.2 18h3.6L16 14.1z' fill='%23f9fafb'/>${dot}</svg>`;
+    }
+  }, [
+    allClusterSessions,
+    unreadNotifications,
+    activeView,
+    selectedHiveNodeId,
+    activeLightNodeId,
+    snapshot?.title,
+  ]);
+
   const handleChangeView = useCallback((view: 'chat' | 'hive') => {
     setActiveView(view);
   }, []);

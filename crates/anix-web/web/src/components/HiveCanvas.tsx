@@ -317,6 +317,8 @@ export function HiveCanvas({
     y: 0,
     scale: 1,
   });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
   const [pickerFilter, setPickerFilter] = useState<'all' | 'online' | 'agents'>('all');
@@ -451,57 +453,88 @@ export function HiveCanvas({
     [positions],
   );
 
-  const handleWheel = useCallback((e: React.WheelEvent<SVGSVGElement>) => {
-    e.preventDefault();
+  // Attach non-passive wheel & iOS Safari gesture listeners so trackpad pinch & mobile
+  // two-finger pinch smoothly zoom the Honeycomb SVG instead of zooming the browser page.
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.ctrlKey
+        ? Math.exp(-e.deltaY * 0.01)
+        : e.deltaY < 0
+          ? 1.08
+          : 0.92;
+      setViewport((prev) => {
+        const nextScale = Math.max(0.2, Math.min(2.4, prev.scale * factor));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          x: mx - (mx - prev.x) * ratio,
+          y: my - (my - prev.y) * ratio,
+        };
+      });
+    };
+    const preventSafariGesture = (e: Event) => {
+      e.preventDefault();
+    };
+    svg.addEventListener('wheel', onNativeWheel, { passive: false });
+    svg.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    svg.addEventListener('gesturechange', preventSafariGesture, { passive: false });
+    return () => {
+      svg.removeEventListener('wheel', onNativeWheel);
+      svg.removeEventListener('gesturestart', preventSafariGesture);
+      svg.removeEventListener('gesturechange', preventSafariGesture);
+    };
+  }, []);
+
+  const beginPinchFromActivePointers = useCallback(() => {
+    dragNodeRef.current = null;
+    panRef.current = null;
+    const pts = Array.from(activePointersRef.current.values());
+    if (pts.length < 2) return;
     const rect = svgRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.08 : 0.92;
-    setViewport((prev) => {
-      const nextScale = Math.max(0.2, Math.min(2.4, prev.scale * factor));
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        x: mx - (mx - prev.x) * ratio,
-        y: my - (my - prev.y) * ratio,
-      };
-    });
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+    const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0);
+    const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0);
+    const vp = viewportRef.current;
+    pinchRef.current = {
+      dist,
+      scale: vp.scale,
+      midX,
+      midY,
+      origX: vp.x,
+      origY: vp.y,
+    };
   }, []);
 
   const handleBgPointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic/unsupported capture
+      }
 
-      if (activePointersRef.current.size === 2) {
-        dragNodeRef.current = null;
-        panRef.current = null;
-        const pts = Array.from(activePointersRef.current.values());
-        const rect = svgRef.current?.getBoundingClientRect();
-        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-        const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0);
-        const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0);
-        pinchRef.current = {
-          dist,
-          scale: viewport.scale,
-          midX,
-          midY,
-          origX: viewport.x,
-          origY: viewport.y,
-        };
+      if (activePointersRef.current.size >= 2) {
+        beginPinchFromActivePointers();
       } else if (activePointersRef.current.size === 1) {
+        const vp = viewportRef.current;
         panRef.current = {
           startX: e.clientX,
           startY: e.clientY,
-          origX: viewport.x,
-          origY: viewport.y,
+          origX: vp.x,
+          origY: vp.y,
           moved: false,
         };
       }
     },
-    [viewport.scale, viewport.x, viewport.y],
+    [beginPinchFromActivePointers],
   );
 
   const handlePointerMove = useCallback(
@@ -509,7 +542,7 @@ export function HiveCanvas({
       if (activePointersRef.current.has(e.pointerId)) {
         activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       }
-      if (pinchRef.current && activePointersRef.current.size === 2) {
+      if (pinchRef.current && activePointersRef.current.size >= 2) {
         const pts = Array.from(activePointersRef.current.values());
         const rect = svgRef.current?.getBoundingClientRect();
         const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
@@ -552,6 +585,7 @@ export function HiveCanvas({
   const handlePointerUp = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
       activePointersRef.current.delete(e.pointerId);
+      const wasPinching = pinchRef.current !== null;
       if (activePointersRef.current.size < 2) {
         pinchRef.current = null;
       }
@@ -564,14 +598,25 @@ export function HiveCanvas({
             return curr;
           });
         }
-      } else if (panRef.current) {
+      } else if (panRef.current && !wasPinching) {
         const panned = panRef.current;
         if (!panned.moved && selectedNodeId) {
           // Clean click on empty canvas exits Focus Mode back to Overview
           onSelectNode(null);
         }
       }
-      if (activePointersRef.current.size === 0) {
+      if (activePointersRef.current.size === 1 && wasPinching) {
+        // Smooth 2->1 finger handoff back to panning without jumping.
+        const [remaining] = Array.from(activePointersRef.current.values());
+        const vp = viewportRef.current;
+        panRef.current = {
+          startX: remaining.x,
+          startY: remaining.y,
+          origX: vp.x,
+          origY: vp.y,
+          moved: true,
+        };
+      } else if (activePointersRef.current.size === 0) {
         panRef.current = null;
       }
     },
@@ -1211,7 +1256,6 @@ export function HiveCanvas({
         <svg
           ref={svgRef}
           className="dsh-hive-svg"
-          onWheel={handleWheel}
           onPointerDown={handleBgPointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -1424,6 +1468,17 @@ export function HiveCanvas({
                     transform={`translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`}
                     onPointerDown={(e) => {
                       e.stopPropagation();
+                      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                      try {
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore unsupported capture
+                      }
+                      if (activePointersRef.current.size >= 2) {
+                        // Second finger touched a node -> transition seamlessly into 2-finger pinch-zoom!
+                        beginPinchFromActivePointers();
+                        return;
+                      }
                       onSelectNode(node.id);
                       dragNodeRef.current = {
                         id: node.id,
@@ -1433,7 +1488,6 @@ export function HiveCanvas({
                         origY: pos.y,
                         moved: false,
                       };
-                      svgRef.current?.setPointerCapture(e.pointerId);
                     }}
                   >
                     {isGw ? (
