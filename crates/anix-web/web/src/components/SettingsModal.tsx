@@ -13,6 +13,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Settings,
   SlidersHorizontal,
@@ -23,8 +24,11 @@ import {
 import {
   applyClusterBaselineToNode,
   deleteNodeAgentFile,
+  fetchFleetLatest,
+  fetchFleetMatrix,
   fetchNodeConfig,
   promoteClusterBaseline,
+  pushFleetUpgrade,
   rollbackNodeConfig,
   saveNodeAgentFile,
   testNodeProviders,
@@ -34,6 +38,8 @@ import {
   updateNodeProviders,
   updateNodeSyncPolicy,
   type AgentFileViewDto,
+  type FleetMatrixResponseDto,
+  type FleetPushUpgradeResponseDto,
   type NodeConfigSnapshotDto,
   type NodeSyncPolicyDto,
   type ProviderConfigViewDto,
@@ -180,6 +186,20 @@ export function SettingsModal({
   const [applyingBaseline, setApplyingBaseline] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
 
+  // Fleet Version & Config Sync Matrix + Push Upgrade
+  const [fleetMatrix, setFleetMatrix] = useState<FleetMatrixResponseDto | null>(null);
+  const [fleetLoading, setFleetLoading] = useState(false);
+  const [fleetError, setFleetError] = useState<string | null>(null);
+  const [fleetLatestTag, setFleetLatestTag] = useState<string | null>(null);
+  const [fleetCheckingLatest, setFleetCheckingLatest] = useState(false);
+  const [fleetTargetTag, setFleetTargetTag] = useState('');
+  const [fleetSelectedNodes, setFleetSelectedNodes] = useState<string[]>([]);
+  const [fleetRestartDaemon, setFleetRestartDaemon] = useState(true);
+  const [fleetRestartWeb, setFleetRestartWeb] = useState(false);
+  const [fleetPushing, setFleetPushing] = useState(false);
+  const [fleetPushResult, setFleetPushResult] = useState<FleetPushUpgradeResponseDto | null>(null);
+  const [fleetApplyingNodeId, setFleetApplyingNodeId] = useState<string | null>(null);
+
   // Hive node draft
   const [hiveListen, setHiveListen] = useState('');
   const [hiveAdvertise, setHiveAdvertise] = useState('');
@@ -265,10 +285,61 @@ export function SettingsModal({
     [hydrateFromSnapshot],
   );
 
+  const loadFleetMatrix = useCallback(async (refreshLatest = false) => {
+    setFleetLoading(true);
+    setFleetError(null);
+    try {
+      const res = await fetchFleetMatrix(refreshLatest);
+      setFleetMatrix(res);
+      if (res.latest_tag) {
+        setFleetLatestTag(res.latest_tag);
+        setFleetTargetTag((prev) => (prev.trim() ? prev : res.latest_tag ?? ''));
+      }
+    } catch (err) {
+      setFleetError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFleetLoading(false);
+    }
+  }, []);
+
+  const checkFleetLatest = useCallback(
+    async (forceRefresh: boolean) => {
+      setFleetCheckingLatest(true);
+      try {
+        const res = await fetchFleetLatest(forceRefresh);
+        if (res.latest_tag) {
+          setFleetLatestTag(res.latest_tag);
+          setFleetTargetTag((prev) => (forceRefresh || !prev.trim() ? res.latest_tag ?? '' : prev));
+          if (forceRefresh) {
+            onToast(`Latest release: ${res.latest_tag}`, 'success');
+          }
+        } else if (forceRefresh && res.error) {
+          onToast(res.error, 'error');
+        }
+        if (res.cached_tags.length > 0) {
+          setFleetMatrix((prev) => (prev ? { ...prev, cached_tags: res.cached_tags } : prev));
+        }
+      } catch (err) {
+        if (forceRefresh) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        }
+      } finally {
+        setFleetCheckingLatest(false);
+      }
+    },
+    [onToast],
+  );
+
   useEffect(() => {
     if (!open) return;
     void loadConfig(targetNodeId);
   }, [open, targetNodeId, loadConfig]);
+
+  useEffect(() => {
+    if (!open || tab !== 'cluster') return;
+    void loadFleetMatrix(false);
+    void checkFleetLatest(false);
+  }, [open, tab, loadFleetMatrix, checkFleetLatest]);
 
   useEffect(() => {
     if (!open) return;
@@ -540,6 +611,7 @@ export function SettingsModal({
         failed.length ? 'info' : 'success',
       );
       await loadConfig(targetNodeId);
+      void loadFleetMatrix(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -567,6 +639,7 @@ export function SettingsModal({
           : res.summary,
         'success',
       );
+      void loadFleetMatrix(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -619,6 +692,83 @@ export function SettingsModal({
 
   const isProviderPinned = (name: string) => syncPolicy.pinned_providers.includes(name);
   const isAgentPinned = (name: string) => syncPolicy.pinned_agents.includes(name);
+
+  const normalizeVer = (v?: string | null) => (v ?? '').trim().replace(/^v/i, '');
+
+  const formatBytes = (b: number) => {
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
+    return `${b} B`;
+  };
+
+  const toggleFleetNodeSelection = (nodeId: string) => {
+    setFleetSelectedNodes((prev) =>
+      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
+    );
+  };
+
+  const handleFleetPush = async (nodeIds: string[]) => {
+    if (nodeIds.length === 0) {
+      onToast('Select at least one node to upgrade', 'error');
+      return;
+    }
+    const localId = fleetMatrix?.local_node_id ?? localNodeId;
+    if (localId && nodeIds.includes(localId) && fleetRestartDaemon) {
+      if (
+        !window.confirm(
+          `Upgrading "${localId}" with "Restart daemon" enabled will briefly restart this host daemon and interrupt active local sessions. Continue?`,
+        )
+      ) {
+        return;
+      }
+    }
+    setFleetPushing(true);
+    setFleetPushResult(null);
+    try {
+      const res = await pushFleetUpgrade({
+        tag: fleetTargetTag.trim() || null,
+        nodes: nodeIds,
+        restart_daemon: fleetRestartDaemon,
+        restart_web: fleetRestartWeb,
+      });
+      setFleetPushResult(res);
+      const okCount = res.results.filter((r) => r.ok).length;
+      if (res.ok) {
+        onToast(`Pushed ${res.tag} to ${okCount}/${res.results.length} node(s)`, 'success');
+      } else {
+        onToast(
+          `Push ${res.tag}: ${okCount}/${res.results.length} succeeded (check details below)`,
+          'error',
+        );
+      }
+      window.setTimeout(() => void loadFleetMatrix(false), 2200);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setFleetPushing(false);
+    }
+  };
+
+  const handleFleetQuickApplyBaseline = async (nodeId: string, isLocal: boolean) => {
+    setFleetApplyingNodeId(nodeId);
+    try {
+      const res = await applyClusterBaselineToNode(isLocal ? null : nodeId, {
+        anix: true,
+        providers: true,
+        agent: true,
+      });
+      onToast(`${nodeId}: ${res.summary}`, 'success');
+      await loadFleetMatrix(false);
+      if ((isLocal && !targetNodeId) || targetNodeId === nodeId) {
+        await loadConfig(targetNodeId);
+      }
+      onConfigChanged?.(isLocal ? null : nodeId);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setFleetApplyingNodeId(null);
+    }
+  };
 
   return (
     <div
@@ -1568,6 +1718,481 @@ export function SettingsModal({
               {/* ──────────────────── TAB 4: CLUSTER & HIVE ──────────────────── */}
               {tab === 'cluster' && (
                 <>
+                  {/* Fleet Version & Config Sync Matrix + Push Upgrade */}
+                  <div style={CARD_STYLE}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <Rocket size={14} />
+                          Fleet Version &amp; Config Sync Matrix
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                          Admin node downloads &amp; SHA-256 verifies once, then pushes chunks over Hive (direct or Relay) — target nodes need zero GitHub access.
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {fleetLatestTag && (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              padding: '2px 8px',
+                              borderRadius: 99,
+                              background: 'var(--dsw-alias-state-success-tertiary)',
+                              color: 'var(--dsw-alias-state-success-primary)',
+                              fontWeight: 600,
+                              fontFamily: 'var(--ds-font-family-code)',
+                            }}
+                          >
+                            Latest {fleetLatestTag}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="dsh-btn-secondary"
+                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          disabled={fleetCheckingLatest}
+                          onClick={() => void checkFleetLatest(true)}
+                        >
+                          {fleetCheckingLatest ? <Loader2 size={12} className="dsh-spin" /> : <Download size={12} />}
+                          Check Latest
+                        </button>
+                        <button
+                          type="button"
+                          className="dsh-btn-secondary"
+                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          disabled={fleetLoading}
+                          onClick={() => void loadFleetMatrix(false)}
+                        >
+                          <RefreshCw size={12} className={fleetLoading ? 'dsh-spin' : undefined} />
+                          Refresh
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Target release + push controls */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--dsw-alias-bg-layer-1)',
+                        border: '1px solid var(--dsw-alias-border-l2)',
+                      }}
+                    >
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                        <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>Release tag:</span>
+                        <input
+                          style={{
+                            ...INPUT_STYLE,
+                            width: 118,
+                            padding: '4px 8px',
+                            fontFamily: 'var(--ds-font-family-code)',
+                            fontSize: 12,
+                          }}
+                          value={fleetTargetTag}
+                          onChange={(e) => setFleetTargetTag(e.target.value)}
+                          placeholder={fleetLatestTag || 'v0.0.15'}
+                        />
+                      </label>
+
+                      {(fleetMatrix?.cached_tags ?? []).length > 0 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 11 }}>
+                          <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cached:</span>
+                          {(fleetMatrix?.cached_tags ?? []).map((ct) => (
+                            <button
+                              key={ct}
+                              type="button"
+                              onClick={() => setFleetTargetTag(ct)}
+                              style={{
+                                border: '1px solid var(--dsw-alias-border-l3)',
+                                borderRadius: 6,
+                                padding: '2px 6px',
+                                background:
+                                  fleetTargetTag.trim() === ct
+                                    ? 'var(--dsw-alias-bg-layer-3)'
+                                    : 'transparent',
+                                color: 'var(--dsw-alias-label-secondary)',
+                                fontFamily: 'var(--ds-font-family-code)',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {ct}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginLeft: 'auto', flexWrap: 'wrap', fontSize: 12 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <input
+                            type="checkbox"
+                            checked={fleetRestartDaemon}
+                            onChange={(e) => setFleetRestartDaemon(e.target.checked)}
+                          />
+                          Restart daemon
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <input
+                            type="checkbox"
+                            checked={fleetRestartWeb}
+                            onChange={(e) => setFleetRestartWeb(e.target.checked)}
+                          />
+                          Restart web
+                        </label>
+                        <button
+                          type="button"
+                          className="dsh-btn-primary"
+                          style={{ padding: '5px 11px', fontSize: 12 }}
+                          disabled={fleetPushing || fleetSelectedNodes.length === 0}
+                          onClick={() => void handleFleetPush(fleetSelectedNodes)}
+                        >
+                          {fleetPushing ? <Loader2 size={13} className="dsh-spin" /> : <Upload size={13} />}
+                          Push Upgrade ({fleetSelectedNodes.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    {fleetError && (
+                      <div
+                        style={{
+                          padding: '7px 10px',
+                          borderRadius: 7,
+                          fontSize: 12,
+                          color: 'var(--dsw-alias-state-error-primary)',
+                          background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)',
+                        }}
+                      >
+                        {fleetError}
+                      </div>
+                    )}
+
+                    {/* Fleet Matrix Table */}
+                    <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
+                      <table
+                        style={{
+                          width: '100%',
+                          borderCollapse: 'collapse',
+                          fontSize: 12,
+                          minWidth: 620,
+                        }}
+                      >
+                        <thead>
+                          <tr
+                            style={{
+                              textAlign: 'left',
+                              color: 'var(--dsw-alias-label-tertiary)',
+                              borderBottom: '1px solid var(--dsw-alias-border-l2)',
+                            }}
+                          >
+                            <th style={{ padding: '6px 6px', width: 26 }}>
+                              <input
+                                type="checkbox"
+                                aria-label="Select all upgradable nodes"
+                                checked={
+                                  (fleetMatrix?.nodes ?? []).filter((n) => n.fleet_supported).length > 0 &&
+                                  (fleetMatrix?.nodes ?? [])
+                                    .filter((n) => n.fleet_supported)
+                                    .every((n) => fleetSelectedNodes.includes(n.node_id))
+                                }
+                                onChange={(e) => {
+                                  const supported = (fleetMatrix?.nodes ?? [])
+                                    .filter((n) => n.fleet_supported)
+                                    .map((n) => n.node_id);
+                                  setFleetSelectedNodes(e.target.checked ? supported : []);
+                                }}
+                              />
+                            </th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Node</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Version</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Target</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Config Sync</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600, textAlign: 'right' }}>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {fleetLoading && !fleetMatrix ? (
+                            <tr>
+                              <td
+                                colSpan={6}
+                                style={{
+                                  padding: '14px 8px',
+                                  textAlign: 'center',
+                                  color: 'var(--dsw-alias-label-tertiary)',
+                                }}
+                              >
+                                <Loader2 size={14} className="dsh-spin" style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                                Probing cluster nodes...
+                              </td>
+                            </tr>
+                          ) : (fleetMatrix?.nodes ?? []).length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={6}
+                                style={{
+                                  padding: '12px 8px',
+                                  color: 'var(--dsw-alias-label-tertiary)',
+                                }}
+                              >
+                                No workbench nodes discovered yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            (fleetMatrix?.nodes ?? []).map((node) => {
+                              const desiredVer = normalizeVer(fleetTargetTag || fleetLatestTag);
+                              const nodeVer = normalizeVer(node.version);
+                              const verMatches = Boolean(desiredVer && nodeVer && desiredVer === nodeVer);
+                              const verOutdated = Boolean(desiredVer && nodeVer && desiredVer !== nodeVer);
+                              const baselineRev = fleetMatrix?.cluster_baseline_rev ?? 0;
+                              const appliedRev = node.config_applied_rev ?? 0;
+                              const cfgBehind = node.fleet_supported && baselineRev > 0 && appliedRev < baselineRev;
+                              const autoFlags = [
+                                node.auto_sync_providers ? 'P' : null,
+                                node.auto_sync_anix ? 'A' : null,
+                                node.auto_sync_agent ? 'G' : null,
+                              ].filter(Boolean);
+
+                              return (
+                                <tr
+                                  key={node.node_id}
+                                  style={{
+                                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                                  }}
+                                >
+                                  <td style={{ padding: '7px 6px' }}>
+                                    <input
+                                      type="checkbox"
+                                      disabled={!node.fleet_supported || fleetPushing}
+                                      checked={fleetSelectedNodes.includes(node.node_id)}
+                                      onChange={() => toggleFleetNodeSelection(node.node_id)}
+                                    />
+                                  </td>
+                                  <td style={{ padding: '7px 8px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      <span style={{ fontWeight: 600 }}>{node.node_id}</span>
+                                      {node.is_local && (
+                                        <span
+                                          style={{
+                                            fontSize: 10,
+                                            padding: '1px 5px',
+                                            borderRadius: 4,
+                                            background: 'var(--dsw-alias-bg-layer-3)',
+                                            color: 'var(--dsw-alias-label-secondary)',
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          LOCAL
+                                        </span>
+                                      )}
+                                      <span
+                                        style={{
+                                          fontSize: 10.5,
+                                          color: 'var(--dsw-alias-label-tertiary)',
+                                          fontFamily: 'var(--ds-font-family-code)',
+                                        }}
+                                      >
+                                        {node.scheme}
+                                      </span>
+                                    </div>
+                                    {node.error && (
+                                      <div
+                                        style={{
+                                          fontSize: 10.5,
+                                          color: 'var(--dsw-alias-state-warn-label)',
+                                          marginTop: 2,
+                                        }}
+                                      >
+                                        {node.error}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td style={{ padding: '7px 8px', fontFamily: 'var(--ds-font-family-code)' }}>
+                                    {node.version ? (
+                                      <span
+                                        style={{
+                                          fontSize: 11.5,
+                                          padding: '2px 7px',
+                                          borderRadius: 99,
+                                          fontWeight: 600,
+                                          background: verMatches
+                                            ? 'var(--dsw-alias-state-success-tertiary)'
+                                            : verOutdated
+                                              ? 'color-mix(in srgb, var(--dsw-alias-state-warn-label) 15%, transparent)'
+                                              : 'var(--dsw-alias-bg-layer-1)',
+                                          color: verMatches
+                                            ? 'var(--dsw-alias-state-success-primary)'
+                                            : verOutdated
+                                              ? 'var(--dsw-alias-state-warn-label)'
+                                              : 'var(--dsw-alias-label-primary)',
+                                        }}
+                                      >
+                                        v{nodeVer}
+                                      </span>
+                                    ) : (
+                                      <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
+                                        {node.online ? 'legacy' : 'offline'}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td
+                                    style={{
+                                      padding: '7px 8px',
+                                      fontFamily: 'var(--ds-font-family-code)',
+                                      fontSize: 11,
+                                      color: 'var(--dsw-alias-label-secondary)',
+                                    }}
+                                  >
+                                    {node.target || `${node.os || '?'}/${node.arch || '?'}`}
+                                  </td>
+                                  <td style={{ padding: '7px 8px' }}>
+                                    {node.fleet_supported ? (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                        <span
+                                          style={{
+                                            fontSize: 11,
+                                            fontFamily: 'var(--ds-font-family-code)',
+                                            color: cfgBehind
+                                              ? 'var(--dsw-alias-state-warn-label)'
+                                              : 'var(--dsw-alias-label-secondary)',
+                                            fontWeight: cfgBehind ? 600 : 400,
+                                          }}
+                                        >
+                                          {baselineRev > 0 ? `rev #${appliedRev}/#${baselineRev}` : 'no baseline'}
+                                        </span>
+                                        {autoFlags.length > 0 && (
+                                          <span
+                                            title="Auto-sync enabled: P=Providers, A=Anix, G=Agent"
+                                            style={{
+                                              fontSize: 10,
+                                              padding: '1px 5px',
+                                              borderRadius: 4,
+                                              background: 'var(--dsw-alias-state-success-tertiary)',
+                                              color: 'var(--dsw-alias-state-success-primary)',
+                                              fontWeight: 600,
+                                            }}
+                                          >
+                                            Auto:{autoFlags.join('')}
+                                          </span>
+                                        )}
+                                        {node.pinned_count > 0 && (
+                                          <span
+                                            style={{
+                                              fontSize: 10,
+                                              color: 'var(--dsw-alias-label-tertiary)',
+                                            }}
+                                          >
+                                            {node.pinned_count} pin
+                                          </span>
+                                        )}
+                                        {cfgBehind && (
+                                          <button
+                                            type="button"
+                                            className="dsh-btn-secondary"
+                                            style={{ padding: '2px 7px', fontSize: 10.5 }}
+                                            disabled={fleetApplyingNodeId === node.node_id}
+                                            onClick={() =>
+                                              void handleFleetQuickApplyBaseline(node.node_id, node.is_local)
+                                            }
+                                          >
+                                            {fleetApplyingNodeId === node.node_id ? (
+                                              <Loader2 size={10} className="dsh-spin" />
+                                            ) : (
+                                              'Apply'
+                                            )}
+                                          </button>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11 }}>—</span>
+                                    )}
+                                  </td>
+                                  <td style={{ padding: '7px 8px', textAlign: 'right' }}>
+                                    <button
+                                      type="button"
+                                      className="dsh-btn-secondary"
+                                      style={{ padding: '3px 8px', fontSize: 11 }}
+                                      disabled={!node.fleet_supported || fleetPushing}
+                                      onClick={() => void handleFleetPush([node.node_id])}
+                                    >
+                                      Push
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Push Upgrade Results */}
+                    {fleetPushResult && (
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                          border: '1px solid var(--dsw-alias-border-l2)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 5,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ fontWeight: 600 }}>
+                            Push Result ({fleetPushResult.tag})
+                          </span>
+                          <button
+                            type="button"
+                            className="dsh-icon-btn"
+                            title="Dismiss result"
+                            onClick={() => setFleetPushResult(null)}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                        {fleetPushResult.results.map((r) => (
+                          <div
+                            key={r.node_id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                              fontFamily: 'var(--ds-font-family-code)',
+                              color: r.ok
+                                ? 'var(--dsw-alias-state-success-primary)'
+                                : 'var(--dsw-alias-state-error-primary)',
+                            }}
+                          >
+                            <span>
+                              {r.ok ? '✓' : '✗'} {r.node_id}
+                              {r.prev_version ? ` (v${normalizeVer(r.prev_version)} → ${fleetPushResult.tag})` : ''}
+                            </span>
+                            <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+                              {r.ok
+                                ? `${formatBytes(r.bytes_pushed)} · ${(r.duration_ms / 1000).toFixed(1)}s${r.restart_scheduled ? ' · restarting' : ''}`
+                                : r.error || 'failed'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Leaderless Cluster Baseline */}
                   <div style={CARD_STYLE}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>

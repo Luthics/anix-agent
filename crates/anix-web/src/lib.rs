@@ -1,5 +1,6 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
+pub(crate) mod fleet;
 pub mod proxy;
 pub mod server;
 pub mod service;

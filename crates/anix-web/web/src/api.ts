@@ -888,3 +888,91 @@ export function pingHiveNode(nodeId: string): Promise<HiveNodePingResponseDto> {
     { method: 'POST' },
   );
 }
+
+// ─────────────────────────────── Fleet Version Matrix & Push Upgrade APIs ───────────────────────────────
+
+export interface FleetMatrixNodeDto {
+  node_id: string;
+  is_local: boolean;
+  online: boolean;
+  fleet_supported: boolean;
+  scheme: string;
+  version?: string | null;
+  target?: string | null;
+  os: string;
+  arch: string;
+  install_prefix?: string | null;
+  config_applied_rev?: number | null;
+  cluster_baseline_rev?: number | null;
+  applied_from_node?: string | null;
+  auto_sync_anix: boolean;
+  auto_sync_providers: boolean;
+  auto_sync_agent: boolean;
+  pinned_count: number;
+  uptime_ms?: number | null;
+  error?: string | null;
+}
+
+export interface FleetMatrixResponseDto {
+  ok: boolean;
+  local_node_id: string;
+  cluster_baseline_rev: number;
+  latest_tag?: string | null;
+  cached_tags: string[];
+  nodes: FleetMatrixNodeDto[];
+  error?: string;
+}
+
+export interface FleetLatestResponseDto {
+  ok: boolean;
+  latest_tag?: string | null;
+  current_version: string;
+  cached_tags: string[];
+  error?: string | null;
+}
+
+export interface FleetPushUpgradeRequestDto {
+  tag?: string | null;
+  nodes: string[];
+  restart_daemon?: boolean;
+  restart_web?: boolean;
+}
+
+export interface FleetPushNodeResultDto {
+  node_id: string;
+  target?: string | null;
+  prev_version?: string | null;
+  ok: boolean;
+  installed_path?: string | null;
+  bytes_pushed: number;
+  duration_ms: number;
+  restart_scheduled: boolean;
+  error?: string | null;
+}
+
+export interface FleetPushUpgradeResponseDto {
+  ok: boolean;
+  tag: string;
+  results: FleetPushNodeResultDto[];
+  error?: string;
+}
+
+export function fetchFleetMatrix(refreshLatest = false): Promise<FleetMatrixResponseDto> {
+  const qs = refreshLatest ? '?refresh_latest=1' : '';
+  return requestJson<FleetMatrixResponseDto>(`/api/fleet/matrix${qs}`);
+}
+
+export function fetchFleetLatest(refresh = false): Promise<FleetLatestResponseDto> {
+  const qs = refresh ? '?refresh=1' : '';
+  return requestJson<FleetLatestResponseDto>(`/api/fleet/latest${qs}`);
+}
+
+export function pushFleetUpgrade(
+  req: FleetPushUpgradeRequestDto,
+): Promise<FleetPushUpgradeResponseDto> {
+  return requestJson<FleetPushUpgradeResponseDto>('/api/fleet/push-upgrade', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+}

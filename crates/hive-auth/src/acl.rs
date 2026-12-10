@@ -97,7 +97,12 @@ impl Action {
         {
             return Self::InternalAdmin;
         }
-        if clean == "api/config" || clean.starts_with("api/config/") {
+        if clean == "api/config"
+            || clean.starts_with("api/config/")
+            || clean == "api/fleet/upgrade"
+            || clean.starts_with("api/fleet/upgrade/")
+            || clean == "api/fleet/push-upgrade"
+        {
             return Self::ConfigAdmin;
         }
         if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
@@ -517,6 +522,22 @@ mod tests {
         assert_eq!(
             Action::for_workbench_http("PUT", "api/config/providers"),
             Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "/api/fleet/upgrade/chunk"),
+            Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/fleet/upgrade/apply"),
+            Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "/api/fleet/push-upgrade"),
+            Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("GET", "/api/fleet/info"),
+            Action::WorkbenchRead
         );
         let engine = AclEngine::new(vec![AclRule {
             src: vec!["*".into()],
