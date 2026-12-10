@@ -30,6 +30,7 @@ import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
 import { isLightNode } from './lib/lightNode';
+import { formatAppRoute, parseAppRoute } from './lib/router';
 import type { GlobalMeshNode } from './types';
 
 const STARTERS = [
@@ -52,17 +53,28 @@ function HeroBrandMark() {
 }
 
 export function App() {
+  const initialRouteRef = useRef(parseAppRoute(window.location.pathname, window.location.hash));
+  const initialRoute = initialRouteRef.current;
+  const restoringFromPopstateRef = useRef(false);
+  const lastSyncedPathRef = useRef<string | null>(null);
+
   const { pref: themePref, setPref: setThemePref } = useTheme();
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
   const [activeView, setActiveView] = useState<'chat' | 'hive'>(() =>
-    window.location.hash === '#/hive' ? 'hive' : 'chat',
+    initialRoute.view === 'hive' ? 'hive' : 'chat',
   );
-  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
-  const [activeLightNodeId, setActiveLightNodeId] = useState<string | null>(null);
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'chat' ? initialRoute.nodeId : null,
+  );
+  const [activeLightNodeId, setActiveLightNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'iot' ? initialRoute.lightNodeId : null,
+  );
   const lastLightNodeRef = useRef<GlobalMeshNode | null>(null);
-  const [selectedHiveNodeId, setSelectedHiveNodeId] = useState<string | null>(null);
+  const [selectedHiveNodeId, setSelectedHiveNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'hive' ? initialRoute.selectedHiveNodeId : null,
+  );
   const [highlightedHiveEdge, setHighlightedHiveEdge] = useState<{
     from: string;
     to: string;
@@ -115,7 +127,7 @@ export function App() {
     removeSession,
     pushToast,
     dismissToast,
-  } = useWorkbench(activeNodeId);
+  } = useWorkbench(activeNodeId, initialRoute.view === 'chat' ? initialRoute.sessionId : null);
 
   const hiveMesh = useHiveMesh(!authRequired);
   const needsClusterPolling =
@@ -204,11 +216,77 @@ export function App() {
 
   const handleChangeView = useCallback((view: 'chat' | 'hive') => {
     setActiveView(view);
-    const desiredHash = view === 'hive' ? '#/hive' : '';
-    if (window.location.hash !== desiredHash) {
-      window.history.replaceState(null, '', desiredHash || window.location.pathname + window.location.search);
-    }
   }, []);
+
+  // Keep browser URL path synchronized with the current view / node / session / IoT console
+  // so page reloads, copied links, PWA reopens, and Back/Forward buttons always restore state.
+  useEffect(() => {
+    const targetPath =
+      activeView === 'hive'
+        ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
+        : activeLightNodeId
+          ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
+          : formatAppRoute({
+              view: 'chat',
+              nodeId: activeNodeId,
+              sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
+            });
+
+    const curPath = window.location.pathname;
+    const curHash = window.location.hash;
+    if (curPath === targetPath && !curHash) {
+      lastSyncedPathRef.current = targetPath;
+      restoringFromPopstateRef.current = false;
+      return;
+    }
+
+    const search = window.location.search;
+    const nextUrl = `${targetPath}${search}`;
+    const isInitialHydration =
+      lastSyncedPathRef.current === null ||
+      (curPath === '/' && targetPath.startsWith('/s/')) ||
+      (activeNodeId !== null &&
+        curPath === formatAppRoute({ view: 'chat', nodeId: activeNodeId, sessionId: null }) &&
+        targetPath.startsWith(`/nodes/${encodeURIComponent(activeNodeId)}/s/`));
+
+    if (restoringFromPopstateRef.current || isInitialHydration || curHash.startsWith('#/hive')) {
+      window.history.replaceState(null, '', nextUrl);
+    } else {
+      window.history.pushState(null, '', nextUrl);
+    }
+    lastSyncedPathRef.current = targetPath;
+    restoringFromPopstateRef.current = false;
+  }, [activeView, selectedHiveNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+
+  // Restore exact route when user presses browser Back / Forward.
+  useEffect(() => {
+    const onPopState = () => {
+      const route = parseAppRoute(window.location.pathname, window.location.hash);
+      restoringFromPopstateRef.current = true;
+      if (route.view === 'hive') {
+        setActiveView('hive');
+        setSelectedHiveNodeId(route.selectedHiveNodeId);
+        return;
+      }
+      if (route.view === 'iot') {
+        setActiveView('chat');
+        setActiveLightNodeId(route.lightNodeId);
+        return;
+      }
+      setActiveView('chat');
+      setActiveLightNodeId(null);
+      if (route.nodeId !== activeNodeId) {
+        if (route.sessionId) {
+          primeTargetSession(route.nodeId, route.sessionId);
+        }
+        setActiveNodeId(route.nodeId);
+      } else if (route.sessionId) {
+        selectSession(route.sessionId);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [activeNodeId, primeTargetSession, selectSession]);
 
   const activeLightNode = useMemo(() => {
     if (!activeLightNodeId) return null;

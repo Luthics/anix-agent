@@ -1,0 +1,105 @@
+export type AppRoute =
+  | {
+      view: 'hive';
+      selectedHiveNodeId: string | null;
+    }
+  | {
+      view: 'iot';
+      lightNodeId: string;
+    }
+  | {
+      view: 'chat';
+      nodeId: string | null;
+      sessionId: string | null;
+    };
+
+function safeDecode(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+/**
+ * Parse browser `pathname` (and legacy `#/hive` hash) into a canonical `AppRoute`.
+ *
+ * Supported paths:
+ * - `/hive` or `/hive/:nodeId` (also legacy `#/hive`)
+ * - `/iot/:nodeId`
+ * - `/nodes/:nodeId`
+ * - `/nodes/:nodeId/s/:sessionId`
+ * - `/s/:sessionId`
+ * - `/`
+ */
+export function parseAppRoute(pathname: string, hash = ''): AppRoute {
+  const cleanHash = hash.trim();
+  if (cleanHash === '#/hive' || cleanHash.startsWith('#/hive/')) {
+    const rest = cleanHash.slice('#/hive'.length).replace(/^\/+/, '');
+    return {
+      view: 'hive',
+      selectedHiveNodeId: rest ? safeDecode(rest.split('/')[0]) : null,
+    };
+  }
+
+  const segs = pathname
+    .split('/')
+    .filter((s) => s.length > 0)
+    .map(safeDecode);
+
+  if (segs[0] === 'hive') {
+    return {
+      view: 'hive',
+      selectedHiveNodeId: segs[1] || null,
+    };
+  }
+
+  if (segs[0] === 'iot' && segs[1]) {
+    return {
+      view: 'iot',
+      lightNodeId: segs[1],
+    };
+  }
+
+  if (segs[0] === 'nodes' && segs[1]) {
+    const nodeId = segs[1];
+    const sessionId = segs[2] === 's' && segs[3] ? segs[3] : null;
+    return {
+      view: 'chat',
+      nodeId,
+      sessionId,
+    };
+  }
+
+  if (segs[0] === 's' && segs[1]) {
+    return {
+      view: 'chat',
+      nodeId: null,
+      sessionId: segs[1],
+    };
+  }
+
+  return {
+    view: 'chat',
+    nodeId: null,
+    sessionId: null,
+  };
+}
+
+/** Serialize an `AppRoute` back to a clean root-relative URL path. */
+export function formatAppRoute(route: AppRoute): string {
+  if (route.view === 'hive') {
+    return route.selectedHiveNodeId
+      ? `/hive/${encodeURIComponent(route.selectedHiveNodeId)}`
+      : '/hive';
+  }
+  if (route.view === 'iot') {
+    return `/iot/${encodeURIComponent(route.lightNodeId)}`;
+  }
+  if (route.nodeId) {
+    return route.sessionId
+      ? `/nodes/${encodeURIComponent(route.nodeId)}/s/${encodeURIComponent(route.sessionId)}`
+      : `/nodes/${encodeURIComponent(route.nodeId)}`;
+  }
+  return route.sessionId ? `/s/${encodeURIComponent(route.sessionId)}` : '/';
+}

@@ -139,7 +139,10 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
 
 const DEFAULT_TURN_WINDOW = 30;
 
-export function useWorkbench(activeNodeId: string | null = null) {
+export function useWorkbench(
+  activeNodeId: string | null = null,
+  initialSessionId: string | null = null,
+) {
   const [host, setHost] = useState<HostInfo | null>(null);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
@@ -147,7 +150,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const [authRequired, setAuthRequired] = useState(false);
   const [authEpoch, setAuthEpoch] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
+  const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(initialSessionId);
   const [sendingPrompt, setSendingPrompt] = useState(false);
   const [nodeError, setNodeError] = useState<{ status: number; message: string } | null>(null);
   const [retryEpoch, setRetryEpoch] = useState(0);
@@ -155,8 +158,11 @@ export function useWorkbench(activeNodeId: string | null = null) {
   const wsRef = useRef<WebSocket | null>(null);
   const activeNodeIdRef = useRef<string | null>(activeNodeId);
   const nodeEpochRef = useRef<number>(0);
-  const primedTargetRef = useRef<{ nodeId: string | null; sessionId: string } | null>(null);
-  const activeSessionIdRef = useRef<string | null>(null);
+  const primedTargetRef = useRef<{ nodeId: string | null; sessionId: string } | null>(
+    initialSessionId ? { nodeId: activeNodeId, sessionId: initialSessionId } : null,
+  );
+  const hasSnapshotRef = useRef(false);
+  const activeSessionIdRef = useRef<string | null>(initialSessionId);
   const expandedSessionsRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef<number>(0);
   const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
@@ -454,6 +460,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
       const created = await apiCreateSession(req);
       if (nodeEpochRef.current !== epoch) return created;
       activeSessionIdRef.current = created.session_id;
+      hasSnapshotRef.current = true;
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(null);
@@ -490,6 +497,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
       primedTargetRef.current = null;
     }
     activeSessionIdRef.current = primed;
+    hasSnapshotRef.current = false;
     lastSeqRef.current = 0;
     pendingPatchesRef.current.clear();
     setSwitchingSessionId(primed);
@@ -634,6 +642,7 @@ export function useWorkbench(activeNodeId: string | null = null) {
               activeSessionIdRef.current === snap.session_id
             ) {
               activeSessionIdRef.current = snap.session_id;
+              hasSnapshotRef.current = true;
               pendingPatchesRef.current.clear();
               setSwitchingSessionId(null);
               setNodeError(null);
@@ -715,6 +724,12 @@ export function useWorkbench(activeNodeId: string | null = null) {
           case 'error': {
             setSwitchingSessionId(null);
             pushToast(msg.message, 'error');
+            // If an initial deep-linked URL session no longer exists (no snapshot loaded yet),
+            // clear the missing target and reconnect cleanly to load the node's default session.
+            if (!hasSnapshotRef.current && activeSessionIdRef.current !== null) {
+              activeSessionIdRef.current = null;
+              forceReconnectRef.current?.();
+            }
             break;
           }
         }
