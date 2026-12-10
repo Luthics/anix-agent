@@ -16,7 +16,7 @@ members = [
 default-members = ["."]
 
 [workspace.package]
-version = "0.0.14"
+version = "0.0.15"
 
 [package]
 name = "anix-agent"
