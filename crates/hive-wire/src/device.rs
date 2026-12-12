@@ -55,6 +55,8 @@ pub struct NodeCapabilityAction {
     pub background_allowed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     /// Android currently nests the safety fields, including its execution backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety: Option<ToolSafetyMeta>,

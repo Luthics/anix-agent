@@ -961,6 +961,7 @@ export interface NodeActionSafetyDto {
   auto_query?: boolean;
   background_allowed?: boolean;
   approval?: string;
+  backend?: string;
 }
 
 export interface NodeCapabilityActionDto extends NodeActionSafetyDto {

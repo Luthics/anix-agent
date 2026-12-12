@@ -7396,7 +7396,7 @@ mod light_node_tests {
     fn describe_preserves_flat_and_android_safety_metadata() {
         let meta = serde_json::json!({
             "sensitivity": "medium", "side_effect": false, "requires_presence": true,
-            "auto_query": false, "background_allowed": false, "approval": "prompt_owner"
+            "auto_query": false, "background_allowed": false, "approval": "prompt_owner", "backend":"framework"
         });
         for nested in [false, true] {
             let mut raw = if nested {

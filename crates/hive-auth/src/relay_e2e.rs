@@ -199,11 +199,11 @@ impl RelaySessionCache {
         };
         self.outbound
             .lock()
-            .expect("relay out lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, s| keep(&s.caller, &s.issuer));
         self.inbound
             .lock()
-            .expect("relay in lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, s| keep(&s.caller, &s.issuer));
         peers
     }
@@ -226,7 +226,10 @@ impl RelaySessionCache {
         plaintext: &[u8],
     ) -> Result<RelaySealedEnvelope, AuthError> {
         // Serialize verification and insertion with CRL eviction.
-        let mut guard = self.outbound.lock().expect("relay out lock");
+        let mut guard = self
+            .outbound
+            .lock()
+            .map_err(|_| AuthError::Crypto("relay cache poisoned".into()))?;
         let verified_recipient = verifier.verify_cert(recipient_cert, now_unix_secs())?;
         let peer_node = recipient_cert.payload.node_id.clone();
         let peer_cert_hash = recipient_cert.cert_hash()?;
@@ -313,7 +316,10 @@ impl RelaySessionCache {
             )));
         }
 
-        let mut guard = self.inbound.lock().expect("relay in lock");
+        let mut guard = self
+            .inbound
+            .lock()
+            .map_err(|_| AuthError::Crypto("relay cache poisoned".into()))?;
         if let Some(ref init) = sealed.init {
             if guard.contains_key(&sealed.key_id) {
                 return Err(AuthError::Crypto(format!(
@@ -408,6 +414,22 @@ fn sealed_aad(from_node: &str, to_node: &str, key_id: &str, seq: u64) -> Vec<u8>
 mod tests {
     use super::*;
     use crate::cert::{DEFAULT_CERT_TTL_SECS, IdentityStore, NodeRole};
+
+    #[test]
+    fn eviction_recovers_poisoned_relay_locks() {
+        let root = std::env::temp_dir().join(crate::crypto::hex_encode(&random_bytes::<16>()));
+        let (admin, _, _) = IdentityStore::new(&root)
+            .bootstrap_or_load_admin("host", None)
+            .unwrap();
+        let cache = RelaySessionCache::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _out = cache.outbound.lock().unwrap();
+            let _in = cache.inbound.lock().unwrap();
+            panic!("interrupted cleanup");
+        }));
+        assert!(cache.evict_revoked(&admin.crl()).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn relay_challenge_and_blind_e2e_session_cache() {

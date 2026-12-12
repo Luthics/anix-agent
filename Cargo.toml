@@ -86,7 +86,8 @@ dbg_macro = "deny"
 lto = true
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# CRL cleanup hooks must be isolated with catch_unwind in production.
+panic = "unwind"
 opt-level = "z"
 
 # Optimize pure-Rust post-quantum & AEAD hot paths for speed while keeping overall binary compact.

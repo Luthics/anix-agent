@@ -1707,7 +1707,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 let mesh = Arc::clone(&hs.mesh_shared);
                 if let Some(pq) = mesh.pq_config() {
                     match workbench_host::HitlApprovalBridge::open(
-                        pq.verifier.cluster_fp(),
+                        Arc::clone(&pq.verifier),
                         mesh.node_id.clone(),
                         120,
                         path.into(),

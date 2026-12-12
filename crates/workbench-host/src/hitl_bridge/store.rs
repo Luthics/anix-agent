@@ -10,7 +10,7 @@ use std::path::Path;
 struct Pairings {
     cluster_fp: String,
     host_node_id: String,
-    owners: Vec<HitlPairingRegistration>,
+    owners: Vec<(NodeCert, HitlPairingRegistration)>,
     revoked: Vec<OwnerKeyId>,
 }
 
@@ -24,17 +24,17 @@ impl HitlApprovalBridge {
     /// Open an exclusively host-managed file in a trusted local directory.
     /// A missing file starts empty. An unreadable or mismatched file fails closed.
     pub fn open(
-        cluster_fp: String,
+        verifier: Arc<CertVerifier>,
         host_node_id: String,
         ttl_secs: u64,
         path: PathBuf,
     ) -> Result<Self, HitlError> {
-        let mut bridge = Self::new(cluster_fp, host_node_id, ttl_secs)?;
+        let mut bridge = Self::new(verifier, host_node_id, ttl_secs)?;
         match fs::read(&path) {
             Ok(bytes) => {
                 let saved: Pairings =
                     serde_json::from_slice(&bytes).map_err(|e| HitlError::Store(e.to_string()))?;
-                if saved.cluster_fp != bridge.cluster_fp
+                if saved.cluster_fp != bridge.verifier.cluster_fp()
                     || saved.host_node_id != bridge.host_node_id
                 {
                     return Err(HitlError::InvalidConfiguration);
@@ -42,14 +42,15 @@ impl HitlApprovalBridge {
                 for id in saved.revoked {
                     bridge.revoke_owner(id)?;
                 }
-                for owner in saved.owners {
-                    bridge.register_owner(&owner)?;
+                for (cert, owner) in saved.owners {
+                    bridge.insert_owner(&cert, &owner)?;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         bridge.store = Some(path);
+        bridge.refresh_revocations(&mut *bridge.lock()?)?;
         Ok(bridge)
     }
 
@@ -58,16 +59,19 @@ impl HitlApprovalBridge {
             return Ok(());
         };
         let mut saved = Pairings {
-            cluster_fp: self.cluster_fp.clone(),
+            cluster_fp: self.verifier.cluster_fp(),
             host_node_id: self.host_node_id.clone(),
             owners: Vec::new(),
             revoked: Vec::new(),
         };
         for (id, key) in &state.keys {
             match key {
-                Some(key) => saved.owners.push(HitlPairingRegistration {
-                    public_key_sec1: key.to_encoded_point(false).as_bytes().to_vec(),
-                }),
+                Some(owner) => saved.owners.push((
+                    owner.cert.clone(),
+                    HitlPairingRegistration {
+                        public_key_sec1: owner.key.to_encoded_point(false).as_bytes().to_vec(),
+                    },
+                )),
                 None => saved.revoked.push(*id),
             }
         }

@@ -29,7 +29,7 @@ import {
   sendHiveNodeChat,
   type HiveNodeToolResponseDto,
 } from '../api';
-import { chatStorageKey, isDevice } from '../lib/deviceTools';
+import { chatStorageKey, isDevice, pruneChatStorage } from '../lib/deviceTools';
 import { useNodeDescribe } from '../hooks/useNodeDescribe';
 import { DeviceToolCards, fmtClock, fmtLatency } from './DeviceToolCards';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -81,6 +81,7 @@ function loadChatHistory(key: string | null): LightChatEntry[] {
 function saveChatHistory(key: string | null, entries: LightChatEntry[]) {
   if (!key) return;
   try {
+    pruneChatStorage(window.localStorage, key);
     window.localStorage.setItem(
       key,
       JSON.stringify(entries.slice(-MAX_CHAT_ITEMS)),
@@ -247,7 +248,7 @@ function LightNodeView({
     schema?.supports_history || schema?.supports_tool_direct || node.capabilities.includes(`tool.${node.id}`),
   );
 
-  const loadDeviceHistory = useCallback(async (manual = false) => {
+  const loadDeviceHistory = useCallback(async () => {
     if (!node.online) return;
     setSyncingHistory(true);
     try {
@@ -294,7 +295,7 @@ function LightNodeView({
       saveChatHistory(cacheKey, mapped);
       setHistorySource('device');
     } catch (err) {
-      if (manual) onToastRef.current((err as Error).message, 'error');
+      onToastRef.current((err as Error).message, 'error');
     } finally {
       setSyncingHistory(false);
     }
@@ -310,9 +311,13 @@ function LightNodeView({
   }, [schema]);
 
   useEffect(() => {
-    if (!describeResp || describeResp.describe_error || device || !direct) return;
-    void loadDeviceHistory();
-  }, [describeResp, device, direct, loadDeviceHistory]);
+    if (!describeResp) return;
+    try {
+      pruneChatStorage(window.localStorage, cacheKey, device ? node.id : undefined);
+    } catch {
+      // Storage can be disabled by the browser.
+    }
+  }, [describeResp, device, node.id, cacheKey]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -642,7 +647,7 @@ function LightNodeView({
                   type="button"
                   className="anix-icon-btn"
                   disabled={!node.online || syncingHistory || chatSending || probing}
-                  onClick={() => void loadDeviceHistory(true)}
+                  onClick={() => void loadDeviceHistory()}
                   title="Load session history from device"
                   aria-label="Load session history from device"
                 >

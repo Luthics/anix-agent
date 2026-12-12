@@ -55,9 +55,10 @@ impl RelayClientHandle {
     /// The host bridge must additionally verify the independent owner signature.
     pub async fn request_hitl(
         &self,
-        device: &str,
+        cert: &NodeCert,
         challenge: HitlApprovalChallenge,
-    ) -> Result<HitlSignedReceipt, String> {
+    ) -> Result<(VerifiedCaller, HitlSignedReceipt), String> {
+        let device = cert.payload.node_id.as_str();
         let pq = self.pq_config.as_ref().ok_or("missing relay identity")?;
         let mesh = self.ctx.mesh_shared.as_ref().ok_or("missing mesh ACL")?;
         if challenge.host_node_id != self.node_id
@@ -84,10 +85,9 @@ impl RelayClientHandle {
             }
             Ok(())
         };
-        let (_, cert) = self.pick_slot_for_peer(device)?;
         let peer = pq
             .verifier
-            .verify_cert(&cert, hive_auth::now_unix_secs())
+            .verify_cert(cert, hive_auth::now_unix_secs())
             .map_err(|e| e.to_string())?;
         authorize(&peer.caller)?;
         let id = format!("{PREFIX}{}", Uuid::new_v4().simple());
@@ -130,7 +130,7 @@ impl RelayClientHandle {
             })
             .map_err(|e| e.to_string())?,
         };
-        self.deliver_checked(device, request, Some(&cert))?;
+        self.deliver_checked(device, request, Some(cert))?;
         let (caller, reply) = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| "HITL timeout")?
@@ -144,6 +144,6 @@ impl RelayClientHandle {
         if receipt.approval_id != approval_id {
             return Err("mismatched HITL approval".into());
         }
-        Ok(receipt)
+        Ok((caller, receipt))
     }
 }

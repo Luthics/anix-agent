@@ -86,20 +86,24 @@ async fn exercise() {
     };
     let open = || {
         HitlApprovalBridge::open(
-            verifier.cluster_fp(),
+            mesh.pq_config().unwrap().verifier.clone(),
             "host".into(),
             60,
             root.join("pairings"),
         )
         .unwrap()
     };
-    let id = open().register_owner(&registration).unwrap();
+    let caller = verifier
+        .verify_cert(&cert, anix_hive::hive_auth::now_unix_secs())
+        .unwrap()
+        .caller;
+    let id = open().register_owner(&cert, &registration).unwrap();
     let mut previous = None;
     for decision in [HitlDecision::AllowOnce, HitlDecision::Deny] {
         let bridge = Arc::new(open());
         if let Some(ref old) = previous {
             assert_eq!(
-                bridge.verify_and_consume(old).unwrap_err(),
+                bridge.verify_and_consume(&caller, old).unwrap_err(),
                 HitlError::UnknownApproval
             );
         }
@@ -225,7 +229,7 @@ async fn exercise() {
             HitlDecision::Deny => assert!(matches!(response, ApprovalResponseWire::Deny { .. })),
         }
         assert_eq!(
-            bridge.verify_and_consume(&receipt).unwrap_err(),
+            bridge.verify_and_consume(&caller, &receipt).unwrap_err(),
             HitlError::AlreadyConsumed
         );
         previous = Some(receipt);

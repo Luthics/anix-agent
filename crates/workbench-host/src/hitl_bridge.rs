@@ -18,9 +18,10 @@
 mod delivery;
 mod store;
 
+use anix_hive::hive_auth::{CertVerifier, NodeCert, VerifiedCaller};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_wire::hitl::{
@@ -49,6 +50,10 @@ pub enum HitlError {
     UntrustedSigner,
     #[error("owner approval key revoked")]
     RevokedKey,
+    #[error("HITL device identity mismatch or invalid certificate")]
+    InvalidDevice,
+    #[error("approval contains hidden or directional control characters")]
+    UnsafeDisplay,
     #[error("unknown approval")]
     UnknownApproval,
     #[error("approval already consumed or resolved")]
@@ -89,15 +94,20 @@ impl Entry {
     }
 }
 
+struct Owner {
+    key: VerifyingKey,
+    cert: NodeCert,
+}
+
 #[derive(Default)]
 struct State {
     // None permanently revokes the canonical public key, irrespective of transport identity.
-    keys: HashMap<OwnerKeyId, Option<VerifyingKey>>,
+    keys: HashMap<OwnerKeyId, Option<Owner>>,
     approvals: HashMap<String, Entry>,
 }
 
 pub struct HitlApprovalBridge {
-    cluster_fp: String,
+    verifier: Arc<CertVerifier>,
     host_node_id: String,
     ttl_secs: u64,
     state: Mutex<State>,
@@ -122,9 +132,13 @@ fn unix_time() -> Result<u64, HitlError> {
 }
 
 impl HitlApprovalBridge {
-    pub fn new(cluster_fp: String, host_node_id: String, ttl_secs: u64) -> Result<Self, HitlError> {
-        if cluster_fp.trim().is_empty()
-            || host_node_id.trim().is_empty()
+    pub fn new(
+        verifier: Arc<CertVerifier>,
+        host_node_id: String,
+        ttl_secs: u64,
+    ) -> Result<Self, HitlError> {
+        if host_node_id.trim().is_empty()
+            || !hive_wire::hitl::display_safe(&host_node_id)
             || ttl_secs == 0
             || Instant::now()
                 .checked_add(Duration::from_secs(ttl_secs))
@@ -133,7 +147,7 @@ impl HitlApprovalBridge {
             return Err(HitlError::InvalidConfiguration);
         }
         Ok(Self {
-            cluster_fp,
+            verifier,
             host_node_id,
             ttl_secs,
             state: Mutex::default(),
@@ -148,6 +162,20 @@ impl HitlApprovalBridge {
     /// Trusted local operation following owner confirmation of the key fingerprint.
     pub fn register_owner(
         &self,
+        cert: &NodeCert,
+        registration: &HitlPairingRegistration,
+    ) -> Result<OwnerKeyId, HitlError> {
+        self.verifier
+            .verify_cert(cert, unix_time()?)
+            .map_err(|_| HitlError::InvalidDevice)?;
+        self.insert_owner(cert, registration)
+    }
+
+    // Also used to restore expired or revoked bindings. Every use revalidates
+    // the certificate, so a stale pairing cannot block other owners at startup.
+    fn insert_owner(
+        &self,
+        cert: &NodeCert,
         registration: &HitlPairingRegistration,
     ) -> Result<OwnerKeyId, HitlError> {
         let bytes = &registration.public_key_sec1;
@@ -159,10 +187,17 @@ impl HitlApprovalBridge {
         let mut state = self.lock()?;
         match state.keys.get(&id) {
             Some(None) => return Err(HitlError::RevokedKey),
+            Some(Some(owner)) if owner.cert != *cert => return Err(HitlError::InvalidDevice),
             Some(Some(_)) => return Ok(id),
             None => {}
         }
-        state.keys.insert(id, Some(key));
+        state.keys.insert(
+            id,
+            Some(Owner {
+                key,
+                cert: cert.clone(),
+            }),
+        );
         if let Err(error) = self.save(&state) {
             state.keys.remove(&id);
             return Err(error);
@@ -177,6 +212,44 @@ impl HitlApprovalBridge {
         self.save(&state)
     }
 
+    // Convert CRL invalidations to permanent owner tombstones. Run on load,
+    // before sending, and at consumption, including for already queued replies.
+    fn refresh_revocations(&self, state: &mut State) -> Result<(), HitlError> {
+        let crl = self.verifier.current_crl();
+        let mut changed = false;
+        for slot in state.keys.values_mut() {
+            let Some(owner) = slot else { continue };
+            let cert = &owner.cert;
+            let fp = cert
+                .key_fingerprint()
+                .map_err(|_| HitlError::InvalidDevice)?;
+            if crl.is_revoked(cert, &fp) || crl.is_key_revoked(&cert.payload.issuer_key_fp) {
+                *slot = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(state)?;
+        }
+        Ok(())
+    }
+
+    fn paired_device(&self, device: &str) -> Result<NodeCert, HitlError> {
+        let mut state = self.lock()?;
+        self.refresh_revocations(&mut state)?;
+        let now = unix_time()?;
+        state
+            .keys
+            .values()
+            .flatten()
+            .find(|owner| {
+                owner.cert.payload.node_id == device
+                    && self.verifier.verify_cert(&owner.cert, now).is_ok()
+            })
+            .map(|owner| owner.cert.clone())
+            .ok_or(HitlError::InvalidDevice)
+    }
+
     pub fn subscribe(&self, engine: &WorkbenchEngine) -> HitlSubscription<'_> {
         HitlSubscription {
             bridge: self,
@@ -185,6 +258,18 @@ impl HitlApprovalBridge {
     }
 
     fn issue(&self, approval: ApprovalSummary) -> Result<Option<HitlApprovalChallenge>, HitlError> {
+        if [
+            &approval.cmd,
+            &approval.cwd,
+            &approval.worker_id,
+            &approval.session_id,
+            &approval.approval_id,
+        ]
+        .into_iter()
+        .any(|s| !hive_wire::hitl::display_safe(s))
+        {
+            return Err(HitlError::UnsafeDisplay);
+        }
         let raw_payload = serde_json::to_string(&ApprovalRequestWire {
             worker_id: approval.worker_id,
             session_id: Some(approval.session_id.clone()),
@@ -216,7 +301,7 @@ impl HitlApprovalBridge {
             .checked_add(Duration::from_secs(self.ttl_secs))
             .ok_or(HitlError::InvalidConfiguration)?;
         let challenge = HitlApprovalChallenge {
-            cluster_fp: self.cluster_fp.clone(),
+            cluster_fp: self.verifier.cluster_fp(),
             host_node_id: self.host_node_id.clone(),
             approval_id: approval.approval_id,
             challenge_nonce,
@@ -240,10 +325,12 @@ impl HitlApprovalBridge {
     /// command, expiry, cluster or host is accepted from the phone.
     pub fn verify_and_consume(
         &self,
+        caller: &VerifiedCaller,
         receipt: &HitlSignedReceipt,
     ) -> Result<ClientCommand, HitlError> {
         // Serialize verification, revocation, local dismissal and consumption.
         let mut state = self.lock()?;
+        self.refresh_revocations(&mut state)?;
         let State { keys, approvals } = &mut *state;
         let entry = approvals
             .get_mut(&receipt.approval_id)
@@ -258,15 +345,28 @@ impl HitlApprovalBridge {
         if challenge.raw_payload_sha256 != receipt.raw_payload_sha256 {
             return Err(HitlError::PayloadMismatch);
         }
-        let key = keys
+        let owner = keys
             .get(&receipt.signer_key_id)
             .ok_or(HitlError::UntrustedSigner)?
             .as_ref()
             .ok_or(HitlError::RevokedKey)?;
         let signature =
             Signature::from_der(&receipt.signature_der).map_err(|_| HitlError::InvalidSignature)?;
-        key.verify(&challenge.signing_transcript(receipt.decision), &signature)
+        owner
+            .key
+            .verify(&challenge.signing_transcript(receipt.decision), &signature)
             .map_err(|_| HitlError::InvalidSignature)?;
+        let verified = self
+            .verifier
+            .verify_cert(&owner.cert, unix_time()?)
+            .map_err(|_| HitlError::InvalidDevice)?;
+        if verified.caller != *caller
+            || self
+                .verifier
+                .session_revoked(caller, &owner.cert.payload.issuer_key_fp)
+        {
+            return Err(HitlError::InvalidDevice);
+        }
         if entry.expired(unix_time()?) {
             return Err(HitlError::Expired);
         }
@@ -332,8 +432,28 @@ mod tests {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer};
 
+    use anix_hive::hive_auth::{IdentityStore, NodeIdentity, NodeRole};
+
+    fn identity() -> &'static (Arc<CertVerifier>, NodeCert, VerifiedCaller) {
+        static DEVICE: std::sync::OnceLock<(Arc<CertVerifier>, NodeCert, VerifiedCaller)> =
+            std::sync::OnceLock::new();
+        DEVICE.get_or_init(|| {
+            let root = std::env::temp_dir().join(format!("hitl-host-{}", uuid::Uuid::new_v4()));
+            let (admin, _, cert) = IdentityStore::new(&root)
+                .bootstrap_or_load_admin("device", None)
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            let caller = admin
+                .verifier()
+                .verify_cert(&cert, unix_time().unwrap())
+                .unwrap()
+                .caller;
+            (admin.verifier().clone(), cert, caller)
+        })
+    }
+
     fn bridge() -> HitlApprovalBridge {
-        HitlApprovalBridge::new("cluster".into(), "host".into(), 60).expect("valid config")
+        HitlApprovalBridge::new(identity().0.clone(), "host".into(), 60).expect("valid config")
     }
 
     fn key(seed: u8) -> SigningKey {
@@ -380,7 +500,9 @@ mod tests {
     fn setup() -> (HitlApprovalBridge, HitlApprovalChallenge, SigningKey) {
         let bridge = bridge();
         let owner = key(1);
-        bridge.register_owner(&registration(&owner)).expect("pair");
+        bridge
+            .register_owner(&identity().1, &registration(&owner))
+            .expect("pair");
         let challenge = bridge.issue(request()).expect("issue").expect("new");
         (bridge, challenge, owner)
     }
@@ -407,7 +529,7 @@ mod tests {
                 approval_id,
                 decision: action,
             } = bridge
-                .verify_and_consume(&receipt)
+                .verify_and_consume(&identity().2, &receipt)
                 .expect("valid signature")
             else {
                 panic!("expected resolution")
@@ -423,7 +545,9 @@ mod tests {
             );
             assert!(bridge.issue(request()).expect("duplicate").is_none());
             assert_eq!(
-                bridge.verify_and_consume(&receipt).expect_err("replay"),
+                bridge
+                    .verify_and_consume(&identity().2, &receipt)
+                    .expect_err("replay"),
                 HitlError::AlreadyConsumed
             );
         }
@@ -437,7 +561,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(2);
         let consume = |r: &HitlSignedReceipt| {
             barrier.wait();
-            bridge.verify_and_consume(r)
+            bridge.verify_and_consume(&identity().2, r)
         };
         std::thread::scope(|scope| {
             let a = scope.spawn(|| consume(&allow));
@@ -454,7 +578,12 @@ mod tests {
         let (bridge, challenge, owner) = setup();
         let valid = sign(&owner, &challenge, HitlDecision::Deny);
         let reject = |r: &HitlSignedReceipt, expected| {
-            assert_eq!(bridge.verify_and_consume(r).expect_err("reject"), expected)
+            assert_eq!(
+                bridge
+                    .verify_and_consume(&identity().2, r)
+                    .expect_err("reject"),
+                expected
+            )
         };
         let mut altered = valid.clone();
         altered.decision = HitlDecision::AllowOnce;
@@ -487,40 +616,144 @@ mod tests {
             forged.approval_id.clone_from(&valid.approval_id);
             reject(&forged, HitlError::InvalidSignature);
         }
-        bridge.verify_and_consume(&valid).expect("still pending");
+        bridge
+            .verify_and_consume(&identity().2, &valid)
+            .expect("still pending");
+    }
+
+    #[test]
+    fn rejects_hidden_command_and_path_controls_before_signing() {
+        let bridge = bridge();
+        for ch in [
+            '\u{202e}', '\u{2066}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+            '\u{85}', '\r', '\0', '\u{1b}',
+        ] {
+            let mut summary = request();
+            summary.cmd.push(ch);
+            assert_eq!(bridge.issue(summary), Err(HitlError::UnsafeDisplay));
+            let mut summary = request();
+            summary.cwd.push(ch);
+            assert_eq!(bridge.issue(summary), Err(HitlError::UnsafeDisplay));
+        }
+        assert!(bridge.lock().unwrap().approvals.is_empty());
+        let challenge = bridge.issue(request()).unwrap().unwrap();
+        assert!(challenge.raw_payload.contains("\\n"));
+        assert!(!challenge.display_expired(challenge.expires_at + 29));
+        assert!(challenge.display_expired(challenge.expires_at + 30));
+    }
+
+    #[test]
+    fn paired_certificate_is_required_and_live_crl_revokes_owner_durably() {
+        let root = std::env::temp_dir().join(format!("owner-crl-{}", uuid::Uuid::new_v4()));
+        let store = IdentityStore::new(&root);
+        let (mut admin, _, host_cert) = store.bootstrap_or_load_admin("host", None).unwrap();
+        let phone = NodeIdentity::generate();
+        let cert = admin
+            .issue_node_cert(
+                "phone",
+                NodeRole::Worker,
+                vec![],
+                phone.signing.public_key(),
+                phone.kem.public_key(),
+                3600,
+            )
+            .unwrap()
+            .0;
+        let verifier = admin.verifier().clone();
+        let caller = verifier
+            .verify_cert(&cert, unix_time().unwrap())
+            .unwrap()
+            .caller;
+        let host = verifier
+            .verify_cert(&host_cert, unix_time().unwrap())
+            .unwrap()
+            .caller;
+        let open =
+            |v| HitlApprovalBridge::open(v, "host".into(), 60, root.join("owners.json")).unwrap();
+        let owner = key(2);
+        let registration = registration(&owner);
+        open(verifier.clone())
+            .register_owner(&cert, &registration)
+            .unwrap();
+        let bridge = open(verifier.clone());
+        assert_eq!(bridge.paired_device("phone").unwrap(), cert);
+        assert_eq!(
+            bridge.paired_device("host").unwrap_err(),
+            HitlError::InvalidDevice
+        );
+        assert_eq!(
+            bridge.register_owner(&host_cert, &registration),
+            Err(HitlError::InvalidDevice)
+        );
+        let challenge = bridge.issue(request()).unwrap().unwrap();
+        let receipt = sign(&owner, &challenge, HitlDecision::AllowOnce);
+        let mut wrong_key = caller.clone();
+        if let VerifiedCaller::RemoteNode { key_fp, .. } = &mut wrong_key {
+            key_fp.push('0');
+        }
+        for other in [VerifiedCaller::LocalAdmin, host, wrong_key] {
+            assert_eq!(
+                bridge.verify_and_consume(&other, &receipt).unwrap_err(),
+                HitlError::InvalidDevice
+            );
+        }
+        admin.revoke_node("phone").unwrap();
+        assert_eq!(
+            bridge.verify_and_consume(&caller, &receipt).unwrap_err(),
+            HitlError::RevokedKey
+        );
+        assert!(bridge.paired_device("phone").is_err());
+        drop(bridge);
+        // Even an older CRL on disk cannot resurrect the owner key.
+        let restarted = open(Arc::new(store.load_verifier().unwrap()));
+        assert_eq!(
+            restarted.register_owner(&host_cert, &registration),
+            Err(HitlError::RevokedKey)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn store_is_scope_bound_and_revocations_survive_restart() {
         let path = std::env::temp_dir().join(format!("hitl-{}.json", uuid::Uuid::new_v4()));
-        let open = || HitlApprovalBridge::open("cluster".into(), "host".into(), 60, path.clone());
+        let open =
+            || HitlApprovalBridge::open(identity().0.clone(), "host".into(), 60, path.clone());
         let owner = key(1);
         let bridge = open().unwrap();
         let old = bridge.issue(request()).unwrap().unwrap();
         let stale = sign(&owner, &old, HitlDecision::AllowOnce);
         assert_eq!(
-            bridge.verify_and_consume(&stale).unwrap_err(),
+            bridge
+                .verify_and_consume(&identity().2, &stale)
+                .unwrap_err(),
             HitlError::UntrustedSigner
         );
-        let id = bridge.register_owner(&registration(&owner)).unwrap();
-        bridge.verify_and_consume(&stale).unwrap();
+        let id = bridge
+            .register_owner(&identity().1, &registration(&owner))
+            .unwrap();
+        bridge.verify_and_consume(&identity().2, &stale).unwrap();
         drop(bridge);
         let fresh = open().unwrap();
         let current = fresh.issue(request()).unwrap().unwrap();
         assert_eq!(
-            fresh.verify_and_consume(&stale).unwrap_err(),
+            fresh.verify_and_consume(&identity().2, &stale).unwrap_err(),
             HitlError::NonceMismatch
         );
         fresh
-            .verify_and_consume(&sign(&owner, &current, HitlDecision::Deny))
+            .verify_and_consume(&identity().2, &sign(&owner, &current, HitlDecision::Deny))
             .unwrap();
         fresh.revoke_owner(id).unwrap();
         drop(fresh);
         assert_eq!(
-            open().unwrap().register_owner(&registration(&owner)),
+            open()
+                .unwrap()
+                .register_owner(&identity().1, &registration(&owner)),
             Err(HitlError::RevokedKey)
         );
-        assert!(HitlApprovalBridge::open("other".into(), "host".into(), 60, path.clone()).is_err());
+        assert!(
+            HitlApprovalBridge::open(identity().0.clone(), "other".into(), 60, path.clone())
+                .is_err()
+        );
         std::fs::write(&path, "{").unwrap();
         assert!(matches!(open(), Err(HitlError::Store(_))));
         std::fs::remove_file(path).unwrap();
@@ -533,14 +766,16 @@ mod tests {
         assert_ne!(old.challenge_nonce, current.challenge_nonce);
         let stale = sign(&owner, &old, HitlDecision::AllowOnce);
         assert_eq!(
-            fresh.verify_and_consume(&stale).expect_err("stale"),
+            fresh
+                .verify_and_consume(&identity().2, &stale)
+                .expect_err("stale"),
             HitlError::NonceMismatch
         );
     }
 
     #[test]
     fn expiry_is_exclusive_and_clock_rollback_cannot_extend_it() {
-        assert!(HitlApprovalBridge::new("c".into(), "h".into(), 0).is_err());
+        assert!(HitlApprovalBridge::new(identity().0.clone(), "h".into(), 0).is_err());
         for wall_clock in [true, false] {
             let (bridge, challenge, owner) = setup();
             let receipt = sign(&owner, &challenge, HitlDecision::AllowOnce);
@@ -557,7 +792,9 @@ mod tests {
                 }
             }
             assert_eq!(
-                bridge.verify_and_consume(&receipt).expect_err("expired"),
+                bridge
+                    .verify_and_consume(&identity().2, &receipt)
+                    .expect_err("expired"),
                 HitlError::Expired
             );
         }
@@ -570,22 +807,28 @@ mod tests {
         let receipt = sign(&owner, &challenge, HitlDecision::AllowOnce);
         let second = sign(&other, &challenge, HitlDecision::Deny);
         assert_eq!(
-            bridge.verify_and_consume(&second).expect_err("unknown"),
+            bridge
+                .verify_and_consume(&identity().2, &second)
+                .expect_err("unknown"),
             HitlError::UntrustedSigner
         );
         let mut forged = second.clone();
         forged.signer_key_id = receipt.signer_key_id;
         assert_eq!(
-            bridge.verify_and_consume(&forged).expect_err("forgery"),
+            bridge
+                .verify_and_consume(&identity().2, &forged)
+                .expect_err("forgery"),
             HitlError::InvalidSignature
         );
         bridge.revoke_owner(receipt.signer_key_id).expect("revoke");
         assert_eq!(
-            bridge.verify_and_consume(&receipt).expect_err("revoked"),
+            bridge
+                .verify_and_consume(&identity().2, &receipt)
+                .expect_err("revoked"),
             HitlError::RevokedKey
         );
         assert_eq!(
-            bridge.register_owner(&registration(&owner)),
+            bridge.register_owner(&identity().1, &registration(&owner)),
             Err(HitlError::RevokedKey)
         );
         for bytes in [
@@ -597,16 +840,21 @@ mod tests {
                 .to_vec(),
         ] {
             assert_eq!(
-                bridge.register_owner(&HitlPairingRegistration {
-                    public_key_sec1: bytes
-                }),
+                bridge.register_owner(
+                    &identity().1,
+                    &HitlPairingRegistration {
+                        public_key_sec1: bytes
+                    }
+                ),
                 Err(HitlError::InvalidKey)
             );
         }
         bridge
-            .register_owner(&registration(&other))
+            .register_owner(&identity().1, &registration(&other))
             .expect("other owner");
-        bridge.verify_and_consume(&second).expect("independent key");
+        bridge
+            .verify_and_consume(&identity().2, &second)
+            .expect("independent key");
     }
 
     #[tokio::test]
@@ -651,7 +899,9 @@ mod tests {
         assert_eq!(next.approval_id, "apr-2");
         let receipt = sign(&key(1), &challenge, HitlDecision::Deny);
         assert_eq!(
-            bridge.verify_and_consume(&receipt).expect_err("resolved"),
+            bridge
+                .verify_and_consume(&identity().2, &receipt)
+                .expect_err("resolved"),
             HitlError::AlreadyConsumed
         );
         for n in 6..11 {
