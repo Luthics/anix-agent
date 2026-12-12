@@ -101,7 +101,7 @@ export function buildNodeFileTransferUrl(
   sessionId?: string | null,
 ): string {
   const params = new URLSearchParams({ path: filePath });
-  params.set(mode, '1');
+  params.set(mode, 'true');
   if (sessionId) params.set('session_id', sessionId);
   return `${nodePrefix(nodeId)}/api/file?${params.toString()}`;
 }
@@ -1020,7 +1020,7 @@ export function fetchHiveNodeDescribe(
   nodeId: string,
   force = false,
 ): Promise<HiveNodeDescribeResponseDto> {
-  const qs = force ? '?force=1' : '';
+  const qs = force ? '?force=true' : '';
   return requestJson<HiveNodeDescribeResponseDto>(
     `/api/hive/nodes/${encodeURIComponent(nodeId)}/describe${qs}`,
   );
@@ -1140,12 +1140,12 @@ export interface FleetPushUpgradeResponseDto {
 }
 
 export function fetchFleetMatrix(refreshLatest = false): Promise<FleetMatrixResponseDto> {
-  const qs = refreshLatest ? '?refresh_latest=1' : '';
+  const qs = refreshLatest ? '?refresh_latest=true' : '';
   return requestJson<FleetMatrixResponseDto>(`/api/fleet/matrix${qs}`);
 }
 
 export function fetchFleetLatest(refresh = false): Promise<FleetLatestResponseDto> {
-  const qs = refresh ? '?refresh=1' : '';
+  const qs = refresh ? '?refresh=true' : '';
   return requestJson<FleetLatestResponseDto>(`/api/fleet/latest${qs}`);
 }
 

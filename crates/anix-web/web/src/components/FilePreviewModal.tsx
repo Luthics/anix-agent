@@ -50,18 +50,21 @@ export function FilePreviewModal({
   const [data, setData] = useState<NodeFilePreviewDto | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const targetRowRef = useRef<HTMLTableRowElement | null>(null);
 
   useEffect(() => {
     if (!target) {
       setData(null);
       setError(null);
+      setImgError(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
     setData(null);
+    setImgError(false);
     void fetchNodeFilePreview(target.path, nodeId, sessionId)
       .then((res) => {
         if (!cancelled) {
@@ -392,11 +395,62 @@ export function FilePreviewModal({
 
           {data && data.kind === 'image' && (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, overflow: 'auto' }}>
-              <img
-                src={rawImageUrl}
-                alt={data.name}
-                style={{ maxWidth: '100%', maxHeight: '68vh', borderRadius: 8 }}
-              />
+              {imgError ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '28px 20px',
+                    borderRadius: 10,
+                    background: 'var(--dsw-alias-bg-secondary)',
+                    color: 'var(--dsw-alias-label-secondary)',
+                    fontSize: 13,
+                  }}
+                >
+                  <div>Failed to load image preview ({data.name})</div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="anix-btn"
+                      onClick={() => setImgError(false)}
+                    >
+                      Retry
+                    </button>
+                    <a
+                      href={downloadUrl}
+                      download={data.name}
+                      className="anix-btn primary"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      <Download size={13} />
+                      Download
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <a
+                  href={rawImageUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  title="Open full resolution in new tab"
+                  style={{ display: 'inline-flex', maxWidth: '100%' }}
+                >
+                  <img
+                    src={rawImageUrl}
+                    alt={data.name}
+                    onError={() => setImgError(true)}
+                    style={{
+                      maxWidth: '100%',
+                      maxHeight: '68vh',
+                      borderRadius: 8,
+                      border: '1px solid var(--dsw-alias-border-primary)',
+                      background: 'rgba(255, 255, 255, 0.025)',
+                    }}
+                  />
+                </a>
+              )}
               <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
                 {data.mime} · {fmtSize(data.size)}
               </span>

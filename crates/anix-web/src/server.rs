@@ -81,6 +81,63 @@ pub struct AppState {
     pub shutdown_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
+/// Lenient boolean query-parameter deserializer so Axum `Query<T>` endpoints accept both
+/// standard booleans (`true`/`false`) and common query flags (`1`/`0`/`yes`/`no`/`on`/`off`/bare flag).
+fn deserialize_opt_bool_lenient<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptBoolVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptBoolVisitor {
+        type Value = Option<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean query parameter (true/false/1/0/yes/no/on/off)")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            d.deserialize_any(OptBoolVisitor)
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v != 0))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v != 0))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" | "1" | "true" | "yes" | "on" => Ok(Some(true)),
+                "0" | "false" | "no" | "off" => Ok(Some(false)),
+                other => Err(E::custom(format!("invalid boolean query value `{other}`"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_option(OptBoolVisitor)
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
@@ -1147,6 +1204,7 @@ async fn api_hive_invite(
 
 #[derive(Debug, Deserialize)]
 struct NotificationsQuery {
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     unread: Option<bool>,
     token: Option<String>,
 }
@@ -2748,6 +2806,7 @@ async fn pump_remote_ws<S>(
 struct UsageStatsQuery {
     token: Option<String>,
     range_days: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     include_external: Option<bool>,
 }
 
@@ -3777,9 +3836,9 @@ struct ReadFileQuery {
     path: String,
     #[serde(default)]
     session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     raw: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     download: Option<bool>,
     #[serde(default)]
     token: Option<String>,
@@ -5943,7 +6002,7 @@ fn default_chat_timeout_sec() -> u64 {
 struct NodeDescribeQuery {
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     force: Option<bool>,
 }
 
@@ -6491,7 +6550,7 @@ async fn api_hive_node_ping(
 struct FleetLatestQuery {
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     refresh: Option<bool>,
 }
 
@@ -6499,7 +6558,7 @@ struct FleetLatestQuery {
 struct FleetMatrixQuery {
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     refresh_latest: Option<bool>,
 }
 
@@ -7621,5 +7680,66 @@ mod light_node_tests {
         ));
         assert!(is_compressible_content_type("application/javascript"));
         assert!(is_compressible_content_type("text/css"));
+    }
+
+    #[test]
+    fn query_bool_flags_accept_numeric_and_standard_values() {
+        let q1: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&raw=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("raw=1 must parse");
+        assert_eq!(q1.0.path, "/tmp/a.png");
+        assert_eq!(q1.0.raw, Some(true));
+        assert_eq!(q1.0.download, None);
+
+        let q2: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&raw=true&download=0"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("raw=true&download=0 must parse");
+        assert_eq!(q2.0.raw, Some(true));
+        assert_eq!(q2.0.download, Some(false));
+
+        let q3: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&download=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("download=1 must parse");
+        assert_eq!(q3.0.download, Some(true));
+
+        let q4: Query<FleetLatestQuery> =
+            Query::try_from_uri(&"/api/fleet/latest?refresh=1".parse::<Uri>().unwrap())
+                .expect("refresh=1 must parse");
+        assert_eq!(q4.0.refresh, Some(true));
+
+        let q5: Query<FleetMatrixQuery> =
+            Query::try_from_uri(&"/api/fleet/matrix?refresh_latest=1".parse::<Uri>().unwrap())
+                .expect("refresh_latest=1 must parse");
+        assert_eq!(q5.0.refresh_latest, Some(true));
+
+        let q6: Query<NodeDescribeQuery> = Query::try_from_uri(
+            &"/api/hive/nodes/n1/describe?force=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("force=1 must parse");
+        assert_eq!(q6.0.force, Some(true));
+
+        let q7: Query<NotificationsQuery> =
+            Query::try_from_uri(&"/api/hive/notifications?unread=1".parse::<Uri>().unwrap())
+                .expect("unread=1 must parse");
+        assert_eq!(q7.0.unread, Some(true));
+
+        let q8: Query<UsageStatsQuery> = Query::try_from_uri(
+            &"/api/usage/stats?include_external=0"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("include_external=0 must parse");
+        assert_eq!(q8.0.include_external, Some(false));
     }
 }
