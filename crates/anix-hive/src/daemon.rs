@@ -27,8 +27,8 @@ use crate::mesh_http::{
 };
 use crate::notifications::{NotificationRecord, NotifyPayload};
 use crate::relay::{
-    RelayClientHandle, RelayPeerInfo, RelaySelfInfo, is_public_relay_url, normalize_relay_url,
-    start_relay_pool_pq,
+    RelayClientHandle, RelayPeerInfo, RelayPeerInfoExt, RelaySelfInfo, is_public_relay_url,
+    normalize_relay_url, start_relay_pool_pq,
 };
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};

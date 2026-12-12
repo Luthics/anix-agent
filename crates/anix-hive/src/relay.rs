@@ -45,40 +45,24 @@ use crate::mesh_http::{
     is_hop_by_hop_header,
 };
 
-/// Directory record describing one node connected to the Relay hub.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayPeerInfo {
-    pub node_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advertise_addr: Option<String>,
-    #[serde(default)]
-    pub direct_reachable: bool,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default)]
-    pub taints: Vec<String>,
-    #[serde(default)]
-    pub os: String,
-    #[serde(default)]
-    pub arch: String,
-    #[serde(default)]
-    pub last_seen_sec: u64,
-    /// Monotonic Relay connection epoch assigned by `RelayHub` (`conn_id`) so peers detect
-    /// daemon restarts/reconnects and automatically rekey their outbound E2E sessions.
-    #[serde(default)]
-    pub session_epoch: u64,
-    /// Optional CA-signed Post-Quantum `NodeCert` (advertises ML-KEM-768 pubkey for blind E2E Relay).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert: Option<NodeCert>,
+pub type RelayPeerInfo = hive_wire::relay::RelayPeerInfo<NodeCert>;
+pub type RelayFrame =
+    hive_wire::relay::RelayFrame<NodeCert, RelayRegisterProof, RelaySealedEnvelope, EnrollRequest>;
+type RelayTunnelPayload =
+    hive_wire::relay::RelayTunnelPayload<SignedTrustRing, SignedCrl, SignedPolicy>;
+
+/// Host routing operations on the shared relay directory record.
+pub trait RelayPeerInfoExt {
+    fn to_relay_card(&self) -> PeerCard;
+    fn direct_candidate_endpoint(&self) -> Option<String>;
+    fn metadata_eq(&self, other: &Self) -> bool;
 }
 
-impl RelayPeerInfo {
+impl RelayPeerInfoExt for RelayPeerInfo {
     /// Convert this relay-learned peer into a guaranteed-reachable `anixr://<node_id>` fallback
     /// `PeerCard`. Direct P2P upgrade (`anixh://<advertise_addr>`) is performed independently per
     /// peer pair only after an actual `APQT/1` direct gossip probe succeeds.
-    pub fn to_relay_card(&self) -> PeerCard {
+    fn to_relay_card(&self) -> PeerCard {
         let mut caps = self.capabilities.clone();
         let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
         if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
@@ -110,7 +94,7 @@ impl RelayPeerInfo {
     }
 
     /// Extract normalized `anixh://host:port` candidate direct endpoint if advertised.
-    pub fn direct_candidate_endpoint(&self) -> Option<String> {
+    fn direct_candidate_endpoint(&self) -> Option<String> {
         let addr = self.advertise_addr.as_deref()?.trim();
         if addr.is_empty() || addr.starts_with("local://") || addr.starts_with("anixr://") {
             return None;
@@ -135,128 +119,6 @@ impl RelayPeerInfo {
             && self.session_epoch == other.session_epoch
             && self.cert == other.cert
     }
-}
-
-/// Wire protocol exchanged over `/v1/relay/ws` (strict Post-Quantum & Blind-E2E only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RelayFrame {
-    /// Sent immediately by Relay server on WebSocket connect to prevent `node_id` spoofing.
-    /// Carries the hub's public `advertise_url` so local daemons connecting via `127.0.0.1`
-    /// automatically learn and gossip the cluster-routable Relay URL.
-    Challenge {
-        nonce_b64: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        advertise_url: Option<String>,
-    },
-    /// Authenticated post-quantum node registration proving ML-DSA-65 ownership of `cert.node_id`.
-    RegisterAuth {
-        proof: Box<RelayRegisterProof>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        advertise_addr: Option<String>,
-        #[serde(default)]
-        direct_reachable: bool,
-        #[serde(default)]
-        capabilities: Vec<String>,
-        #[serde(default)]
-        labels: BTreeMap<String, String>,
-        #[serde(default)]
-        taints: Vec<String>,
-        #[serde(default)]
-        os: String,
-        #[serde(default)]
-        arch: String,
-    },
-    Directory {
-        peers: Vec<RelayPeerInfo>,
-    },
-    /// Blind E2E-encrypted envelope forwarded opaquely by the Relay VPS (cannot read plaintext!).
-    SealedDeliver {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Blind E2E-encrypted reply forwarded opaquely by the Relay VPS.
-    SealedReply {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Blind E2E-encrypted Workbench HTTP/WS tunnel frame forwarded opaquely by the Relay VPS.
-    SealedTunnel {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Lightweight hint instructing a peer to drop its cached outbound E2E session and rekey
-    /// (e.g. after the recipient restarted and cleared its in-memory inbound key cache).
-    RekeyRequest {
-        from_node: String,
-        to_node: String,
-    },
-    /// Blind-E2E enrollment request forwarded by Relay to an online NAT-behind inviting admin.
-    EnrollForward {
-        req_id: String,
-        request: Box<EnrollRequest>,
-    },
-    /// Blind-E2E enrollment response returned by inviting admin to Relay HTTP caller.
-    EnrollReply {
-        req_id: String,
-        status: u16,
-        body: String,
-    },
-    Error {
-        message: String,
-    },
-}
-
-/// Decrypted payload carried inside [`RelayFrame::SealedTunnel`] (never visible to Relay VPS).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum RelayTunnelPayload {
-    HttpRequest {
-        req_id: String,
-        method: String,
-        path_and_query: String,
-        headers: Vec<(String, String)>,
-        body_b64: String,
-    },
-    HttpResponse {
-        req_id: String,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body_b64: String,
-    },
-    WsOpen {
-        stream_id: String,
-        query: String,
-    },
-    WsOpened {
-        stream_id: String,
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    WsClientText {
-        stream_id: String,
-        text: String,
-    },
-    WsServerText {
-        stream_id: String,
-        text: String,
-    },
-    WsClose {
-        stream_id: String,
-    },
-    /// Blind-E2E cluster governance update (`TrustRing`, `SignedCrl`, `SignedPolicy`).
-    TrustSync {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        ring_updates: Vec<SignedTrustRing>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        crl: Option<SignedCrl>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy: Option<SignedPolicy>,
-    },
 }
 
 /// Decrypted HTTP response returned by [`RelayClientHandle::tunnel_http`].

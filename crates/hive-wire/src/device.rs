@@ -66,7 +66,7 @@ pub struct NodeDescribeSchema {
     pub schema_version: u32,
     #[serde(default)]
     pub node_id: String,
-    #[serde(default = "default_node_kind")]
+    #[serde(default = "default_node_kind", alias = "node_kind")]
     pub kind: String,
     #[serde(default)]
     pub runtime: String,
@@ -126,7 +126,7 @@ pub struct ToolInvokeRequest {
 
 /// Gateway response. Raw tool output can be non-JSON, in which case result is null.
 /// Device-specific response fields are preserved for direct JSON replies.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolInvokeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

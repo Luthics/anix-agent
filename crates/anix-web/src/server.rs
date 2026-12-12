@@ -24,6 +24,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
+#[cfg(test)]
+use hive_wire::device::NodeCapabilityAction;
+use hive_wire::device::{NodeDescribeSchema, ToolInvokeRequest, ToolInvokeResponse};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use workbench_core::cluster_config::{
@@ -5919,22 +5922,6 @@ pub async fn run_cluster_config_autosync_loop(state: AppState, shutdown: Arc<Ato
 
 // ─────────────────────────────── Light / IoT Node Capability Protocol (Plan C) ───────────────────────────────
 
-fn default_schema_version() -> u32 {
-    1
-}
-
-fn default_action_kind() -> String {
-    "action".to_owned()
-}
-
-fn default_node_kind() -> String {
-    "iot".to_owned()
-}
-
-fn default_tool_timeout_sec() -> u64 {
-    15
-}
-
 fn default_chat_timeout_sec() -> u64 {
     60
 }
@@ -5945,97 +5932,6 @@ struct NodeDescribeQuery {
     token: Option<String>,
     #[serde(default)]
     force: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NodeActionUiHint {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    widget: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auto_refresh_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    confirm: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    icon: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NodeActionSafety {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sensitivity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    side_effect: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    requires_presence: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auto_query: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    background_allowed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    approval: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NodeCapabilityAction {
-    name: String,
-    #[serde(default = "default_action_kind")]
-    kind: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    parameters: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ui: Option<NodeActionUiHint>,
-    #[serde(flatten)]
-    metadata: NodeActionSafety,
-    // Android publishes these fields under `safety`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    safety: Option<NodeActionSafety>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NodeDescribeSchema {
-    #[serde(default = "default_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    node_id: String,
-    #[serde(default = "default_node_kind", alias = "node_kind")]
-    kind: String,
-    #[serde(default)]
-    runtime: String,
-    #[serde(default)]
-    os: String,
-    #[serde(default)]
-    arch: String,
-    #[serde(default = "default_true")]
-    supports_chat: bool,
-    #[serde(default)]
-    supports_tool_direct: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    supports_history: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    supports_set_model: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dialect: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    models: Vec<String>,
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
-    #[serde(default)]
-    capabilities: Vec<String>,
-    #[serde(default)]
-    actions: Vec<NodeCapabilityAction>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HiveNodeToolRequest {
-    tool: String,
-    #[serde(default)]
-    args: serde_json::Value,
-    #[serde(default = "default_tool_timeout_sec")]
-    timeout_sec: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6285,7 +6181,7 @@ async fn api_hive_node_tool(
     headers: HeaderMap,
     Path(node_id): Path<String>,
     Query(q): Query<TokenQuery>,
-    Json(req): Json<HiveNodeToolRequest>,
+    Json(req): Json<ToolInvokeRequest>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
@@ -6318,16 +6214,17 @@ async fn api_hive_node_tool(
     } else {
         req.args
     };
-    let payload = serde_json::json!({
-        "tool": tool_name,
-        "args": args,
+    let payload = serde_json::to_string(&ToolInvokeRequest {
+        tool: tool_name,
+        args,
+        timeout_sec: None,
     })
-    .to_string();
+    .expect("JSON tool arguments");
 
     let gateway = hive.gateway_inbox.clone();
     let wakeup = Arc::clone(&hive.mesh_shared.wakeup);
     let target = format!("cap://tool.{node_id}");
-    let timeout_sec = req.timeout_sec.clamp(1, 60);
+    let timeout_sec = req.timeout_sec.unwrap_or(15).clamp(1, 60);
     let started = std::time::Instant::now();
     match tokio::task::spawn_blocking(move || {
         anix_hive::cli::send_via_gateway_with_wakeup(
@@ -6345,22 +6242,24 @@ async fn api_hive_node_tool(
         Ok(Ok((exit_code, reply))) => {
             let latency_ms = started.elapsed().as_millis() as u64;
             let parsed = serde_json::from_str::<serde_json::Value>(reply.trim()).ok();
-            Json(serde_json::json!({
-                "ok": exit_code == 0,
-                "exit_code": exit_code,
-                "latency_ms": latency_ms,
-                "raw": reply,
-                "result": parsed,
-            }))
+            Json(ToolInvokeResponse {
+                ok: Some(exit_code == 0),
+                exit_code: Some(exit_code),
+                latency_ms: Some(latency_ms),
+                raw: Some(reply),
+                result: Some(parsed.unwrap_or_default()),
+                ..Default::default()
+            })
             .into_response()
         }
         Ok(Err(err)) => (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "ok": false,
-                "latency_ms": started.elapsed().as_millis() as u64,
-                "error": err,
-            })),
+            Json(ToolInvokeResponse {
+                ok: Some(false),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                error: Some(err),
+                ..Default::default()
+            }),
         )
             .into_response(),
         Err(err) => (
