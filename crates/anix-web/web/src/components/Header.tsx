@@ -6,6 +6,7 @@ import {
   FileDiff,
   Folder,
   GitBranch,
+  ListCollapse,
   Menu,
   Network,
   PanelRight,
@@ -28,6 +29,9 @@ interface HeaderProps {
   snapshot: SessionSnapshot | null;
   wsStatus: WsStatus;
   hasDeviceTools: boolean;
+  isCompactMode: boolean;
+  showDevControls: boolean;
+  onToggleCompactMode: () => void;
   inspectorTab: InspectorTab | null;
   onToggleInspector: (tab: InspectorTab) => void;
   onFocusWorker: (workerId: string) => void;
@@ -47,6 +51,9 @@ export function Header({
   wsStatus,
   inspectorTab,
   hasDeviceTools,
+  isCompactMode,
+  showDevControls,
+  onToggleCompactMode,
   onToggleInspector,
   onFocusWorker,
   onRenameSession,
@@ -127,7 +134,7 @@ export function Header({
               </span>
             )}
 
-            {acpProfile && (
+            {acpProfile && showDevControls && (
               <span
                 className={`anix-header-badge${anyWorkerBusy ? ' busy' : ''}`}
                 title={snapshot.capabilities.external_session_id || `ACP ${acpProfile}`}
@@ -194,6 +201,19 @@ export function Header({
         <div className="anix-header-group" role="group" aria-label="Cluster utilities">
           <button
             type="button"
+            className={`anix-icon-btn${isCompactMode ? ' active' : ''}`}
+            onClick={onToggleCompactMode}
+            aria-pressed={isCompactMode}
+            title={
+              isCompactMode
+                ? 'Compact Mode: ON — click for Standard view'
+                : 'Compact Mode: OFF — focus on results'
+            }
+          >
+            <ListCollapse size={15} />
+          </button>
+          <button
+            type="button"
             className="anix-icon-btn"
             onClick={onOpenSettings}
             title="Node Settings (Providers, Agent Prefs & Hive Config)"
@@ -243,7 +263,7 @@ export function Header({
                 <Wrench size={14} />
               </button>
             )}
-            {snapshot?.capabilities.supports_wal_tree && (
+            {showDevControls && snapshot?.capabilities.supports_wal_tree && (
               <button
                 type="button"
                 role="tab"
@@ -255,26 +275,30 @@ export function Header({
                 <GitBranch size={14} />
               </button>
             )}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === 'diff'}
-              className={`anix-inspector-rail-btn${inspectorTab === 'diff' ? ' active' : ''}`}
-              onClick={() => onToggleInspector('diff')}
-              title="Git Diff"
-            >
-              <FileDiff size={14} />
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === 'info'}
-              className={`anix-inspector-rail-btn${inspectorTab === 'info' ? ' active' : ''}`}
-              onClick={() => onToggleInspector('info')}
-              title="Telemetry & Workers"
-            >
-              <Activity size={14} />
-            </button>
+            {showDevControls && (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'diff'}
+                  className={`anix-inspector-rail-btn${inspectorTab === 'diff' ? ' active' : ''}`}
+                  onClick={() => onToggleInspector('diff')}
+                  title="Git Diff"
+                >
+                  <FileDiff size={14} />
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'info'}
+                  className={`anix-inspector-rail-btn${inspectorTab === 'info' ? ' active' : ''}`}
+                  onClick={() => onToggleInspector('info')}
+                  title="Telemetry & Workers"
+                >
+                  <Activity size={14} />
+                </button>
+              </>
+            )}
             <button
               type="button"
               role="tab"
@@ -293,10 +317,23 @@ export function Header({
           className={`anix-icon-btn${inspectorTab !== null ? ' active' : ''}`}
           onClick={() =>
             onToggleInspector(
-              inspectorTab ?? (snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff'),
+              inspectorTab ??
+                (showDevControls
+                  ? snapshot?.capabilities.supports_wal_tree
+                    ? 'tree'
+                    : 'diff'
+                  : hasDeviceTools
+                    ? 'device'
+                    : 'hive'),
             )
           }
-          title={isMobile ? 'Inspect Tree / Diff / Info / Hive' : 'Toggle Right Sidebar (⌘J)'}
+          title={
+            isMobile
+              ? showDevControls
+                ? 'Inspect Tree / Diff / Info / Hive'
+                : 'Inspect Hive'
+              : 'Toggle Right Sidebar (⌘J)'
+          }
         >
           <PanelRight size={isMobile ? 18 : 15} />
         </button>

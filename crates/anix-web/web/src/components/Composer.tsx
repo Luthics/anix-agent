@@ -45,6 +45,7 @@ interface ComposerProps {
   onSelectDirectory: (dir: string) => void;
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
+  compactMetrics?: boolean;
   sending?: boolean;
   onSend: (text: string, mediaIds: string[]) => Promise<boolean> | boolean;
   onSlashCommand: (rawLine: string) => boolean;
@@ -110,6 +111,7 @@ export function Composer({
   onSelectDirectory,
   onOpenHiveView,
   onOpenNewModal,
+  compactMetrics = false,
   sending = false,
   onSend,
   onSlashCommand,
@@ -1223,11 +1225,12 @@ export function Composer({
         </div>
       </div>
 
-      {/* Exact DSH Bottom Dock: ActivityPill · UsagePill · ContextMeter */}
-      {variant === 'docked' && (
-        <div className="anix-composer-dock">
-          {/* 1. ActivityPill (Gauge + turns / tok/s) */}
-          {(totalTurns > 0 || (tps != null && tps > 0)) && (
+      {/* Bottom Dock: ActivityPill · UsagePill · ContextMeter (condensed in compact metrics mode) */}
+      {variant === 'docked' &&
+        (!compactMetrics || (ctxPct !== null && ctxPct >= 75)) && (
+          <div className="anix-composer-dock">
+            {/* 1. ActivityPill (Gauge + turns / tok/s) */}
+            {!compactMetrics && (totalTurns > 0 || (tps != null && tps > 0)) && (
             <div className="anix-popover-anchor">
               <button
                 type="button"
@@ -1286,8 +1289,8 @@ export function Composer({
             </div>
           )}
 
-          {/* 2. UsagePill (Database + total tokens · cache hit %) */}
-          {totalTok > 0 && (
+            {/* 2. UsagePill (Database + total tokens · cache hit %) */}
+            {!compactMetrics && totalTok > 0 && (
             <div className="anix-popover-anchor">
               <button
                 type="button"
@@ -1347,8 +1350,8 @@ export function Composer({
             </div>
           )}
 
-          {/* 3. ContextMeter (SVG Ring + %) */}
-          {ctxPct !== null && (
+            {/* 3. ContextMeter (SVG Ring + %) */}
+            {ctxPct !== null && (!compactMetrics || ctxPct >= 75) && (
             <div className="anix-popover-anchor">
               <button
                 type="button"

@@ -1182,6 +1182,26 @@ a:hover {
   padding-bottom: 4px;
 }
 
+.anix-flow-row.gap-turn-summary {
+  padding-bottom: 10px;
+}
+
+.anix-flow-row.nested {
+  padding-left: 20px;
+  box-sizing: border-box;
+}
+
+.anix-flow-row.nested::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--dsw-alias-border-l1);
+  pointer-events: none;
+}
+
 /* User Message Bubble (20px radius, ice-blue light / bluish-850 dark, NO border) */
 .anix-user-row {
   display: flex;
@@ -1365,6 +1385,51 @@ a:hover {
   font-size: 11px;
   color: var(--dsw-alias-label-caption);
   font-variant-numeric: tabular-nums;
+}
+
+.anix-turn-summary-row {
+  height: 26px;
+  line-height: 26px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0 8px 0 0;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.anix-turn-summary-row:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-turn-summary-row .anix-disclosure-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.anix-turn-summary-caret {
+  flex: none;
+  margin-left: 4px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--dsw-alias-label-caption);
+  opacity: 0.72;
+  transition: opacity 100ms ease, color 100ms ease;
+}
+
+.anix-turn-summary-row:hover .anix-turn-summary-caret,
+.anix-turn-summary-row.open .anix-turn-summary-caret {
+  opacity: 1;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.anix-process-group-row .anix-disclosure-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* Thought Expanded Body (indented 22px under title, NO heavy box) */

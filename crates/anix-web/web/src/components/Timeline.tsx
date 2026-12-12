@@ -2,26 +2,49 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  FilePenLine,
+  FilePlus2,
+  FileText,
+  Globe,
+  HelpCircle,
+  Image,
   Layers,
   Lightbulb,
+  ListChecks,
   Loader2,
+  Search,
   Terminal,
+  Wrench,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
+import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
+import {
+  classifyToolName,
+  findProjectedRowIndexForItem,
+  liveLabelForCategory,
+  projectTimelineRows,
+  type ProcessCategory,
+  type ProjectedProcessGroupRow,
+  type ProjectedTurnSummaryRow,
+} from '../lib/transcriptProjection';
 import type { SessionSnapshot, TimelineItem } from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
 
 interface TimelineProps {
   snapshot: SessionSnapshot;
   activeNodeId?: string | null;
+  transcriptMode?: TranscriptMode;
+  foldedReplies?: FoldedRepliesMode;
+  compactMetrics?: boolean;
   expandThinkingByDefault?: boolean;
   expandToolsByDefault?: boolean;
   loadingEarlier?: boolean;
@@ -29,6 +52,191 @@ interface TimelineProps {
   onLoadEarlier?: () => void | Promise<void>;
   onHydrateItem?: (itemId: string) => void | Promise<void>;
 }
+
+const PROCESS_TITLE_MINIMUM_MS = 150;
+
+function useStableLiveTitle(targetTitle: string, active: boolean): string {
+  const [displayed, setDisplayed] = useState(targetTitle);
+  const lastChangedAtRef = useRef<number>(Date.now());
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (!active || targetTitle === displayed) {
+      if (targetTitle !== displayed) {
+        setDisplayed(targetTitle);
+        lastChangedAtRef.current = Date.now();
+      }
+      return;
+    }
+    const elapsed = Date.now() - lastChangedAtRef.current;
+    if (elapsed >= PROCESS_TITLE_MINIMUM_MS) {
+      setDisplayed(targetTitle);
+      lastChangedAtRef.current = Date.now();
+      return;
+    }
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setDisplayed(targetTitle);
+      lastChangedAtRef.current = Date.now();
+    }, PROCESS_TITLE_MINIMUM_MS - elapsed);
+
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [targetTitle, active, displayed]);
+
+  return displayed;
+}
+
+function ProcessCategoryIcon({ category, size = 14 }: { category: ProcessCategory; size?: number }) {
+  switch (category) {
+    case 'thinking':
+      return <Lightbulb size={size} />;
+    case 'read':
+      return <FileText size={size} />;
+    case 'read_image':
+      return <Image size={size} />;
+    case 'write':
+      return <FilePlus2 size={size} />;
+    case 'edit':
+      return <FilePenLine size={size} />;
+    case 'search':
+      return <Search size={size} />;
+    case 'commands':
+      return <Terminal size={size} />;
+    case 'web_search':
+    case 'web_fetch':
+      return <Globe size={size} />;
+    case 'subagents':
+      return <Bot size={size} />;
+    case 'plan':
+      return <ListChecks size={size} />;
+    case 'questions':
+      return <HelpCircle size={size} />;
+    case 'tools':
+      return <Wrench size={size} />;
+  }
+}
+
+const TurnSummaryRow = memo(function TurnSummaryRow({
+  row,
+  onToggle,
+}: {
+  row: ProjectedTurnSummaryRow;
+  onToggle: (turnKey: string) => void;
+}) {
+  const stepLabel =
+    row.toolCount > 0
+      ? `${row.toolCount} ${row.toolCount === 1 ? 'step' : 'steps'}`
+      : `${row.reasoningCount} ${row.reasoningCount === 1 ? 'thought' : 'thoughts'}`;
+
+  return (
+    <div className="anix-disclosure-root">
+      <button
+        type="button"
+        className={`anix-disclosure-row anix-turn-summary-row expandable${row.open ? ' open' : ''}`}
+        aria-expanded={row.open}
+        onClick={() => onToggle(row.turnKey)}
+      >
+        <span className="anix-disclosure-leading">
+          <ProcessCategoryIcon category={row.category} />
+        </span>
+        <span className="anix-disclosure-title">{row.title}</span>
+        <span className="anix-disclosure-meta">
+          <span>{stepLabel}</span>
+          {row.durationMs > 0 && <span>{fmtDuration(row.durationMs)}</span>}
+          {row.failedCount > 0 && (
+            <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+              {row.failedCount} failed
+            </span>
+          )}
+        </span>
+        <span className="anix-turn-summary-caret" aria-hidden="true">
+          {row.open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+      </button>
+    </div>
+  );
+});
+
+const ProcessGroupRow = memo(function ProcessGroupRow({
+  row,
+  transcriptMode,
+  onToggle,
+}: {
+  row: ProjectedProcessGroupRow;
+  transcriptMode: TranscriptMode;
+  onToggle: (groupKey: string) => void;
+}) {
+  const rawTitle = row.running ? row.liveTitle : row.closedTitle;
+  const stableTitle = useStableLiveTitle(rawTitle, row.running);
+  const showDetail =
+    transcriptMode === 'standard' &&
+    !row.open &&
+    Boolean(row.running ? row.liveDetail : row.reasoningPreview);
+  const detailText = row.running ? row.liveDetail : row.reasoningPreview;
+
+  return (
+    <div className="anix-disclosure-root">
+      <button
+        type="button"
+        className={`anix-disclosure-row anix-process-group-row expandable${row.open ? ' open' : ''}`}
+        aria-expanded={row.open}
+        onClick={() => onToggle(row.groupKey)}
+      >
+        <span className="anix-disclosure-leading">
+          <span className="anix-disclosure-icon-idle">
+            {row.running ? (
+              <Loader2
+                size={14}
+                className="anix-spin"
+                style={{ color: 'var(--dsw-alias-state-business-primary)' }}
+              />
+            ) : (
+              <ProcessCategoryIcon category={row.category} />
+            )}
+          </span>
+          <span className="anix-disclosure-chevron">
+            {row.open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </span>
+        </span>
+
+        <span className={`anix-disclosure-title${row.running ? ' anix-shimmer-text' : ''}`}>
+          {stableTitle}
+        </span>
+
+        {showDetail && detailText && (
+          <>
+            <span className="anix-disclosure-dot" />
+            <span className={`anix-disclosure-summary${row.running ? ' streaming' : ''}`}>
+              {detailText}
+            </span>
+          </>
+        )}
+
+        <span className="anix-disclosure-meta">
+          {row.waiting && (
+            <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>waiting for input</span>
+          )}
+          {row.toolCount > 1 && <span>{row.toolCount} steps</span>}
+          {!row.running && row.durationMs > 0 && <span>{fmtDuration(row.durationMs)}</span>}
+          {row.failedCount > 0 && (
+            <span style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
+              {row.failedCount} failed
+            </span>
+          )}
+        </span>
+      </button>
+    </div>
+  );
+});
 
 function fmtByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -155,6 +363,7 @@ const AssistantRow = memo(function AssistantRow({
   text,
   streaming,
   isLast,
+  compactMetrics = false,
   model,
   provider,
   inputTokens,
@@ -163,6 +372,7 @@ const AssistantRow = memo(function AssistantRow({
   text: string;
   streaming: boolean;
   isLast: boolean;
+  compactMetrics?: boolean;
   model?: string | null;
   provider?: string | null;
   inputTokens?: number | null;
@@ -197,7 +407,7 @@ const AssistantRow = memo(function AssistantRow({
           style={{ marginTop: 8, marginLeft: -5 }}
         >
           <CopyIconButton text={text} title="Copy response" />
-          {(modelLabel || hasUsage) && (
+          {!compactMetrics && (modelLabel || hasUsage) && (
             <span className="anix-turn-meta" title={model || undefined}>
               {modelLabel}
               {modelLabel && hasUsage ? ' · ' : ''}
@@ -334,6 +544,7 @@ const ToolCallRow = memo(function ToolCallRow({
 const TimelineRow = memo(function TimelineRow({
   item,
   isLast,
+  compactMetrics,
   expanded,
   onToggleExpanded,
   onInspectCompaction,
@@ -341,6 +552,7 @@ const TimelineRow = memo(function TimelineRow({
 }: {
   item: TimelineItem;
   isLast: boolean;
+  compactMetrics?: boolean;
   expanded: boolean;
   onToggleExpanded: (id: string) => void;
   onInspectCompaction?: () => void;
@@ -401,6 +613,7 @@ const TimelineRow = memo(function TimelineRow({
           text={item.text}
           streaming={Boolean(item.streaming)}
           isLast={isLast}
+          compactMetrics={compactMetrics}
           model={item.model}
           provider={item.provider}
           inputTokens={item.input_tokens}
@@ -469,6 +682,9 @@ const TimelineRow = memo(function TimelineRow({
 export function Timeline({
   snapshot,
   activeNodeId = null,
+  transcriptMode = 'standard',
+  foldedReplies = 'all',
+  compactMetrics = false,
   expandThinkingByDefault = false,
   expandToolsByDefault = false,
   loadingEarlier = false,
@@ -498,6 +714,8 @@ export function Timeline({
   const anchorItemIdRef = useRef<string | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [expandedTurnIds, setExpandedTurnIds] = useState<Set<string>>(() => new Set());
+  const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(() => new Set());
 
   const items = snapshot.timeline.items;
   const sessionId = snapshot.session_id;
@@ -515,12 +733,45 @@ export function Timeline({
     });
   }, []);
 
+  const toggleTurnExpanded = useCallback((turnKey: string) => {
+    setExpandedTurnIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(turnKey)) next.delete(turnKey);
+      else next.add(turnKey);
+      return next;
+    });
+  }, []);
+
+  const toggleGroupExpanded = useCallback((groupKey: string) => {
+    setExpandedGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
+
+  const projectedRows = useMemo(
+    () =>
+      projectTimelineRows({
+        items,
+        isBusy,
+        mode: transcriptMode,
+        foldedReplies,
+        expandedTurnIds,
+        expandedGroupIds,
+      }),
+    [items, isBusy, transcriptMode, foldedReplies, expandedTurnIds, expandedGroupIds],
+  );
+
   const virtualizer = useVirtualizer({
-    count: items.length,
+    count: projectedRows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => {
-      const it = items[i];
-      if (!it) return 60;
+      const row = projectedRows[i];
+      if (!row) return 60;
+      if (row.kind === 'turn_summary' || row.kind === 'process_group') return 30;
+      const it = row.item;
       if (it.kind === 'tool_call' || it.kind === 'reasoning') {
         return expandedIds.has(it.id) ? 180 : 28;
       }
@@ -529,7 +780,7 @@ export function Timeline({
       return Math.min(440, Math.max(72, Math.ceil((it.text?.length || 120) / 3.5)));
     },
     overscan: 8,
-    getItemKey: (i) => items[i]?.id ?? i,
+    getItemKey: (i) => projectedRows[i]?.key ?? i,
   });
 
   const totalSize = virtualizer.getTotalSize();
@@ -540,8 +791,10 @@ export function Timeline({
     anchorItemIdRef.current = null;
     setShowJump(false);
     setExpandedIds(new Set());
-    if (items.length > 0) {
-      virtualizer.scrollToIndex(items.length - 1, { align: 'end' });
+    setExpandedTurnIds(new Set());
+    setExpandedGroupIds(new Set());
+    if (projectedRows.length > 0) {
+      virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
       requestAnimationFrame(() => {
         const el = scrollRef.current;
         if (el) {
@@ -556,17 +809,17 @@ export function Timeline({
   useEffect(() => {
     const anchorId = anchorItemIdRef.current;
     if (!anchorId) return;
-    const idx = items.findIndex((it) => it.id === anchorId);
+    const idx = findProjectedRowIndexForItem(projectedRows, anchorId);
     if (idx > 0) {
       anchorItemIdRef.current = null;
       stickBottomRef.current = false;
       virtualizer.scrollToIndex(idx, { align: 'start' });
     }
-  }, [items, virtualizer]);
+  }, [projectedRows, virtualizer]);
 
   const lastSeq = snapshot.timeline.seq;
   useEffect(() => {
-    if (!stickBottomRef.current || items.length === 0) return;
+    if (!stickBottomRef.current || projectedRows.length === 0) return;
     requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (stickBottomRef.current && el) {
@@ -574,7 +827,7 @@ export function Timeline({
         prevScrollTopRef.current = el.scrollTop;
       }
     });
-  }, [lastSeq, items.length, isBusy]);
+  }, [lastSeq, projectedRows.length, isBusy]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -587,21 +840,21 @@ export function Timeline({
     // streaming tokens never fight the user's wheel/trackpad gesture.
     if (scrolledUp) {
       stickBottomRef.current = false;
-      setShowJump(dist > 24 && items.length > 0);
+      setShowJump(dist > 24 && projectedRows.length > 0);
       return;
     }
     const atBottom = dist < 48;
     stickBottomRef.current = atBottom;
-    setShowJump(!atBottom && items.length > 0);
-  }, [items.length]);
+    setShowJump(!atBottom && projectedRows.length > 0);
+  }, [projectedRows.length]);
 
   const jumpToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     stickBottomRef.current = true;
     setShowJump(false);
-    if (items.length > 0) {
-      virtualizer.scrollToIndex(items.length - 1, { align: 'end' });
+    if (projectedRows.length > 0) {
+      virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
     }
     requestAnimationFrame(() => {
       const target = scrollRef.current;
@@ -610,7 +863,7 @@ export function Timeline({
         prevScrollTopRef.current = target.scrollTop;
       }
     });
-  }, [items.length, virtualizer]);
+  }, [projectedRows.length, virtualizer]);
 
   const handleContainerClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const rawEl = e.target as HTMLElement | null;
@@ -801,18 +1054,32 @@ export function Timeline({
             }}
           >
             {virtualizer.getVirtualItems().map((vRow) => {
-              const item = items[vRow.index];
+              const row = projectedRows[vRow.index];
+              if (!row) return null;
               const isProcess =
-                item.kind === 'tool_call' ||
-                item.kind === 'reasoning' ||
-                item.kind === 'notice' ||
-                item.kind === 'compact';
+                row.kind === 'turn_summary' ||
+                row.kind === 'process_group' ||
+                row.item.kind === 'tool_call' ||
+                row.item.kind === 'reasoning' ||
+                row.item.kind === 'notice' ||
+                row.item.kind === 'compact';
+              const gapClass =
+                row.kind === 'turn_summary' && !row.open
+                  ? 'gap-turn-summary'
+                  : isProcess
+                    ? 'gap-process'
+                    : 'gap-response';
+              const nestedClass =
+                (row.kind === 'item' || row.kind === 'process_group') && row.nested
+                  ? ' nested'
+                  : '';
+
               return (
                 <div
                   key={vRow.key}
                   data-index={vRow.index}
                   ref={virtualizer.measureElement}
-                  className={`anix-flow-row ${isProcess ? 'gap-process' : 'gap-response'}`}
+                  className={`anix-flow-row ${gapClass}${nestedClass}`}
                   style={{
                     position: 'absolute',
                     top: 0,
@@ -821,40 +1088,68 @@ export function Timeline({
                     transform: `translateY(${vRow.start}px)`,
                   }}
                 >
-                  <TimelineRow
-                    item={item}
-                    isLast={vRow.index === items.length - 1}
-                    expanded={
-                      ((item.kind === 'reasoning' && expandThinkingByDefault) ||
-                        (item.kind === 'tool_call' && expandToolsByDefault))
-                        ? !expandedIds.has(item.id)
-                        : expandedIds.has(item.id)
-                    }
-                    onToggleExpanded={toggleExpanded}
-                    onHydrateItem={onHydrateItem}
-                    onInspectCompaction={
-                      snapshot.capabilities.supports_wal_tree ? onInspectCompaction : undefined
-                    }
-                  />
+                  {row.kind === 'turn_summary' ? (
+                    <TurnSummaryRow row={row} onToggle={toggleTurnExpanded} />
+                  ) : row.kind === 'process_group' ? (
+                    <ProcessGroupRow
+                      row={row}
+                      transcriptMode={transcriptMode}
+                      onToggle={toggleGroupExpanded}
+                    />
+                  ) : (
+                    <TimelineRow
+                      item={row.item}
+                      isLast={vRow.index === projectedRows.length - 1}
+                      compactMetrics={compactMetrics}
+                      expanded={
+                        ((row.item.kind === 'reasoning' && expandThinkingByDefault) ||
+                          (row.item.kind === 'tool_call' && expandToolsByDefault))
+                          ? !expandedIds.has(row.item.id)
+                          : expandedIds.has(row.item.id)
+                      }
+                      onToggleExpanded={toggleExpanded}
+                      onHydrateItem={onHydrateItem}
+                      onInspectCompaction={
+                        snapshot.capabilities.supports_wal_tree ? onInspectCompaction : undefined
+                      }
+                    />
+                  )}
                 </div>
               );
             })}
           </div>
 
-          {isBusy && !snapshot.acp_replay_pending && (
-            <div className="anix-running-footer">
-              <Loader2 size={14} className="anix-spin" />
-              <span className="anix-shimmer-text">
-                {focusedWorker?.compacting
-                  ? 'Compacting context…'
-                  : focusedWorker?.receiving_reasoning
-                    ? 'Thinking deeply…'
-                    : focusedWorker?.active_tools.length
-                      ? `Running ${focusedWorker.active_tools[0].name}…`
-                      : 'Deep diving…'}
-              </span>
-            </div>
-          )}
+          {(() => {
+            const lastProjected = projectedRows[projectedRows.length - 1];
+            const hasTrailingLiveGroup =
+              transcriptMode !== 'detailed' &&
+              lastProjected?.kind === 'process_group' &&
+              lastProjected.running;
+            const showFooter =
+              isBusy &&
+              !snapshot.acp_replay_pending &&
+              (!hasTrailingLiveGroup || Boolean(focusedWorker?.compacting));
+            if (!showFooter) return null;
+            const footerLabel = focusedWorker?.compacting
+              ? 'Compacting context…'
+              : focusedWorker?.receiving_reasoning
+                ? transcriptMode === 'compact'
+                  ? 'Thinking…'
+                  : 'Thinking deeply…'
+                : focusedWorker?.active_tools.length
+                  ? transcriptMode === 'compact'
+                    ? `${liveLabelForCategory(classifyToolName(focusedWorker.active_tools[0].name))}…`
+                    : `Running ${focusedWorker.active_tools[0].name}…`
+                  : transcriptMode === 'compact'
+                    ? 'Working…'
+                    : 'Deep diving…';
+            return (
+              <div className="anix-running-footer">
+                <Loader2 size={14} className="anix-spin" />
+                <span className="anix-shimmer-text">{footerLabel}</span>
+              </div>
+            );
+          })()}
         </div>
       </div>
 

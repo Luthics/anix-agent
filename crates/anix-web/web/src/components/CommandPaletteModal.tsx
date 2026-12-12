@@ -8,6 +8,7 @@ import {
   FileDiff,
   GitBranch,
   Laptop,
+  ListCollapse,
   Loader2,
   MessageSquare,
   Moon,
@@ -30,6 +31,7 @@ import {
   parseIsoMs,
   sessionPriorityRank,
 } from '../hooks/useClusterSessions';
+import type { TranscriptMode } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
@@ -51,6 +53,8 @@ interface CommandPaletteModalProps {
   onRefreshSessions: () => Promise<void>;
   unreadNotifications: number;
   themePref: ThemePref;
+  isCompactMode: boolean;
+  transcriptMode: TranscriptMode;
   supportsWalTree: boolean;
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onSwitchNode: (nodeId: string | null) => void;
@@ -65,6 +69,8 @@ interface CommandPaletteModalProps {
   onToggleSidebar: () => void;
   onToggleInspector: (tab: InspectorTab) => void;
   onChangeTheme: (pref: ThemePref) => void;
+  onToggleCompactMode: () => void;
+  onChangeTranscriptMode: (mode: TranscriptMode) => void;
 }
 
 interface PaletteItem {
@@ -140,6 +146,8 @@ export function CommandPaletteModal({
   onRefreshSessions,
   unreadNotifications,
   themePref,
+  isCompactMode,
+  transcriptMode,
   supportsWalTree,
   onOpenSession,
   onSwitchNode,
@@ -154,6 +162,8 @@ export function CommandPaletteModal({
   onToggleSidebar,
   onToggleInspector,
   onChangeTheme,
+  onToggleCompactMode,
+  onChangeTranscriptMode,
 }: CommandPaletteModalProps) {
   const [rawQuery, setRawQuery] = useState('');
   const [manualScope, setManualScope] = useState<PaletteScope>('all');
@@ -582,6 +592,37 @@ export function CommandPaletteModal({
           onSelect: () => runAndClose(onToggleSidebar),
         },
         {
+          id: 'act:compact-mode',
+          title: isCompactMode ? 'Exit Compact Mode (Standard View)' : 'Enable Compact Mode (Focus on Results)',
+          subtitle: isCompactMode
+            ? 'Restore step previews, telemetry pills, and developer inspector controls'
+            : 'Fold work steps, hide noisy telemetry pills, and simplify header chrome',
+          icon: <ListCollapse size={15} />,
+          searchText: 'compact mode minimal focus results clean fold hide steps jingjian 精简',
+          onSelect: () => runAndClose(onToggleCompactMode),
+        },
+        ...(transcriptMode !== 'detailed'
+          ? [
+              {
+                id: 'act:transcript-detailed',
+                title: 'Work Steps: Detailed (Show All Inline)',
+                subtitle: `Current view: ${transcriptMode} — show every thinking block and tool call flat`,
+                icon: <ListCollapse size={15} />,
+                searchText: 'transcript detailed verbose steps tools thinking inline debug',
+                onSelect: () => runAndClose(() => onChangeTranscriptMode('detailed')),
+              },
+            ]
+          : [
+              {
+                id: 'act:transcript-standard',
+                title: 'Work Steps: Standard (Grouped & Folded)',
+                subtitle: 'Group contiguous steps with previews and fold completed turns',
+                icon: <ListCollapse size={15} />,
+                searchText: 'transcript standard grouped fold steps',
+                onSelect: () => runAndClose(() => onChangeTranscriptMode('standard')),
+              },
+            ]),
+        {
           id: 'act:theme',
           title: `Switch Theme to ${nextTheme === 'dark' ? 'Dark' : 'Light'} Mode`,
           subtitle: `Current preference: ${themePref}`,
@@ -617,6 +658,8 @@ export function CommandPaletteModal({
     gateways,
     sessionCountByNode,
     themePref,
+    isCompactMode,
+    transcriptMode,
     activeView,
     unreadNotifications,
     supportsWalTree,
@@ -634,6 +677,8 @@ export function CommandPaletteModal({
     onToggleInspector,
     onToggleSidebar,
     onChangeTheme,
+    onToggleCompactMode,
+    onChangeTranscriptMode,
   ]);
 
   // Keep selected index clamped whenever filtered results change.

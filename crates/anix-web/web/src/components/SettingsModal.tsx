@@ -48,7 +48,16 @@ import {
   type NodeSyncPolicyDto,
   type ProviderConfigViewDto,
 } from '../api';
-import type { DisplayPrefs, HiveActiveWindow, ChatWidthPreset } from '../hooks/useDisplayPrefs';
+import {
+  COMPACT_MODE_PATCH,
+  isCompactModeEnabled,
+  STANDARD_MODE_PATCH,
+  type ChatWidthPreset,
+  type DisplayPrefs,
+  type FoldedRepliesMode,
+  type HiveActiveWindow,
+  type TranscriptMode,
+} from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
 import type { GlobalMeshNode } from '../types';
 
@@ -1201,8 +1210,124 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Compact mode</span>
+                    <span className="anix-disp-row-desc">
+                      Results-first interface: fold tool steps, condense telemetry, and hide developer panels
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={isCompactModeEnabled(displayPrefs)}
+                      onChange={(e) =>
+                        onUpdateDisplayPrefs(
+                          e.target.checked ? COMPACT_MODE_PATCH : STANDARD_MODE_PATCH,
+                        )
+                      }
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Work steps</span>
+                    <span className="anix-disp-row-desc">
+                      {displayPrefs.transcriptMode === 'compact'
+                        ? 'Semantic live status only; completed turns fold automatically'
+                        : displayPrefs.transcriptMode === 'standard'
+                          ? 'Grouped steps with live command/thought preview; completed turns fold'
+                          : 'Show every thinking block and tool call inline'}
+                    </span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['compact', 'Compact'],
+                        ['standard', 'Standard'],
+                        ['detailed', 'Detailed'],
+                      ] as const satisfies ReadonlyArray<readonly [TranscriptMode, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.transcriptMode === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ transcriptMode: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {displayPrefs.transcriptMode !== 'detailed' && (
+                  <div className="anix-disp-row">
+                    <div className="anix-disp-row-info">
+                      <span className="anix-disp-row-label">Replies when folded</span>
+                      <span className="anix-disp-row-desc">
+                        Choose whether intermediate assistant updates stay visible outside collapsed work
+                      </span>
+                    </div>
+                    <div className="anix-disp-seg">
+                      {(
+                        [
+                          ['all', 'All replies'],
+                          ['final', 'Final only'],
+                        ] as const satisfies ReadonlyArray<readonly [FoldedRepliesMode, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`anix-disp-seg-btn${displayPrefs.foldedReplies === val ? ' active' : ''}`}
+                          onClick={() => onUpdateDisplayPrefs({ foldedReplies: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Compact metrics &amp; usage</span>
+                    <span className="anix-disp-row-desc">
+                      Hide per-message token tags and composer speed/usage pills
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.compactMetrics}
+                      onChange={(e) => onUpdateDisplayPrefs({ compactMetrics: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Show developer views</span>
+                    <span className="anix-disp-row-desc">
+                      Show WAL DAG Tree, Git Diff, Telemetry buttons, and runtime badges in the header
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.showDevControls}
+                      onChange={(e) => onUpdateDisplayPrefs({ showDevControls: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
                     <span className="anix-disp-row-label">Expand thinking blocks by default</span>
-                    <span className="anix-disp-row-desc">Keep reasoning sections open instead of collapsed</span>
+                    <span className="anix-disp-row-desc">
+                      Keep reasoning sections open instead of collapsed
+                    </span>
                   </div>
                   <label className="anix-toggle">
                     <input

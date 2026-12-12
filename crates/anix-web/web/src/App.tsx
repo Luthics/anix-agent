@@ -26,7 +26,12 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useClusterSessions } from './hooks/useClusterSessions';
-import { useDisplayPrefs } from './hooks/useDisplayPrefs';
+import {
+  COMPACT_MODE_PATCH,
+  isCompactModeEnabled,
+  STANDARD_MODE_PATCH,
+  useDisplayPrefs,
+} from './hooks/useDisplayPrefs';
 import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
@@ -570,7 +575,15 @@ export function App() {
         e.preventDefault();
         if (activeView === 'chat') {
           setInspectorTab((prev) =>
-            prev ? null : snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff',
+            prev
+              ? null
+              : displayPrefs.showDevControls
+                ? snapshot?.capabilities.supports_wal_tree
+                  ? 'tree'
+                  : 'diff'
+                : toolsNode
+                  ? 'device'
+                  : 'hive',
           );
         }
       } else if (mod && e.key.toLowerCase() === 'k') {
@@ -587,10 +600,12 @@ export function App() {
   }, [
     activeView,
     commandPaletteOpen,
+    displayPrefs.showDevControls,
     handleChangeView,
     newModalOpen,
     spawnModalOpen,
     snapshot?.capabilities.supports_wal_tree,
+    toolsNode,
   ]);
 
   const handleSend = useCallback(
@@ -844,6 +859,29 @@ export function App() {
     [snapshot, activeSessionMeta?.model, createNewSession, sendCommand, pushToast],
   );
 
+  const compactModeOn = isCompactModeEnabled(displayPrefs);
+
+  const toggleCompactMode = useCallback(() => {
+    const enabling = !isCompactModeEnabled(displayPrefs);
+    updateDisplayPrefs(enabling ? COMPACT_MODE_PATCH : STANDARD_MODE_PATCH);
+    pushToast(enabling ? 'Compact mode enabled' : 'Standard view restored', 'info');
+  }, [displayPrefs, updateDisplayPrefs, pushToast]);
+
+  // Close developer-only inspector tabs when developer views transition from ON -> OFF
+  // (without blocking explicit `/diff`, `/tree`, or Command Palette invocations afterwards).
+  const prevShowDevRef = useRef(displayPrefs.showDevControls);
+  useEffect(() => {
+    const wasShown = prevShowDevRef.current;
+    prevShowDevRef.current = displayPrefs.showDevControls;
+    if (
+      wasShown &&
+      !displayPrefs.showDevControls &&
+      (inspectorTab === 'tree' || inspectorTab === 'diff' || inspectorTab === 'info')
+    ) {
+      setInspectorTab(null);
+    }
+  }, [displayPrefs.showDevControls, inspectorTab]);
+
   const composerElement = (variant: 'hero' | 'docked') => (
     <Composer
       variant={variant}
@@ -870,6 +908,7 @@ export function App() {
         setNewModalTab('new');
         setNewModalOpen(true);
       }}
+      compactMetrics={displayPrefs.compactMetrics}
       sending={sendingPrompt}
       onSend={handleSend}
       onSlashCommand={handleSlashCommand}
@@ -1086,6 +1125,9 @@ export function App() {
               snapshot={snapshot}
               wsStatus={wsStatus}
               hasDeviceTools={!!toolsNode}
+              isCompactMode={compactModeOn}
+              showDevControls={displayPrefs.showDevControls}
+              onToggleCompactMode={toggleCompactMode}
               inspectorTab={inspectorTab}
               onToggleInspector={toggleInspector}
               onFocusWorker={(wid) => {
@@ -1274,6 +1316,9 @@ export function App() {
                 <Timeline
                   snapshot={snapshot}
                   activeNodeId={activeNodeId}
+                  transcriptMode={displayPrefs.transcriptMode}
+                  foldedReplies={displayPrefs.foldedReplies}
+                  compactMetrics={displayPrefs.compactMetrics}
                   expandThinkingByDefault={displayPrefs.expandThinkingByDefault}
                   expandToolsByDefault={displayPrefs.expandToolsByDefault}
                   loadingEarlier={loadingEarlier}
@@ -1410,6 +1455,8 @@ export function App() {
         onRefreshSessions={refreshAgents}
         unreadNotifications={unreadNotifications}
         themePref={themePref}
+        isCompactMode={compactModeOn}
+        transcriptMode={displayPrefs.transcriptMode}
         supportsWalTree={Boolean(snapshot?.capabilities.supports_wal_tree)}
         onOpenSession={handleOpenAgentSession}
         onSwitchNode={(nid) => handleChatOnNode(nid)}
@@ -1447,6 +1494,8 @@ export function App() {
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleInspector={toggleInspector}
         onChangeTheme={setThemePref}
+        onToggleCompactMode={toggleCompactMode}
+        onChangeTranscriptMode={(mode) => updateDisplayPrefs({ transcriptMode: mode })}
       />
 
       <NotificationInboxModal

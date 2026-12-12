@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 
 export type HiveActiveWindow = '1h' | '6h' | '24h' | '7d' | 'all' | 'live';
 export type ChatWidthPreset = 'default' | 'wide' | 'full';
+export type TranscriptMode = 'compact' | 'standard' | 'detailed';
+export type FoldedRepliesMode = 'all' | 'final';
 
 export interface DisplayPrefs {
   /** Time window for showing agents on the Hive honeycomb canvas (`24h` default). Busy / pending / unread agents are always shown. */
@@ -26,9 +28,17 @@ export interface DisplayPrefs {
   codeFontSize: 11 | 12 | 13;
   /** Conversation reading width (`default` 748px / `wide` 960px / `full`). */
   chatWidth: ChatWidthPreset;
-  /** Expand reasoning/thinking cards by default. */
+  /** Transcript presentation density (`compact` results-focused / `standard` key details / `detailed` flat steps). */
+  transcriptMode: TranscriptMode;
+  /** Which assistant replies remain visible outside folded completed turns (`all` vs `final`). */
+  foldedReplies: FoldedRepliesMode;
+  /** Condense per-message token/model tags and bottom composer telemetry pills. */
+  compactMetrics: boolean;
+  /** Show developer inspector chrome (WAL Tree, Git Diff, Telemetry rail buttons). */
+  showDevControls: boolean;
+  /** Expand reasoning/thinking cards by default (used in Detailed mode and expanded groups). */
   expandThinkingByDefault: boolean;
-  /** Expand tool execution cards by default. */
+  /** Expand tool execution cards by default (used in Detailed mode and expanded groups). */
   expandToolsByDefault: boolean;
 }
 
@@ -43,9 +53,29 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   contentFontSize: 14,
   codeFontSize: 12,
   chatWidth: 'default',
+  transcriptMode: 'standard',
+  foldedReplies: 'all',
+  compactMetrics: false,
+  showDevControls: true,
   expandThinkingByDefault: false,
   expandToolsByDefault: false,
 };
+
+export const COMPACT_MODE_PATCH: Partial<DisplayPrefs> = {
+  transcriptMode: 'compact',
+  compactMetrics: true,
+  showDevControls: false,
+};
+
+export const STANDARD_MODE_PATCH: Partial<DisplayPrefs> = {
+  transcriptMode: 'standard',
+  compactMetrics: false,
+  showDevControls: true,
+};
+
+export function isCompactModeEnabled(prefs: DisplayPrefs): boolean {
+  return prefs.transcriptMode === 'compact' && prefs.compactMetrics && !prefs.showDevControls;
+}
 
 const STORAGE_KEY = 'anix.display.prefs.v1';
 
@@ -91,8 +121,22 @@ function loadPrefs(): DisplayPrefs {
     if (!parsed || typeof parsed !== 'object') return DEFAULT_DISPLAY_PREFS;
     const validWindows: HiveActiveWindow[] = ['1h', '6h', '24h', '7d', 'all', 'live'];
     const validWidths: ChatWidthPreset[] = ['default', 'wide', 'full'];
+    const validTranscriptModes: TranscriptMode[] = ['compact', 'standard', 'detailed'];
+    const validFoldedReplies: FoldedRepliesMode[] = ['all', 'final'];
     const validFontSizes = [13, 14, 15] as const;
     const validCodeSizes = [11, 12, 13] as const;
+    const expandThinkingByDefault =
+      typeof parsed.expandThinkingByDefault === 'boolean'
+        ? parsed.expandThinkingByDefault
+        : DEFAULT_DISPLAY_PREFS.expandThinkingByDefault;
+    const expandToolsByDefault =
+      typeof parsed.expandToolsByDefault === 'boolean'
+        ? parsed.expandToolsByDefault
+        : DEFAULT_DISPLAY_PREFS.expandToolsByDefault;
+    const fallbackTranscriptMode: TranscriptMode =
+      expandThinkingByDefault || expandToolsByDefault
+        ? 'detailed'
+        : DEFAULT_DISPLAY_PREFS.transcriptMode;
 
     return {
       hiveActiveWindow: validWindows.includes(parsed.hiveActiveWindow as HiveActiveWindow)
@@ -131,14 +175,22 @@ function loadPrefs(): DisplayPrefs {
       chatWidth: validWidths.includes(parsed.chatWidth as ChatWidthPreset)
         ? (parsed.chatWidth as ChatWidthPreset)
         : DEFAULT_DISPLAY_PREFS.chatWidth,
-      expandThinkingByDefault:
-        typeof parsed.expandThinkingByDefault === 'boolean'
-          ? parsed.expandThinkingByDefault
-          : DEFAULT_DISPLAY_PREFS.expandThinkingByDefault,
-      expandToolsByDefault:
-        typeof parsed.expandToolsByDefault === 'boolean'
-          ? parsed.expandToolsByDefault
-          : DEFAULT_DISPLAY_PREFS.expandToolsByDefault,
+      transcriptMode: validTranscriptModes.includes(parsed.transcriptMode as TranscriptMode)
+        ? (parsed.transcriptMode as TranscriptMode)
+        : fallbackTranscriptMode,
+      foldedReplies: validFoldedReplies.includes(parsed.foldedReplies as FoldedRepliesMode)
+        ? (parsed.foldedReplies as FoldedRepliesMode)
+        : DEFAULT_DISPLAY_PREFS.foldedReplies,
+      compactMetrics:
+        typeof parsed.compactMetrics === 'boolean'
+          ? parsed.compactMetrics
+          : DEFAULT_DISPLAY_PREFS.compactMetrics,
+      showDevControls:
+        typeof parsed.showDevControls === 'boolean'
+          ? parsed.showDevControls
+          : DEFAULT_DISPLAY_PREFS.showDevControls,
+      expandThinkingByDefault,
+      expandToolsByDefault,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;
