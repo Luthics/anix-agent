@@ -5960,6 +5960,22 @@ struct NodeActionUiHint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeActionSafety {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensitivity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_effect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requires_presence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_query: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct NodeCapabilityAction {
     name: String,
     #[serde(default = "default_action_kind")]
@@ -5970,6 +5986,11 @@ struct NodeCapabilityAction {
     parameters: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui: Option<NodeActionUiHint>,
+    #[serde(flatten)]
+    metadata: NodeActionSafety,
+    // Android publishes these fields under `safety`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    safety: Option<NodeActionSafety>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5978,7 +5999,7 @@ struct NodeDescribeSchema {
     schema_version: u32,
     #[serde(default)]
     node_id: String,
-    #[serde(default = "default_node_kind")]
+    #[serde(default = "default_node_kind", alias = "node_kind")]
     kind: String,
     #[serde(default)]
     runtime: String,
@@ -6152,6 +6173,26 @@ async fn api_hive_node_describe(
             .into_response();
     };
 
+    // Use the authenticated browser session and the gateway signing identity.
+    // Unenrolled gateways have no trustworthy cluster scope, so skip disk caching.
+    let chat_scope = hive.mesh_shared.pq_config().and_then(|pq| {
+        let session = if state.auth_required {
+            state
+                .web_auth
+                .verify_cookie_header(headers.get(header::COOKIE)?.to_str().ok()?)?
+        } else {
+            "local".to_owned()
+        };
+        let caller = (
+            pq.cert.key_fingerprint().ok()?,
+            &pq.cert.payload.node_id,
+            session,
+        );
+        Some(serde_json::json!({
+            "cluster_fp": pq.verifier.cluster_fp(),
+            "caller": hive_auth::sha256_hex(&serde_json::to_vec(&caller).ok()?),
+        }))
+    });
     let topo = hive.mesh_shared.topology_snapshot();
     let (fallback_schema, has_describe, has_tool) = build_fallback_node_describe(&node_id, &topo);
     let should_probe = has_describe || q.force.unwrap_or(false);
@@ -6161,6 +6202,7 @@ async fn api_hive_node_describe(
             "ok": true,
             "source": "fallback",
             "latency_ms": 0,
+            "chat_scope": chat_scope,
             "schema": fallback_schema,
         }))
         .into_response();
@@ -6193,6 +6235,7 @@ async fn api_hive_node_describe(
                     "ok": true,
                     "source": "describe",
                     "latency_ms": latency_ms,
+                    "chat_scope": chat_scope,
                     "schema": merged,
                 }))
                 .into_response()
@@ -6202,6 +6245,7 @@ async fn api_hive_node_describe(
                 "source": "fallback",
                 "latency_ms": latency_ms,
                 "describe_error": format!("invalid describe JSON: {err}"),
+                "chat_scope": chat_scope,
                 "schema": fallback_schema,
             }))
             .into_response(),
@@ -6215,6 +6259,7 @@ async fn api_hive_node_describe(
             } else {
                 reply
             },
+            "chat_scope": chat_scope,
             "schema": fallback_schema,
         }))
         .into_response(),
@@ -6223,6 +6268,7 @@ async fn api_hive_node_describe(
             "source": "fallback",
             "latency_ms": latency_ms,
             "describe_error": err,
+            "chat_scope": chat_scope,
             "schema": fallback_schema,
         }))
         .into_response(),
@@ -7444,6 +7490,36 @@ mod light_node_tests {
         assert_eq!(
             schema.capabilities,
             vec!["esp32s3", "rgb_led", "gpio", "device_info"]
+        );
+    }
+
+    #[test]
+    fn describe_preserves_flat_and_android_safety_metadata() {
+        let meta = serde_json::json!({
+            "sensitivity": "medium", "side_effect": false, "requires_presence": true,
+            "auto_query": false, "background_allowed": false, "approval": "prompt_owner"
+        });
+        for nested in [false, true] {
+            let mut raw = if nested {
+                serde_json::json!({"safety": meta})
+            } else {
+                meta.clone()
+            };
+            raw["name"] = "clipboard_read".into();
+            let action: NodeCapabilityAction = serde_json::from_value(raw).unwrap();
+            let mut result = serde_json::to_value(action).unwrap();
+            let obj = result.as_object_mut().unwrap();
+            for field in ["name", "kind", "description", "parameters"] {
+                obj.remove(field);
+            }
+            assert_eq!(if nested { &result["safety"] } else { &result }, &meta);
+        }
+        let legacy: NodeCapabilityAction = serde_json::from_str(r#"{"name":"rgb_led"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({
+                "name": "rgb_led", "kind": "action", "description": "", "parameters": null
+            })
         );
     }
 
