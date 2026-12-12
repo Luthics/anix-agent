@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1403,8 +1404,12 @@ pub struct CertVerifier {
     crl_callback: Mutex<Option<CrlCallback>>,
     chain: RwLock<TrustChain>,
     crl: RwLock<SignedCrl>,
+    crl_gen: AtomicUsize,
     policy: RwLock<Option<SignedPolicy>>,
     cache: RwLock<HashMap<CertCacheKey, CachedCertEntry>>,
+    /// Maps verified `(node_id, cert_serial)` -> `issuer_key_fp` so `caller_revoked` also enforces
+    /// issuer-admin revocation even when only a `VerifiedCaller` is available (e.g. queued envelopes).
+    verified_issuers: RwLock<HashMap<(String, u64), String>>,
 }
 
 impl std::fmt::Debug for CertVerifier {
@@ -1428,9 +1433,38 @@ impl CertVerifier {
     }
 
     pub fn caller_revoked(&self, caller: &VerifiedCaller) -> bool {
-        self.crl
-            .read()
-            .map_or(true, |crl| crl.revokes_caller(caller))
+        let Ok(crl) = self.crl.read() else {
+            return true;
+        };
+        if crl.revokes_caller(caller) {
+            return true;
+        }
+        if let VerifiedCaller::RemoteNode {
+            node_id,
+            cert_serial,
+            ..
+        } = caller
+        {
+            let Ok(issuers) = self.verified_issuers.read() else {
+                return true;
+            };
+            if let Some(issuer_fp) = issuers.get(&(node_id.clone(), *cert_serial))
+                && crl.is_key_revoked(issuer_fp)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lock-free generation counter bumped on every accepted CRL update (32-bit target safe).
+    pub fn crl_generation(&self) -> usize {
+        self.crl_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the internal CRL lock has been poisoned (callers must fail closed).
+    pub fn is_crl_poisoned(&self) -> bool {
+        self.crl.is_poisoned()
     }
 
     /// Check an authenticated session without cloning the CRL or redoing the handshake.
@@ -1448,8 +1482,10 @@ impl CertVerifier {
             chain: RwLock::new(chain),
             crl_callback: Mutex::new(None),
             crl: RwLock::new(crl),
+            crl_gen: AtomicUsize::new(1),
             policy: RwLock::new(None),
             cache: RwLock::new(HashMap::new()),
+            verified_issuers: RwLock::new(HashMap::new()),
         })
     }
 
@@ -1563,6 +1599,7 @@ impl CertVerifier {
             return Ok(false);
         }
         *guard = candidate.clone();
+        self.crl_gen.fetch_add(1, Ordering::Release);
         self.crl.clear_poison();
         drop(guard);
         if let Ok(mut cache) = self.cache.write() {
@@ -1669,6 +1706,16 @@ impl CertVerifier {
             role: cert.payload.role,
             tags: cert.payload.tags.clone(),
         };
+
+        if let Ok(mut issuers) = self.verified_issuers.write() {
+            if issuers.len() >= MAX_VERIFIER_CACHE_ENTRIES {
+                issuers.clear();
+            }
+            issuers.insert(
+                (cert.payload.node_id.clone(), cert.payload.serial),
+                cert.payload.issuer_key_fp.clone(),
+            );
+        }
 
         if let Ok(mut cache) = self.cache.write() {
             if cache.len() >= MAX_VERIFIER_CACHE_ENTRIES {

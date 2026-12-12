@@ -101,6 +101,13 @@ pub struct ApprovalSummary {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always_allow_bin: Option<String>,
+    /// `true` when mirrored from a remote `anix-agent` host rather than executing on this host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Decision submitted by any UI client (TUI key, WebUI button, Desktop notification).

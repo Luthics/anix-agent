@@ -256,6 +256,15 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
                 println!("  pid:     {}", st.pid);
                 println!("  url:     {}", st.url);
                 println!("  bind:    {}", st.bind);
+                if !st.siblings.is_empty() {
+                    let list = st
+                        .siblings
+                        .iter()
+                        .map(|s| format!("pid={} ({})", s.pid, s.bind))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("  siblings: {list}");
+                }
                 println!(
                     "  auth:    {}",
                     if st.auth_enabled {
@@ -1352,7 +1361,7 @@ async fn run_web_proxy(
 
     print_web_banner(local_addr, auth_required, host_sock, spec.dev_ui.as_deref());
 
-    service::write_web_runtime_state(
+    let same_port_siblings = service::write_web_runtime_state(
         host_sock,
         &service::WebRuntimeState {
             pid: std::process::id(),
@@ -1360,8 +1369,18 @@ async fn run_web_proxy(
             url: format_web_url(local_addr),
             auth_enabled: auth_required,
             socket: Some(host_sock.display().to_string()),
+            siblings: Vec::new(),
         },
     );
+    for sib in same_port_siblings {
+        eprintln!(
+            "  warning: sibling `anix-agent web` pid={} is also listening on {} (same port {}); \
+             run `anix-agent web restart` to avoid LAN/localhost clients hitting a stale UI",
+            sib.pid,
+            sib.bind,
+            local_addr.port()
+        );
+    }
 
     serve_with_bounded_shutdown(
         listener,

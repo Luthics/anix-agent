@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(feature = "tokio")]
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "tokio")]
 use std::task::{Context, Poll};
@@ -139,10 +140,27 @@ pub struct PqHandshakeResult {
     pub caller: VerifiedCaller,
     pub peer_cert: NodeCert,
     verifier: Arc<CertVerifier>,
+    last_checked_crl_gen: Arc<AtomicUsize>,
 }
 
 impl PqHandshakeResult {
+    fn new(caller: VerifiedCaller, peer_cert: NodeCert, verifier: Arc<CertVerifier>) -> Self {
+        let checked_gen = verifier.crl_generation();
+        Self {
+            caller,
+            peer_cert,
+            verifier,
+            last_checked_crl_gen: Arc::new(AtomicUsize::new(checked_gen)),
+        }
+    }
+
     fn check_revocation(&self) -> io::Result<()> {
+        let cur_gen = self.verifier.crl_generation();
+        if !self.verifier.is_crl_poisoned()
+            && cur_gen == self.last_checked_crl_gen.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         if self
             .verifier
             .session_revoked(&self.caller, &self.peer_cert.payload.issuer_key_fp)
@@ -152,6 +170,7 @@ impl PqHandshakeResult {
                 "APQT/1 peer revoked",
             ));
         }
+        self.last_checked_crl_gen.store(cur_gen, Ordering::Release);
         Ok(())
     }
 }
@@ -600,11 +619,11 @@ pub fn connect_pq_sync<S: Read + Write>(
         cipher: RecordCipherState::for_client(&app_keys),
         read_buf: Vec::new(),
         read_pos: 0,
-        peer: PqHandshakeResult {
-            verifier: Arc::clone(&cfg.verifier),
-            caller: verified_server.caller,
-            peer_cert: server_auth.cert,
-        },
+        peer: PqHandshakeResult::new(
+            verified_server.caller,
+            server_auth.cert,
+            Arc::clone(&cfg.verifier),
+        ),
     })
 }
 
@@ -732,11 +751,11 @@ pub fn accept_pq_sync<S: Read + Write>(
         cipher: RecordCipherState::for_server(&app_keys),
         read_buf: Vec::new(),
         read_pos: 0,
-        peer: PqHandshakeResult {
-            verifier: Arc::clone(&cfg.verifier),
-            caller: verified_client.caller,
-            peer_cert: client_auth.cert,
-        },
+        peer: PqHandshakeResult::new(
+            verified_client.caller,
+            client_auth.cert,
+            Arc::clone(&cfg.verifier),
+        ),
     })
 }
 
@@ -1109,11 +1128,11 @@ mod async_pq {
             plain_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
-            peer: PqHandshakeResult {
-                verifier: Arc::clone(&cfg.verifier),
-                caller: verified_server.caller,
-                peer_cert: server_auth.cert,
-            },
+            peer: PqHandshakeResult::new(
+                verified_server.caller,
+                server_auth.cert,
+                Arc::clone(&cfg.verifier),
+            ),
         })
     }
 
@@ -1245,11 +1264,11 @@ mod async_pq {
             plain_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
-            peer: PqHandshakeResult {
-                verifier: Arc::clone(&cfg.verifier),
-                caller: verified_client.caller,
-                peer_cert: client_auth.cert,
-            },
+            peer: PqHandshakeResult::new(
+                verified_client.caller,
+                client_auth.cert,
+                Arc::clone(&cfg.verifier),
+            ),
         })
     }
 }

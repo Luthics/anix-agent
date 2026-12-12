@@ -258,6 +258,10 @@ impl HitlApprovalBridge {
     }
 
     fn issue(&self, approval: ApprovalSummary) -> Result<Option<HitlApprovalChallenge>, HitlError> {
+        // Mirrored remote approvals execute on another host; never bind them to `self.host_node_id`.
+        if approval.remote {
+            return Ok(None);
+        }
         if [
             &approval.cmd,
             &approval.cwd,
@@ -478,6 +482,7 @@ mod tests {
             cwd: "/work/测试".into(),
             cmd: format!("  echo '雪'\n{}\nlast line  ", "x".repeat(8192)),
             always_allow_bin: Some("echo".into()),
+            remote: false,
         }
     }
 
@@ -909,5 +914,14 @@ mod tests {
         }
         assert_eq!(subscription.recv().await, Err(HitlError::Lagged(1)));
         assert!(bridge.lock().expect("state").approvals.is_empty());
+    }
+
+    #[test]
+    fn remote_mirrored_approval_is_not_bridged() {
+        let (bridge, _, _) = setup();
+        let mut mirrored = request();
+        mirrored.approval_id = "apr-remote-1".into();
+        mirrored.remote = true;
+        assert_eq!(bridge.issue(mirrored).expect("issue"), None);
     }
 }

@@ -241,6 +241,9 @@ fn handle_conn(
     let reader = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(io::BufWriter::new(stream)));
 
+    // Subscribe BEFORE sending `Hello` so no events emitted right after client connect are missed.
+    let events = engine.subscribe_events_std();
+
     write_frame(
         &writer,
         &HostFrame::Hello {
@@ -257,7 +260,6 @@ fn handle_conn(
     // Forward authoritative sequenced workbench events onto this connection's writer.
     // `None` is a clean shutdown sentinel sent as soon as the client closes its socket.
     let (out_tx, out_rx) = mpsc::channel::<Option<HostFrame>>();
-    let events = engine.subscribe_events_std();
     let ev_tx = out_tx.clone();
     thread::spawn(move || {
         while let Ok((seq, event)) = events.recv() {

@@ -20,7 +20,7 @@ fn default_node_kind() -> String {
     "iot".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeActionUiHint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget: Option<String>,

@@ -820,6 +820,12 @@ impl Default for WebServiceConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSiblingRecord {
+    pub pid: u32,
+    pub bind: String,
+}
+
 /// Runtime metadata written to `<state_dir>/web.json` while `anix-agent web` is running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRuntimeState {
@@ -829,6 +835,10 @@ pub struct WebRuntimeState {
     pub auth_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// Other live `anix-agent web` listeners attached to the same host socket (for example
+    /// dual `0.0.0.0:<port>` + `127.0.0.1:<port>` listeners on macOS/BSD).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<WebSiblingRecord>,
 }
 
 /// Configuration for an `anix-agent web` OS service or detached background launch.
@@ -1411,12 +1421,35 @@ pub fn web_log_path(sock_path: &Path) -> PathBuf {
         .join("web.log")
 }
 
-pub fn write_web_runtime_state(sock_path: &Path, state: &WebRuntimeState) {
+/// Record live `web.json` metadata while preserving any still-live sibling `anix-agent web`
+/// listeners attached to the same host socket. Returns live siblings bound to the same TCP port.
+pub fn write_web_runtime_state(sock_path: &Path, state: &WebRuntimeState) -> Vec<WebSiblingRecord> {
     let path = web_state_path(sock_path);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(state) {
+    let mut merged = state.clone();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(merged.pid);
+    merged
+        .siblings
+        .retain(|s| s.pid > 0 && pid_is_alive(s.pid) && seen.insert(s.pid));
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(prev) = serde_json::from_str::<WebRuntimeState>(&raw)
+    {
+        if prev.pid > 0 && pid_is_alive(prev.pid) && seen.insert(prev.pid) {
+            merged.siblings.push(WebSiblingRecord {
+                pid: prev.pid,
+                bind: prev.bind,
+            });
+        }
+        for sib in prev.siblings {
+            if sib.pid > 0 && pid_is_alive(sib.pid) && seen.insert(sib.pid) {
+                merged.siblings.push(sib);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&merged) {
         let _ = fs::write(&path, json);
         #[cfg(unix)]
         {
@@ -1424,23 +1457,81 @@ pub fn write_web_runtime_state(sock_path: &Path, state: &WebRuntimeState) {
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
     }
+    let cur_port = state
+        .bind
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|a| a.port());
+    merged
+        .siblings
+        .into_iter()
+        .filter(|sib| {
+            cur_port.is_some()
+                && sib
+                    .bind
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .map(|a| a.port())
+                    == cur_port
+        })
+        .collect()
 }
 
 pub fn clear_web_runtime_state_if_owned(sock_path: &Path) {
     let path = web_state_path(sock_path);
     if let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(st) = serde_json::from_str::<WebRuntimeState>(&raw)
-        && st.pid == std::process::id()
+        && let Ok(mut st) = serde_json::from_str::<WebRuntimeState>(&raw)
     {
-        let _ = fs::remove_file(&path);
+        let my_pid = std::process::id();
+        if st.pid == my_pid {
+            st.siblings
+                .retain(|s| s.pid > 0 && s.pid != my_pid && pid_is_alive(s.pid));
+            if let Some(promoted) = st.siblings.pop() {
+                let auth_enabled = promoted
+                    .bind
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .is_some_and(|a| !a.ip().is_loopback());
+                let next = WebRuntimeState {
+                    pid: promoted.pid,
+                    url: format!("http://{}/", promoted.bind),
+                    bind: promoted.bind,
+                    auth_enabled,
+                    socket: st.socket,
+                    siblings: st.siblings,
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&next) {
+                    let _ = fs::write(&path, json);
+                }
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        } else if st.siblings.iter().any(|s| s.pid == my_pid) {
+            st.siblings
+                .retain(|s| s.pid > 0 && s.pid != my_pid && pid_is_alive(s.pid));
+            if let Ok(json) = serde_json::to_string_pretty(&st) {
+                let _ = fs::write(&path, json);
+            }
+        }
     }
 }
 
 pub fn read_live_web_state(sock_path: &Path) -> Option<WebRuntimeState> {
     let raw = fs::read_to_string(web_state_path(sock_path)).ok()?;
-    let st: WebRuntimeState = serde_json::from_str(&raw).ok()?;
+    let mut st: WebRuntimeState = serde_json::from_str(&raw).ok()?;
+    st.siblings
+        .retain(|s| s.pid > 0 && s.pid != st.pid && pid_is_alive(s.pid));
     if st.pid > 0 && pid_is_alive(st.pid) {
         Some(st)
+    } else if let Some(promoted) = st.siblings.pop() {
+        Some(WebRuntimeState {
+            pid: promoted.pid,
+            url: format!("http://{}/", promoted.bind),
+            bind: promoted.bind,
+            auth_enabled: st.auth_enabled,
+            socket: st.socket,
+            siblings: st.siblings,
+        })
     } else {
         None
     }
@@ -1616,29 +1707,43 @@ pub fn start_web(spec: &WebServiceSpec) -> Result<(&'static str, WebRuntimeState
     Ok(("detached", st))
 }
 
-/// Gracefully stop `anix-agent web` (both OS service if installed and any detached PID).
-/// Never stops `anix-agent daemon`.
+/// Gracefully stop `anix-agent web` (OS service if installed, primary PID, and any tracked
+/// same-socket sibling `anix-agent web` listeners). Never stops `anix-agent daemon`.
 pub fn stop_web(sock_path: &Path) -> Result<Option<u32>, String> {
-    let prev_pid = read_live_web_state(sock_path).map(|s| s.pid);
+    let prev = read_live_web_state(sock_path);
+    let prev_pid = prev.as_ref().map(|s| s.pid);
+    let mut pids: Vec<u32> = Vec::new();
+    if let Some(st) = prev {
+        pids.push(st.pid);
+        for sib in st.siblings {
+            if !pids.contains(&sib.pid) {
+                pids.push(sib.pid);
+            }
+        }
+    }
     if web_service_info().installed {
         os_web_service_stop()?;
     }
-    if let Some(pid) = prev_pid {
-        if pid_is_alive(pid) {
-            signal_pid(pid, StopSignal::Terminate);
+    if !pids.is_empty() {
+        for &pid in &pids {
+            if pid_is_alive(pid) {
+                signal_pid(pid, StopSignal::Terminate);
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline && pid_is_alive(pid) {
+        while Instant::now() < deadline && pids.iter().any(|&p| pid_is_alive(p)) {
             thread::sleep(Duration::from_millis(30));
         }
-        if pid_is_alive(pid) {
-            #[cfg(unix)]
-            // SAFETY: `libc::kill` with `SIGKILL` is safe for an owned deadlocked PID.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
+        for &pid in &pids {
+            if pid_is_alive(pid) {
+                #[cfg(unix)]
+                // SAFETY: `libc::kill` with `SIGKILL` is safe for an owned deadlocked PID.
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
+                signal_pid(pid, StopSignal::Terminate);
             }
-            #[cfg(not(unix))]
-            signal_pid(pid, StopSignal::Terminate);
         }
         let _ = fs::remove_file(web_state_path(sock_path));
     }

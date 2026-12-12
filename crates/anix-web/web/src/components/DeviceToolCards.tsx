@@ -591,10 +591,10 @@ export function DeviceToolCards({ actions, device, onSuccess, ...props }: Device
   const ordered = [...actions].sort((a, b) => priority(a) - priority(b));
   return (
     <div className="anix-light-insp-cards">
-      {ordered.map(action => action.kind === 'query' ? (
-        <QueryCard key={action.name} {...props} action={action} device={device} />
+      {ordered.map((action, idx) => action.kind === 'query' ? (
+        <QueryCard key={`${action.kind}:${action.name}:${idx}`} {...props} action={action} device={device} />
       ) : (
-        <ActionCard key={action.name} {...props} action={action} onSuccess={onSuccess} />
+        <ActionCard key={`${action.kind}:${action.name}:${idx}`} {...props} action={action} onSuccess={onSuccess} />
       ))}
     </div>
   );

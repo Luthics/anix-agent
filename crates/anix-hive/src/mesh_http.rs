@@ -352,6 +352,9 @@ pub struct MeshSharedState {
     remote_envelope_tx: RwLock<Option<mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>>,
     /// Optional active outbound Relay client handle (enables blind-E2E workbench tunnels through Relay).
     relay_client: RwLock<Option<RelayClientHandle>>,
+    /// Monotonic counter bumped whenever the active PQ cluster/verifier identity changes so
+    /// established inbound `APQT/1` streams drop immediately instead of keeping a stale verifier.
+    pq_epoch_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl MeshSharedState {
@@ -413,6 +416,7 @@ impl MeshSharedState {
             .unwrap_or(inbox_dir.as_path())
             .join("notifications.json");
         let (sse_tx, _) = broadcast::channel(64);
+        let (pq_epoch_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             node_id,
             advertise: RwLock::new(advertise),
@@ -437,6 +441,7 @@ impl MeshSharedState {
             pq_pool: Arc::new(PqClientPool::new()),
             remote_envelope_tx: RwLock::new(None),
             relay_client: RwLock::new(None),
+            pq_epoch_tx,
         })
     }
 
@@ -446,7 +451,23 @@ impl MeshSharedState {
         admin_authority: Option<Arc<Mutex<AdminAuthority>>>,
         identity_store: Option<IdentityStore>,
     ) {
+        let mut identity_changed = false;
         if let Ok(mut g) = self.pq_config.write() {
+            let old_key = g.as_ref().map(|c| {
+                (
+                    c.cert.payload.cluster_fp.clone(),
+                    c.cert.payload.serial,
+                    c.cert.payload.node_id.clone(),
+                )
+            });
+            let new_key = pq_config.as_ref().map(|c| {
+                (
+                    c.cert.payload.cluster_fp.clone(),
+                    c.cert.payload.serial,
+                    c.cert.payload.node_id.clone(),
+                )
+            });
+            identity_changed = old_key != new_key;
             *g = pq_config;
         }
         if let Ok(mut g) = self.admin_authority.write() {
@@ -456,7 +477,14 @@ impl MeshSharedState {
             *g = identity_store;
         }
         self.pq_pool.clear();
+        if identity_changed {
+            self.pq_epoch_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
         self.refresh_effective_acl();
+    }
+
+    pub(crate) fn subscribe_pq_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pq_epoch_tx.subscribe()
     }
 
     pub fn pq_config(&self) -> Option<Arc<PqServerConfig>> {
@@ -2067,15 +2095,19 @@ async fn serve_mesh_tcp_connection(
                 return;
             }
         };
+        let mut pq_epoch_rx = state.subscribe_pq_epoch();
         let verified_caller = pq_stream.peer().caller.clone();
         let conn_app = base_app
             .layer(Extension(verified_caller))
             .layer(Extension(MeshTransportKind::PqEncrypted));
         let svc = hyper_util::service::TowerToHyperService::new(conn_app);
-        let _ = hyper::server::conn::http1::Builder::new()
+        let conn = hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(pq_stream), svc)
-            .with_upgrades()
-            .await;
+            .with_upgrades();
+        tokio::select! {
+            _ = conn => {}
+            _ = pq_epoch_rx.changed() => {}
+        }
     } else {
         let conn_app = base_app.layer(Extension(MeshTransportKind::PlaintextNetwork));
         let svc = hyper_util::service::TowerToHyperService::new(conn_app);

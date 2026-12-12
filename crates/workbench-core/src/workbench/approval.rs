@@ -30,6 +30,7 @@ impl QueuedApproval {
             cmd: self.pending.cmd.clone(),
             cwd: self.pending.cwd.clone(),
             always_allow_bin: extract_argv0(&self.pending.cmd),
+            remote: self.remote,
         }
     }
 }
@@ -441,6 +442,7 @@ mod tests {
             cmd: "rm -rf /tmp/demo".into(),
             cwd: "/tmp".into(),
             always_allow_bin: Some("rm".into()),
+            remote: true,
         };
         let s2 = ApprovalSummary {
             approval_id: "apr-101".into(),
@@ -449,6 +451,7 @@ mod tests {
             cmd: "git push".into(),
             cwd: "/tmp".into(),
             always_allow_bin: Some("git".into()),
+            remote: true,
         };
 
         assert!(q.enqueue_remote(s1.clone()));

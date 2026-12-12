@@ -1060,6 +1060,7 @@ export function sendHiveNodeChat(
   message: string,
   targetCap?: string | null,
   timeoutSec = 60,
+  signal?: AbortSignal,
 ): Promise<HiveNodeChatResponseDto> {
   return requestJson<HiveNodeChatResponseDto>(
     `/api/hive/nodes/${encodeURIComponent(nodeId)}/chat`,
@@ -1072,6 +1073,7 @@ export function sendHiveNodeChat(
         timeout_sec: timeoutSec,
       }),
       timeoutMs: Math.max(25_000, (timeoutSec + 20) * 1000),
+      signal,
     },
   );
 }

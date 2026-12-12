@@ -2492,6 +2492,9 @@ async fn handle_incoming_tunnel_ws(
             }
             maybe_up = up_rx.next() => {
                 let Some(Ok(msg)) = maybe_up else { break };
+                if state.caller_revoked(&caller) {
+                    break;
+                }
                 match msg {
                     TungMsg::Text(t) => {
                         if relay.send_tunnel_payload(

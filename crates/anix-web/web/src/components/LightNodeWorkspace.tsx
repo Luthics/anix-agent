@@ -244,6 +244,16 @@ function LightNodeView({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const activeScopeRef = useRef(cacheKey);
+  activeScopeRef.current = cacheKey;
+  const chatAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+    };
+  }, [node.id, cacheKey]);
   const direct = Boolean(
     schema?.supports_history || schema?.supports_tool_direct || node.capabilities.includes(`tool.${node.id}`),
   );
@@ -415,13 +425,24 @@ function LightNodeView({
       ts: Date.now(),
       target: targetLabel,
     };
+    const reqScope = cacheKey;
     const withUser = [...chatEntries, userEntry].slice(-MAX_CHAT_ITEMS);
     setChatEntries(withUser);
-    saveChatHistory(cacheKey, withUser);
+    saveChatHistory(reqScope, withUser);
     setChatInput('');
     setChatSending(true);
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
     try {
-      const res = await sendHiveNodeChat(node.id, text, chatTargetCap || null, 90);
+      const res = await sendHiveNodeChat(
+        node.id,
+        text,
+        chatTargetCap || null,
+        90,
+        controller.signal,
+      );
+      if (controller.signal.aborted || activeScopeRef.current !== reqScope) return;
       const replyEntry: LightChatEntry = {
         id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
@@ -436,8 +457,9 @@ function LightNodeView({
       };
       const next = [...withUser, replyEntry].slice(-MAX_CHAT_ITEMS);
       setChatEntries(next);
-      saveChatHistory(cacheKey, next);
+      saveChatHistory(reqScope, next);
     } catch (err) {
+      if (controller.signal.aborted || activeScopeRef.current !== reqScope) return;
       const errEntry: LightChatEntry = {
         id: `e-${Date.now()}`,
         role: 'assistant',
@@ -448,9 +470,14 @@ function LightNodeView({
       };
       const next = [...withUser, errEntry].slice(-MAX_CHAT_ITEMS);
       setChatEntries(next);
-      saveChatHistory(cacheKey, next);
+      saveChatHistory(reqScope, next);
     } finally {
-      setChatSending(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && activeScopeRef.current === reqScope) {
+        setChatSending(false);
+      }
     }
   };
 
