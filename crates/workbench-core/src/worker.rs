@@ -21,7 +21,6 @@ use uuid::Uuid;
 use crate::hostclient::HostClient;
 use crate::lockfile::SessionLock;
 use crate::platform::{self, PreparedTrace, StopSignal};
-use crate::session::ensure_dir_0700;
 use workbench_proto::ClientCommand;
 pub use workbench_proto::{AcpRunStartMeta, PlanStep, PlanStepStatus};
 
@@ -1005,11 +1004,7 @@ fn deliver_maildir_raw(dir: &Path, encoded: &str) -> io::Result<String> {
 }
 
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
-    ensure_dir_0700(dir)?;
-    for sub in ["tmp", "new", "cur", "done"] {
-        ensure_dir_0700(&dir.join(sub))?;
-    }
-    Ok(())
+    workbench_proto::ensure_maildir(dir)
 }
 
 fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {

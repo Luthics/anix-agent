@@ -3961,18 +3961,7 @@ fn truncate_line(s: &str, max_chars: usize) -> String {
 }
 
 fn detect_hostname() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME")
-        && !h.trim().is_empty()
-    {
-        return h.trim().to_owned();
-    }
-    Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "localhost".into())
+    workbench_core::platform::detect_hostname()
 }
 
 fn detect_git_status(cwd: &Path) -> (Option<String>, bool) {
@@ -4100,77 +4089,11 @@ fn collect_git_diff(cwd: &Path) -> DiffResponse {
 }
 
 fn strip_frontmatter(raw: &str) -> &str {
-    let trimmed = raw.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed
-        .strip_prefix("---\n")
-        .or_else(|| trimmed.strip_prefix("---\r\n"))
-        && let Some(idx) = rest.find("\n---")
-    {
-        let after = &rest[idx + 4..];
-        return after
-            .strip_prefix("\r\n")
-            .or_else(|| after.strip_prefix('\n'))
-            .unwrap_or(after);
-    }
-    trimmed
+    workbench_proto::strip_frontmatter(raw)
 }
 
 fn scan_workspace_files(cwd: &Path) -> Vec<String> {
-    if let Ok(out) = Command::new("git")
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .current_dir(cwd)
-        .output()
-        && out.status.success()
-    {
-        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(4000)
-            .map(ToOwned::to_owned)
-            .collect();
-        if !files.is_empty() {
-            files.sort();
-            files.dedup();
-            return files;
-        }
-    }
-    let mut out = Vec::new();
-    walk_workspace_dir(cwd, cwd, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk_workspace_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > 6 || out.len() >= 2000 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= 2000 {
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.')
-            || matches!(
-                name.as_str(),
-                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv"
-            )
-        {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            walk_workspace_dir(root, &path, depth + 1, out);
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push(rel.display().to_string());
-        }
-    }
+    workbench_proto::scan_workspace_files(cwd)
 }
 
 fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {

@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod device;
+pub mod edge;
 pub mod egress;
 pub mod enrollment;
 pub mod hitl;

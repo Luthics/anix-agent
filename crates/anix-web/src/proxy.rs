@@ -165,17 +165,7 @@ fn check_proxy_auth(state: &ProxyState, headers: &HeaderMap) -> Result<(), Respo
 }
 
 fn is_hop_by_hop(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    anix_hive::is_hop_by_hop_header(name)
 }
 
 pub fn build_proxy_router(state: ProxyState) -> Router {

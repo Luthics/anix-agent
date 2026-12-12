@@ -19,13 +19,17 @@ pub use cert::{
     EnrollRequest, EnrollResponse, EnrolledBundle, EnrollmentTicket, IdentityStore,
     IssuedCertRecord, NodeCert, NodeCertPayload, NodeIdentity, NodeRole, PolicyPayload,
     RevokeOutcome, SignedCrl, SignedPolicy, SignedTrustRing, TicketPayload, TrustChain,
-    TrustRingPayload, default_identity_dir, now_unix_secs,
+    TrustRingPayload, decode_enrollment_ticket, default_identity_dir, encode_enrollment_ticket,
+    is_enrollment_ticket, now_unix_secs,
 };
 pub use crypto::{
     AuthError, KemKeypair, KemPublicKey, KeyAlg, SigningKeypair, SigningPublicKey, aead_open,
     aead_seal, ct_eq, hkdf_sha256, random_bytes, sha256, sha256_hex, short_fp,
 };
-pub use relay_e2e::{RelayChallenge, RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache};
+pub use relay_e2e::{
+    RelayChallenge, RelayRegisterProof, RelaySealedEnvelope, RelaySessionCache,
+    create_relay_register_proof, verify_relay_register_proof,
+};
 pub use transport::{
     APQT_PREFACE, PqClientPool, PqHandshakeResult, PqServerConfig, PqSyncStream, accept_pq_sync,
     connect_pq_sync,

@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
+import { folderBaseName } from '../lib/format';
 import type { SessionSnapshot } from '../types';
 
 export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive' | 'device';
@@ -36,12 +37,6 @@ interface HeaderProps {
   onOpenSecurity: () => void;
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
-}
-
-function folderBaseName(path: string | undefined): string {
-  if (!path) return 'Workspace';
-  const parts = path.replace(/\/+$/, '').split('/').filter(Boolean);
-  return parts[parts.length - 1] || path;
 }
 
 export function Header({

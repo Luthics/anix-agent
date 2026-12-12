@@ -14,6 +14,7 @@ tokio = ["dep:tokio"]
 base64 = "0.22"
 chacha20poly1305 = { version = "0.11", features = ["getrandom", "zeroize"] }
 getrandom = "0.3"
+hive-wire = { path = "../hive-wire" }
 hkdf = "0.13"
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 ml-kem = { version = "0.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }

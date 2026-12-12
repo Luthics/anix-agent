@@ -42,68 +42,49 @@ impl RelayChallenge {
 }
 
 /// Cryptographic proof sent by a node in response to [`RelayChallenge`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayRegisterProof {
-    pub cert: NodeCert,
-    /// ML-DSA-65 signature by `cert.payload.sign_pk` over `challenge_nonce || node_id`.
-    pub sig_b64: String,
-}
-
-impl RelayRegisterProof {
-    pub fn create(identity: &NodeIdentity, cert: &NodeCert, challenge_nonce_b64: &str) -> Self {
-        let msg = format!("{challenge_nonce_b64}\n{}", cert.payload.node_id);
-        let sig_b64 = identity
-            .signing
-            .sign_domain_b64(DOMAIN_RELAY_CHALLENGE, msg.as_bytes());
-        Self {
-            cert: cert.clone(),
-            sig_b64,
-        }
-    }
-
-    /// Verify proof-of-possession against the challenge nonce.
-    ///
-    /// If `verifier` is `Some` (cluster-aware relay), ALSO verifies CA signature & CRL.
-    /// If `verifier` is `None` (multi-tenant blind public relay), verifies self-consistent
-    /// `ML-DSA-65` key ownership binding `node_id` to `cert`.
-    pub fn verify(
-        &self,
-        challenge_nonce_b64: &str,
-        verifier: Option<&CertVerifier>,
-    ) -> Result<String, AuthError> {
-        let sign_pk = if let Some(ver) = verifier {
-            ver.verify_cert(&self.cert, now_unix_secs())?.sign_pk
-        } else {
-            self.cert.signing_public_key()?
-        };
-        let msg = format!("{challenge_nonce_b64}\n{}", self.cert.payload.node_id);
-        sign_pk.verify_domain_b64(DOMAIN_RELAY_CHALLENGE, msg.as_bytes(), &self.sig_b64)?;
-        Ok(self.cert.payload.node_id.clone())
-    }
-}
+pub type RelayRegisterProof = hive_wire::relay::RelayRegisterProof<NodeCert>;
 
 /// Optional key-establishment header included only on the FIRST packet of a pairwise E2E session
 /// (or after hourly rekey / peer restart).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelaySessionInit {
-    pub sender_cert: NodeCert,
-    /// ML-KEM-768 ciphertext encapsulated to recipient's `NodeCert.kem_pk`.
-    pub kem_ct_b64: String,
-    /// Sender's ML-DSA-65 signature over `key_id || from_node || to_node || sha256(kem_ct)`.
-    pub kex_sig_b64: String,
-}
+pub type RelaySessionInit = hive_wire::relay::RelaySessionInit<NodeCert>;
 
 /// E2E encrypted payload forwarded opaquely by a blind Relay server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelaySealedEnvelope {
-    pub version: u8,
-    pub key_id: String,
-    pub seq: u64,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-    /// Present only when establishing (or rotating) the pairwise session key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init: Option<RelaySessionInit>,
+pub type RelaySealedEnvelope = hive_wire::relay::RelaySealedEnvelope<NodeCert>;
+
+/// Sign a [`RelayChallenge`] nonce to construct an authenticated [`RelayRegisterProof`].
+pub fn create_relay_register_proof(
+    identity: &NodeIdentity,
+    cert: &NodeCert,
+    challenge_nonce_b64: &str,
+) -> RelayRegisterProof {
+    let msg = format!("{challenge_nonce_b64}\n{}", cert.payload.node_id);
+    let sig_b64 = identity
+        .signing
+        .sign_domain_b64(DOMAIN_RELAY_CHALLENGE, msg.as_bytes());
+    RelayRegisterProof {
+        cert: cert.clone(),
+        sig_b64,
+    }
+}
+
+/// Verify a [`RelayRegisterProof`] against the challenge nonce.
+///
+/// If `verifier` is `Some` (cluster-aware relay), ALSO verifies CA signature & CRL.
+/// If `verifier` is `None` (multi-tenant blind public relay), verifies self-consistent
+/// `ML-DSA-65` key ownership binding `node_id` to `cert`.
+pub fn verify_relay_register_proof(
+    proof: &RelayRegisterProof,
+    challenge_nonce_b64: &str,
+    verifier: Option<&CertVerifier>,
+) -> Result<String, AuthError> {
+    let sign_pk = if let Some(ver) = verifier {
+        ver.verify_cert(&proof.cert, now_unix_secs())?.sign_pk
+    } else {
+        proof.cert.signing_public_key()?
+    };
+    let msg = format!("{challenge_nonce_b64}\n{}", proof.cert.payload.node_id);
+    sign_pk.verify_domain_b64(DOMAIN_RELAY_CHALLENGE, msg.as_bytes(), &proof.sig_b64)?;
+    Ok(proof.cert.payload.node_id.clone())
 }
 
 #[derive(Zeroize)]
@@ -457,12 +438,12 @@ mod tests {
 
         // 1. Relay challenge-response registration proof
         let ch = RelayChallenge::generate();
-        let proof = RelayRegisterProof::create(&id_a, &cert_a, &ch.nonce_b64);
+        let proof = create_relay_register_proof(&id_a, &cert_a, &ch.nonce_b64);
         assert_eq!(
-            proof.verify(&ch.nonce_b64, Some(&verifier)).unwrap(),
+            verify_relay_register_proof(&proof, &ch.nonce_b64, Some(&verifier)).unwrap(),
             "mac-a"
         );
-        assert!(proof.verify("wrong-nonce", Some(&verifier)).is_err());
+        assert!(verify_relay_register_proof(&proof, "wrong-nonce", Some(&verifier)).is_err());
 
         // 2. Pairwise E2E sealed envelopes (1st packet carries KEM init, 2nd packet reuses cached sym key!)
         let cache_a = RelaySessionCache::new();

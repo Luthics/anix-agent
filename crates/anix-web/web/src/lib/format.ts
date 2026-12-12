@@ -55,3 +55,18 @@ export function shortModelLabel(provider: string | undefined | null, model: stri
   const slash = m.lastIndexOf('/');
   return slash >= 0 ? m.slice(slash + 1) : m;
 }
+
+export function folderBaseName(path: string | undefined | null, fallback = 'Workspace'): string {
+  if (!path) return fallback;
+  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path || fallback;
+}
+
+export function cleanSessionTitle(raw: string): string {
+  return (
+    raw
+      .replace(/^\[acp:[^\]]+\]\s*/, '')
+      .replace(/^\[(agy|claude|codex|dsh|sub)\]\s*/i, '')
+      .trim() || 'New session'
+  );
+}

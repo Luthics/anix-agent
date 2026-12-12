@@ -630,108 +630,42 @@ impl SignedPolicy {
 
 // ─────────────────────────────── Compact PQ Enrollment Tickets ───────────────────────────────
 
+use hive_wire::enrollment::EnrollPlaintext;
 /// Compact, Post-Quantum MITM-pinned Enrollment Ticket payload.
 ///
-/// Supports both direct `seed_addr` (`host:port`) AND Blind-E2E Relay enrollment (`relay_url` +
-/// `issuer_node_id`) when the inviting admin is behind NAT.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TicketPayload {
-    #[serde(rename = "v")]
-    pub version: u8,
-    #[serde(rename = "id")]
-    pub ticket_id: String,
-    /// Direct seed `host:port` where `POST /v1/enroll` is served (may be empty for Relay-only).
-    #[serde(rename = "a")]
-    pub seed_addr: String,
-    /// Optional public Blind-E2E Relay URL for NAT-traversing enrollment fallback.
-    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    /// Inviting admin's `node_id` on the Relay (used with `relay_url`).
-    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
-    pub issuer_node_id: Option<String>,
-    /// 64-char hex immutable cluster genesis fingerprint (pinned anti-MITM).
-    #[serde(rename = "fp")]
-    pub cluster_fp: String,
-    /// 256-bit CSPRNG one-time enrollment secret (base64url).
-    #[serde(rename = "s")]
-    pub secret_b64: String,
-    #[serde(rename = "e")]
-    pub expires_at: u64,
-}
-
-/// Compact Post-Quantum Enrollment Ticket encoded as `anixjoin1_<base64url(json)>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnrollmentTicket {
-    #[serde(flatten)]
-    pub payload: TicketPayload,
-}
-
-impl EnrollmentTicket {
-    pub fn encode_token(&self) -> Result<String, AuthError> {
-        let json = serde_json::to_vec(self)
-            .map_err(|e| AuthError::InvalidEncoding(format!("ticket serialize: {e}")))?;
-        Ok(format!("{TICKET_PREFIX}{}", b64_encode(&json)))
-    }
-
-    pub fn decode_token(s: &str) -> Result<Self, AuthError> {
-        let raw = s.trim();
-        let b64 = raw.strip_prefix(TICKET_PREFIX).ok_or_else(|| {
-            AuthError::TicketRejected(format!("ticket must start with `{TICKET_PREFIX}`"))
-        })?;
-        let json = b64_decode(b64)?;
-        serde_json::from_slice(&json)
-            .map_err(|e| AuthError::TicketRejected(format!("malformed ticket JSON: {e}")))
-    }
-
-    pub fn is_ticket_string(s: &str) -> bool {
-        s.trim().starts_with(TICKET_PREFIX)
-    }
-
-    fn secret_bytes(&self) -> Result<[u8; 32], AuthError> {
-        let raw = b64_decode(&self.payload.secret_b64)?;
-        raw.try_into()
-            .map_err(|_| AuthError::TicketRejected("invalid ticket secret length".into()))
-    }
-}
-
-/// Encrypted enrollment request sent by a joining node to `POST /v1/enroll` (or Relay enroll).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrollRequest {
-    pub version: u8,
-    pub ticket_id: String,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-    /// Client's ML-KEM-768 public key so the inviting admin encapsulates `EnrollResponse` back.
-    pub client_kem_pk_b64: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EnrollPlaintext {
-    node_id: String,
-    sign_pk_b64: String,
-    kem_pk_b64: String,
-    /// Proof-of-possession signature by joining node's ML-DSA-65 private key over
-    /// `ticket_id || node_id || kem_pk_b64`.
-    pop_sig_b64: String,
-}
-
-/// Encrypted enrollment response returned by `POST /v1/enroll` (or Relay enroll).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrollResponse {
-    pub version: u8,
-    pub kem_ct_b64: String,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-}
+pub use hive_wire::enrollment::{EnrollRequest, EnrollResponse, EnrollmentTicket, TicketPayload};
 
 /// Decrypted enrollment bundle received by a newly joined node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrolledBundle {
-    pub trust_chain: TrustChain,
-    pub node_cert: NodeCert,
-    pub crl: SignedCrl,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<SignedPolicy>,
+pub type EnrolledBundle =
+    hive_wire::enrollment::EnrolledBundle<TrustChain, NodeCert, SignedCrl, SignedPolicy>;
+
+/// Encode a compact [`EnrollmentTicket`] into its `anixjoin1_<base64url>` string form.
+pub fn encode_enrollment_ticket(ticket: &EnrollmentTicket) -> Result<String, AuthError> {
+    let json = serde_json::to_vec(ticket)
+        .map_err(|e| AuthError::InvalidEncoding(format!("ticket serialize: {e}")))?;
+    Ok(format!("{TICKET_PREFIX}{}", b64_encode(&json)))
+}
+
+/// Decode an `anixjoin1_<base64url>` enrollment ticket string.
+pub fn decode_enrollment_ticket(s: &str) -> Result<EnrollmentTicket, AuthError> {
+    let raw = s.trim();
+    let b64 = raw.strip_prefix(TICKET_PREFIX).ok_or_else(|| {
+        AuthError::TicketRejected(format!("ticket must start with `{TICKET_PREFIX}`"))
+    })?;
+    let json = b64_decode(b64)?;
+    serde_json::from_slice(&json)
+        .map_err(|e| AuthError::TicketRejected(format!("malformed ticket JSON: {e}")))
+}
+
+/// Return `true` if `s` has the `anixjoin1_` enrollment ticket prefix.
+pub fn is_enrollment_ticket(s: &str) -> bool {
+    s.trim().starts_with(TICKET_PREFIX)
+}
+
+fn ticket_secret_bytes(ticket: &EnrollmentTicket) -> Result<[u8; 32], AuthError> {
+    let raw = b64_decode(&ticket.payload.secret_b64)?;
+    raw.try_into()
+        .map_err(|_| AuthError::TicketRejected("invalid ticket secret length".into()))
 }
 
 fn enroll_pop_message(ticket_id: &str, node_id: &str, kem_pk_b64: &str) -> Vec<u8> {
@@ -744,7 +678,7 @@ pub fn build_enroll_request(
     node_id: &str,
     identity: &NodeIdentity,
 ) -> Result<EnrollRequest, AuthError> {
-    let mut ticket_sec = ticket.secret_bytes()?;
+    let mut ticket_sec = ticket_secret_bytes(ticket)?;
     let kem_pk_b64 = identity.kem.public_key().to_b64();
     let pop_msg = enroll_pop_message(&ticket.payload.ticket_id, node_id, &kem_pk_b64);
     let pop_sig_b64 = identity
@@ -802,7 +736,7 @@ pub fn open_enroll_response(
             resp.version
         )));
     }
-    let mut ticket_sec = ticket.secret_bytes()?;
+    let mut ticket_sec = ticket_secret_bytes(ticket)?;
     let kem_ct = b64_decode(&resp.kem_ct_b64)?;
     let nonce_vec = b64_decode(&resp.nonce_b64)?;
     let nonce: [u8; 12] = nonce_vec
@@ -2194,14 +2128,14 @@ mod tests {
                 1,
             )
             .unwrap();
-        let encoded_b = tkt_b.encode_token().unwrap();
-        assert!(EnrollmentTicket::is_ticket_string(&encoded_b));
+        let encoded_b = encode_enrollment_ticket(&tkt_b).unwrap();
+        assert!(is_enrollment_ticket(&encoded_b));
         assert!(
             encoded_b.len() < 420,
             "ticket with relay metadata should stay compact, got {} chars",
             encoded_b.len()
         );
-        let decoded_b = EnrollmentTicket::decode_token(&encoded_b).unwrap();
+        let decoded_b = decode_enrollment_ticket(&encoded_b).unwrap();
         assert_eq!(decoded_b, tkt_b);
 
         let id_b = store_b.load_or_create_node_identity().unwrap();
@@ -2330,7 +2264,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&evil_bundle).unwrap();
         let (ct, ss) = worker_id.kem.public_key().encapsulate();
-        let sec = real_ticket.secret_bytes().unwrap();
+        let sec = ticket_secret_bytes(&real_ticket).unwrap();
         let mut combined = [0u8; 64];
         combined[..32].copy_from_slice(&ss);
         combined[32..].copy_from_slice(&sec);

@@ -30,7 +30,7 @@ pub use hive_router::{
 pub use mesh_http::{
     KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
     PeerAnnouncement, RegisterPeerPayload, RouteEventRecord, TopologyPeerView, TopologySnapshot,
-    WakeSignal, build_mesh_router,
+    WakeSignal, build_mesh_router, is_hop_by_hop_header,
 };
 pub use notifications::{NotificationRecord, NotificationStore, NotifyPayload};
 pub use reconciler::{

@@ -783,25 +783,14 @@ fn render_template(raw: &str, vars: &BTreeMap<&'static str, String>) -> String {
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
-    }
-    if let Some(rest) = s.strip_prefix("~/")
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    path.to_path_buf()
+    let Some(home) = workbench_proto::discover_home_dir() else {
+        return path.to_path_buf();
+    };
+    workbench_proto::expand_tilde(&path.to_string_lossy(), &home)
 }
 
 fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    workbench_proto::discover_home_dir()
 }
 
 fn resolve_external_bin(spec: &Path) -> Option<PathBuf> {

@@ -1394,7 +1394,7 @@ fn run_invite(
     } else {
         None
     };
-    let ticket_str = match ticket.encode_token() {
+    let ticket_str = match hive_auth::encode_enrollment_ticket(&ticket) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("anix-agent hive invite: failed encoding ticket: {err}");
@@ -1506,9 +1506,9 @@ fn run_join(
     let mut enrolled_summary: Option<(String, String, String, String)> = None;
     if let Some(raw_target) = target {
         let trimmed = raw_target.trim();
-        if hive_auth::EnrollmentTicket::is_ticket_string(trimmed) {
+        if hive_auth::is_enrollment_ticket(trimmed) {
             joined_mode = "pq-enrolled";
-            let ticket = match hive_auth::EnrollmentTicket::decode_token(trimmed) {
+            let ticket = match hive_auth::decode_enrollment_ticket(trimmed) {
                 Ok(t) => t,
                 Err(err) => {
                     eprintln!("anix-agent hive join: invalid enrollment ticket: {err}");

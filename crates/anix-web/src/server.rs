@@ -1435,7 +1435,7 @@ async fn api_hive_create_invite(
         )
         .and_then(|t| {
             store.save_admin_authority(&auth)?;
-            let encoded = t.encode_token()?;
+            let encoded = hive_auth::encode_enrollment_ticket(&t)?;
             Ok((t, encoded))
         })
     };
@@ -2052,17 +2052,7 @@ async fn api_hive_stream(
 }
 
 fn is_hop_by_hop_hdr(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    anix_hive::is_hop_by_hop_header(name)
 }
 
 fn query_token_str(query: Option<&str>) -> Option<&str> {

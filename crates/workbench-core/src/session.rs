@@ -1958,13 +1958,7 @@ pub fn is_executable(path: &Path) -> bool {
 }
 
 fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {
-    if raw == "~" {
-        return home_dir.to_path_buf();
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home_dir.join(rest);
-    }
-    PathBuf::from(raw)
+    workbench_proto::expand_tilde(raw, home_dir)
 }
 
 fn compute_project_slug(cwd: &Path) -> String {

@@ -60,20 +60,7 @@ pub fn null_device() -> &'static str {
 }
 
 pub fn discover_home_dir() -> Option<PathBuf> {
-    if let Some(v) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(v));
-    }
-    if let Some(v) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(v));
-    }
-    if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
-        let mut combined = drive;
-        combined.push(&path);
-        if !combined.is_empty() {
-            return Some(PathBuf::from(combined));
-        }
-    }
-    None
+    workbench_proto::discover_home_dir()
 }
 
 pub fn default_runtime_dir() -> PathBuf {
@@ -121,7 +108,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)
+    workbench_proto::ensure_dir_0700(dir)
 }
 
 pub fn open_private_file(opts: &mut OpenOptions, path: &Path) -> io::Result<File> {
@@ -146,18 +133,7 @@ pub fn is_executable(path: &Path) -> bool {
 }
 
 pub fn resolve_exe_candidate(candidate: &Path) -> Option<PathBuf> {
-    if is_executable(candidate) {
-        return Some(candidate.to_path_buf());
-    }
-    for ext in [".exe", ".cmd", ".bat", ".com"] {
-        let mut s = candidate.as_os_str().to_os_string();
-        s.push(ext);
-        let with_ext = PathBuf::from(s);
-        if with_ext.is_file() {
-            return Some(with_ext);
-        }
-    }
-    None
+    workbench_proto::resolve_exe_candidate(candidate)
 }
 
 pub fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {

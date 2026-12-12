@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
 pub use paths::{
-    discover_home_dir, is_executable_file, resolve_anix_agent_bin, resolve_anix_bin,
-    resolve_command_on_path, resolve_exe_candidate,
+    decode_file_uri, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
+    is_executable_file, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
+    resolve_exe_candidate, scan_workspace_files, strip_frontmatter,
 };
 pub use protocol::{
     ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,

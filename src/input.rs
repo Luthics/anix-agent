@@ -1958,25 +1958,7 @@ fn split_dragged_path_tokens(raw: &str) -> Vec<String> {
 }
 
 fn decode_file_uri(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("file://")?;
-    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-    let mut bytes = Vec::with_capacity(path_part.len());
-    let raw_bytes = path_part.as_bytes();
-    let mut i = 0usize;
-    while i < raw_bytes.len() {
-        if raw_bytes[i] == b'%'
-            && i + 2 < raw_bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            bytes.push(val);
-            i += 3;
-            continue;
-        }
-        bytes.push(raw_bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(bytes).ok()
+    workbench_proto::decode_file_uri(raw)
 }
 
 fn image_mime_for_path(path: &Path) -> Option<&'static str> {

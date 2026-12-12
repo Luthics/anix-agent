@@ -68,7 +68,7 @@ pub struct NodeDescribeSchema {
     pub schema_version: u32,
     #[serde(default)]
     pub node_id: String,
-    #[serde(default = "default_node_kind", alias = "node_kind")]
+    #[serde(default = "default_node_kind")]
     pub kind: String,
     #[serde(default)]
     pub runtime: String,

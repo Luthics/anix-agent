@@ -1,13 +1,11 @@
 //! Self-updater for `anix-agent` (Layer 3–4 unified workbench) and the underlying `anix` runtime
 //! (Layers 1–2) via GitHub Releases with mandatory SHA-256 verification and atomic binary replacement.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const DEFAULT_AGENT_REPO: &str = "Luthics/anix-agent";
 const DEFAULT_ANIX_REPO: &str = "Luthics/anix";
@@ -506,20 +504,7 @@ fn download_release_assets(
 }
 
 pub fn parse_sha256sums(sums_text: &str, filename: &str) -> Option<String> {
-    for line in sums_text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let clean = name.trim_start_matches('*');
-        if clean == filename {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
+    anix_web::parse_sha256sums(sums_text, filename)
 }
 
 pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String> {
@@ -531,26 +516,7 @@ pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String
         .map_err(|e| format!("failed to read {}: {e}", sums_path.display()))?;
     let expected = parse_sha256sums(&sums_text, filename)
         .ok_or_else(|| format!("checksum entry for `{filename}` not found in SHA256SUMS.txt"))?;
-
-    let mut file = File::open(archive_path)
-        .map_err(|e| format!("failed to open {}: {e}", archive_path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("failed reading {}: {e}", archive_path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut actual = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut actual, "{b:02x}");
-    }
+    let actual = anix_web::compute_file_sha256(archive_path)?;
 
     if actual != expected {
         return Err(format!(
@@ -793,14 +759,9 @@ mod tests {
         let tmp = TempDirGuard::new("anix-update-sha").expect("tmp dir");
         let archive = tmp.path().join("anix-agent-v0.0.6-test.tar.gz");
         let sums = tmp.path().join("SHA256SUMS.txt");
-        fs::write(&archive, b"hello anix-agent release").expect("write archive");
-
-        let digest = Sha256::digest(b"hello anix-agent release");
-        let mut hex = String::new();
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
+        fs::write(&archive, b"abc").expect("write archive");
+        // Standard NIST FIPS 180-4 SHA-256 test vector for "abc".
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         fs::write(&sums, format!("{hex}  anix-agent-v0.0.6-test.tar.gz\n")).expect("write sums");
         verify_sha256(&archive, &sums).expect("valid checksum");
 

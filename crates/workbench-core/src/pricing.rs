@@ -678,7 +678,7 @@ pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
 }
 
 /// Howard Hinnant's exact civil-date -> days-since-1970-01-01 conversion.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
@@ -689,7 +689,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// Howard Hinnant's exact days-since-1970-01-01 -> `(year, month, day)` conversion.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;

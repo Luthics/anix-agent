@@ -520,7 +520,11 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
                 taints,
                 os,
                 arch,
-            } => match proof.verify(&challenge.nonce_b64, hub.verifier.as_deref()) {
+            } => match hive_auth::verify_relay_register_proof(
+                &proof,
+                &challenge.nonce_b64,
+                hub.verifier.as_deref(),
+            ) {
                 Ok(verified_node_id) => {
                     registered_node = Some(verified_node_id.clone());
                     let info = RelayPeerInfo {
@@ -1587,7 +1591,7 @@ fn build_register_frame(
 ) -> Option<RelayFrame> {
     let pq = pq_config?;
     let nonce = challenge_nonce?;
-    let proof = RelayRegisterProof::create(&pq.identity, &pq.cert, nonce);
+    let proof = hive_auth::create_relay_register_proof(&pq.identity, &pq.cert, nonce);
     let effective_direct = if !info.direct_reachable {
         false
     } else if let Some(ref adv) = info.advertise_addr
@@ -1612,28 +1616,7 @@ fn build_register_frame(
 
 /// Convert `http(s)://host:port` / `ws(s)://host:port` / `anixh://host:port` / `host:port` into a Relay WS URI.
 pub fn relay_ws_uri(raw: &str, token: Option<&str>) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        trimmed.to_owned()
-    } else if let Some(rest) = trimmed.strip_prefix("anixh://") {
-        format!("ws://{rest}")
-    } else {
-        format!("ws://{trimmed}")
-    };
-    let endpoint = if base.ends_with("/v1/relay/ws") {
-        base
-    } else {
-        format!("{base}/v1/relay/ws")
-    };
-    match token.filter(|t| !t.is_empty()) {
-        Some(tok) if endpoint.contains('?') => format!("{endpoint}&token={tok}"),
-        Some(tok) => format!("{endpoint}?token={tok}"),
-        None => endpoint,
-    }
+    hive_wire::edge::normalize_relay_ws_url(raw, token)
 }
 
 /// Start a PQ-authenticated, blind-E2E outbound WebSocket Relay pool with a single initial Relay URL.

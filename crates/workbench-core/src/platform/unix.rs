@@ -24,9 +24,7 @@ pub fn null_device() -> &'static str {
 }
 
 pub fn discover_home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    workbench_proto::discover_home_dir()
 }
 
 pub fn default_runtime_dir() -> PathBuf {
@@ -51,9 +49,7 @@ pub fn canonicalize_display(path: &Path) -> PathBuf {
 }
 
 pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    Ok(())
+    workbench_proto::ensure_dir_0700(dir)
 }
 
 pub fn open_private_file(opts: &mut OpenOptions, path: &Path) -> io::Result<File> {
@@ -65,13 +61,11 @@ pub fn open_exec_file(opts: &mut OpenOptions, path: &Path) -> io::Result<File> {
 }
 
 pub fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    workbench_proto::is_executable_file(path)
 }
 
 pub fn resolve_exe_candidate(candidate: &Path) -> Option<PathBuf> {
-    is_executable(candidate).then(|| candidate.to_path_buf())
+    workbench_proto::resolve_exe_candidate(candidate)
 }
 
 pub fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), String> {

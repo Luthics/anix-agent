@@ -10,12 +10,9 @@ use std::path::{Path, PathBuf};
 use anix_proto::maildir::MaildirEnvelope;
 use uuid::Uuid;
 
-/// Ensure `<dir>/{tmp,new,cur}` exist.
+/// Ensure `<dir>/{tmp,new,cur,done}` exist (`0700` on Unix).
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
-    for sub in ["tmp", "new", "cur"] {
-        fs::create_dir_all(dir.join(sub))?;
-    }
-    Ok(())
+    workbench_proto::ensure_maildir(dir)
 }
 
 /// Atomically deliver an [`MaildirEnvelope`] into `<dir>/new/` via `tmp/` rename.

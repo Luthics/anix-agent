@@ -150,3 +150,155 @@ pub fn resolve_anix_agent_bin() -> Option<PathBuf> {
     }
     None
 }
+
+/// Create `dir` (and parents) and restrict permissions to `0700` on Unix.
+pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Ensure `<dir>` and `{tmp,new,cur,done}` Maildir subdirectories exist (`0700` on Unix).
+pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
+    ensure_dir_0700(dir)?;
+    for sub in ["tmp", "new", "cur", "done"] {
+        ensure_dir_0700(&dir.join(sub))?;
+    }
+    Ok(())
+}
+
+/// Expand leading `~` / `~/` against `home_dir`.
+pub fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {
+    if raw == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home_dir.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Decode a `file://` URI into a filesystem path (normalizing `file:///C:/...` on Windows).
+pub fn decode_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let mut s = String::from_utf8(decoded).ok()?;
+    if s.len() >= 3
+        && s.as_bytes()[0] == b'/'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        s.remove(0);
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strip leading YAML frontmatter (`---\n...\n---\n`) from a Markdown prompt/command file.
+pub fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+        && let Some(idx) = rest.find("\n---")
+    {
+        let after = &rest[idx + 4..];
+        return after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after);
+    }
+    trimmed
+}
+
+/// Build a sorted flat relative file list for `@` fuzzy file completion.
+/// Prefers `git ls-files` and falls back to a bounded DFS walk outside git repos.
+pub fn scan_workspace_files(cwd: &Path) -> Vec<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(cwd)
+        .output()
+        && out.status.success()
+    {
+        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(4000)
+            .map(ToOwned::to_owned)
+            .collect();
+        if !files.is_empty() {
+            files.sort();
+            files.dedup();
+            return files;
+        }
+    }
+    let mut out = Vec::new();
+    walk_workspace_dir(cwd, cwd, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_workspace_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 || out.len() >= 2000 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 2000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            walk_workspace_dir(root, &path, depth + 1, out);
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_s = rel.display().to_string();
+            out.push(if cfg!(windows) {
+                rel_s.replace('\\', "/")
+            } else {
+                rel_s
+            });
+        }
+    }
+}

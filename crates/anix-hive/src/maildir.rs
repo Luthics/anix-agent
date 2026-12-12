@@ -10,21 +10,7 @@ use uuid::Uuid;
 
 /// Ensure `<dir>` and `{tmp,new,cur,done}` exist (mode `0700` on Unix).
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
-    ensure_dir_0700(dir)?;
-    for sub in ["tmp", "new", "cur", "done"] {
-        ensure_dir_0700(&dir.join(sub))?;
-    }
-    Ok(())
-}
-
-fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
+    workbench_proto::ensure_maildir(dir)
 }
 
 /// Atomically deliver an envelope into `<dir>/new/` (`tmp` -> `sync_data` -> `rename`).
@@ -147,7 +133,7 @@ pub fn deliver_reply(
 /// Create a private temporary Maildir for synchronous `--wait` replies.
 pub fn create_temp_reply_maildir() -> io::Result<PathBuf> {
     let base = std::env::temp_dir().join("anix-hive-replies");
-    ensure_dir_0700(&base)?;
+    workbench_proto::ensure_dir_0700(&base)?;
     let dir = base.join(format!("reply-{}", Uuid::new_v4().simple()));
     ensure_maildir(&dir)?;
     Ok(dir)

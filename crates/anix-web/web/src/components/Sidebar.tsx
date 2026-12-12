@@ -35,7 +35,7 @@ import {
 import type { DisplayPrefs } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { fmtRelativeTime } from '../lib/format';
+import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshNode, HostInfo } from '../types';
 
@@ -99,20 +99,6 @@ function AnixMark({ size = 20 }: { size?: number }) {
         fill="var(--dsw-alias-label-primary-inverted)"
       />
     </svg>
-  );
-}
-
-function folderBaseName(path: string): string {
-  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || path || 'Workspace';
-}
-
-function cleanSessionTitle(raw: string): string {
-  return (
-    raw
-      .replace(/^\[acp:[^\]]+\]\s*/, '')
-      .replace(/^\[(agy|claude|codex|dsh|sub)\]\s*/i, '')
-      .trim() || 'New session'
   );
 }
 

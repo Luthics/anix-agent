@@ -7,13 +7,7 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn strip_frontmatter(raw: &str) -> &str {
-    let trimmed = raw.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---")
-        && let Some((_, body)) = rest.split_once("\n---")
-    {
-        return body.trim_start_matches('\r').trim_start_matches('\n');
-    }
-    raw
+    workbench_proto::strip_frontmatter(raw)
 }
 
 pub(super) fn fmt_duration(d: Duration) -> String {
@@ -292,75 +286,8 @@ pub(super) fn write_clipboard_text(text: &str) -> Result<(), String> {
 }
 
 /// Build a flat relative file list for `@` recursive fuzzy path completion.
-/// Prefers `git ls-files` (respects `.gitignore` natively & runs in milliseconds) and falls back
-/// to a bounded DFS walk outside git repositories.
 pub(super) fn scan_workspace_files(cwd: &std::path::Path) -> Vec<String> {
-    if let Ok(out) = std::process::Command::new("git")
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .current_dir(cwd)
-        .output()
-        && out.status.success()
-    {
-        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(4000)
-            .map(ToOwned::to_owned)
-            .collect();
-        if !files.is_empty() {
-            files.sort();
-            files.dedup();
-            return files;
-        }
-    }
-
-    let mut out = Vec::new();
-    walk_workspace_dir(cwd, cwd, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk_workspace_dir(
-    root: &std::path::Path,
-    dir: &std::path::Path,
-    depth: usize,
-    out: &mut Vec<String>,
-) {
-    if depth > 6 || out.len() >= 2000 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= 2000 {
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.')
-            || matches!(
-                name.as_str(),
-                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv"
-            )
-        {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            walk_workspace_dir(root, &path, depth + 1, out);
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let rel_s = rel.display().to_string();
-            out.push(if cfg!(windows) {
-                rel_s.replace('\\', "/")
-            } else {
-                rel_s
-            });
-        }
-    }
+    workbench_proto::scan_workspace_files(cwd)
 }
 
 /// Synthesize a unified diff view for an untracked (`??`) file in `/diff`.

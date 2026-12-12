@@ -1560,7 +1560,7 @@ async fn handle_reply(
     }
 }
 
-pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+pub fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "connection"

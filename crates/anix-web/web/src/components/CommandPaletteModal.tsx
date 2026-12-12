@@ -31,7 +31,7 @@ import {
   sessionPriorityRank,
 } from '../hooks/useClusterSessions';
 import type { ThemePref } from '../hooks/useTheme';
-import { fmtRelativeTime } from '../lib/format';
+import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshNode } from '../types';
 import type { InspectorTab } from './Header';
@@ -80,17 +80,6 @@ interface PaletteItem {
   scoreBoost: number;
   searchText: string;
   onSelect: () => void;
-}
-
-function cleanSessionTitle(raw: string): string {
-  const stripped = raw.replace(/^\[acp:[^\]]+\]\s*/, '').trim();
-  return stripped || 'New session';
-}
-
-function folderBaseName(path: string | undefined): string {
-  if (!path) return '';
-  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || path;
 }
 
 /**
@@ -267,7 +256,7 @@ export function CommandPaletteModal({
       for (const idx of allIndexedSessions) {
         const s = idx.session;
         const title = cleanSessionTitle(s.title);
-        const dir = folderBaseName(s.cwd);
+        const dir = folderBaseName(s.cwd, '');
         const isCurrent =
           idx.hostNodeId === activeNodeId && activeSessionId !== null && s.id === activeSessionId;
         const attn = isSessionPriority(s);

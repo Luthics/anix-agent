@@ -1,6 +1,7 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
 pub(crate) mod fleet;
+pub use fleet::{compute_file_sha256, parse_sha256sums};
 pub mod proxy;
 pub mod server;
 pub mod service;
