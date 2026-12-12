@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod crawler;
 pub mod daemon;
+pub mod egress;
 pub mod maildir;
 pub mod mesh_http;
 pub mod net;
@@ -20,6 +21,7 @@ pub use crawler::{
     subscribe_upstream_sse_pq,
 };
 pub use daemon::{DaemonConfig, HiveGateway};
+pub use egress::{EgressProvider, LlmEgressService};
 pub use hive_auth;
 pub use hive_router::{
     Endpoint, HiveRouter, LogicalTarget, MaildirEnvelope, MaildirHeaders, MatchKind, PeerCard,
