@@ -37,6 +37,7 @@ import type { ThemePref } from '../hooks/useTheme';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
+import { buildSidebarTree, partitionSubagents } from '../lib/sidebarTree';
 import type { GlobalMeshNode, HostInfo } from '../types';
 
 export type SidebarViewMode = 'projects' | 'priority';
@@ -187,7 +188,8 @@ export function Sidebar({
     return () => window.clearInterval(id);
   }, []);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
+  const [parentExpandOverrides, setParentExpandOverrides] = useState<Record<string, boolean>>({});
+  const [expandedIdleParents, setExpandedIdleParents] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [pinnedProjects, setPinnedProjects] = useState<string[]>(() => loadPinnedProjects());
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
@@ -319,89 +321,18 @@ export function Sidebar({
     [scopedEntries],
   );
 
-  // Project Tree grouping (Scheme A: distinct folder per `(nodeId, cwd)` in All-Nodes scope).
-  const { workspaceGroups, childrenByParent } = useMemo(() => {
-    const byCompositeId = new Map<string, ClusterSessionEntry>();
-    for (const entry of filteredEntries) {
-      byCompositeId.set(`${entry.nodeId}:${entry.session.id}`, entry);
-    }
-
-    const childrenMap = new Map<string, ClusterSessionEntry[]>();
-    const roots: ClusterSessionEntry[] = [];
-    for (const entry of filteredEntries) {
-      const pid = entry.session.parent_session_id;
-      const parentKey = pid ? `${entry.nodeId}:${pid}` : null;
-      if (parentKey && pid !== entry.session.id && byCompositeId.has(parentKey)) {
-        const list = childrenMap.get(parentKey);
-        if (list) list.push(entry);
-        else childrenMap.set(parentKey, [entry]);
-      } else {
-        roots.push(entry);
-      }
-    }
-
-    const map = new Map<
-      string,
-      {
-        groupKey: string;
-        pinKey: string;
-        cwd: string;
-        name: string;
-        nodeId: string;
-        hostNodeId: string | null;
-        isLocalNode: boolean;
-        isCurrent: boolean;
-        isPinned: boolean;
-        latestUpdated: string;
-        items: ClusterSessionEntry[];
-      }
-    >();
-    const pinnedSet = new Set(pinnedProjects);
-
-    for (const entry of roots) {
-      const s = entry.session;
-      const cwd = s.cwd || (entry.isLocal ? host?.cwd : undefined) || 'Workspace';
-      const groupKey = isAllNodesScope ? `${entry.nodeId}::${cwd}` : cwd;
-      const pinKey = `${entry.nodeId}::${cwd}`;
-      let grp = map.get(groupKey);
-      if (!grp) {
-        grp = {
-          groupKey,
-          pinKey,
-          cwd,
-          name: folderBaseName(cwd),
-          nodeId: entry.nodeId,
-          hostNodeId: entry.hostNodeId,
-          isLocalNode: entry.isLocal,
-          isCurrent: s.is_current_project && entry.hostNodeId === activeNodeId,
-          isPinned: pinnedSet.has(pinKey) || pinnedSet.has(cwd),
-          latestUpdated: s.updated_at,
-          items: [],
-        };
-        map.set(groupKey, grp);
-      }
-      if (s.is_current_project && entry.hostNodeId === activeNodeId) grp.isCurrent = true;
-      if (parseIsoMs(s.updated_at) > parseIsoMs(grp.latestUpdated)) {
-        grp.latestUpdated = s.updated_at;
-      }
-      grp.items.push(entry);
-    }
-
-    const sorted = Array.from(map.values()).sort((a, b) => {
-      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-      if (isAllNodesScope) {
-        // Keep folder ordering strictly stable in All-Nodes view: never jump folders to the top
-        // just because `activeNodeId` switched when clicking a session on another machine.
-        return (
-          parseIsoMs(b.latestUpdated) - parseIsoMs(a.latestUpdated) ||
-          a.groupKey.localeCompare(b.groupKey)
-        );
-      }
-      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-      return a.name.localeCompare(b.name) || a.groupKey.localeCompare(b.groupKey);
-    });
-    return { workspaceGroups: sorted, childrenByParent: childrenMap };
-  }, [filteredEntries, host?.cwd, pinnedProjects, isAllNodesScope, activeNodeId]);
+  // Project Tree grouping (1-level flattened subagents + orphan worktrees bucketed cleanly).
+  const { workspaceGroups, childrenByRoot } = useMemo(
+    () =>
+      buildSidebarTree({
+        entries: filteredEntries,
+        pinnedProjects,
+        isAllNodesScope,
+        activeNodeId,
+        localFallbackCwd: host?.cwd,
+      }),
+    [filteredEntries, host?.cwd, pinnedProjects, isAllNodesScope, activeNodeId],
+  );
 
   // Freeze each Priority session's intra-tier sort timestamp while it remains in the same
   // priority tier (`approval` / `elicitation` / `unread` / `running`). Without this, `updated_at`
@@ -486,21 +417,30 @@ export function Sidebar({
 
   const renderSessionNode = (
     entry: ClusterSessionEntry,
-    depth: number,
-    visited: Set<string>,
+    isChild = false,
   ): ReactNode => {
     const s = entry.session;
     const compositeId = `${entry.nodeId}:${s.id}`;
-    if (visited.has(compositeId)) return null;
-    const nextVisited = new Set(visited);
-    nextVisited.add(compositeId);
-
-    const children = childrenByParent.get(compositeId) ?? [];
+    const children = isChild ? [] : (childrenByRoot.get(compositeId) ?? []);
     const hasChildren = children.length > 0;
-    const isParentCollapsed = Boolean(collapsedParents[compositeId]);
+    const hasSearchQuery = query.trim().length > 0;
+    const subState = hasChildren
+      ? partitionSubagents({
+          children,
+          manualExpanded: parentExpandOverrides[compositeId],
+          showAllIdle: Boolean(expandedIdleParents[compositeId]),
+          hasSearchQuery,
+          activeNodeId,
+          activeSessionId,
+          switchingSessionId,
+        })
+      : null;
+
     const isSelected = isEntryActive(entry);
     const isUnread = Boolean(s.has_unread) && !s.is_busy;
-    const isSub = depth > 0 || Boolean(s.parent_session_id || s.delegated_by);
+    const isDelegated = isChild || Boolean(s.parent_session_id || s.delegated_by);
+    const showSubBadge =
+      s.workspace_mode === 'worktree' || (!isChild && isDelegated);
     const cleanTitle = cleanSessionTitle(s.title);
     const tooltipLines = [
       s.title,
@@ -515,37 +455,48 @@ export function Sidebar({
       s.cwd,
     ].filter(Boolean);
 
+    const toggleParentExpand = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      const nextExpanded = !(subState?.isExpanded ?? false);
+      setParentExpandOverrides((prev) => ({ ...prev, [compositeId]: nextExpanded }));
+      if (!nextExpanded) {
+        setExpandedIdleParents((prev) => {
+          if (!prev[compositeId]) return prev;
+          const next = { ...prev };
+          delete next[compositeId];
+          return next;
+        });
+      }
+    };
+
     return (
       <div
         key={compositeId}
-        className={depth > 0 ? 'anix-session-tree-node child' : 'anix-session-tree-node'}
+        className={isChild ? 'anix-session-tree-node child' : 'anix-session-tree-node'}
       >
         <div
-          className={`anix-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${depth > 0 ? ' child' : ''}`}
+          className={`anix-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${isChild ? ' child' : ''}${hasChildren ? ' has-children' : ''}`}
           onClick={() => {
             onSelectClusterSession(entry.hostNodeId, s.id);
             if (isMobile) onCloseMobile();
           }}
           title={tooltipLines.join('\n')}
         >
-          {hasChildren && (
+          {hasChildren && subState && (
             <button
               type="button"
               className="anix-tree-caret-btn"
               title={
-                isParentCollapsed
-                  ? `Expand ${children.length} sub-session(s)`
-                  : 'Collapse sub-sessions'
+                subState.isExpanded
+                  ? 'Collapse subagents'
+                  : `Expand ${children.length} subagent${children.length === 1 ? '' : 's'}`
               }
-              onClick={(e) => {
-                e.stopPropagation();
-                setCollapsedParents((prev) => ({ ...prev, [compositeId]: !isParentCollapsed }));
-              }}
+              onClick={toggleParentExpand}
             >
               <ChevronRight
                 size={12}
                 style={{
-                  transform: isParentCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
+                  transform: subState.isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
                   transition: 'transform 120ms ease',
                 }}
               />
@@ -585,21 +536,27 @@ export function Sidebar({
             </span>
           )}
 
-          {hasChildren && isParentCollapsed && (
-            <span
-              className="anix-sub-count-chip"
-              title={`${children.length} delegated sub-session(s)`}
+          {hasChildren && subState && !subState.isExpanded && (
+            <button
+              type="button"
+              className={`anix-sub-count-chip${subState.liveCount > 0 ? ' live' : ''}`}
+              title={
+                subState.liveCount > 0
+                  ? `${subState.liveCount} active of ${children.length} subagents — click to expand`
+                  : `${children.length} subagent${children.length === 1 ? '' : 's'} — click to expand`
+              }
+              onClick={toggleParentExpand}
             >
-              +{children.length}
-            </span>
+              {subState.liveCount > 0 ? `${subState.liveCount}/${children.length}` : children.length}
+            </button>
           )}
 
-          {isSub && (
+          {showSubBadge && (
             <span
-              className="anix-sub-chip"
+              className={`anix-sub-chip${s.workspace_mode === 'worktree' ? ' wt' : ''}`}
               title={
                 s.worktree_branch
-                  ? `Delegated worktree (${s.worktree_branch})`
+                  ? `Isolated worktree (${s.worktree_branch})`
                   : 'Delegated subagent session'
               }
             >
@@ -644,9 +601,35 @@ export function Sidebar({
           )}
         </div>
 
-        {hasChildren && !isParentCollapsed && (
+        {hasChildren && subState && subState.isExpanded && (
           <div className="anix-session-children">
-            {children.map((child) => renderSessionNode(child, depth + 1, nextVisited))}
+            {subState.visibleChildren.map((child) => renderSessionNode(child, true))}
+            {subState.hiddenIdleCount > 0 && (
+              <button
+                type="button"
+                className="anix-sub-more-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedIdleParents((prev) => ({ ...prev, [compositeId]: true }));
+                }}
+              >
+                {subState.visibleChildren.length > 0
+                  ? `Show ${subState.hiddenIdleCount} older subagent${subState.hiddenIdleCount === 1 ? '' : 's'}`
+                  : `Show ${subState.hiddenIdleCount} completed subagent${subState.hiddenIdleCount === 1 ? '' : 's'}`}
+              </button>
+            )}
+            {Boolean(expandedIdleParents[compositeId]) && children.length > 4 && !hasSearchQuery && (
+              <button
+                type="button"
+                className="anix-sub-more-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedIdleParents((prev) => ({ ...prev, [compositeId]: false }));
+                }}
+              >
+                Show fewer
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1133,16 +1116,32 @@ export function Sidebar({
                 const head = grp.items.slice(0, perFolderLimit);
                 const extras: ClusterSessionEntry[] = [];
                 for (const it of grp.items.slice(perFolderLimit)) {
-                  if (isEntryActive(it) || it.session.has_unread) {
+                  const kids = childrenByRoot.get(`${it.nodeId}:${it.session.id}`) ?? [];
+                  const hasActiveOrUnreadChild = kids.some(
+                    (c) =>
+                      isEntryActive(c) ||
+                      (Boolean(c.session.has_unread) && !c.session.is_busy) ||
+                      c.session.is_busy,
+                  );
+                  if (isEntryActive(it) || it.session.has_unread || hasActiveOrUnreadChild) {
                     extras.push(it);
                   }
                 }
                 return extras.length > 0 ? [...head, ...extras] : head;
               })();
-              const unreadInGroup = grp.items.filter(
-                (it) => Boolean(it.session.has_unread) && !it.session.is_busy,
-              ).length;
-              const hasActiveSession = grp.items.some((it) => isEntryActive(it));
+              const unreadInGroup = grp.items.reduce((acc, it) => {
+                let n = Boolean(it.session.has_unread) && !it.session.is_busy ? 1 : 0;
+                for (const c of childrenByRoot.get(`${it.nodeId}:${it.session.id}`) ?? []) {
+                  if (Boolean(c.session.has_unread) && !c.session.is_busy) n++;
+                }
+                return acc + n;
+              }, 0);
+              const hasActiveSession = grp.items.some((it) => {
+                if (isEntryActive(it)) return true;
+                return (childrenByRoot.get(`${it.nodeId}:${it.session.id}`) ?? []).some((c) =>
+                  isEntryActive(c),
+                );
+              });
               const hiddenCount = grp.items.length - visibleItems.length;
               const deletableItems = grp.items.filter((it) => !isEntryActive(it));
 
@@ -1156,7 +1155,11 @@ export function Sidebar({
                     className={`anix-project-row${menuOpen ? ' menu-open' : ''}${
                       hasActiveSession ? ' has-active' : ''
                     }`}
-                    title={`${grp.nodeId}: ${grp.cwd}`}
+                    title={
+                      grp.isWorktreeFallback
+                        ? `${grp.nodeId}: Orphan delegated worktrees`
+                        : `${grp.nodeId}: ${grp.cwd}`
+                    }
                     onClick={() =>
                       setCollapsedGroups((prev) => ({
                         ...prev,
@@ -1200,36 +1203,40 @@ export function Sidebar({
                       />
                     )}
                     <span className="anix-project-actions">
-                      <button
-                        type="button"
-                        className="anix-row-action-btn"
-                        title="Project actions"
-                        aria-expanded={menuOpen}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuKey((prev) => (prev === grp.groupKey ? null : grp.groupKey));
-                        }}
-                      >
-                        <MoreHorizontal size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="anix-row-action-btn"
-                        title={`New session in ${grp.name}${isAllNodesScope ? ` (${grp.nodeId})` : ''}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuKey(null);
-                          onChangeView('chat');
-                          onOpenNewModal(grp.cwd, grp.hostNodeId);
-                          if (isMobile) onCloseMobile();
-                        }}
-                      >
-                        <SquarePen size={13} />
-                      </button>
+                      {!grp.isWorktreeFallback && (
+                        <>
+                          <button
+                            type="button"
+                            className="anix-row-action-btn"
+                            title="Project actions"
+                            aria-expanded={menuOpen}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenMenuKey((prev) => (prev === grp.groupKey ? null : grp.groupKey));
+                            }}
+                          >
+                            <MoreHorizontal size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="anix-row-action-btn"
+                            title={`New session in ${grp.name}${isAllNodesScope ? ` (${grp.nodeId})` : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenMenuKey(null);
+                              onChangeView('chat');
+                              onOpenNewModal(grp.cwd, grp.hostNodeId);
+                              if (isMobile) onCloseMobile();
+                            }}
+                          >
+                            <SquarePen size={13} />
+                          </button>
+                        </>
+                      )}
                     </span>
                   </div>
 
-                  {menuOpen && (
+                  {menuOpen && !grp.isWorktreeFallback && (
                     <div className="anix-project-menu" role="menu">
                       <button
                         type="button"
@@ -1302,7 +1309,7 @@ export function Sidebar({
                   )}
 
                   {!isClosed &&
-                    visibleItems.map((entry) => renderSessionNode(entry, 0, new Set()))}
+                    visibleItems.map((entry) => renderSessionNode(entry, false))}
 
                   {!isClosed &&
                     !hasQuery &&

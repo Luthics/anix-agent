@@ -363,6 +363,7 @@ impl WorkbenchHost {
             acp_mux_sock: None,
             hive_inbox: self.hive_inbox.clone(),
             host_web_sock: self.host_web_sock.clone(),
+            is_delegated: sess.meta.parent_session_id.is_some() || sess.meta.delegated_by.is_some(),
         }
     }
 

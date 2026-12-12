@@ -5976,9 +5976,15 @@ body[data-ds-dark-theme] {
   flex-direction: column;
 }
 
+.anix-session-row.has-children {
+  padding-left: 6px;
+}
+
 .anix-session-children {
-  margin-left: 14px;
-  padding-left: 8px;
+  margin-left: 13px;
+  padding-left: 7px;
+  margin-top: 1px;
+  margin-bottom: 2px;
   border-left: 1px solid var(--dsw-alias-border-l2);
   display: flex;
   flex-direction: column;
@@ -5987,7 +5993,10 @@ body[data-ds-dark-theme] {
 
 .anix-session-row.child {
   font-size: 12.5px;
-  min-height: 30px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 6px 0 8px;
+  gap: 5px;
 }
 
 .anix-tree-caret-btn {
@@ -6012,23 +6021,67 @@ body[data-ds-dark-theme] {
 
 .anix-sub-chip,
 .anix-sub-count-chip {
-  font-size: 9.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 500;
   font-family: var(--ds-font-family-code);
-  padding: 1px 5px;
-  border-radius: var(--dsw-radius-xs);
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 4px;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .anix-sub-chip {
-  background: var(--dsw-alias-state-business-tertiary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.anix-sub-chip.wt {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 65%, transparent);
   color: var(--dsw-alias-state-business-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, transparent);
 }
 
 .anix-sub-count-chip {
   background: var(--dsw-alias-markdown-code-block);
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   border: 0.5px solid var(--dsw-alias-border-l2);
+  cursor: pointer;
+  transition: color 100ms ease, border-color 100ms ease, background-color 100ms ease;
+}
+
+.anix-sub-count-chip:hover {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l3);
+}
+
+.anix-sub-count-chip.live {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 75%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 28%, transparent);
+}
+
+.anix-sub-more-btn {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+  text-align: left;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.anix-sub-more-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
 }
 
 /* ─────────────────────────────── Global Command Palette (⌘K) ─────────────────────────────── */

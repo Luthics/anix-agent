@@ -768,14 +768,43 @@ fn infer_local_parent_policy(
     {
         let busy: Vec<&Value> = arr
             .iter()
-            .filter(|s| s.get("is_busy").and_then(Value::as_bool) == Some(true))
+            .filter(|s| {
+                s.get("is_busy").and_then(Value::as_bool) == Some(true)
+                    && s.get("parent_session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    && s.get("delegated_by")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+            })
             .collect();
-        if let Some(want_cwd) = cwd_hint
-            && let Some(matched) = busy
+        if let Some(want_cwd) = cwd_hint {
+            let want_path = Path::new(want_cwd);
+            if let Some(matched) = busy.iter().find(|s| {
+                s.get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| Path::new(c) == want_path)
+            }) {
+                matched.get("id").and_then(Value::as_str).map(str::to_owned)
+            } else if let Some(matched) = busy
                 .iter()
-                .find(|s| s.get("cwd").and_then(Value::as_str) == Some(want_cwd))
-        {
-            matched.get("id").and_then(Value::as_str).map(str::to_owned)
+                .filter_map(|s| {
+                    let c = Path::new(s.get("cwd").and_then(Value::as_str)?);
+                    want_path
+                        .starts_with(c)
+                        .then_some((c.components().count(), *s))
+                })
+                .max_by_key(|(depth, _)| *depth)
+                .map(|(_, s)| s)
+            {
+                matched.get("id").and_then(Value::as_str).map(str::to_owned)
+            } else if busy.len() == 1 {
+                busy[0].get("id").and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            }
         } else if busy.len() == 1 {
             busy[0].get("id").and_then(Value::as_str).map(str::to_owned)
         } else {

@@ -73,6 +73,8 @@ pub struct WorkerSpec {
     /// Optional local Hive gateway inbox injected as `ANIX_HIVE` into every spawned worker.
     pub hive_inbox: Option<PathBuf>,
     pub host_web_sock: Option<PathBuf>,
+    /// True for delegated subagent sessions; suppresses orchestrator MCP injection (1-level depth guard).
+    pub is_delegated: bool,
 }
 
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.
@@ -510,6 +512,10 @@ impl WorkerHandle {
             if let Some(ref notify) = spec.notify_dir {
                 c.args(["--notify", &notify.display().to_string()]);
             }
+            if spec.is_delegated {
+                c.arg("--no-mcp");
+                c.env("ANIX_ACP_DEPTH", "1");
+            }
             c
         } else {
             let mut c = Command::new(&spec.anix_bin);
@@ -931,6 +937,7 @@ impl WorkerHandle {
                 acp_mux_sock: None,
                 hive_inbox: None,
                 host_web_sock: None,
+                is_delegated: false,
             },
             child: None,
             child_tree: None,
@@ -1475,6 +1482,7 @@ mod tests {
             acp_mux_sock: None,
             hive_inbox: None,
             host_web_sock: None,
+            is_delegated: false,
         };
         let main_spec = base_spec(
             "main",

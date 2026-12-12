@@ -139,6 +139,9 @@ pub struct SessionListItem {
     pub workspace_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    /// Original repository root for managed worktree sessions (keeps orphan worktrees grouped under their real project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_repo_root: Option<String>,
     pub turn_count: usize,
     pub is_open: bool,
     pub is_busy: bool,

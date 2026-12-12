@@ -3391,6 +3391,88 @@ async fn wait_for_session_turn_end(
     }
 }
 
+fn is_delegated_list_item(s: &workbench_proto::SessionListItem) -> bool {
+    s.parent_session_id
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        || s.delegated_by
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+}
+
+/// Resolve the parent Workbench session for a delegated subagent:
+/// - Never attaches a subagent under another delegated sibling (prevents staircase chains like W1 -> W2 -> W3).
+/// - Normalizes any explicit parent ID up to its top-level root ancestor (1-level subagent tree).
+/// - When inferred from the shared static `"anix"` MCP server, matches busy non-delegated root sessions by
+///   exact `cwd` -> deepest ancestor `cwd` -> descendant `cwd` -> single busy root fallback.
+fn resolve_delegated_parent_session_id(
+    explicit_parent: Option<&str>,
+    explicit_cwd: Option<&std::path::Path>,
+    sessions: &[workbench_proto::SessionListItem],
+) -> Option<String> {
+    let by_id: std::collections::HashMap<&str, &workbench_proto::SessionListItem> =
+        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    if let Some(raw_pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut cur = raw_pid;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(cur);
+        for _ in 0..16 {
+            let Some(item) = by_id.get(cur) else {
+                break;
+            };
+            let Some(next_pid) = item
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                break;
+            };
+            if !visited.insert(next_pid) {
+                break;
+            }
+            cur = next_pid;
+        }
+        return Some(cur.to_owned());
+    }
+
+    let busy_roots: Vec<&workbench_proto::SessionListItem> = sessions
+        .iter()
+        .filter(|s| s.is_busy && !is_delegated_list_item(s))
+        .collect();
+
+    if let Some(want_cwd) = explicit_cwd {
+        if let Some(m) = busy_roots
+            .iter()
+            .find(|s| std::path::Path::new(&s.cwd) == want_cwd)
+        {
+            return Some(m.id.clone());
+        }
+        if let Some(m) = busy_roots
+            .iter()
+            .filter_map(|s| {
+                let root = std::path::Path::new(&s.cwd);
+                want_cwd
+                    .starts_with(root)
+                    .then_some((root.components().count(), *s))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, s)| s)
+        {
+            return Some(m.id.clone());
+        }
+        if let Some(m) = busy_roots
+            .iter()
+            .find(|s| std::path::Path::new(&s.cwd).starts_with(want_cwd))
+        {
+            return Some(m.id.clone());
+        }
+    }
+
+    (busy_roots.len() == 1).then(|| busy_roots[0].id.clone())
+}
+
 async fn api_delegate_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3467,23 +3549,13 @@ async fn api_delegate_session(
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
 
-    // When called via the static shared `"anix"` MCP server without an explicit `parent_session_id`,
-    // infer the busy parent session (preferring one whose cwd matches the requested `cwd`).
-    let parent_sid = explicit_parent.or_else(|| {
-        let busy: Vec<workbench_proto::SessionListItem> = state
-            .engine
-            .list_sessions()
-            .into_iter()
-            .filter(|s| s.is_busy)
-            .collect();
-        if let Some(ref want_cwd) = explicit_cwd {
-            let want_str = want_cwd.display().to_string();
-            if let Some(m) = busy.iter().find(|s| s.cwd == want_str) {
-                return Some(m.id.clone());
-            }
-        }
-        (busy.len() == 1).then(|| busy[0].id.clone())
-    });
+    // Resolve parent strictly to a non-delegated root session (never chain sibling subagents).
+    let all_sessions = state.engine.list_sessions();
+    let parent_sid = resolve_delegated_parent_session_id(
+        explicit_parent.as_deref(),
+        explicit_cwd.as_deref(),
+        &all_sessions,
+    );
 
     let parent_info = parent_sid
         .as_deref()
@@ -7729,5 +7801,117 @@ mod light_node_tests {
         )
         .expect("include_external=0 must parse");
         assert_eq!(q8.0.include_external, Some(false));
+    }
+
+    #[test]
+    fn resolve_delegated_parent_never_chains_sibling_subagents_and_matches_ancestor_cwd() {
+        let mk =
+            |id: &str, cwd: &str, busy: bool, parent: Option<&str>, delegated_by: Option<&str>| {
+                workbench_proto::SessionListItem {
+                    id: id.to_owned(),
+                    title: id.to_owned(),
+                    cwd: cwd.to_owned(),
+                    is_current_project: false,
+                    updated_at: "2026-12-13T00:00:00Z".to_owned(),
+                    model: None,
+                    provider: None,
+                    acp_profile: Some("codex".to_owned()),
+                    acp_session_id: None,
+                    import_source: None,
+                    parent_session_id: parent.map(str::to_owned),
+                    delegated_by: delegated_by.map(str::to_owned),
+                    workspace_mode: None,
+                    worktree_branch: None,
+                    worktree_repo_root: None,
+                    turn_count: 1,
+                    is_open: true,
+                    is_busy: busy,
+                    has_pending_approval: false,
+                    has_pending_elicitation: false,
+                    has_unread: false,
+                    last_preview: None,
+                    active_activity: None,
+                }
+            };
+
+        // Sibling readonly subagent W1 is newest and busy in the same cwd,
+        // while root session ai-dj-neon is older and busy: W2 must attach to ai-dj-neon, NOT W1!
+        let sessions = vec![
+            mk(
+                "s-w1",
+                "/proj/ai-dj",
+                true,
+                Some("s-root"),
+                Some("mcp:anix"),
+            ),
+            mk("s-root", "/proj/ai-dj", true, None, None),
+            mk("s-other", "/proj/spark", true, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/proj/ai-dj")),
+                &sessions
+            )
+            .as_deref(),
+            Some("s-root")
+        );
+
+        // Explicit child parent normalizes all the way up to the top-level root (flattens staircase).
+        let chain = vec![
+            mk("s-w2", "/proj/ai-dj", false, Some("s-w1"), Some("mcp:anix")),
+            mk(
+                "s-w1",
+                "/proj/ai-dj",
+                false,
+                Some("s-root"),
+                Some("mcp:anix"),
+            ),
+            mk("s-root", "/proj/ai-dj", false, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(Some("s-w2"), None, &chain).as_deref(),
+            Some("s-root")
+        );
+
+        // Ancestor cwd match: orchestrator in `/works/anix` delegates into `/works/anix/anix-tui`
+        // while a sibling readonly subagent is already busy in `/works/anix/anix-tui`.
+        let ancestor_cases = vec![
+            mk(
+                "s-a22",
+                "/works/anix/anix-tui",
+                true,
+                None,
+                Some("mcp:anix"),
+            ),
+            mk("s-orch", "/works/anix", true, None, None),
+            mk("s-spark", "/works/spark", true, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/works/anix/anix-tui")),
+                &ancestor_cases
+            )
+            .as_deref(),
+            Some("s-orch")
+        );
+
+        // If only delegated sessions are busy (e.g. external IDE delegated), do NOT attach to a delegated sibling.
+        let external_only = vec![mk(
+            "s-a22",
+            "/works/anix/anix-tui",
+            true,
+            None,
+            Some("mcp:anix"),
+        )];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/works/anix/anix-tui")),
+                &external_only
+            ),
+            None
+        );
     }
 }

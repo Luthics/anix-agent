@@ -345,6 +345,7 @@ for line in sys.stdin:
             acp_mux_sock: None,
             hive_inbox: None,
             host_web_sock: None,
+            is_delegated: false,
         },
         ev_tx.clone(),
     )
@@ -509,6 +510,7 @@ for line in sys.stdin:
             acp_mux_sock: None,
             hive_inbox: None,
             host_web_sock: None,
+            is_delegated: false,
         },
         ev_tx.clone(),
     )

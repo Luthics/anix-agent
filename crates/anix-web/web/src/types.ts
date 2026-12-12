@@ -261,6 +261,7 @@ export interface SessionListItem {
   delegated_by?: string | null;
   workspace_mode?: string | null;
   worktree_branch?: string | null;
+  worktree_repo_root?: string | null;
   turn_count: number;
   is_open: boolean;
   is_busy: boolean;
