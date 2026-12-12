@@ -514,6 +514,7 @@ export interface HiveSendResponse {
 }
 
 export interface GlobalMeshNode {
+  node_kind?: string;
   id: string;
   kind: 'gateway' | 'channel' | 'spawner' | 'agent' | string;
   online: boolean;

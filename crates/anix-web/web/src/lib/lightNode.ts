@@ -18,6 +18,7 @@ const LIGHT_OS_SET = new Set([
  */
 export function isLightNode(node: GlobalMeshNode | null | undefined): boolean {
   if (!node || node.is_local || node.kind !== 'gateway') return false;
+  if (node.workbench_available === true) return false;
   if (
     node.capabilities.some(
       (c) => c === 'spawn.agent' || c.startsWith('spawn.') || c.startsWith('exec.'),

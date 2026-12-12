@@ -31,6 +31,7 @@ import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
+import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
 import type { GlobalMeshNode } from './types';
@@ -514,6 +515,11 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
+  const selectedGateway = hiveMesh.gateways.find(g => g.id === (activeNodeId ?? localGatewayId));
+  const toolsNode = hasDeviceTools(selectedGateway) ? selectedGateway : undefined;
+  useEffect(() => {
+    if (!toolsNode && inspectorTab === 'device') setInspectorTab(null);
+  }, [toolsNode, inspectorTab]);
   const [inspectorWidth, setInspectorWidth] = useState(390);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalTab, setNewModalTab] = useState<'new' | 'external'>('new');
@@ -1043,6 +1049,7 @@ export function App() {
         </main>
       ) : activeLightNode ? (
         <LightNodeWorkspace
+          key={activeLightNode.id}
           node={activeLightNode}
           isMobile={isMobile}
           onOpenMobileMenu={() => setMobileSidebarOpen(true)}
@@ -1078,6 +1085,7 @@ export function App() {
               onOpenMobileMenu={() => setMobileSidebarOpen(true)}
               snapshot={snapshot}
               wsStatus={wsStatus}
+              hasDeviceTools={!!toolsNode}
               inspectorTab={inspectorTab}
               onToggleInspector={toggleInspector}
               onFocusWorker={(wid) => {
@@ -1301,6 +1309,8 @@ export function App() {
           </main>
 
           <InspectorPanel
+            toolsNode={toolsNode}
+            onToast={pushToast}
             tab={inspectorTab}
             width={inspectorWidth}
             isMobile={isMobile}
