@@ -37,8 +37,9 @@ pub struct WebCliArgs {
     pub action: Option<WebAction>,
 
     /// Listen address (`127.0.0.1:3777` by default; pass `0.0.0.0:3777` for LAN/Tailscale access).
-    #[arg(long = "bind", default_value = "127.0.0.1:3777", global = true)]
-    pub bind: SocketAddr,
+    /// Omit on `web restart` / `web start` to preserve the existing configured address.
+    #[arg(long = "bind", global = true)]
+    pub bind: Option<SocketAddr>,
 
     /// Disable browser pairing auth even on non-loopback addresses (not recommended on untrusted networks).
     #[arg(long = "no-auth", global = true)]
@@ -56,6 +57,10 @@ pub struct WebCliArgs {
         global = true
     )]
     pub socket: Option<PathBuf>,
+
+    /// Internal service-launcher mode: load runtime options from `<state_dir>/web-service.json`.
+    #[arg(long = "service", hide = true)]
+    pub service: bool,
 }
 
 /// Lifecycle subcommands for `anix-agent web`.
@@ -112,7 +117,7 @@ pub struct DaemonCliArgs {
     pub action: Option<DaemonAction>,
 
     /// Workspace directory (defaults to current directory).
-    #[arg(long = "cwd", value_name = "DIR")]
+    #[arg(long = "cwd", value_name = "DIR", global = true)]
     pub cwd: Option<PathBuf>,
 
     /// Local host socket path (defaults to `<state dir>/anix-agent/host.sock`).
@@ -123,6 +128,10 @@ pub struct DaemonCliArgs {
         global = true
     )]
     pub socket: Option<PathBuf>,
+
+    /// Internal service-launcher mode: load runtime options from `<state_dir>/daemon-service.json`.
+    #[arg(long = "service", hide = true)]
+    pub service: bool,
 
     /// Explicit `config.toml` forwarded to `anix --config`.
     #[arg(long = "config", value_name = "FILE")]
@@ -188,20 +197,29 @@ pub fn run(args: WebCliArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn build_web_service_spec(
-    cli: &WebCliArgs,
-    _generate_persistent_token: bool,
-) -> service::WebServiceSpec {
+fn default_web_bind_addr() -> SocketAddr {
+    "127.0.0.1:3777".parse().expect("valid default bind addr")
+}
+
+fn build_web_install_spec(cli: &WebCliArgs) -> service::WebServiceSpec {
     let sock_path = cli
         .socket
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
     service::WebServiceSpec {
-        bind: cli.bind,
+        bind: cli.bind.unwrap_or_else(default_web_bind_addr),
         sock_path,
         no_auth: cli.no_auth,
         dev_ui: cli.dev_ui.clone(),
     }
+}
+
+fn resolve_web_action_spec(cli: &WebCliArgs) -> service::WebServiceSpec {
+    let sock_path = cli
+        .socket
+        .clone()
+        .unwrap_or_else(HostClient::default_socket_path);
+    service::resolve_effective_web_spec(&sock_path, cli.bind, cli.no_auth, cli.dev_ui.clone())
 }
 
 fn web_sessions_path(sock_path: &Path) -> PathBuf {
@@ -228,7 +246,8 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
             } else {
                 format!(
                     "not installed (run `anix-agent web install --bind {}` for {} autostart)",
-                    cli.bind, svc.backend
+                    cli.bind.unwrap_or_else(default_web_bind_addr),
+                    svc.backend
                 )
             };
             let daemon_live = HostClient::try_connect(&sock_path).is_some();
@@ -270,7 +289,7 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
             }
         }
         WebAction::Start => {
-            let spec = build_web_service_spec(cli, false);
+            let spec = resolve_web_action_spec(cli);
             match service::start_web(&spec) {
                 Ok(("already running", st)) => {
                     println!(
@@ -307,8 +326,9 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
             }
         },
         WebAction::Restart => {
-            let spec = build_web_service_spec(cli, false);
-            match service::restart_web(&spec) {
+            let spec = resolve_web_action_spec(cli);
+            let config_overridden = cli.bind.is_some() || cli.no_auth || cli.dev_ui.is_some();
+            match service::restart_web(&spec, config_overridden) {
                 Ok((mode, st)) => {
                     println!(
                         "◈ restarted anix-agent web ({mode} · pid={} · {}; daemon untouched)",
@@ -323,7 +343,7 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
             }
         }
         WebAction::Install => {
-            let spec = build_web_service_spec(cli, true);
+            let spec = build_web_install_spec(cli);
             match service::install_web_os_service(&spec) {
                 Ok((svc, st)) => {
                     println!(
@@ -1268,8 +1288,25 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .unwrap_or_else(HostClient::default_socket_path);
 
-    let is_loopback = cli.bind.ip().is_loopback();
-    let auth_required = !cli.no_auth && !is_loopback;
+    let spec = if cli.service {
+        service::redirect_service_stdio_to_log(&service::web_log_path(&host_sock_path));
+        service::resolve_effective_web_spec(
+            &host_sock_path,
+            cli.bind,
+            cli.no_auth,
+            cli.dev_ui.clone(),
+        )
+    } else {
+        service::WebServiceSpec {
+            bind: cli.bind.unwrap_or_else(default_web_bind_addr),
+            sock_path: host_sock_path.clone(),
+            no_auth: cli.no_auth,
+            dev_ui: cli.dev_ui.clone(),
+        }
+    };
+
+    let is_loopback = spec.bind.ip().is_loopback();
+    let auth_required = !spec.no_auth && !is_loopback;
     let web_auth = Arc::new(WebAuthManager::open(Some(web_sessions_path(
         &host_sock_path,
     ))));
@@ -1293,27 +1330,27 @@ async fn run_server(cli: WebCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    run_web_proxy(&cli, &host_sock_path, &web_sock, auth_required, web_auth).await
+    run_web_proxy(&spec, &host_sock_path, &web_sock, auth_required, web_auth).await
 }
 
 async fn run_web_proxy(
-    cli: &WebCliArgs,
+    spec: &service::WebServiceSpec,
     host_sock: &Path,
     web_sock: &Path,
     auth_required: bool,
     web_auth: Arc<WebAuthManager>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(cli.bind).await?;
+    let listener = tokio::net::TcpListener::bind(spec.bind).await?;
     let local_addr = listener.local_addr()?;
 
     let app = build_proxy_router(ProxyState {
         web_sock: web_sock.to_path_buf(),
         auth_required,
         web_auth,
-        dev_ui_dir: cli.dev_ui.clone(),
+        dev_ui_dir: spec.dev_ui.clone(),
     });
 
-    print_web_banner(local_addr, auth_required, host_sock, cli.dev_ui.as_deref());
+    print_web_banner(local_addr, auth_required, host_sock, spec.dev_ui.as_deref());
 
     service::write_web_runtime_state(
         host_sock,
@@ -1472,6 +1509,7 @@ fn start_embedded_daemon_hive(
                             token: cfg.token.clone(),
                             seeds: cfg.seeds.clone(),
                             relay_url: cfg.relay.clone(),
+                            extra_relays: cfg.relays.clone(),
                             direct_reachable: cfg
                                 .direct_reachable
                                 .unwrap_or(cfg.advertise.is_some()),
@@ -1560,13 +1598,19 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         Some(DaemonAction::Status) => return run_daemon_status(&path),
         Some(DaemonAction::Start) => return run_daemon_start(&path),
         Some(DaemonAction::Stop) => return run_daemon_stop(&path),
-        Some(DaemonAction::Restart) => return run_daemon_restart(&path),
-        Some(DaemonAction::Install) => return run_daemon_install(&path),
+        Some(DaemonAction::Restart) => return run_daemon_restart(&path, args.cwd.as_deref()),
+        Some(DaemonAction::Install) => return run_daemon_install(&path, args.cwd.as_deref()),
         Some(DaemonAction::Uninstall) => return run_daemon_uninstall(&path),
         None => {}
     }
 
-    let cwd = match args.cwd {
+    let configured_cwd = if args.service {
+        service::redirect_service_stdio_to_log(&service::daemon_log_path(&path));
+        service::resolve_effective_daemon_cwd(&path, args.cwd.as_deref())
+    } else {
+        args.cwd.clone()
+    };
+    let cwd = match configured_cwd {
         Some(dir) => dir,
         None => match std::env::current_dir() {
             Ok(dir) => dir,
@@ -1989,12 +2033,39 @@ fn run_daemon_stop(path: &Path) -> ExitCode {
     }
 }
 
-fn run_daemon_restart(path: &Path) -> ExitCode {
-    if service::service_info().installed {
+fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
+    let info = service::service_info();
+    if info.installed {
+        if info.backend == "systemd (system)" {
+            match service::restart_os_service_if_installed(path) {
+                Ok(_) => {
+                    let pid_str = probe_host_hello(path)
+                        .map(|(pid, _, _)| format!(" (pid={pid})"))
+                        .unwrap_or_default();
+                    println!(
+                        "◈ restarted anix-agent daemon via {}{pid_str}",
+                        info.backend
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("anix-agent daemon restart: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let effective_cwd = service::resolve_effective_daemon_cwd(path, explicit_cwd);
+        let needs_refresh =
+            explicit_cwd.is_some() || service::daemon_os_service_needs_refresh(path);
         // If an older manually spawned daemon was holding the lock, stop it first.
         let _ = service::stop_os_service_if_installed();
         let _ = stop_process_by_socket(path);
-        match service::start_daemon(path) {
+        let start_res = if needs_refresh {
+            service::install_os_service(path, effective_cwd.as_deref()).map(|info| info.backend)
+        } else {
+            service::start_daemon(path)
+        };
+        match start_res {
             Ok(mode) => {
                 let pid_str = probe_host_hello(path)
                     .map(|(pid, _, _)| format!(" (pid={pid})"))
@@ -2028,10 +2099,10 @@ fn run_daemon_restart(path: &Path) -> ExitCode {
     }
 }
 
-fn run_daemon_install(path: &Path) -> ExitCode {
+fn run_daemon_install(path: &Path, cwd: Option<&Path>) -> ExitCode {
     // Gracefully hand off any manually-spawned daemon so the OS service owns `host.lock`.
     let _ = stop_process_by_socket(path);
-    match service::install_os_service(path) {
+    match service::install_os_service(path, cwd) {
         Ok(info) => {
             let pid_str = probe_host_hello(path)
                 .map(|(pid, _, _)| format!(" (pid={pid})"))
@@ -2044,6 +2115,9 @@ fn run_daemon_install(path: &Path) -> ExitCode {
                 println!("  unit:   {}", p.display());
             }
             println!("  socket: {}", path.display());
+            if let Some(dir) = cwd {
+                println!("  cwd:    {}", dir.display());
+            }
             #[cfg(target_os = "linux")]
             println!(
                 "  tip:    for headless servers, run `loginctl enable-linger $USER` so it stays up after logout"
@@ -2174,5 +2248,59 @@ mod web_auth_tests {
         let cjk = "你好世界测试消息";
         assert_eq!(truncate_display(cjk, 4), "你好世界… (+4 chars)");
         assert_eq!(truncate_display("short", 10), "short");
+    }
+
+    #[test]
+    fn cli_parses_service_mode_and_global_daemon_cwd() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: TestCmd,
+        }
+        #[derive(Subcommand)]
+        enum TestCmd {
+            Web(WebCliArgs),
+            Daemon(DaemonCliArgs),
+        }
+
+        // `web restart` without `--bind` keeps `bind: None` so saved config is preserved.
+        let restart =
+            TestCli::try_parse_from(["anix-agent", "web", "restart"]).expect("web restart parses");
+        match restart.cmd {
+            TestCmd::Web(w) => {
+                assert!(matches!(w.action, Some(WebAction::Restart)));
+                assert!(w.bind.is_none());
+            }
+            _ => panic!("expected web"),
+        }
+
+        // Decoupled `--service` launcher invocation.
+        let svc = TestCli::try_parse_from([
+            "anix-agent",
+            "web",
+            "--service",
+            "--socket",
+            "/tmp/host.sock",
+        ])
+        .expect("web --service parses");
+        match svc.cmd {
+            TestCmd::Web(w) => assert!(w.service),
+            _ => panic!("expected web"),
+        }
+
+        // Both `daemon install --cwd ...` and `daemon --cwd ... install` work.
+        let d1 = TestCli::try_parse_from(["anix-agent", "daemon", "install", "--cwd", "/tmp/ws"])
+            .expect("daemon install --cwd parses");
+        let d2 = TestCli::try_parse_from(["anix-agent", "daemon", "--cwd", "/tmp/ws", "install"])
+            .expect("daemon --cwd install parses");
+        match (d1.cmd, d2.cmd) {
+            (TestCmd::Daemon(a), TestCmd::Daemon(b)) => {
+                assert_eq!(a.cwd, Some(PathBuf::from("/tmp/ws")));
+                assert_eq!(b.cwd, Some(PathBuf::from("/tmp/ws")));
+            }
+            _ => panic!("expected daemon"),
+        }
     }
 }

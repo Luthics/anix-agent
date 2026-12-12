@@ -1,0 +1,178 @@
+import { useCallback, useEffect, useState } from 'react';
+
+export type HiveActiveWindow = '1h' | '6h' | '24h' | '7d' | 'all' | 'live';
+export type ChatWidthPreset = 'default' | 'wide' | 'full';
+
+export interface DisplayPrefs {
+  /** Time window for showing agents on the Hive honeycomb canvas (`24h` default). Busy / pending / unread agents are always shown. */
+  hiveActiveWindow: HiveActiveWindow;
+  /** Show every matching agent orbiting a node without `+X` overflow collapse (default: `true`). */
+  hiveShowAllAgents: boolean;
+  /** Per-node cap used only when `hiveShowAllAgents` is `false`. */
+  hiveMaxAgentsPerNode: number;
+
+  /** Default visible sessions per project folder in sidebar (`0` = show all). */
+  sidebarSessionsPerFolder: number;
+  /** Show muted node host label on workspace headers in All-Nodes view. */
+  sidebarShowNodeTag: boolean;
+  /** Show runtime chip (`agy` / `codex`) on session rows. */
+  sidebarShowAcpChip: boolean;
+  /** Show last-active relative timestamps on session rows. */
+  sidebarShowTimestamps: boolean;
+
+  /** Conversation body font size in px (`13` compact / `14` default / `15` comfortable). */
+  contentFontSize: 13 | 14 | 15;
+  /** Code block font size in px (`11` / `12` / `13`). */
+  codeFontSize: 11 | 12 | 13;
+  /** Conversation reading width (`default` 748px / `wide` 960px / `full`). */
+  chatWidth: ChatWidthPreset;
+  /** Expand reasoning/thinking cards by default. */
+  expandThinkingByDefault: boolean;
+  /** Expand tool execution cards by default. */
+  expandToolsByDefault: boolean;
+}
+
+export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
+  hiveActiveWindow: '24h',
+  hiveShowAllAgents: true,
+  hiveMaxAgentsPerNode: 12,
+  sidebarSessionsPerFolder: 5,
+  sidebarShowNodeTag: true,
+  sidebarShowAcpChip: true,
+  sidebarShowTimestamps: true,
+  contentFontSize: 14,
+  codeFontSize: 12,
+  chatWidth: 'default',
+  expandThinkingByDefault: false,
+  expandToolsByDefault: false,
+};
+
+const STORAGE_KEY = 'anix.display.prefs.v1';
+
+export function hiveWindowToMs(win: HiveActiveWindow): number | null {
+  switch (win) {
+    case '1h':
+      return 60 * 60 * 1000;
+    case '6h':
+      return 6 * 60 * 60 * 1000;
+    case '24h':
+      return 24 * 60 * 60 * 1000;
+    case '7d':
+      return 7 * 24 * 60 * 60 * 1000;
+    case 'live':
+      return 0;
+    case 'all':
+      return null;
+  }
+}
+
+export function hiveWindowShortLabel(win: HiveActiveWindow): string {
+  switch (win) {
+    case '1h':
+      return '≤1h';
+    case '6h':
+      return '≤6h';
+    case '24h':
+      return '≤24h';
+    case '7d':
+      return '≤7d';
+    case 'live':
+      return 'Live';
+    case 'all':
+      return 'All';
+  }
+}
+
+function loadPrefs(): DisplayPrefs {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_DISPLAY_PREFS;
+    const parsed = JSON.parse(raw) as Partial<DisplayPrefs>;
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_DISPLAY_PREFS;
+    const validWindows: HiveActiveWindow[] = ['1h', '6h', '24h', '7d', 'all', 'live'];
+    const validWidths: ChatWidthPreset[] = ['default', 'wide', 'full'];
+    const validFontSizes = [13, 14, 15] as const;
+    const validCodeSizes = [11, 12, 13] as const;
+
+    return {
+      hiveActiveWindow: validWindows.includes(parsed.hiveActiveWindow as HiveActiveWindow)
+        ? (parsed.hiveActiveWindow as HiveActiveWindow)
+        : DEFAULT_DISPLAY_PREFS.hiveActiveWindow,
+      hiveShowAllAgents:
+        typeof parsed.hiveShowAllAgents === 'boolean'
+          ? parsed.hiveShowAllAgents
+          : DEFAULT_DISPLAY_PREFS.hiveShowAllAgents,
+      hiveMaxAgentsPerNode:
+        typeof parsed.hiveMaxAgentsPerNode === 'number' && parsed.hiveMaxAgentsPerNode >= 3
+          ? Math.min(48, Math.round(parsed.hiveMaxAgentsPerNode))
+          : DEFAULT_DISPLAY_PREFS.hiveMaxAgentsPerNode,
+      sidebarSessionsPerFolder:
+        typeof parsed.sidebarSessionsPerFolder === 'number' && parsed.sidebarSessionsPerFolder >= 0
+          ? Math.min(50, Math.round(parsed.sidebarSessionsPerFolder))
+          : DEFAULT_DISPLAY_PREFS.sidebarSessionsPerFolder,
+      sidebarShowNodeTag:
+        typeof parsed.sidebarShowNodeTag === 'boolean'
+          ? parsed.sidebarShowNodeTag
+          : DEFAULT_DISPLAY_PREFS.sidebarShowNodeTag,
+      sidebarShowAcpChip:
+        typeof parsed.sidebarShowAcpChip === 'boolean'
+          ? parsed.sidebarShowAcpChip
+          : DEFAULT_DISPLAY_PREFS.sidebarShowAcpChip,
+      sidebarShowTimestamps:
+        typeof parsed.sidebarShowTimestamps === 'boolean'
+          ? parsed.sidebarShowTimestamps
+          : DEFAULT_DISPLAY_PREFS.sidebarShowTimestamps,
+      contentFontSize: validFontSizes.includes(parsed.contentFontSize as 13 | 14 | 15)
+        ? (parsed.contentFontSize as 13 | 14 | 15)
+        : DEFAULT_DISPLAY_PREFS.contentFontSize,
+      codeFontSize: validCodeSizes.includes(parsed.codeFontSize as 11 | 12 | 13)
+        ? (parsed.codeFontSize as 11 | 12 | 13)
+        : DEFAULT_DISPLAY_PREFS.codeFontSize,
+      chatWidth: validWidths.includes(parsed.chatWidth as ChatWidthPreset)
+        ? (parsed.chatWidth as ChatWidthPreset)
+        : DEFAULT_DISPLAY_PREFS.chatWidth,
+      expandThinkingByDefault:
+        typeof parsed.expandThinkingByDefault === 'boolean'
+          ? parsed.expandThinkingByDefault
+          : DEFAULT_DISPLAY_PREFS.expandThinkingByDefault,
+      expandToolsByDefault:
+        typeof parsed.expandToolsByDefault === 'boolean'
+          ? parsed.expandToolsByDefault
+          : DEFAULT_DISPLAY_PREFS.expandToolsByDefault,
+    };
+  } catch {
+    return DEFAULT_DISPLAY_PREFS;
+  }
+}
+
+export function useDisplayPrefs() {
+  const [prefs, setPrefs] = useState<DisplayPrefs>(() => loadPrefs());
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage quota errors
+    }
+    const root = document.documentElement;
+    root.style.setProperty('--anix-content-font-size', `${prefs.contentFontSize}px`);
+    root.style.setProperty('--anix-content-font-size-secondary', `${prefs.contentFontSize - 1}px`);
+    root.style.setProperty('--anix-code-font-size', `${prefs.codeFontSize}px`);
+    const widthVal =
+      prefs.chatWidth === 'full' ? '100%' : prefs.chatWidth === 'wide' ? '960px' : '748px';
+    const composerWidthVal =
+      prefs.chatWidth === 'full' ? '100%' : prefs.chatWidth === 'wide' ? '976px' : '764px';
+    root.style.setProperty('--anix-chat-content-width', widthVal);
+    root.style.setProperty('--anix-composer-card-max-width', composerWidthVal);
+  }, [prefs]);
+
+  const updatePrefs = useCallback((patch: Partial<DisplayPrefs>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const resetPrefs = useCallback(() => {
+    setPrefs(DEFAULT_DISPLAY_PREFS);
+  }, []);
+
+  return { prefs, updatePrefs, resetPrefs };
+}

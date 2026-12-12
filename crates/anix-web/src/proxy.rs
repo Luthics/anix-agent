@@ -187,6 +187,9 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .route("/ws/nodes/{node_id}", get(ws_proxy_handler))
         .fallback(http_proxy_handler)
         .with_state(state)
+        .layer(axum::middleware::from_fn(
+            crate::server::gzip_response_middleware,
+        ))
 }
 
 async fn proxy_auth_status(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
@@ -197,10 +200,14 @@ async fn proxy_auth_status(State(state): State<ProxyState>, headers: HeaderMap) 
         "auth_required": auth_required,
         "authenticated": authenticated,
         "pairing_enabled": true,
+        "ui_build": crate::server::embedded_ui_build_id(),
     });
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+        ],
         serde_json::to_vec(&body).unwrap_or_default(),
     )
         .into_response()
@@ -258,19 +265,25 @@ async fn ws_proxy_handler(
                 .into_response();
         }
     };
+    let client_gz = uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "gz=1" || pair == "gz=true"));
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/ws".to_owned());
     let authed_pq = append_upstream_token_query(&path_and_query, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
-    ws.on_upgrade(move |client_ws| bridge_websocket(client_ws, upstream_stream, target_uri))
+    ws.on_upgrade(move |client_ws| {
+        bridge_websocket(client_ws, upstream_stream, target_uri, client_gz)
+    })
 }
 
 async fn bridge_websocket(
     client_ws: WebSocket,
     upstream_stream: UpstreamStream,
     target_uri: String,
+    client_gz: bool,
 ) {
     let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
     else {
@@ -301,7 +314,7 @@ async fn bridge_websocket(
     let u2c = async {
         while let Some(Ok(msg)) = up_rx.next().await {
             let mapped = match msg {
-                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
+                TungMsg::Text(t) => crate::server::encode_ws_outgoing(t.to_string(), client_gz),
                 TungMsg::Binary(b) => AxumWsMsg::Binary(b),
                 TungMsg::Ping(p) => AxumWsMsg::Ping(p),
                 TungMsg::Pong(p) => AxumWsMsg::Pong(p),

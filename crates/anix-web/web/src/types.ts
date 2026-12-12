@@ -131,6 +131,7 @@ export type TimelineItem =
       worker_id: string;
       text: string;
       streaming?: boolean;
+      omitted_bytes?: number | null;
     })
   | (TimelineItemBase & {
       kind: 'assistant_message';
@@ -148,12 +149,14 @@ export type TimelineItem =
       worker_id: string;
       name: string;
       cmd: string;
+      input?: string | null;
       output?: string | null;
       exit_code?: number | null;
       turn_id?: number | null;
       duration_ms?: number | null;
       running?: boolean;
       waiting?: boolean;
+      omitted_bytes?: number | null;
     })
   | (TimelineItemBase & {
       kind: 'notice';
@@ -189,6 +192,7 @@ export type TimelinePatch =
       input_tokens?: number | null;
       output_tokens?: number | null;
     }
+  | { op: 'update_tool_input'; seq: number; id: string; cmd?: string | null; input?: string | null }
   | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
   | { op: 'set_tool_waiting'; seq: number; id: string; waiting: boolean }
   | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }
@@ -264,6 +268,7 @@ export interface SessionListItem {
   has_pending_elicitation?: boolean;
   has_unread?: boolean;
   last_preview?: string | null;
+  active_activity?: string | null;
 }
 
 export interface CustomSlashCommandDto {
@@ -376,8 +381,22 @@ export interface UploadedMediaDto {
   url: string;
 }
 
+export interface TimelineHistoryPage {
+  session_id: string;
+  items: TimelineItem[];
+  total_items: number;
+  has_more: boolean;
+}
+
 export type ClientCommand =
-  | { type: 'subscribe'; session_id: string; since_seq?: number; limit_turns?: number }
+  | {
+      type: 'subscribe';
+      session_id: string;
+      since_seq?: number;
+      limit_turns?: number;
+      limit_items?: number;
+      slim?: boolean;
+    }
   | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
   | { type: 'interrupt'; session_id: string; worker_id?: string }
   | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
@@ -453,10 +472,22 @@ export interface HiveRouteEvent {
   detail: string;
 }
 
+export interface HiveRelayEndpointStatus {
+  url: string;
+  advertise_url?: string | null;
+  connected: boolean;
+  rtt_ms?: number | null;
+  peer_count?: number;
+}
+
 export interface HiveTopologySnapshot {
   ok: boolean;
   node_id: string;
   advertise: string;
+  listen?: string | null;
+  relay_url?: string | null;
+  relay_connected?: boolean;
+  relays?: HiveRelayEndpointStatus[];
   os: string;
   arch: string;
   uptime_ms: number;
@@ -555,4 +586,70 @@ export interface HiveInviteResponse {
   token_configured?: boolean;
   join_cmd?: string;
   error?: string;
+}
+
+export interface UsageBucketDto {
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  cost_usd: number;
+  turns: number;
+  sessions: number;
+}
+
+export interface DailyUsagePointDto {
+  date: string;
+  totals: UsageBucketDto;
+  by_backend: Record<string, number>;
+  by_model: Record<string, number>;
+}
+
+export interface NamedUsageBucketDto {
+  name: string;
+  usage: UsageBucketDto;
+}
+
+export interface ModelUsageBucketDto {
+  model: string;
+  backend: string;
+  usage: UsageBucketDto;
+}
+
+export interface SessionUsageRankDto {
+  id: string;
+  anix_session_id?: string | null;
+  title: string;
+  backend: string;
+  model?: string | null;
+  cwd?: string | null;
+  updated_at: string;
+  usage: UsageBucketDto;
+}
+
+export interface CalendarDayPointDto {
+  date: string;
+  tokens: number;
+  cost_usd: number;
+  turns: number;
+}
+
+export interface NodeUsageStatsDto {
+  node_id: string;
+  generated_at: string;
+  range_days?: number | null;
+  include_external: boolean;
+  usd_to_cny: number;
+  totals: UsageBucketDto;
+  daily: DailyUsagePointDto[];
+  calendar_daily?: CalendarDayPointDto[];
+  by_backend: NamedUsageBucketDto[];
+  by_model: ModelUsageBucketDto[];
+  top_sessions: SessionUsageRankDto[];
+  active_days: number;
+  current_streak: number;
+  longest_streak: number;
+  scanned_files: number;
+  cache_hits: number;
 }

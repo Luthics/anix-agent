@@ -156,12 +156,15 @@ export function Composer({
   const workerModel = focusedWorker?.model ?? '';
   const loadedCtxSidRef = useRef<string | null>(null);
 
-  // Immediately clear stale bottom-dock stats when switching sessions so previous session's
-  // turns/tokens/context never flash onto the newly selected session.
+  // Immediately clear stale dock stats, uploaded media attachments, and open popovers when
+  // switching nodes or sessions so Node A's `media_id` is never submitted to Node B.
   useEffect(() => {
     setCtxBreakdown(null);
     loadedCtxSidRef.current = null;
-  }, [sessionId]);
+    setAttachments([]);
+    setOpenMenu(null);
+    setModelSearch('');
+  }, [sessionId, activeNodeId]);
 
   // Populate DSH bottom dock (Activity / Usage / ContextMeter) on session open and turn/telemetry
   // milestones — intentionally NOT on every timeline item/tool delta — with debouncing after initial load.
@@ -498,9 +501,9 @@ export function Composer({
   const activeDeviceLabel = activeNodeId ? activeNodeId : '此计算机';
 
   return (
-    <div ref={rootRef} className={`dsh-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
+    <div ref={rootRef} className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
       {planSteps.length > 0 && (
-        <div className="dsh-plan-dock">
+        <div className="anix-plan-dock">
           <strong style={{ color: 'var(--dsw-alias-label-primary)' }}>
             Plan {doneSteps}/{planSteps.length}
           </strong>
@@ -509,12 +512,12 @@ export function Composer({
       )}
 
       {/* ChatGPT Desktop-inspired tucked context tray: Device · Folder · More */}
-      <div className="dsh-composer-tray">
+      <div className="anix-composer-tray">
         {/* Device selector */}
-        <div className="dsh-popover-anchor">
+        <div className="anix-popover-anchor">
           <button
             type="button"
-            className={`dsh-tray-btn${activeNodeId ? ' remote' : ''}`}
+            className={`anix-tray-btn device-btn${activeNodeId ? ' remote' : ''}`}
             aria-expanded={openMenu === 'device'}
             onClick={() => setOpenMenu((v) => (v === 'device' ? null : 'device'))}
             title={
@@ -523,24 +526,24 @@ export function Composer({
                 : `Running on this computer (${localGw?.id || host?.hostname || 'local'})`
             }
           >
-            <Laptop size={13.5} />
-            <span>{activeDeviceLabel}</span>
-            {activeNodeId && <span className="dsh-tray-dot" />}
+            <Laptop size={13.5} style={{ flexShrink: 0 }} />
+            <span className="anix-tray-label">{activeDeviceLabel}</span>
+            {activeNodeId && <span className="anix-tray-dot" />}
           </button>
 
           {openMenu === 'device' && (
-            <div className="dsh-menu-surface align-left" style={{ minWidth: 252 }}>
-              <div className="dsh-menu-section-label">Run On Device (Hive Mesh)</div>
+            <div className="anix-menu-surface align-left" style={{ minWidth: 252 }}>
+              <div className="anix-menu-section-label">Run On Device (Hive Mesh)</div>
               <button
                 type="button"
-                className={`dsh-menu-item${activeNodeId === null ? ' active' : ''}`}
+                className={`anix-menu-item${activeNodeId === null ? ' active' : ''}`}
                 onClick={() => {
                   onSelectNode(null);
                   setOpenMenu(null);
                 }}
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <span className="dsh-hive-dot ok" />
+                  <span className="anix-hive-dot ok" />
                   <span>此计算机</span>
                   <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
                     {localGw?.id || host?.hostname || 'local'}
@@ -560,14 +563,18 @@ export function Composer({
                       key={gw.id}
                       type="button"
                       disabled={disabled}
-                      className={`dsh-menu-item${selected ? ' active' : ''}`}
+                      className={`anix-menu-item${selected ? ' active' : ''}`}
                       style={{ opacity: gw.online ? 1 : 0.55 }}
                       title={
                         !gw.online
                           ? `${gw.id} is offline`
                           : light
                             ? `${gw.id} (IoT / Light node · ${gw.os || 'device'})`
-                            : `${gw.id} (${gw.os || 'remote'} · ${gw.advertise || ''})`
+                            : `${gw.id} (${gw.os || 'remote'} · ${
+                                !gw.advertise || gw.advertise.startsWith('local://')
+                                  ? 'relay'
+                                  : gw.advertise
+                              })`
                       }
                       onClick={() => {
                         onSelectNode(gw.id);
@@ -575,18 +582,21 @@ export function Composer({
                       }}
                     >
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                        <span className={`dsh-hive-dot ${gw.online ? 'ok' : 'err'}`} />
+                        <span className={`anix-hive-dot ${gw.online ? 'ok' : 'err'}`} />
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {gw.id}
                         </span>
                         {light && (
-                          <span className="dsh-light-iot-pill">IOT</span>
+                          <span className="anix-light-iot-pill">IOT</span>
                         )}
-                        {gw.ewma_latency_ms != null && gw.online && (
-                          <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
-                            {Math.round(gw.ewma_latency_ms)}ms
-                          </span>
-                        )}
+                        {gw.ewma_latency_ms != null &&
+                          gw.ewma_latency_ms > 0 &&
+                          (gw.successes > 0 || Math.abs(gw.ewma_latency_ms - 500) > 0.5) &&
+                          gw.online && (
+                            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                              {Math.round(gw.ewma_latency_ms)}ms
+                            </span>
+                          )}
                       </span>
                       {selected && <Check size={14} />}
                     </button>
@@ -605,10 +615,10 @@ export function Composer({
                 </div>
               )}
 
-              <div className="dsh-stat-dialog-rule" style={{ margin: '4px 0' }} />
+              <div className="anix-stat-dialog-rule" style={{ margin: '4px 0' }} />
               <button
                 type="button"
-                className="dsh-menu-item"
+                className="anix-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   onOpenHiveView();
@@ -625,10 +635,10 @@ export function Composer({
         </div>
 
         {/* Folder selector */}
-        <div className="dsh-popover-anchor">
+        <div className="anix-popover-anchor">
           <button
             type="button"
-            className="dsh-tray-btn"
+            className="anix-tray-btn"
             aria-expanded={openMenu === 'folder'}
             onClick={() => {
               setCustomDir(activeCwd);
@@ -637,12 +647,12 @@ export function Composer({
             title={activeCwd || 'Workspace folder'}
           >
             <Folder size={13.5} />
-            <span className="dsh-tray-folder-name">{folderName}</span>
+            <span className="anix-tray-folder-name">{folderName}</span>
           </button>
 
           {openMenu === 'folder' && (
-            <div className="dsh-menu-surface align-left" style={{ minWidth: 290 }}>
-              <div className="dsh-menu-section-label">
+            <div className="anix-menu-surface align-left" style={{ minWidth: 290 }}>
+              <div className="anix-menu-section-label">
                 Workspace Folder ({activeDeviceLabel})
               </div>
               <form
@@ -660,7 +670,7 @@ export function Composer({
               >
                 <input
                   type="text"
-                  className="dsh-search-input"
+                  className="anix-search-input"
                   style={{ paddingLeft: 9, fontFamily: 'var(--ds-font-family-code)', fontSize: 12 }}
                   placeholder="/path/to/workspace"
                   autoFocus
@@ -669,7 +679,7 @@ export function Composer({
                 />
                 <button
                   type="submit"
-                  className="dsh-hive-btn primary"
+                  className="anix-hive-btn primary"
                   style={{ height: 28, padding: '0 9px', flexShrink: 0 }}
                 >
                   Open
@@ -677,7 +687,7 @@ export function Composer({
               </form>
 
               {recentDirs.length > 0 && (
-                <div className="dsh-menu-list" style={{ maxHeight: 190 }}>
+                <div className="anix-menu-list" style={{ maxHeight: 190 }}>
                   {recentDirs.map((dir) => {
                     const active = dir === activeCwd;
                     const parts = dir.replace(/\/+$/, '').split('/').filter(Boolean);
@@ -686,7 +696,7 @@ export function Composer({
                       <button
                         key={dir}
                         type="button"
-                        className={`dsh-menu-item${active ? ' active' : ''}`}
+                        className={`anix-menu-item${active ? ' active' : ''}`}
                         title={dir}
                         onClick={() => {
                           if (!active) onSelectDirectory(dir);
@@ -719,10 +729,10 @@ export function Composer({
         </div>
 
         {/* More actions (...) */}
-        <div className="dsh-popover-anchor">
+        <div className="anix-popover-anchor">
           <button
             type="button"
-            className="dsh-tray-btn icon-only"
+            className="anix-tray-btn icon-only"
             aria-expanded={openMenu === 'more'}
             onClick={() => setOpenMenu((v) => (v === 'more' ? null : 'more'))}
             title="Session & Engine options"
@@ -731,21 +741,20 @@ export function Composer({
           </button>
 
           {openMenu === 'more' && (
-            <div className="dsh-menu-surface align-left" style={{ minWidth: 220 }}>
+            <div className="anix-menu-surface align-left" style={{ minWidth: 220 }}>
               <button
                 type="button"
-                className="dsh-menu-item"
+                className="anix-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   onOpenNewModal();
                 }}
               >
                 <span>Switch Engine / New Session…</span>
-                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘K</span>
               </button>
               <button
                 type="button"
-                className="dsh-menu-item"
+                className="anix-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   onOpenHiveView();
@@ -760,7 +769,7 @@ export function Composer({
       </div>
 
       <div
-        className="dsh-composer-card"
+        className="anix-composer-card"
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('Files')) e.preventDefault();
         }}
@@ -772,12 +781,12 @@ export function Composer({
         }}
       >
         {paletteMode && paletteCandidates.length > 0 && (
-          <div className="dsh-trigger-menu" role="listbox" aria-label="Command palette">
-            <div className="dsh-trigger-header">
+          <div className="anix-trigger-menu" role="listbox" aria-label="Command palette">
+            <div className="anix-trigger-header">
               <span>{paletteMode === 'file' ? 'Workspace files' : 'Commands'}</span>
               <span>{paletteCandidates.length}</span>
             </div>
-            <div ref={paletteListRef} className="dsh-trigger-list">
+            <div ref={paletteListRef} className="anix-trigger-list">
               {paletteCandidates.map((cand, idx) => {
                 const selected = idx === paletteIndex;
                 return (
@@ -786,7 +795,7 @@ export function Composer({
                     type="button"
                     role="option"
                     aria-selected={selected}
-                    className={`dsh-trigger-row${selected ? ' selected' : ''}`}
+                    className={`anix-trigger-row${selected ? ' selected' : ''}`}
                     onMouseEnter={() => setPaletteIndex(idx)}
                     onMouseDown={(e) => {
                       e.preventDefault();
@@ -809,17 +818,17 @@ export function Composer({
                         }}
                       />
                     )}
-                    <span className="dsh-trigger-name">{cand.label}</span>
-                    {cand.argsHint && <span className="dsh-trigger-args">{cand.argsHint}</span>}
-                    {cand.badge && <span className="dsh-trigger-badge">{cand.badge}</span>}
+                    <span className="anix-trigger-name">{cand.label}</span>
+                    {cand.argsHint && <span className="anix-trigger-args">{cand.argsHint}</span>}
+                    {cand.badge && <span className="anix-trigger-badge">{cand.badge}</span>}
                     {cand.description && (
-                      <span className="dsh-trigger-desc">{cand.description}</span>
+                      <span className="anix-trigger-desc">{cand.description}</span>
                     )}
                   </button>
                 );
               })}
             </div>
-            <div className="dsh-trigger-hint">
+            <div className="anix-trigger-hint">
               <span>↑↓ navigate</span>
               <span>Tab complete</span>
               <span>Enter {paletteMode === 'file' ? 'insert' : 'select / run'}</span>
@@ -829,10 +838,10 @@ export function Composer({
         )}
 
         {attachments.length > 0 && (
-          <div className="dsh-composer-attachments">
+          <div className="anix-composer-attachments">
             {attachments.map((att) => (
-              <div key={att.id} className="dsh-attach-pill">
-                <img src={att.url} alt={att.filename} className="dsh-attach-thumb" />
+              <div key={att.id} className="anix-attach-pill">
+                <img src={att.url} alt={att.filename} className="anix-attach-thumb" />
                 <span style={{ maxWidth: 130, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {att.filename}
                 </span>
@@ -849,7 +858,7 @@ export function Composer({
 
         <textarea
           ref={textareaRef}
-          className="dsh-composer-textarea"
+          className="anix-composer-textarea"
           rows={1}
           value={text}
           placeholder={
@@ -929,8 +938,8 @@ export function Composer({
         />
 
         {/* DSH InputBar toolbar: left (+ attach + Permission policy), right (Effort + Model + Send/Stop) */}
-        <div className="dsh-composer-toolbar">
-          <div className="dsh-toolbar-left">
+        <div className="anix-composer-toolbar">
+          <div className="anix-toolbar-left">
             <input
               ref={fileInputRef}
               type="file"
@@ -944,23 +953,23 @@ export function Composer({
             />
             <button
               type="button"
-              className="dsh-circle-add"
+              className="anix-circle-add"
               title="Attach image (or paste / drag-drop)"
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
             >
               {uploading ? (
-                <Loader2 size={15} className="dsh-spin" />
+                <Loader2 size={15} className="anix-spin" />
               ) : (
                 <Plus size={16} strokeWidth={2} />
               )}
             </button>
 
             {snapshot && (
-              <div className="dsh-popover-anchor">
+              <div className="anix-popover-anchor">
                 <button
                   type="button"
-                  className="dsh-ghost-trigger"
+                  className="anix-ghost-trigger"
                   aria-expanded={openMenu === 'policy'}
                   onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
                   title="Approval policy"
@@ -970,13 +979,13 @@ export function Composer({
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'policy' && (
-                  <div className="dsh-menu-surface align-left" style={{ minWidth: 180 }}>
-                    <div className="dsh-menu-list">
+                  <div className="anix-menu-surface align-left" style={{ minWidth: 180 }}>
+                    <div className="anix-menu-list">
                       {POLICIES.map((p) => (
                         <button
                           key={p}
                           type="button"
-                          className={`dsh-menu-item${snapshot.policy === p ? ' active' : ''}`}
+                          className={`anix-menu-item${snapshot.policy === p ? ' active' : ''}`}
                           onClick={() => {
                             onSetPolicy(p);
                             setOpenMenu(null);
@@ -999,12 +1008,12 @@ export function Composer({
             )}
           </div>
 
-          <div className="dsh-toolbar-right">
+          <div className="anix-toolbar-right">
             {effortOptions.length > 0 && (
-              <div className="dsh-popover-anchor">
+              <div className="anix-popover-anchor">
                 <button
                   type="button"
-                  className="dsh-ghost-trigger"
+                  className="anix-ghost-trigger"
                   aria-expanded={openMenu === 'effort'}
                   onClick={() => setOpenMenu((v) => (v === 'effort' ? null : 'effort'))}
                   title="Reasoning effort"
@@ -1013,13 +1022,13 @@ export function Composer({
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'effort' && (
-                  <div className="dsh-menu-surface" style={{ minWidth: 140 }}>
-                    <div className="dsh-menu-list">
+                  <div className="anix-menu-surface" style={{ minWidth: 140 }}>
+                    <div className="anix-menu-list">
                       {effortOptions.map((lvl) => (
                         <button
                           key={lvl}
                           type="button"
-                          className={`dsh-menu-item${lvl === currentEffort ? ' active' : ''}`}
+                          className={`anix-menu-item${lvl === currentEffort ? ' active' : ''}`}
                           onClick={() => {
                             const targetModel = currentModelRaw || selectableModels[0] || '';
                             onSetModel(targetModel, lvl);
@@ -1036,10 +1045,10 @@ export function Composer({
               </div>
             )}
 
-            <div className="dsh-popover-anchor">
+            <div className="anix-popover-anchor">
               <button
                 type="button"
-                className="dsh-ghost-trigger"
+                className="anix-ghost-trigger"
                 disabled={!snapshot || selectableModels.length === 0}
                 aria-expanded={openMenu === 'model'}
                 onClick={() => {
@@ -1051,22 +1060,22 @@ export function Composer({
                 {isBootingAcp && (
                   <Loader2
                     size={12}
-                    className="dsh-spin"
+                    className="anix-spin"
                     style={{ color: 'var(--dsw-alias-state-business-primary)' }}
                   />
                 )}
-                <span className="dsh-ghost-trigger-label">{currentModelDisplay}</span>
+                <span className="anix-ghost-trigger-label">{currentModelDisplay}</span>
                 {selectableModels.length > 0 && (
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 )}
               </button>
               {openMenu === 'model' && selectableModels.length > 0 && (
-                <div className="dsh-menu-surface">
+                <div className="anix-menu-surface">
                   {selectableModels.length > 7 && (
-                    <div className="dsh-menu-search">
+                    <div className="anix-menu-search">
                       <input
                         type="text"
-                        className="dsh-search-input"
+                        className="anix-search-input"
                         style={{ paddingLeft: 10 }}
                         placeholder="Search models…"
                         autoFocus
@@ -1075,10 +1084,10 @@ export function Composer({
                       />
                     </div>
                   )}
-                  <div className="dsh-menu-list">
+                  <div className="anix-menu-list">
                     {!modelSearch.trim() && recentSelectableModels.length > 0 && (
                       <>
-                        <div className="dsh-menu-section-label">Recent</div>
+                        <div className="anix-menu-section-label">Recent</div>
                         {recentSelectableModels.map((m) => {
                           const active =
                             m === currentModelRaw ||
@@ -1090,7 +1099,7 @@ export function Composer({
                             <button
                               key={`recent:${m}`}
                               type="button"
-                              className={`dsh-menu-item${active ? ' active' : ''}`}
+                              className={`anix-menu-item${active ? ' active' : ''}`}
                               onClick={() => {
                                 const targetEffort =
                                   rememberedEffort ||
@@ -1121,7 +1130,7 @@ export function Composer({
                             </button>
                           );
                         })}
-                        <div className="dsh-menu-section-label" style={{ marginTop: 4 }}>
+                        <div className="anix-menu-section-label" style={{ marginTop: 4 }}>
                           All Models
                         </div>
                       </>
@@ -1137,7 +1146,7 @@ export function Composer({
                           <button
                             key={m}
                             type="button"
-                            className={`dsh-menu-item${active ? ' active' : ''}`}
+                            className={`anix-menu-item${active ? ' active' : ''}`}
                             onClick={() => {
                               const targetEffort =
                                 rememberedEffort ||
@@ -1176,7 +1185,7 @@ export function Composer({
             {isBusy && !isBootingAcp && (
               <button
                 type="button"
-                className="dsh-circle-stop"
+                className="anix-circle-stop"
                 onClick={onInterrupt}
                 title="Stop generation (SIGINT)"
               >
@@ -1188,7 +1197,7 @@ export function Composer({
 
             <button
               type="button"
-              className="dsh-circle-send"
+              className="anix-circle-send"
               disabled={!canSend}
               onClick={() => void handleSend()}
               title={
@@ -1200,7 +1209,7 @@ export function Composer({
               }
             >
               {sending ? (
-                <Loader2 size={15} className="dsh-spin" />
+                <Loader2 size={15} className="anix-spin" />
               ) : (
                 <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
                   <path
@@ -1216,13 +1225,13 @@ export function Composer({
 
       {/* Exact DSH Bottom Dock: ActivityPill · UsagePill · ContextMeter */}
       {variant === 'docked' && (
-        <div className="dsh-composer-dock">
+        <div className="anix-composer-dock">
           {/* 1. ActivityPill (Gauge + turns / tok/s) */}
           {(totalTurns > 0 || (tps != null && tps > 0)) && (
-            <div className="dsh-popover-anchor">
+            <div className="anix-popover-anchor">
               <button
                 type="button"
-                className="dsh-stat-pill"
+                className="anix-stat-pill"
                 aria-expanded={openMenu === 'activity'}
                 onClick={() => setOpenMenu((v) => (v === 'activity' ? null : 'activity'))}
                 title="Session activity & speed"
@@ -1232,12 +1241,12 @@ export function Composer({
                   {totalTurns > 0 ? (
                     <>
                       {totalTurns}
-                      <span className="dsh-hide-xs">{` turn${totalTurns === 1 ? '' : 's'}`}</span>
-                      <span className="dsh-show-xs">t</span>
+                      <span className="anix-hide-xs">{` turn${totalTurns === 1 ? '' : 's'}`}</span>
+                      <span className="anix-show-xs">t</span>
                     </>
                   ) : null}
                   {tps != null && tps > 0 ? (
-                    <span className="dsh-hide-xs">
+                    <span className="anix-hide-xs">
                       {totalTurns > 0 ? ' · ' : ''}
                       {tps.toFixed(0)} tok/s
                     </span>
@@ -1245,8 +1254,8 @@ export function Composer({
                 </span>
               </button>
               {openMenu === 'activity' && (
-                <div className="dsh-menu-surface center dsh-ctx-panel">
-                  <div className="dsh-stat-dialog-head">
+                <div className="anix-menu-surface center anix-ctx-panel">
+                  <div className="anix-stat-dialog-head">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <Gauge size={13} />
                       Activity
@@ -1255,19 +1264,19 @@ export function Composer({
                       {totalTurns} turn{totalTurns === 1 ? '' : 's'}
                     </span>
                   </div>
-                  <div className="dsh-stat-dialog-rule" />
-                  <div className="dsh-ctx-row">
+                  <div className="anix-stat-dialog-rule" />
+                  <div className="anix-ctx-row">
                     <span>Tool calls</span>
                     <span>{totalTools}</span>
                   </div>
                   {ttftMs != null && (
-                    <div className="dsh-ctx-row">
+                    <div className="anix-ctx-row">
                       <span>TTFT</span>
                       <span>{fmtDuration(ttftMs)}</span>
                     </div>
                   )}
                   {tps != null && tps > 0 && (
-                    <div className="dsh-ctx-row">
+                    <div className="anix-ctx-row">
                       <span>Decode speed</span>
                       <span>{tps.toFixed(1)} tok/s</span>
                     </div>
@@ -1279,10 +1288,10 @@ export function Composer({
 
           {/* 2. UsagePill (Database + total tokens · cache hit %) */}
           {totalTok > 0 && (
-            <div className="dsh-popover-anchor">
+            <div className="anix-popover-anchor">
               <button
                 type="button"
-                className="dsh-stat-pill"
+                className="anix-stat-pill"
                 aria-expanded={openMenu === 'usage'}
                 onClick={() => setOpenMenu((v) => (v === 'usage' ? null : 'usage'))}
                 title="Token usage & cache hit"
@@ -1290,45 +1299,45 @@ export function Composer({
                 <Database size={13} />
                 <span>
                   {fmtTokens(totalTok)}
-                  <span className="dsh-hide-xs"> tokens</span>
+                  <span className="anix-hide-xs"> tokens</span>
                   {cacheHitPct !== null && (
-                    <span className="dsh-hide-xs">{` · ${cacheHitPct}% cache`}</span>
+                    <span className="anix-hide-xs">{` · ${cacheHitPct}% cache`}</span>
                   )}
                   {costDisplay ? ` · ${costDisplay}` : ''}
                 </span>
               </button>
               {openMenu === 'usage' && (
-                <div className="dsh-menu-surface center dsh-ctx-panel">
-                  <div className="dsh-stat-dialog-head">
+                <div className="anix-menu-surface center anix-ctx-panel">
+                  <div className="anix-stat-dialog-head">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <Database size={13} />
                       Token Usage
                     </span>
                     <span>{totalTok.toLocaleString()}</span>
                   </div>
-                  <div className="dsh-stat-dialog-rule" />
+                  <div className="anix-stat-dialog-rule" />
                   {cacheHitPct !== null && (
-                    <div className="dsh-ctx-row">
+                    <div className="anix-ctx-row">
                       <span>Cache hit</span>
                       <span>{cacheHitPct}%</span>
                     </div>
                   )}
-                  <div className="dsh-ctx-row">
+                  <div className="anix-ctx-row">
                     <span>Input</span>
                     <span>{inputTok.toLocaleString()}</span>
                   </div>
                   {cacheReadTok > 0 && (
-                    <div className="dsh-ctx-row">
+                    <div className="anix-ctx-row">
                       <span>Cached reads</span>
                       <span>{cacheReadTok.toLocaleString()}</span>
                     </div>
                   )}
-                  <div className="dsh-ctx-row">
+                  <div className="anix-ctx-row">
                     <span>Output</span>
                     <span>{outputTok.toLocaleString()}</span>
                   </div>
                   {costDisplay && (
-                    <div className="dsh-ctx-row">
+                    <div className="anix-ctx-row">
                       <span>Cost</span>
                       <span>{costDisplay}</span>
                     </div>
@@ -1340,10 +1349,10 @@ export function Composer({
 
           {/* 3. ContextMeter (SVG Ring + %) */}
           {ctxPct !== null && (
-            <div className="dsh-popover-anchor">
+            <div className="anix-popover-anchor">
               <button
                 type="button"
-                className="dsh-stat-pill"
+                className="anix-stat-pill"
                 aria-expanded={openMenu === 'context'}
                 onClick={() => setOpenMenu((v) => (v === 'context' ? null : 'context'))}
                 title="Context window occupancy"
@@ -1353,8 +1362,8 @@ export function Composer({
               </button>
 
               {openMenu === 'context' && (
-                <div className="dsh-menu-surface center dsh-ctx-panel">
-                  <div className="dsh-stat-dialog-head">
+                <div className="anix-menu-surface center anix-ctx-panel">
+                  <div className="anix-stat-dialog-head">
                     <span>
                       Context Window{ctxIsEstimated ? ' (est.)' : ''}
                     </span>
@@ -1365,7 +1374,7 @@ export function Composer({
 
                   {ctxBreakdown && ctxBreakdown.supported && ctxBreakdown.max_tokens > 0 ? (
                     <>
-                      <div className="dsh-ctx-bar">
+                      <div className="anix-ctx-bar">
                         {[
                           ['var(--dsw-alias-chart-system)', ctxBreakdown.system_tokens],
                           [
@@ -1388,20 +1397,20 @@ export function Composer({
                           );
                         })}
                       </div>
-                      <div className="dsh-ctx-row">
+                      <div className="anix-ctx-row">
                         <span>
                           <span
-                            className="dsh-ctx-swatch"
+                            className="anix-ctx-swatch"
                             style={{ background: 'var(--dsw-alias-chart-system)' }}
                           />
                           System
                         </span>
                         <span>{fmtTokens(ctxBreakdown.system_tokens)}</span>
                       </div>
-                      <div className="dsh-ctx-row">
+                      <div className="anix-ctx-row">
                         <span>
                           <span
-                            className="dsh-ctx-swatch"
+                            className="anix-ctx-swatch"
                             style={{ background: 'var(--dsw-alias-chart-messages)' }}
                           />
                           Messages
@@ -1410,10 +1419,10 @@ export function Composer({
                           {fmtTokens(ctxBreakdown.user_tokens + ctxBreakdown.assistant_tokens)}
                         </span>
                       </div>
-                      <div className="dsh-ctx-row">
+                      <div className="anix-ctx-row">
                         <span>
                           <span
-                            className="dsh-ctx-swatch"
+                            className="anix-ctx-swatch"
                             style={{ background: 'var(--dsw-alias-chart-tools)' }}
                           />
                           Tools
@@ -1426,7 +1435,7 @@ export function Composer({
                       </div>
                     </>
                   ) : ctxMax > 0 ? (
-                    <div className="dsh-ctx-bar">
+                    <div className="anix-ctx-bar">
                       <div
                         style={{
                           width: `${Math.min(100, (ctxTokens / ctxMax) * 100)}%`,
@@ -1442,10 +1451,10 @@ export function Composer({
 
                   {snapshot?.capabilities.supports_compact && (
                     <>
-                      <div className="dsh-stat-dialog-rule" />
+                      <div className="anix-stat-dialog-rule" />
                       <button
                         type="button"
-                        className="dsh-menu-item"
+                        className="anix-menu-item"
                         style={{ padding: '4px 6px', fontSize: 12 }}
                         disabled={isBusy}
                         onClick={() => {

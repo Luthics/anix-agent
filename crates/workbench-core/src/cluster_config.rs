@@ -105,8 +105,6 @@ impl NodeConfigPaths {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnixCompactView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
@@ -182,7 +180,6 @@ pub fn read_anix_compact_view(path: &Path) -> Result<AnixCompactView, String> {
             .map(ToOwned::to_owned)
     };
     Ok(AnixCompactView {
-        provider: str_opt("provider"),
         model: str_opt("model"),
         prompt: str_opt("prompt"),
         prompt_file: str_opt("prompt_file"),
@@ -209,11 +206,7 @@ pub fn update_anix_compact_config(
         .parse::<DocumentMut>()
         .map_err(|e| format!("failed parsing `{}`: {e}", path.display()))?;
 
-    let all_empty = compact
-        .provider
-        .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
-        && compact.model.as_deref().is_none_or(|s| s.trim().is_empty())
+    let all_empty = compact.model.as_deref().is_none_or(|s| s.trim().is_empty())
         && compact
             .prompt
             .as_deref()
@@ -228,7 +221,7 @@ pub fn update_anix_compact_config(
         if doc.contains_key("compact")
             && let Some(tbl) = doc["compact"].as_table_mut()
         {
-            for k in ["provider", "model", "prompt", "prompt_file", "bin"] {
+            for k in ["model", "prompt", "prompt_file", "bin"] {
                 tbl.remove(k);
             }
         }
@@ -245,7 +238,6 @@ pub fn update_anix_compact_config(
                 tbl.remove(k);
             }
         };
-        set_or_rm("provider", &compact.provider);
         set_or_rm("model", &compact.model);
         set_or_rm("prompt", &compact.prompt);
         set_or_rm("prompt_file", &compact.prompt_file);
@@ -987,8 +979,7 @@ mod tests {
             &src_paths.anix_config,
             &ProvidersUpdateRequest {
                 defaults: Some(AnixDefaultsView {
-                    provider: Some("openai".into()),
-                    model: Some("gpt-5".into()),
+                    model: Some("openai/gpt-5".into()),
                     shell: Some("zsh".into()),
                     max_turns: Some(30),
                     max_tokens: Some(128_000),

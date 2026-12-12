@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   Bell,
+  ChevronRight,
   FileDiff,
+  Folder,
   GitBranch,
   Menu,
   Network,
@@ -67,6 +69,7 @@ export function Header({
   const cleanTitle = rawTitle.replace(/^\[acp:[^\]]+\]\s*/, '');
   const acpProfile =
     snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+  const anyWorkerBusy = Boolean(snapshot?.workers.some((w) => w.busy));
   const wsName = folderBaseName(snapshot?.cwd);
 
   const startEdit = () => {
@@ -84,12 +87,12 @@ export function Header({
   };
 
   return (
-    <header className={`dsh-header${isHero ? ' blank' : ''}`}>
-      <div className="dsh-crumbs">
+    <header className={`anix-header${isHero ? ' blank' : ''}`}>
+      <div className="anix-crumbs">
         {isMobile && (
           <button
             type="button"
-            className="dsh-icon-btn dsh-mobile-menu-btn"
+            className="anix-icon-btn anix-mobile-menu-btn"
             onClick={onOpenMobileMenu}
             aria-label="Open menu"
             title="Sessions & Views"
@@ -99,13 +102,14 @@ export function Header({
         )}
         {!isHero && snapshot && (
           <>
-            <span className="dsh-crumb-ws" title={snapshot.cwd}>
-              {wsName}
+            <span className="anix-crumb-ws" title={snapshot.cwd}>
+              <Folder size={13} className="anix-crumb-ws-ico" />
+              <span className="anix-crumb-ws-name">{wsName}</span>
             </span>
-            <span className="dsh-crumb-sep">/</span>
+            <ChevronRight size={13} className="anix-crumb-sep" aria-hidden="true" />
             {editing ? (
               <input
-                className="dsh-crumb-input"
+                className="anix-crumb-input"
                 value={draftTitle}
                 autoFocus
                 onChange={(e) => setDraftTitle(e.target.value)}
@@ -117,7 +121,7 @@ export function Header({
               />
             ) : (
               <span
-                className="dsh-crumb-current"
+                className="anix-crumb-current"
                 title="Click to rename session"
                 onClick={startEdit}
               >
@@ -127,23 +131,24 @@ export function Header({
 
             {acpProfile && (
               <span
-                className="dsh-header-badge"
+                className={`anix-header-badge${anyWorkerBusy ? ' busy' : ''}`}
                 title={snapshot.capabilities.external_session_id || `ACP ${acpProfile}`}
               >
-                acp:{acpProfile}
+                <span className="anix-header-badge-dot" aria-hidden="true" />
+                <span>acp:{acpProfile}</span>
               </span>
             )}
 
             {snapshot.workers.length > 1 && (
-              <div className="dsh-worker-tabs">
+              <div className="anix-worker-tabs">
                 {snapshot.workers.map((w) => (
                   <button
                     key={w.worker_id}
                     type="button"
-                    className={`dsh-worker-tab${w.worker_id === snapshot.focused_worker ? ' active' : ''}`}
+                    className={`anix-worker-tab${w.worker_id === snapshot.focused_worker ? ' active' : ''}`}
                     onClick={() => onFocusWorker(w.worker_id)}
                   >
-                    {w.busy && <span className="dsh-state-dot busy" />}
+                    {w.busy && <span className="anix-state-dot busy" />}
                     <span>{w.worker_id}</span>
                   </button>
                 ))}
@@ -153,18 +158,18 @@ export function Header({
         )}
 
         {wsStatus !== 'connected' && (
-          <span className="dsh-header-badge warn">
+          <span className="anix-header-badge warn">
             <WifiOff size={11} />
             {wsStatus === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
           </span>
         )}
       </div>
 
-      <div className="dsh-header-utils">
+      <div className="anix-header-utils">
         {isMobile ? (
           <button
             type="button"
-            className="dsh-icon-btn"
+            className="anix-icon-btn"
             onClick={onOpenCommandPalette}
             title="Command Palette (⌘K)"
             aria-label="Global search and commands"
@@ -174,106 +179,108 @@ export function Header({
         ) : (
           <button
             type="button"
-            className="dsh-cmdk-trigger"
+            className="anix-cmdk-trigger"
             onClick={onOpenCommandPalette}
             title="Cross-node Command Palette (⌘K / Ctrl+K)"
           >
-            <Search size={13} />
-            <span>Search…</span>
-            <kbd className="dsh-cmdk-kbd">⌘K</kbd>
+            <span className="anix-cmdk-trigger-left">
+              <Search size={13} />
+              <span>Search…</span>
+            </span>
+            <kbd className="anix-cmdk-kbd">⌘K</kbd>
           </button>
         )}
-        <button
-          type="button"
-          className="dsh-icon-btn"
-          onClick={onOpenSettings}
-          title="Node Settings (Providers, Agent Prefs & Hive Config)"
-        >
-          <Settings size={15} />
-        </button>
-        <button
-          type="button"
-          className="dsh-icon-btn"
-          onClick={onOpenSecurity}
-          title="Cluster Security, Certs, ACL & Browser Sessions"
-        >
-          <ShieldCheck size={15} />
-        </button>
-        <button
-          type="button"
-          className="dsh-icon-btn"
-          onClick={onOpenNotifications}
-          title={
-            unreadNotifications > 0
-              ? `Hive Reports (${unreadNotifications} unread)`
-              : 'Hive Reports & Notifications'
-          }
-          style={{ position: 'relative' }}
-        >
-          <Bell size={15} />
-          {unreadNotifications > 0 && (
-            <span
-              style={{
-                position: 'absolute',
-                top: 2,
-                right: 2,
-                minWidth: 14,
-                height: 14,
-                padding: '0 3px',
-                borderRadius: 999,
-                background: 'var(--dsw-alias-state-error-primary)',
-                color: '#fff',
-                fontSize: 9.5,
-                fontWeight: 700,
-                lineHeight: '14px',
-                textAlign: 'center',
-              }}
-            >
-              {unreadNotifications > 9 ? '9+' : unreadNotifications}
-            </span>
-          )}
-        </button>
-        {!isMobile && snapshot?.capabilities.supports_wal_tree && (
+
+        {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
+
+        <div className="anix-header-group" role="group" aria-label="Cluster utilities">
           <button
             type="button"
-            className={`dsh-icon-btn${inspectorTab === 'tree' ? ' active' : ''}`}
-            onClick={() => onToggleInspector('tree')}
-            title="WAL DAG Tree (⌘J)"
+            className="anix-icon-btn"
+            onClick={onOpenSettings}
+            title="Node Settings (Providers, Agent Prefs & Hive Config)"
           >
-            <GitBranch size={15} />
+            <Settings size={15} />
           </button>
-        )}
+          <button
+            type="button"
+            className="anix-icon-btn"
+            onClick={onOpenSecurity}
+            title="Cluster Security, Certs, ACL & Browser Sessions"
+          >
+            <ShieldCheck size={15} />
+          </button>
+          <button
+            type="button"
+            className="anix-icon-btn anix-bell-btn"
+            onClick={onOpenNotifications}
+            title={
+              unreadNotifications > 0
+                ? `Hive Reports (${unreadNotifications} unread)`
+                : 'Hive Reports & Notifications'
+            }
+          >
+            <Bell size={15} />
+            {unreadNotifications > 0 && (
+              <span className="anix-bell-badge">
+                {unreadNotifications > 9 ? '9+' : unreadNotifications}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
+
         {!isMobile && (
-          <>
+          <div className="anix-inspector-rail" role="tablist" aria-label="Inspector views">
+            {snapshot?.capabilities.supports_wal_tree && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'tree'}
+                className={`anix-inspector-rail-btn${inspectorTab === 'tree' ? ' active' : ''}`}
+                onClick={() => onToggleInspector('tree')}
+                title="WAL DAG Tree (⌘J)"
+              >
+                <GitBranch size={14} />
+              </button>
+            )}
             <button
               type="button"
-              className={`dsh-icon-btn${inspectorTab === 'diff' ? ' active' : ''}`}
+              role="tab"
+              aria-selected={inspectorTab === 'diff'}
+              className={`anix-inspector-rail-btn${inspectorTab === 'diff' ? ' active' : ''}`}
               onClick={() => onToggleInspector('diff')}
               title="Git Diff"
             >
-              <FileDiff size={15} />
+              <FileDiff size={14} />
             </button>
             <button
               type="button"
-              className={`dsh-icon-btn${inspectorTab === 'info' ? ' active' : ''}`}
+              role="tab"
+              aria-selected={inspectorTab === 'info'}
+              className={`anix-inspector-rail-btn${inspectorTab === 'info' ? ' active' : ''}`}
               onClick={() => onToggleInspector('info')}
               title="Telemetry & Workers"
             >
-              <Activity size={15} />
+              <Activity size={14} />
             </button>
             <button
               type="button"
-              className={`dsh-icon-btn${inspectorTab === 'hive' ? ' active' : ''}`}
+              role="tab"
+              aria-selected={inspectorTab === 'hive'}
+              className={`anix-inspector-rail-btn${inspectorTab === 'hive' ? ' active' : ''}`}
               onClick={() => onToggleInspector('hive')}
               title="Hive Mesh"
             >
-              <Network size={15} />
+              <Network size={14} />
             </button>
-          </>
+          </div>
         )}
+
         <button
           type="button"
-          className={`dsh-icon-btn${inspectorTab !== null ? ' active' : ''}`}
+          className={`anix-icon-btn${inspectorTab !== null ? ' active' : ''}`}
           onClick={() =>
             onToggleInspector(
               inspectorTab ?? (snapshot?.capabilities.supports_wal_tree ? 'tree' : 'diff'),

@@ -447,7 +447,7 @@ impl AgentSpawner {
             "anix_available": self.cfg.anix_bin.is_some(),
             "acp_available": self.cfg.acp_bin.is_some(),
             "agent_scripts": agent_scripts,
-            "acp_profiles": ["agy", "claude", "codex", "gemini"],
+            "acp_profiles": ["agy", "claude", "codex", "gemini", "dsh"],
             "managed": managed,
         })
     }

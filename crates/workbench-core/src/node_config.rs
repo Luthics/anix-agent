@@ -95,8 +95,6 @@ pub struct ProviderConfigView {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnixDefaultsView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
@@ -304,11 +302,12 @@ pub fn read_anix_config_view(
 
     let defaults = if let Some(d) = doc.get("defaults").and_then(|v| v.as_table()) {
         AnixDefaultsView {
-            provider: d
-                .get("provider")
+            model: d
+                .get("model")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            model: d.get("model").and_then(|v| v.as_str()).map(str::to_owned),
             shell: d.get("shell").and_then(|v| v.as_str()).map(str::to_owned),
             max_turns: d
                 .get("max_turns")
@@ -522,15 +521,6 @@ pub fn update_anix_config(path: &Path, req: &ProvidersUpdateRequest) -> Result<S
         let tbl = doc["defaults"]
             .as_table_mut()
             .ok_or_else(|| "`defaults` in config.toml is not a table".to_owned())?;
-        if let Some(ref prov) = defs.provider {
-            let t = prov.trim();
-            if t.is_empty() {
-                tbl.remove("provider");
-            } else {
-                validate_provider_name(t)?;
-                tbl["provider"] = value(t);
-            }
-        }
         if let Some(ref m) = defs.model {
             let t = m.trim();
             if t.is_empty() {
@@ -992,12 +982,12 @@ mod tests {
         let cfg = dir.join("config.toml");
         fs::write(
             &cfg,
-            "# Human comment preserved\n[defaults]\nprovider = \"openai\"\nmodel = \"gpt-5\"\n\n[providers.openai]\nbin = \"anix-provider-openai-responses\"\nbase_url = \"https://api.example.com/v1\"\napi_key = \"sk-super-secret-9999\"\n",
+            "# Human comment preserved\n[defaults]\nmodel = \"openai/gpt-5\"\n\n[providers.openai]\nbin = \"anix-provider-openai-responses\"\nbase_url = \"https://api.example.com/v1\"\napi_key = \"sk-super-secret-9999\"\n",
         )
         .unwrap();
 
         let (defs, provs) = read_anix_config_view(&cfg).unwrap();
-        assert_eq!(defs.provider.as_deref(), Some("openai"));
+        assert_eq!(defs.model.as_deref(), Some("openai/gpt-5"));
         assert_eq!(provs.len(), 1);
         assert!(provs[0].has_api_key);
         assert_eq!(provs[0].api_key_hint.as_deref(), Some("•••9999"));
@@ -1009,7 +999,7 @@ mod tests {
             &cfg,
             &ProvidersUpdateRequest {
                 defaults: Some(AnixDefaultsView {
-                    model: Some("gpt-5.2".into()),
+                    model: Some("openai/gpt-5.2".into()),
                     ..Default::default()
                 }),
                 upsert: vec![ProviderUpsertRequest {
@@ -1030,6 +1020,7 @@ mod tests {
         assert!(raw_after.contains("# Human comment preserved"));
         assert!(raw_after.contains("sk-super-secret-9999"));
         assert!(raw_after.contains("https://new.example.com/v1"));
+        assert!(raw_after.contains("model = \"openai/gpt-5.2\""));
 
         // Explicit clear_api_key removes secret.
         update_anix_config(

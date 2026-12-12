@@ -1405,6 +1405,7 @@ impl Workbench {
                         worker_id,
                         text,
                         streaming,
+                        ..
                     } => {
                         if streaming {
                             if let Some(st) = self.session_mut().workers.get_mut(&worker_id) {
@@ -1573,6 +1574,33 @@ impl Workbench {
                     }
                 }
             }
+            TimelinePatch::UpdateToolInput { id, cmd, input, .. } => {
+                if let Some(item) = self.remote_items.get_mut(&id)
+                    && let TimelineItemKind::ToolCall {
+                        cmd: cmd_slot,
+                        input: input_slot,
+                        worker_id,
+                        tool_call_id,
+                        ..
+                    } = &mut item.kind
+                {
+                    if let Some(ref c) = cmd {
+                        *cmd_slot = c.clone();
+                    }
+                    if let Some(ref inp) = input {
+                        *input_slot = Some(inp.clone());
+                    }
+                    if let Some(ref c) = cmd {
+                        let wid = worker_id.clone();
+                        let tcid = tool_call_id.clone();
+                        if let Some(st) = self.session_mut().workers.get_mut(&wid)
+                            && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tcid)
+                        {
+                            t.cmd = c.clone();
+                        }
+                    }
+                }
+            }
             TimelinePatch::UpdateToolOutput { id, raw_output, .. } => {
                 if let Some(item) = self.remote_items.get_mut(&id)
                     && let TimelineItemKind::ToolCall {
@@ -1667,6 +1695,7 @@ impl Workbench {
                             worker_id,
                             text,
                             streaming,
+                            ..
                         } => {
                             *streaming = false;
                             Some(FinalizeAction::Reasoning {

@@ -8,8 +8,11 @@ import type {
   HiveSendResponse,
   HiveStatusResponse,
   HostInfo,
+  NodeUsageStatsDto,
   SessionListItem,
   SessionSnapshot,
+  TimelineHistoryPage,
+  TimelineItem,
   UploadedMediaDto,
   WalTreeResponse,
 } from './types';
@@ -34,12 +37,83 @@ export function resolveMediaUrl(url: string, nodeId: string | null = activeApiNo
   return prefix ? `${prefix}${url}` : url;
 }
 
+export interface NodeFileDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export type NodeFilePreviewDto =
+  | {
+      ok: true;
+      kind: 'text';
+      path: string;
+      name: string;
+      size: number;
+      content: string;
+      total_lines: number;
+      truncated: boolean;
+      lang: string;
+    }
+  | {
+      ok: true;
+      kind: 'dir';
+      path: string;
+      name: string;
+      parent?: string | null;
+      entries: NodeFileDirEntry[];
+      truncated: boolean;
+    }
+  | {
+      ok: true;
+      kind: 'image';
+      path: string;
+      name: string;
+      size: number;
+      mime: string;
+    }
+  | {
+      ok: true;
+      kind: 'binary';
+      path: string;
+      name: string;
+      size: number;
+      mime: string;
+    };
+
+export function fetchNodeFilePreview(
+  filePath: string,
+  nodeId: string | null = activeApiNodeId,
+  sessionId?: string | null,
+): Promise<NodeFilePreviewDto> {
+  const params = new URLSearchParams({ path: filePath });
+  if (sessionId) params.set('session_id', sessionId);
+  return requestJson<NodeFilePreviewDto>(
+    `${nodePrefix(nodeId)}/api/file?${params.toString()}`,
+  );
+}
+
+export function buildNodeFileTransferUrl(
+  filePath: string,
+  mode: 'raw' | 'download',
+  nodeId: string | null = activeApiNodeId,
+  sessionId?: string | null,
+): string {
+  const params = new URLSearchParams({ path: filePath });
+  params.set(mode, '1');
+  if (sessionId) params.set('session_id', sessionId);
+  return `${nodePrefix(nodeId)}/api/file?${params.toString()}`;
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  authMode?: string;
+  constructor(message: string, status: number, authMode?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.authMode = authMode;
   }
 }
 
@@ -47,6 +121,7 @@ export interface AuthStatusDto {
   auth_required: boolean;
   authenticated: boolean;
   pairing_enabled: boolean;
+  ui_build?: string;
 }
 
 export interface PairingChallengeDto {
@@ -57,7 +132,10 @@ export interface PairingChallengeDto {
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatusDto> {
-  const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
+  const res = await fetch('/api/auth/status', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+  });
   if (!res.ok) {
     return {
       auth_required: true,
@@ -123,23 +201,74 @@ async function requestJson<T>(
   }
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) msg = body.error;
-    } catch {
-      const text = await res.text().catch(() => '');
-      if (text) msg = text;
+    let authMode: string | undefined;
+    const rawText = await res.text().catch(() => '');
+    if (rawText) {
+      try {
+        const body = JSON.parse(rawText) as { error?: string; auth_mode?: string };
+        msg = body.error || rawText.trim();
+        authMode = body.auth_mode;
+      } catch {
+        msg = rawText.trim();
+      }
     }
-    throw new ApiError(msg, res.status);
+    throw new ApiError(msg, res.status, authMode);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
-export function buildWsUrl(nodeId: string | null = activeApiNodeId): string {
+export interface WsUrlOptions {
+  sessionId?: string | null;
+  sinceSeq?: number;
+  limitTurns?: number;
+  limitItems?: number;
+  slim?: boolean;
+  gz?: boolean;
+}
+
+export function buildWsUrl(
+  nodeId: string | null = activeApiNodeId,
+  opts?: WsUrlOptions,
+): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const path = nodeId ? `/ws/nodes/${encodeURIComponent(nodeId)}` : '/ws';
-  return `${proto}//${window.location.host}${path}`;
+  const params = new URLSearchParams();
+  if (opts?.sessionId) params.set('session_id', opts.sessionId);
+  if (opts?.sinceSeq && opts.sinceSeq > 0) params.set('since_seq', String(opts.sinceSeq));
+  if (opts?.limitTurns && opts.limitTurns > 0) params.set('limit_turns', String(opts.limitTurns));
+  if (opts?.limitItems && opts.limitItems > 0) params.set('limit_items', String(opts.limitItems));
+  if (opts?.slim) params.set('slim', '1');
+  if (opts?.gz) params.set('gz', '1');
+  const qs = params.toString();
+  return `${proto}//${window.location.host}${path}${qs ? `?${qs}` : ''}`;
+}
+
+export function fetchSessionHistory(
+  sessionId: string,
+  beforeId: string | undefined,
+  opts: { limitTurns?: number; limitItems?: number; slim?: boolean } = {},
+  nodeId: string | null = activeApiNodeId,
+): Promise<TimelineHistoryPage> {
+  const params = new URLSearchParams();
+  if (beforeId) params.set('before_id', beforeId);
+  if (opts.limitTurns && opts.limitTurns > 0) params.set('limit_turns', String(opts.limitTurns));
+  if (opts.limitItems && opts.limitItems > 0) params.set('limit_items', String(opts.limitItems));
+  if (opts.slim !== undefined) params.set('slim', opts.slim ? '1' : '0');
+  const qs = params.toString();
+  return requestJson<TimelineHistoryPage>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/history${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function fetchTimelineItem(
+  sessionId: string,
+  itemId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<TimelineItem> {
+  return requestJson<TimelineItem>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/items/${encodeURIComponent(itemId)}`,
+  );
 }
 
 export function fetchHost(nodeId: string | null = activeApiNodeId): Promise<HostInfo> {
@@ -295,6 +424,7 @@ export function sendHiveMessage(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target, message, wait, timeout_sec: timeoutSec }),
+    timeoutMs: Math.max(25_000, (timeoutSec + 15) * 1000),
   });
 }
 
@@ -487,10 +617,12 @@ export function execHiveCommand(req: {
   cwd?: string;
   timeout_sec?: number;
 }): Promise<HiveExecResponseDto> {
+  const sec = req.timeout_sec ?? 60;
   return requestJson<HiveExecResponseDto>('/api/hive/exec', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
+    timeoutMs: Math.max(25_000, (sec + 20) * 1000),
   });
 }
 
@@ -507,7 +639,6 @@ export interface ProviderConfigViewDto {
 }
 
 export interface AnixDefaultsViewDto {
-  provider?: string | null;
   model?: string | null;
   shell?: string | null;
   max_turns?: number | null;
@@ -516,7 +647,6 @@ export interface AnixDefaultsViewDto {
 }
 
 export interface AnixCompactViewDto {
-  provider?: string | null;
   model?: string | null;
   prompt?: string | null;
   prompt_file?: string | null;
@@ -841,6 +971,11 @@ export interface NodeDescribeSchemaDto {
   arch: string;
   supports_chat: boolean;
   supports_tool_direct?: boolean | null;
+  supports_history?: boolean | null;
+  supports_set_model?: boolean | null;
+  model?: string | null;
+  dialect?: string | null;
+  models?: string[];
   labels: Record<string, string>;
   capabilities: string[];
   actions: NodeCapabilityActionDto[];
@@ -903,6 +1038,7 @@ export function invokeHiveNodeTool(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool, args, timeout_sec: timeoutSec }),
+      timeoutMs: Math.max(25_000, (timeoutSec + 15) * 1000),
     },
   );
 }
@@ -923,6 +1059,7 @@ export function sendHiveNodeChat(
         target_cap: targetCap || null,
         timeout_sec: timeoutSec,
       }),
+      timeoutMs: Math.max(25_000, (timeoutSec + 20) * 1000),
     },
   );
 }
@@ -1021,4 +1158,20 @@ export function pushFleetUpgrade(
     body: JSON.stringify(req),
     timeoutMs: 180_000,
   });
+}
+
+export function fetchNodeUsageStats(
+  nodeId: string | null,
+  options?: { rangeDays?: number; includeExternal?: boolean },
+): Promise<NodeUsageStatsDto> {
+  const params = new URLSearchParams();
+  if (options?.rangeDays !== undefined) {
+    params.set('range_days', String(options.rangeDays));
+  }
+  if (options?.includeExternal !== undefined) {
+    params.set('include_external', options.includeExternal ? 'true' : 'false');
+  }
+  const qs = params.toString();
+  const url = `${nodePrefix(nodeId)}/api/usage/stats${qs ? `?${qs}` : ''}`;
+  return requestJson<NodeUsageStatsDto>(url, { timeoutMs: 25_000 });
 }

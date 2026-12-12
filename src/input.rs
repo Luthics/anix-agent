@@ -1264,7 +1264,7 @@ fn compute_completion(
         ("/import", 0, _) => [
             (
                 "all",
-                "Browse all Claude Code, Codex, and Antigravity sessions",
+                "Browse all Claude Code, Codex, Antigravity, and DeepSeek Harness sessions",
             ),
             ("claude", "Browse Claude Code sessions (~/.claude/projects)"),
             ("codex", "Browse Codex CLI sessions (~/.codex/sessions)"),
@@ -1272,6 +1272,7 @@ fn compute_completion(
                 "antigravity",
                 "Browse Antigravity sessions (~/.gemini/antigravity[-cli]/brain)",
             ),
+            ("dsh", "Browse DeepSeek Harness sessions (~/.dsh/sessions)"),
         ]
         .into_iter()
         .filter(|(m, _)| m.starts_with(&q))
@@ -1524,8 +1525,14 @@ fn compute_completion(
             ("codex", "OpenAI Codex via codex-acp", true, false),
             ("gemini", "Gemini CLI ACP mode", true, false),
             (
+                "dsh",
+                "DeepSeek Harness native ACP server (`dsh --profile acp`)",
+                true,
+                false,
+            ),
+            (
                 "load",
-                "Browse & continue an external session natively via ACP session/load",
+                "Browse & continue an external session natively via ACP session/load or session/resume",
                 false,
                 true,
             ),
@@ -1544,7 +1551,7 @@ fn compute_completion(
         ("/acp", 1, Some("load")) => [
             (
                 "all",
-                "Browse all Claude Code, Codex, and Antigravity sessions",
+                "Browse all Claude Code, Codex, Antigravity, and DeepSeek Harness sessions",
             ),
             (
                 "agy",
@@ -1552,6 +1559,7 @@ fn compute_completion(
             ),
             ("claude", "Browse Claude Code sessions (~/.claude/projects)"),
             ("codex", "Browse Codex CLI sessions (~/.codex/sessions)"),
+            ("dsh", "Browse DeepSeek Harness sessions (~/.dsh/sessions)"),
         ]
         .into_iter()
         .filter(|(v, _)| v.starts_with(&q))
@@ -1563,7 +1571,7 @@ fn compute_completion(
             append_space: false,
         })
         .collect(),
-        ("/acp", 1, Some("agy" | "claude" | "codex" | "gemini")) => [(
+        ("/acp", 1, Some("agy" | "claude" | "codex" | "gemini" | "dsh")) => [(
             "load",
             "Open session picker to continue an existing conversation via ACP session/load",
         )]
@@ -2330,7 +2338,7 @@ mod tests {
         assert_eq!(input.text(), "/acp load ");
         let sub = input.completion().expect("chained /acp load sub-menu");
         let labels: Vec<&str> = sub.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, vec!["all", "agy", "claude", "codex"]);
+        assert_eq!(labels, vec!["all", "agy", "claude", "codex", "dsh"]);
 
         // Typing `ag` + Enter submits `/acp load agy`.
         for ch in "ag".chars() {

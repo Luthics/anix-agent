@@ -194,36 +194,36 @@ export function HiveInspector({
   return (
     <>
       {isMobile ? (
-        <div className="dsh-mobile-backdrop" onClick={onClose} aria-hidden="true" />
+        <div className="anix-mobile-backdrop" onClick={onClose} aria-hidden="true" />
       ) : (
         <div
-          className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
+          className={`anix-right-sash${dragging ? ' dragging' : ''}`}
           onMouseDown={() => setDragging(true)}
         />
       )}
       <aside
-        className={`dsh-right-panel dsh-hive-inspector${isMobile ? ' mobile-sheet' : ''}`}
+        className={`anix-right-panel anix-hive-inspector${isMobile ? ' mobile-sheet' : ''}`}
         style={isMobile ? undefined : { width }}
       >
         {isMobile && (
-          <div className="dsh-sheet-handle-row" onClick={onClose}>
-            <span className="dsh-sheet-handle" />
+          <div className="anix-sheet-handle-row" onClick={onClose}>
+            <span className="anix-sheet-handle" />
           </div>
         )}
 
         {/* Section 1: Node Inspector */}
-        <div className="dsh-hive-sec dsh-hive-sec-node">
-          <div className="dsh-hive-sec-head">
+        <div className="anix-hive-sec anix-hive-sec-node">
+          <div className="anix-hive-sec-head">
             <span>Node Inspector</span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               {selectedNode && (
-                <span className={`dsh-hive-badge ${selectedNode.online ? 'ok' : 'err'}`}>
+                <span className={`anix-hive-badge ${selectedNode.online ? 'ok' : 'err'}`}>
                   {selectedIsLight ? 'IOT' : selectedNode.kind.toUpperCase()} ·{' '}
                   {selectedNode.online ? 'ONLINE' : 'OFFLINE'}
                 </span>
               )}
               {isMobile && (
-                <button type="button" className="dsh-icon-btn" onClick={onClose} title="Close">
+                <button type="button" className="anix-icon-btn" onClick={onClose} title="Close">
                   <X size={15} />
                 </button>
               )}
@@ -231,10 +231,10 @@ export function HiveInspector({
           </div>
 
         {!selectedNode ? (
-          <div className="dsh-hive-muted">Click any node in the honeycomb graph to inspect.</div>
+          <div className="anix-hive-muted">Click any node in the honeycomb graph to inspect.</div>
         ) : (
           <>
-            <div className="dsh-hive-kv">
+            <div className="anix-hive-kv">
               <span className="k">ID</span>
               <span className="v">{selectedNode.id}</span>
 
@@ -259,12 +259,14 @@ export function HiveInspector({
                   <span className="v">{fmtUptime(selectedNode.uptime_ms)}</span>
                 </>
               )}
-              {selectedNode.ewma_latency_ms != null && (
-                <>
-                  <span className="k">Latency</span>
-                  <span className="v">{Math.round(selectedNode.ewma_latency_ms)} ms</span>
-                </>
-              )}
+              {selectedNode.ewma_latency_ms != null &&
+                selectedNode.ewma_latency_ms > 0 &&
+                (selectedNode.successes > 0 || Math.abs(selectedNode.ewma_latency_ms - 500) > 0.5) && (
+                  <>
+                    <span className="k">Latency</span>
+                    <span className="v">{Math.round(selectedNode.ewma_latency_ms)} ms</span>
+                  </>
+                )}
               {(selectedNode.successes > 0 || selectedNode.failures > 0) && (
                 <>
                   <span className="k">OK / Fail</span>
@@ -276,11 +278,11 @@ export function HiveInspector({
             </div>
 
             {/* Action buttons */}
-            <div className="dsh-hive-node-actions">
+            <div className="anix-hive-node-actions">
               {selectedNode.kind === 'gateway' && selectedIsLight && (
                 <button
                   type="button"
-                  className="dsh-hive-btn primary"
+                  className="anix-hive-btn primary"
                   onClick={() => onChatOnNode(selectedNode.id)}
                 >
                   <Cpu size={12} />
@@ -291,7 +293,7 @@ export function HiveInspector({
                 <>
                   <button
                     type="button"
-                    className="dsh-hive-btn primary"
+                    className="anix-hive-btn primary"
                     onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
                   >
                     <MessageSquare size={12} />
@@ -299,7 +301,7 @@ export function HiveInspector({
                   </button>
                   <button
                     type="button"
-                    className="dsh-hive-btn"
+                    className="anix-hive-btn"
                     onClick={() => onConfigureNode(selectedNode.is_local ? null : selectedNode.id)}
                   >
                     <Settings size={12} />
@@ -309,7 +311,7 @@ export function HiveInspector({
               )}
               <button
                 type="button"
-                className="dsh-hive-btn"
+                className="anix-hive-btn"
                 onClick={() => setSendTarget(`peer://${selectedNode.id}`)}
               >
                 Ping Peer
@@ -317,7 +319,7 @@ export function HiveInspector({
               {canStopSpawnedAgent && (
                 <button
                   type="button"
-                  className="dsh-hive-btn danger"
+                  className="anix-hive-btn danger"
                   disabled={stoppingId === selectedNode.id}
                   onClick={() => void handleStopAgent()}
                 >
@@ -329,14 +331,14 @@ export function HiveInspector({
 
             {/* Capabilities pills */}
             {selectedNode.capabilities.length > 0 && (
-              <div className="dsh-hive-caps">
+              <div className="anix-hive-caps">
                 {selectedNode.capabilities.map((cap) => {
                   const isNotify = cap.startsWith('notify.') || cap.startsWith('im.');
                   return (
                     <button
                       key={cap}
                       type="button"
-                      className={`dsh-hive-cap-pill${isNotify ? ' notify' : ''}`}
+                      className={`anix-hive-cap-pill${isNotify ? ' notify' : ''}`}
                       title={`Click to target cap://${cap}`}
                       onClick={() => setSendTarget(`cap://${cap}`)}
                     >
@@ -349,19 +351,19 @@ export function HiveInspector({
 
             {/* Pheromone weights */}
             {pheromones.length > 0 && (
-              <div className="dsh-hive-pheromones">
-                <div className="dsh-hive-subhead">Pheromone Weights (φ)</div>
+              <div className="anix-hive-pheromones">
+                <div className="anix-hive-subhead">Pheromone Weights (φ)</div>
                 {pheromones.slice(0, 6).map(([cap, weight]) => {
                   const pct = Math.max(4, Math.min(100, Math.round(weight * 100)));
                   return (
-                    <div key={cap} className="dsh-hive-ph-row">
-                      <span className="dsh-hive-ph-cap" title={cap}>
+                    <div key={cap} className="anix-hive-ph-row">
+                      <span className="anix-hive-ph-cap" title={cap}>
                         {cap}
                       </span>
-                      <div className="dsh-hive-ph-bar">
-                        <div className="dsh-hive-ph-fill" style={{ width: `${pct}%` }} />
+                      <div className="anix-hive-ph-bar">
+                        <div className="anix-hive-ph-fill" style={{ width: `${pct}%` }} />
                       </div>
-                      <span className="dsh-hive-ph-val">{weight.toFixed(2)}</span>
+                      <span className="anix-hive-ph-val">{weight.toFixed(2)}</span>
                     </div>
                   );
                 })}
@@ -372,12 +374,12 @@ export function HiveInspector({
       </div>
 
       {/* Section 2: Quick Remote Exec / Route Tester */}
-      <div className="dsh-hive-sec">
-        <div className="dsh-hive-sec-head" style={{ justifyContent: 'space-between' }}>
+      <div className="anix-hive-sec">
+        <div className="anix-hive-sec-head" style={{ justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', gap: 6 }}>
             <button
               type="button"
-              className={`dsh-hive-btn${toolMode === 'exec' ? ' primary' : ''}`}
+              className={`anix-hive-btn${toolMode === 'exec' ? ' primary' : ''}`}
               style={{ padding: '2px 8px', fontSize: 11 }}
               onClick={() => setToolMode('exec')}
             >
@@ -386,7 +388,7 @@ export function HiveInspector({
             </button>
             <button
               type="button"
-              className={`dsh-hive-btn${toolMode === 'route' ? ' primary' : ''}`}
+              className={`anix-hive-btn${toolMode === 'route' ? ' primary' : ''}`}
               style={{ padding: '2px 8px', fontSize: 11 }}
               onClick={() => setToolMode('route')}
             >
@@ -402,11 +404,11 @@ export function HiveInspector({
         </div>
 
         {toolMode === 'exec' ? (
-          <div className="dsh-hive-send-form">
-            <div className="dsh-hive-send-row">
+          <div className="anix-hive-send-form">
+            <div className="anix-hive-send-row">
               <input
                 type="text"
-                className="dsh-modal-input dsh-hive-input"
+                className="anix-modal-input anix-hive-input"
                 placeholder="Command (e.g. cargo test --workspace)"
                 value={execCmd}
                 onChange={(e) => setExecCmd(e.target.value)}
@@ -416,7 +418,7 @@ export function HiveInspector({
               />
               <button
                 type="button"
-                className="dsh-hive-btn primary"
+                className="anix-hive-btn primary"
                 disabled={execRunning || !execCmd.trim() || !selectedNode}
                 onClick={() => void handleExec()}
               >
@@ -426,7 +428,7 @@ export function HiveInspector({
             </div>
             <input
               type="text"
-              className="dsh-modal-input dsh-hive-input"
+              className="anix-modal-input anix-hive-input"
               placeholder="Optional working dir (cwd)…"
               value={execCwd}
               onChange={(e) => setExecCwd(e.target.value)}
@@ -457,7 +459,7 @@ export function HiveInspector({
                     <span style={{ opacity: 0.7 }}>{execResult.duration_ms}ms</span>
                   )}
                 </div>
-                <pre className="dsh-hive-send-result" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                <pre className="anix-hive-send-result" style={{ maxHeight: 180, overflowY: 'auto' }}>
                   {[execResult.stdout, execResult.stderr, execResult.error]
                     .filter((s) => s && s.length > 0)
                     .join('\n') || '(no output)'}
@@ -466,18 +468,18 @@ export function HiveInspector({
             )}
           </div>
         ) : (
-          <div className="dsh-hive-send-form">
-            <div className="dsh-hive-send-row">
+          <div className="anix-hive-send-form">
+            <div className="anix-hive-send-row">
               <input
                 type="text"
-                className="dsh-modal-input dsh-hive-input"
+                className="anix-modal-input anix-hive-input"
                 placeholder="peer://<node> or cap://..."
                 value={sendTarget}
                 onChange={(e) => setSendTarget(e.target.value)}
               />
               <button
                 type="button"
-                className="dsh-hive-btn primary"
+                className="anix-hive-btn primary"
                 disabled={sending || !sendTarget.trim() || !sendBody.trim()}
                 onClick={() => void handleSend()}
               >
@@ -487,46 +489,46 @@ export function HiveInspector({
             </div>
             <textarea
               rows={2}
-              className="dsh-modal-input dsh-hive-textarea"
+              className="anix-modal-input anix-hive-textarea"
               placeholder="Message payload…"
               value={sendBody}
               onChange={(e) => setSendBody(e.target.value)}
             />
-            {sendResult !== null && <pre className="dsh-hive-send-result">{sendResult}</pre>}
+            {sendResult !== null && <pre className="anix-hive-send-result">{sendResult}</pre>}
           </div>
         )}
       </div>
 
       {/* Section 3: Live Mesh Events */}
-      <div className="dsh-hive-events">
-        <div className="dsh-hive-sec-head">
+      <div className="anix-hive-events">
+        <div className="anix-hive-sec-head">
           <span>Live Mesh Events</span>
-          <span className="dsh-hive-ev-count">{mesh?.events.length ?? 0}</span>
+          <span className="anix-hive-ev-count">{mesh?.events.length ?? 0}</span>
         </div>
 
         {(mesh?.events ?? []).length === 0 ? (
-          <div className="dsh-hive-muted">
+          <div className="anix-hive-muted">
             No routing events yet. Send a routed envelope to watch hops pulse in real time.
           </div>
         ) : (
-          <div className="dsh-hive-ev-list">
+          <div className="anix-hive-ev-list">
             {(mesh?.events ?? []).map((ev) => (
               <button
                 key={`${ev.node_id}-${ev.seq}-${ev.ts_ms}`}
                 type="button"
-                className="dsh-hive-ev-row"
+                className="anix-hive-ev-row"
                 onClick={() => handleEventClick(ev)}
               >
-                <div className="dsh-hive-ev-head">
-                  <span className={`dsh-hive-ev-tag ${ev.kind}`}>{ev.kind}</span>
-                  <span className="dsh-hive-ev-node">
+                <div className="anix-hive-ev-head">
+                  <span className={`anix-hive-ev-tag ${ev.kind}`}>{ev.kind}</span>
+                  <span className="anix-hive-ev-node">
                     {ev.node_id}
                     {ev.peer_id ? ` → ${ev.peer_id}` : ''}
                   </span>
-                  <span className="dsh-hive-ev-time">{fmtTime(ev.ts_ms)}</span>
+                  <span className="anix-hive-ev-time">{fmtTime(ev.ts_ms)}</span>
                 </div>
-                <div className="dsh-hive-ev-target">{ev.target}</div>
-                {ev.detail && <div className="dsh-hive-ev-detail">{ev.detail}</div>}
+                <div className="anix-hive-ev-target">{ev.target}</div>
+                {ev.detail && <div className="anix-hive-ev-detail">{ev.detail}</div>}
               </button>
             ))}
           </div>

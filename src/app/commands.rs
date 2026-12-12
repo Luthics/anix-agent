@@ -2177,6 +2177,7 @@ impl Workbench {
                             ImportSource::Claude => ImportTab::Claude,
                             ImportSource::Codex => ImportTab::Codex,
                             ImportSource::Antigravity => ImportTab::Antigravity,
+                            ImportSource::Dsh => ImportTab::Dsh,
                         };
                         return self.open_acp_load_overlay(terminal, tab);
                     }
@@ -2221,6 +2222,7 @@ impl Workbench {
                     ImportSource::Claude => ImportTab::Claude,
                     ImportSource::Codex => ImportTab::Codex,
                     ImportSource::Antigravity => ImportTab::Antigravity,
+                    ImportSource::Dsh => ImportTab::Dsh,
                 })
                 .unwrap_or(ImportTab::All);
             return self.open_acp_load_overlay(terminal, tab);
@@ -2357,6 +2359,7 @@ impl Workbench {
                 ImportSource::Claude => ImportTab::Claude,
                 ImportSource::Codex => ImportTab::Codex,
                 ImportSource::Antigravity => ImportTab::Antigravity,
+                ImportSource::Dsh => ImportTab::Dsh,
             };
             return self.open_import_overlay(terminal, tab);
         }

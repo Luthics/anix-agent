@@ -190,28 +190,28 @@ export function InspectorPanel({
   return (
     <>
       {isMobile ? (
-        <div className="dsh-mobile-backdrop" onClick={onClose} aria-hidden="true" />
+        <div className="anix-mobile-backdrop" onClick={onClose} aria-hidden="true" />
       ) : (
         <div
-          className={`dsh-right-sash${dragging ? ' dragging' : ''}`}
+          className={`anix-right-sash${dragging ? ' dragging' : ''}`}
           onMouseDown={() => setDragging(true)}
         />
       )}
       <aside
-        className={`dsh-right-panel${isMobile ? ' mobile-sheet' : ''}`}
+        className={`anix-right-panel${isMobile ? ' mobile-sheet' : ''}`}
         style={isMobile ? undefined : { width }}
       >
         {isMobile && (
-          <div className="dsh-sheet-handle-row" onClick={onClose}>
-            <span className="dsh-sheet-handle" />
+          <div className="anix-sheet-handle-row" onClick={onClose}>
+            <span className="anix-sheet-handle" />
           </div>
         )}
-        <div className="dsh-dock-strip">
-          <div className="dsh-dock-tabs">
+        <div className="anix-dock-strip">
+          <div className="anix-dock-tabs">
             {snapshot?.capabilities.supports_wal_tree && (
               <button
                 type="button"
-                className={`dsh-dock-tab${tab === 'tree' ? ' active' : ''}`}
+                className={`anix-dock-tab${tab === 'tree' ? ' active' : ''}`}
                 onClick={() => onChangeTab('tree')}
               >
                 <GitBranch size={13} />
@@ -220,7 +220,7 @@ export function InspectorPanel({
             )}
             <button
               type="button"
-              className={`dsh-dock-tab${tab === 'diff' ? ' active' : ''}`}
+              className={`anix-dock-tab${tab === 'diff' ? ' active' : ''}`}
               onClick={() => onChangeTab('diff')}
             >
               <FileDiff size={13} />
@@ -228,7 +228,7 @@ export function InspectorPanel({
             </button>
             <button
               type="button"
-              className={`dsh-dock-tab${tab === 'info' ? ' active' : ''}`}
+              className={`anix-dock-tab${tab === 'info' ? ' active' : ''}`}
               onClick={() => onChangeTab('info')}
             >
               <Activity size={13} />
@@ -236,7 +236,7 @@ export function InspectorPanel({
             </button>
             <button
               type="button"
-              className={`dsh-dock-tab${tab === 'hive' ? ' active' : ''}`}
+              className={`anix-dock-tab${tab === 'hive' ? ' active' : ''}`}
               onClick={() => onChangeTab('hive')}
             >
               <Network size={13} />
@@ -244,10 +244,10 @@ export function InspectorPanel({
             </button>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-            <button type="button" className="dsh-icon-btn" title="Refresh" onClick={refreshCurrent}>
+            <button type="button" className="anix-icon-btn" title="Refresh" onClick={refreshCurrent}>
               <RefreshCw size={14} />
             </button>
-            <button type="button" className="dsh-icon-btn" title="Close panel" onClick={onClose}>
+            <button type="button" className="anix-icon-btn" title="Close panel" onClick={onClose}>
               <X size={15} />
             </button>
           </div>
@@ -258,7 +258,7 @@ export function InspectorPanel({
             <>
               {treeLoading ? (
                 <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
-                  <Loader2 size={16} className="dsh-spin" />
+                  <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !tree || !tree.supported ? (
                 <div style={{ padding: 20, fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
@@ -413,7 +413,7 @@ export function InspectorPanel({
                           {snapshot?.capabilities.supports_rewind && (
                             <button
                               type="button"
-                              className="dsh-btn-ghost"
+                              className="anix-btn-ghost"
                               style={{ height: 26, fontSize: 12, padding: '0 8px' }}
                               onClick={() => onRewindLeaf(selectedNode.id)}
                             >
@@ -424,7 +424,7 @@ export function InspectorPanel({
                           {snapshot?.capabilities.supports_fork && (
                             <button
                               type="button"
-                              className="dsh-btn-ghost"
+                              className="anix-btn-ghost"
                               style={{ height: 26, fontSize: 12, padding: '0 8px' }}
                               onClick={() => onForkLeaf(selectedNode.id)}
                             >
@@ -460,7 +460,7 @@ export function InspectorPanel({
             <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
               {diffLoading ? (
                 <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
-                  <Loader2 size={16} className="dsh-spin" />
+                  <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !diff || !diff.is_git_repo ? (
                 <div style={{ fontSize: 13, color: 'var(--dsw-alias-label-tertiary)' }}>
@@ -474,10 +474,10 @@ export function InspectorPanel({
                 diff.files.map((f) => {
                   const isOpen = Boolean(openDiffFiles[f.path]);
                   return (
-                    <div key={f.path} className="dsh-diff-card">
+                    <div key={f.path} className="anix-diff-card">
                       <button
                         type="button"
-                        className="dsh-diff-head"
+                        className="anix-diff-head"
                         onClick={() =>
                           setOpenDiffFiles((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
                         }
@@ -507,7 +507,7 @@ export function InspectorPanel({
                         </span>
                       </button>
                       {isOpen && f.diff && (
-                        <div className="dsh-diff-lines">
+                        <div className="anix-diff-lines">
                           {f.diff.split('\n').map((line, i) => {
                             const cls =
                               line.startsWith('+') && !line.startsWith('+++')
@@ -518,7 +518,7 @@ export function InspectorPanel({
                                     ? ' hunk'
                                     : '';
                             return (
-                              <div key={i} className={`dsh-diff-line${cls}`}>
+                              <div key={i} className={`anix-diff-line${cls}`}>
                                 {line || ' '}
                               </div>
                             );
@@ -536,7 +536,7 @@ export function InspectorPanel({
             <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
               {ctxLoading ? (
                 <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
-                  <Loader2 size={16} className="dsh-spin" />
+                  <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : (
                 <>
@@ -562,7 +562,7 @@ export function InspectorPanel({
 
                       {ctxInfo.context_known !== false && ctxInfo.max_tokens > 0 && (
                         ctxInfo.supported ? (
-                          <div className="dsh-ctx-bar">
+                          <div className="anix-ctx-bar">
                             {[
                               ['var(--dsw-alias-chart-system)', ctxInfo.system_tokens],
                               [
@@ -581,7 +581,7 @@ export function InspectorPanel({
                             })}
                           </div>
                         ) : (
-                          <div className="dsh-ctx-bar">
+                          <div className="anix-ctx-bar">
                             <div
                               style={{
                                 width: `${Math.min(100, (ctxInfo.active_tokens / ctxInfo.max_tokens) * 100)}%`,
@@ -708,7 +708,7 @@ export function InspectorPanel({
                         {parentId && (
                           <button
                             type="button"
-                            className="dsh-starter-pill"
+                            className="anix-starter-pill"
                             style={{ alignSelf: 'flex-start', fontSize: 12 }}
                             onClick={() => onSelectSession?.(parentId)}
                           >
@@ -830,7 +830,7 @@ export function InspectorPanel({
                       <div style={{ fontSize: 13, fontWeight: 500 }}>Spawn Parallel Worker</div>
                       <input
                         type="text"
-                        className="dsh-modal-input"
+                        className="anix-modal-input"
                         style={{ height: 34, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12.5 }}
                         placeholder="Optional initial task prompt…"
                         value={spawnPrompt}
@@ -856,7 +856,7 @@ export function InspectorPanel({
                       </div>
                       <button
                         type="button"
-                        className="dsh-btn-ghost"
+                        className="anix-btn-ghost"
                         style={{ height: 32, width: '100%' }}
                         onClick={() => {
                           onSpawnWorker(spawnPrompt.trim(), spawnWorktree, spawnFork);
@@ -877,7 +877,7 @@ export function InspectorPanel({
             <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
               {hiveLoading && !hiveStatus ? (
                 <div style={{ padding: 28, textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>
-                  <Loader2 size={16} className="dsh-spin" />
+                  <Loader2 size={16} className="anix-spin" />
                 </div>
               ) : !hiveStatus?.enabled ? (
                 <div
@@ -918,7 +918,7 @@ export function InspectorPanel({
                       {onOpenFullHive && (
                         <button
                           type="button"
-                          className="dsh-btn-ghost"
+                          className="anix-btn-ghost"
                           style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
                           onClick={onOpenFullHive}
                         >
@@ -926,9 +926,75 @@ export function InspectorPanel({
                         </button>
                       )}
                     </div>
-                    <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)' }}>
-                      anixh://{hiveStatus.advertise}
+                    <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}>
+                      {(() => {
+                        const adv = hiveStatus.advertise || hiveStatus.topology?.advertise || '';
+                        if (!adv || adv.startsWith('local://')) {
+                          return 'direct: none (outbound · relay only)';
+                        }
+                        return adv.includes('://') ? adv : `anixh://${adv}`;
+                      })()}
                     </div>
+                    {(() => {
+                      const relays = hiveStatus.topology?.relays ?? [];
+                      if (relays.length > 0) {
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2 }}>
+                            {relays.map((r) => {
+                              const label = r.advertise_url || r.url;
+                              return (
+                                <div
+                                  key={r.url}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 6,
+                                    fontSize: 11,
+                                    fontFamily: 'var(--ds-font-family-code)',
+                                    color: 'var(--dsw-alias-label-tertiary)',
+                                  }}
+                                  title={r.advertise_url ? `${r.url} → ${r.advertise_url}` : r.url}
+                                >
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    <span
+                                      style={{
+                                        width: 6,
+                                        height: 6,
+                                        borderRadius: 999,
+                                        flex: 'none',
+                                        background: r.connected
+                                          ? 'var(--dsw-alias-state-success-primary)'
+                                          : 'var(--dsw-alias-state-error-primary)',
+                                      }}
+                                    />
+                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                      relay: {label}
+                                    </span>
+                                  </span>
+                                  <span style={{ flex: 'none' }}>
+                                    {r.connected
+                                      ? r.rtt_ms != null
+                                        ? `${r.rtt_ms}ms`
+                                        : 'ok'
+                                      : 'offline'}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      }
+                      if (hiveStatus.topology?.relay_url) {
+                        return (
+                          <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code)', fontSize: 11 }}>
+                            relay: {hiveStatus.topology.relay_url}{' '}
+                            ({hiveStatus.topology.relay_connected ? 'connected' : 'offline'})
+                          </div>
+                        );
+                      }
+                      return null;
+                    })()}
                     <div style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5 }}>
                       peers: {hiveStatus.topology?.peers.length ?? 0} · inflight: {hiveStatus.topology?.inflight ?? 0} · caps: {(hiveStatus.topology?.capabilities ?? []).join(', ') || 'none'}
                     </div>
@@ -967,7 +1033,11 @@ export function InspectorPanel({
                           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 500 }}>
                             <span>{p.id}</span>
                             <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
-                              {p.scheme} · {Math.round(p.ewma_latency_ms)}ms
+                              {p.scheme}
+                              {p.ewma_latency_ms > 0 &&
+                              (p.successes > 0 || Math.abs(p.ewma_latency_ms - 500) > 0.5)
+                                ? ` · ${Math.round(p.ewma_latency_ms)}ms`
+                                : ''}
                             </span>
                           </div>
                           <div style={{ color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--ds-font-family-code)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -995,7 +1065,7 @@ export function InspectorPanel({
                     <div style={{ fontSize: 12.5, fontWeight: 500 }}>Send Routed Envelope</div>
                     <input
                       type="text"
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
                       placeholder={`peer://${hiveStatus.node_id} or cap://...`}
                       value={hiveTarget}
@@ -1003,7 +1073,7 @@ export function InspectorPanel({
                     />
                     <input
                       type="text"
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ height: 32, borderRadius: 'var(--dsw-radius-sm)', fontSize: 12 }}
                       placeholder="Message body…"
                       value={hiveMessage}
@@ -1011,7 +1081,7 @@ export function InspectorPanel({
                     />
                     <button
                       type="button"
-                      className="dsh-btn-ghost"
+                      className="anix-btn-ghost"
                       disabled={hiveSending || !hiveTarget.trim() || !hiveMessage.trim()}
                       style={{ height: 32, width: '100%' }}
                       onClick={() => {

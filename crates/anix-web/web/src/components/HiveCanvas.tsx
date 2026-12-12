@@ -13,9 +13,11 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
+import { type DisplayPrefs, hiveWindowShortLabel } from '../hooks/useDisplayPrefs';
 import type { EdgePulse, HiveSseStatus } from '../hooks/useHiveMesh';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshEdge, GlobalMeshNode, GlobalMeshView, SessionListItem } from '../types';
@@ -45,6 +47,8 @@ interface HiveCanvasProps {
   onOpenNotifications: () => void;
   onOpenCommandPalette: () => void;
   onChatOnNode: (nodeId: string | null) => void;
+  displayPrefs: DisplayPrefs;
+  onOpenDisplaySettings: () => void;
 }
 
 interface Point {
@@ -60,7 +64,6 @@ interface HoveredAgentTooltip {
 }
 
 const POS_STORAGE_KEY = 'anix.hive.positions.v2';
-const MAX_VISIBLE_AGENTS_PER_NODE = 12;
 
 // Honeycomb orbital slots around a host hexagon (avoiding bottom +90deg where the nameplate sits)
 const AGENT_RING1_ANGLES_DEG = [-90, -142, -38, -172, -8, 152];
@@ -223,13 +226,13 @@ function formatHostSubtitle(node: GlobalMeshNode): string {
 
 function agentAccentColor(agent: SessionListItem): string {
   if (agent.has_pending_approval || agent.has_pending_elicitation) {
-    return 'var(--dsh-hive-rose)';
+    return 'var(--anix-hive-rose)';
   }
   const p = (agent.acp_profile || '').toLowerCase();
-  if (p === 'agy') return 'var(--dsh-hive-cyan)';
-  if (p === 'codex') return 'var(--dsh-hive-emerald)';
-  if (p) return 'var(--dsh-hive-violet)';
-  return 'var(--dsh-hive-amber)';
+  if (p === 'agy') return 'var(--anix-hive-cyan)';
+  if (p === 'codex') return 'var(--anix-hive-emerald)';
+  if (p) return 'var(--anix-hive-violet)';
+  return 'var(--anix-hive-amber)';
 }
 
 function agentMonogram(agent: SessionListItem): string {
@@ -257,9 +260,32 @@ function agentOrbitOffset(idx: number): Point {
     const rad = (AGENT_RING1_ANGLES_DEG[idx] * Math.PI) / 180;
     return { x: Math.cos(rad) * 62, y: Math.sin(rad) * 62 };
   }
-  const r2Idx = (idx - AGENT_RING1_ANGLES_DEG.length) % AGENT_RING2_ANGLES_DEG.length;
-  const rad = (AGENT_RING2_ANGLES_DEG[r2Idx] * Math.PI) / 180;
-  return { x: Math.cos(rad) * 88, y: Math.sin(rad) * 88 };
+  const r2Offset = idx - AGENT_RING1_ANGLES_DEG.length;
+  if (r2Offset < AGENT_RING2_ANGLES_DEG.length) {
+    const rad = (AGENT_RING2_ANGLES_DEG[r2Offset] * Math.PI) / 180;
+    return { x: Math.cos(rad) * 88, y: Math.sin(rad) * 88 };
+  }
+  // Dynamically expand concentric outer rings so arbitrary agent counts never overlap
+  // while keeping a clean bottom corridor around +90deg for the host nameplate.
+  let rem = r2Offset - AGENT_RING2_ANGLES_DEG.length;
+  let ring = 0;
+  const arcStartDeg = -205;
+  const arcSpanDeg = 250;
+  while (true) {
+    const radius = 114 + ring * 26;
+    const arcLen = ((arcSpanDeg * Math.PI) / 180) * radius;
+    const capacity = Math.max(8, Math.floor(arcLen / 30));
+    if (rem < capacity) {
+      const deg =
+        capacity <= 1
+          ? -90
+          : arcStartDeg + (rem * arcSpanDeg) / (capacity - 1);
+      const rad = (deg * Math.PI) / 180;
+      return { x: Math.cos(rad) * radius, y: Math.sin(rad) * radius };
+    }
+    rem -= capacity;
+    ring += 1;
+  }
 }
 
 interface RenderedEdge {
@@ -306,6 +332,8 @@ export function HiveCanvas({
   onOpenNotifications,
   onOpenCommandPalette,
   onChatOnNode,
+  displayPrefs,
+  onOpenDisplaySettings,
 }: HiveCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -373,6 +401,8 @@ export function HiveCanvas({
     };
   }, [pickerOpen, selectedNodeId, onSelectNode]);
 
+  const didInitialFitRef = useRef(false);
+
   // Fill in positions for any newly discovered nodes without disturbing dragged nodes
   useEffect(() => {
     if (!mesh || mesh.nodes.length === 0) return;
@@ -388,6 +418,63 @@ export function HiveCanvas({
       return merged;
     });
   }, [mesh]);
+
+  // Auto-fit once on initial mount when nodes fall outside the viewport (essential on mobile
+  // or when restoring desktop positions on a narrower screen).
+  useEffect(() => {
+    if (didInitialFitRef.current || !mesh || mesh.nodes.length === 0) return;
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return;
+    const allPlaced = mesh.nodes.every((n) => Boolean(positions[n.id]));
+    if (!allPlaced) return;
+    didInitialFitRef.current = true;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of mesh.nodes) {
+      const p = positions[n.id];
+      if (!p) continue;
+      minX = Math.min(minX, p.x - 105);
+      maxX = Math.max(maxX, p.x + 105);
+      minY = Math.min(minY, p.y - 95);
+      maxY = Math.max(maxY, p.y + 95);
+    }
+    const overflows = minX < 0 || maxX > rect.width || minY < 0 || maxY > rect.height;
+    if (overflows) {
+      const bw = Math.max(maxX - minX, 220);
+      const bh = Math.max(maxY - minY, 180);
+      const scale = Math.max(
+        0.22,
+        Math.min(1.15, Math.min((rect.width - 48) / bw, (rect.height - 96) / bh)),
+      );
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      setViewport({
+        x: rect.width / 2 - cx * scale,
+        y: rect.height / 2 - cy * scale,
+        scale,
+      });
+    }
+  }, [mesh, positions]);
+
+  const zoomAroundCenter = useCallback((factor: number) => {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    setViewport((v) => {
+      const nextScale = Math.max(0.2, Math.min(2.4, +(v.scale * factor).toFixed(2)));
+      if (!rect || rect.width === 0 || rect.height === 0) {
+        return { ...v, scale: nextScale };
+      }
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      const ratio = nextScale / v.scale;
+      return {
+        x: cx - (cx - v.x) * ratio,
+        y: cy - (cy - v.y) * ratio,
+        scale: nextScale,
+      };
+    });
+  }, []);
 
   const handleResetLayout = useCallback(() => {
     if (!mesh) return;
@@ -763,7 +850,7 @@ export function HiveCanvas({
           d: straightAB.d,
           lx: straightAB.lx,
           ly: straightAB.ly,
-          stroke: hasRelay ? 'var(--dsh-hive-violet)' : 'var(--dsh-hive-amber)',
+          stroke: hasRelay ? 'var(--anix-hive-violet)' : 'var(--anix-hive-amber)',
           isRelay: hasRelay,
           isFocused: false,
           isDimmed: selectedNodeId !== null && !isHi,
@@ -781,17 +868,25 @@ export function HiveCanvas({
 
       const outIsRelay = outEdge?.scheme === 'anixr';
       const inIsRelay = inEdge?.scheme === 'anixr';
-      const symmetric = Boolean(outEdge && inEdge && outIsRelay === inIsRelay);
+      const touchesLightNode =
+        isLightNode(nodeMap.get(selectedNodeId)) || isLightNode(nodeMap.get(peerId));
+      const symmetricLightRelay =
+        touchesLightNode &&
+        ((Boolean(outEdge) && !inEdge && outIsRelay) ||
+          (Boolean(inEdge) && !outEdge && inIsRelay));
+      const symmetric =
+        Boolean(outEdge && inEdge && outIsRelay === inIsRelay) || symmetricLightRelay;
 
-      if (symmetric && outEdge && inEdge) {
+      if (symmetric && (outEdge || inEdge)) {
         const geom = buildLine(selectedNodeId, peerId, 0, -10);
         if (!geom) continue;
-        const isRelay = outIsRelay;
-        const rttEdge = isMeasuredLatency(outEdge)
-          ? outEdge
-          : isMeasuredLatency(inEdge)
-            ? inEdge
-            : undefined;
+        const isRelay = outEdge ? outIsRelay : inIsRelay;
+        const rttEdge =
+          outEdge && isMeasuredLatency(outEdge)
+            ? outEdge
+            : inEdge && isMeasuredLatency(inEdge)
+              ? inEdge
+              : undefined;
         const latStr = rttEdge ? ` · ${Math.round(rttEdge.ewma_latency_ms)}ms` : '';
         const label = `⇄ ${isRelay ? 'relay' : 'direct'}${latStr}`;
         const isHi =
@@ -804,7 +899,7 @@ export function HiveCanvas({
           d: geom.d,
           lx: geom.lx,
           ly: geom.ly,
-          stroke: isRelay ? 'var(--dsh-hive-violet)' : 'var(--dsh-hive-amber)',
+          stroke: isRelay ? 'var(--anix-hive-violet)' : 'var(--anix-hive-amber)',
           isRelay,
           isFocused: true,
           isDimmed: false,
@@ -832,7 +927,7 @@ export function HiveCanvas({
               d: geom.d,
               lx: geom.lx,
               ly: geom.ly,
-              stroke: isRelay ? 'var(--dsh-hive-violet)' : 'var(--dsh-hive-amber)',
+              stroke: isRelay ? 'var(--anix-hive-violet)' : 'var(--anix-hive-amber)',
               isRelay,
               isFocused: true,
               isDimmed: false,
@@ -859,7 +954,7 @@ export function HiveCanvas({
               d: geom.d,
               lx: geom.lx,
               ly: geom.ly,
-              stroke: isRelay ? 'var(--dsh-hive-violet)' : 'var(--dsh-hive-amber)',
+              stroke: isRelay ? 'var(--anix-hive-violet)' : 'var(--anix-hive-amber)',
               isRelay,
               isFocused: true,
               isDimmed: false,
@@ -892,7 +987,7 @@ export function HiveCanvas({
         d: geom.d,
         lx: geom.lx,
         ly: geom.ly,
-        stroke: isChannel ? 'var(--dsh-hive-emerald)' : 'var(--dsh-hive-cyan)',
+        stroke: isChannel ? 'var(--anix-hive-emerald)' : 'var(--anix-hive-cyan)',
         isRelay: false,
         isFocused: selectedNodeId !== null && touchesFocus,
         isDimmed: !touchesFocus,
@@ -936,14 +1031,14 @@ export function HiveCanvas({
   }, [gateways, agentsByNode, pickerQuery, pickerFilter]);
 
   return (
-    <div className="dsh-hive-stage">
+    <div className="anix-hive-stage">
       {/* Top Toolbar (Compact & scales cleanly to 100+ nodes) */}
-      <div className="dsh-hive-toolbar">
-        <div className="dsh-hive-toolbar-left">
+      <div className="anix-hive-toolbar">
+        <div className="anix-hive-toolbar-left">
           {isMobile && (
             <button
               type="button"
-              className="dsh-icon-btn dsh-mobile-menu-btn"
+              className="anix-icon-btn anix-mobile-menu-btn"
               onClick={onOpenMobileMenu}
               aria-label="Open menu"
               title="Sessions & Views"
@@ -951,16 +1046,16 @@ export function HiveCanvas({
               <Menu size={18} />
             </button>
           )}
-          <div className="dsh-hive-title-group">
-            <span className="dsh-hive-hex-badge" aria-hidden="true">
+          <div className="anix-hive-title-group">
+            <span className="anix-hive-hex-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
                 <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" fill="currentColor" fillOpacity="0.16" />
                 <circle cx="12" cy="12" r="2.6" fill="currentColor" />
               </svg>
             </span>
-            <span className="dsh-hive-title">Hive</span>
-            <span className={`dsh-hive-sse-pill ${sseStatus}`}>
-              <span className="dsh-hive-sse-dot" />
+            <span className="anix-hive-title">Hive</span>
+            <span className={`anix-hive-sse-pill ${sseStatus}`}>
+              <span className="anix-hive-sse-dot" />
               {sseStatus === 'live'
                 ? 'Live'
                 : sseStatus === 'connecting'
@@ -971,23 +1066,23 @@ export function HiveCanvas({
             </span>
           </div>
 
-          <div className="dsh-hive-stats">
-            <span className="dsh-hive-stat-pill" title={`${stats.gwOnline} online / ${stats.gwTotal} total gateways`}>
+          <div className="anix-hive-stats">
+            <span className="anix-hive-stat-pill" title={`${stats.gwOnline} online / ${stats.gwTotal} total gateways`}>
               <b>{stats.gwOnline}</b>/{stats.gwTotal} Nodes
             </span>
-            <span className="dsh-hive-stat-pill" title="Active running/open agents across online nodes">
+            <span className="anix-hive-stat-pill" title="Active running/open agents across online nodes">
               <b>{totalActiveAgents}</b> Agents
             </span>
-            <span className="dsh-hive-stat-pill dsh-hide-xs" title="Mesh link summary (Direct P2P / Relay)">
+            <span className="anix-hive-stat-pill anix-hide-xs" title="Mesh link summary (Direct P2P / Relay)">
               <b>{stats.directPairs}</b> Direct · <b>{stats.relayPairs}</b> Relay
             </span>
           </div>
         </div>
 
-        <div className="dsh-hive-toolbar-right">
+        <div className="anix-hive-toolbar-right">
           <button
             type="button"
-            className="dsh-hive-btn primary"
+            className="anix-hive-btn primary"
             disabled={spawnerHosts.length === 0}
             title={
               spawnerHosts.length === 0
@@ -997,42 +1092,42 @@ export function HiveCanvas({
             onClick={onOpenSpawnModal}
           >
             <Plus size={13} />
-            <span className="dsh-hide-xs">Spawn</span>
+            <span className="anix-hide-xs">Spawn</span>
           </button>
 
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="anix-hive-btn"
             onClick={() => onOpenSecurity('nodes')}
             title="Issue Post-Quantum invite ticket & manage node certificates"
           >
             <Link2 size={13} />
-            <span className="dsh-hide-xs">Invite</span>
+            <span className="anix-hide-xs">Invite</span>
           </button>
 
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="anix-hive-btn"
             onClick={onOpenCommandPalette}
             title="Cross-node Command Palette (⌘K / Ctrl+K)"
           >
             <Search size={13} />
-            <span className="dsh-hide-xs">⌘K</span>
+            <span className="anix-hide-xs">⌘K</span>
           </button>
 
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="anix-hive-btn"
             onClick={() => onOpenSecurity('policy')}
             title="Cluster ACL Policy, Certificates & Browser Sessions"
           >
             <ShieldCheck size={13} />
-            <span className="dsh-hide-xs">Security</span>
+            <span className="anix-hide-xs">Security</span>
           </button>
 
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="anix-hive-btn"
             onClick={onOpenNotifications}
             title={
               unreadNotifications > 0
@@ -1067,16 +1162,30 @@ export function HiveCanvas({
 
           <button
             type="button"
-            className="dsh-hive-btn"
-            onClick={onRefresh}
-            title="Refresh federated mesh topology & active agents"
+            className="anix-hive-btn"
+            onClick={onOpenDisplaySettings}
+            title={`Hive Display Settings (window: ${hiveWindowShortLabel(displayPrefs.hiveActiveWindow)} · ${displayPrefs.hiveShowAllAgents ? 'show all' : `max ${displayPrefs.hiveMaxAgentsPerNode}`})`}
+            style={{ gap: 5, padding: '0 8px', width: 'auto', fontSize: 11.5 }}
           >
-            <RefreshCw size={13} className={refreshing ? 'dsh-spin' : undefined} />
+            <SlidersHorizontal size={12.5} />
+            <span className="anix-hide-xs">
+              {hiveWindowShortLabel(displayPrefs.hiveActiveWindow)}
+              {displayPrefs.hiveShowAllAgents ? '' : ` · ≤${displayPrefs.hiveMaxAgentsPerNode}`}
+            </span>
           </button>
 
           <button
             type="button"
-            className="dsh-hive-btn"
+            className="anix-hive-btn"
+            onClick={onRefresh}
+            title="Refresh federated mesh topology & active agents"
+          >
+            <RefreshCw size={13} className={refreshing ? 'anix-spin' : undefined} />
+          </button>
+
+          <button
+            type="button"
+            className="anix-hive-btn"
             onClick={handleFitView}
             title="Fit graph to view"
           >
@@ -1086,7 +1195,7 @@ export function HiveCanvas({
           {isMobile && (
             <button
               type="button"
-              className="dsh-hive-btn"
+              className="anix-hive-btn"
               onClick={onOpenInspector}
               title="Open Node Inspector & Events"
             >
@@ -1096,7 +1205,7 @@ export function HiveCanvas({
 
           <button
             type="button"
-            className="dsh-hive-btn dsh-hide-xs"
+            className="anix-hive-btn anix-hide-xs"
             onClick={handleResetLayout}
             title="Reset honeycomb layout"
           >
@@ -1106,13 +1215,13 @@ export function HiveCanvas({
       </div>
 
       {/* Canvas Area */}
-      <div className="dsh-hive-canvas-wrap" ref={wrapRef}>
+      <div className="anix-hive-canvas-wrap" ref={wrapRef}>
         {/* Scalable Top-Left Floating Command Bar (Searchable Node Picker + Focus Pill — handles 100+ nodes!) */}
-        <div className="dsh-hive-canvas-bar" ref={pickerRef}>
+        <div className="anix-hive-canvas-bar" ref={pickerRef}>
           <div style={{ position: 'relative' }}>
             <button
               type="button"
-              className={`dsh-hive-picker-trigger${pickerOpen ? ' open' : ''}`}
+              className={`anix-hive-picker-trigger${pickerOpen ? ' open' : ''}`}
               onClick={() => setPickerOpen((v) => !v)}
               title="Search and jump to any node in the Hive"
             >
@@ -1122,8 +1231,8 @@ export function HiveCanvas({
             </button>
 
             {pickerOpen && (
-              <div className="dsh-hive-picker-popover">
-                <div className="dsh-hive-picker-search">
+              <div className="anix-hive-picker-popover">
+                <div className="anix-hive-picker-search">
                   <Search size={13} style={{ opacity: 0.6, flex: 'none' }} />
                   <input
                     type="text"
@@ -1135,7 +1244,7 @@ export function HiveCanvas({
                   {pickerQuery && (
                     <button
                       type="button"
-                      className="dsh-hive-picker-clear"
+                      className="anix-hive-picker-clear"
                       onClick={() => setPickerQuery('')}
                       aria-label="Clear filter"
                     >
@@ -1144,7 +1253,7 @@ export function HiveCanvas({
                   )}
                 </div>
 
-                <div className="dsh-hive-picker-tabs">
+                <div className="anix-hive-picker-tabs">
                   <button
                     type="button"
                     className={pickerFilter === 'all' ? 'active' : undefined}
@@ -1168,9 +1277,9 @@ export function HiveCanvas({
                   </button>
                 </div>
 
-                <div className="dsh-hive-picker-list">
+                <div className="anix-hive-picker-list">
                   {filteredPickerGateways.length === 0 ? (
-                    <div className="dsh-hive-picker-empty">No matching nodes</div>
+                    <div className="anix-hive-picker-empty">No matching nodes</div>
                   ) : (
                     filteredPickerGateways.map((gw) => {
                       const isSel = gw.id === selectedNodeId;
@@ -1181,43 +1290,66 @@ export function HiveCanvas({
                       const gwAgents = agentsByNode[gw.id] ?? [];
                       const busyCount = gwAgents.filter((a) => a.is_busy).length;
                       return (
-                        <button
+                        <div
                           key={gw.id}
-                          type="button"
-                          className={`dsh-hive-picker-row${isSel ? ' selected' : ''}`}
+                          role="button"
+                          tabIndex={0}
+                          className={`anix-hive-picker-row${isSel ? ' selected' : ''}`}
                           onClick={() => {
                             onSelectNode(gw.id);
                             centerOnNode(gw.id);
                             setPickerOpen(false);
                           }}
-                          onDoubleClick={() => {
-                            if (gw.is_local) onChangeEntry('');
-                            else if (gw.advertise) onChangeEntry(gw.advertise);
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectNode(gw.id);
+                              centerOnNode(gw.id);
+                              setPickerOpen(false);
+                            }
                           }}
-                          title="Click to focus node · Double-click to switch crawl entry"
+                          title="Click to focus node on canvas"
                         >
-                          <span className={`dsh-hive-dot ${gw.online ? 'ok' : 'err'}`} />
-                          <div className="dsh-hive-picker-row-main">
-                            <div className="dsh-hive-picker-row-name">
+                          <span className={`anix-hive-dot ${gw.online ? 'ok' : 'err'}`} />
+                          <div className="anix-hive-picker-row-main">
+                            <div className="anix-hive-picker-row-name">
                               <span>{gw.id}</span>
-                              {gw.is_local && <span className="dsh-hive-chip-tag">THIS</span>}
+                              {gw.is_local && <span className="anix-hive-chip-tag">THIS</span>}
                               {isEntry && !gw.is_local && (
-                                <span className="dsh-hive-chip-tag">ENTRY</span>
+                                <span className="anix-hive-chip-tag">ENTRY</span>
                               )}
                             </div>
-                            <div className="dsh-hive-picker-row-sub">
+                            <div className="anix-hive-picker-row-sub">
                               {formatOsShort(gw.os)} · {formatHostSubtitle(gw)}
                             </div>
                           </div>
+                          {!isEntry &&
+                            (gw.is_local ||
+                              (Boolean(gw.advertise) &&
+                                !gw.advertise!.startsWith('local://'))) && (
+                            <button
+                              type="button"
+                              className="anix-hive-picker-entry-btn"
+                              title="Use this node as topology crawl entry"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (gw.is_local) onChangeEntry('');
+                                else if (gw.advertise) onChangeEntry(gw.advertise);
+                                setPickerOpen(false);
+                              }}
+                            >
+                              Entry
+                            </button>
+                          )}
                           {gwAgents.length > 0 && (
                             <span
-                              className={`dsh-hive-picker-agent-badge${busyCount > 0 ? ' busy' : ''}`}
+                              className={`anix-hive-picker-agent-badge${busyCount > 0 ? ' busy' : ''}`}
                               title={`${gwAgents.length} active agent(s) (${busyCount} running)`}
                             >
                               {gwAgents.length}
                             </span>
                           )}
-                        </button>
+                        </div>
                       );
                     })
                   )}
@@ -1228,15 +1360,15 @@ export function HiveCanvas({
 
           {/* Focused Node Pill (only visible when focusing a single node) */}
           {selectedNode && (
-            <div className="dsh-hive-focus-pill">
-              <span className={`dsh-hive-dot ${selectedNode.online ? 'ok' : 'err'}`} />
-              <span className="dsh-hive-focus-name">{selectedNode.id}</span>
-              <span className="dsh-hive-focus-meta">
+            <div className="anix-hive-focus-pill">
+              <span className={`anix-hive-dot ${selectedNode.online ? 'ok' : 'err'}`} />
+              <span className="anix-hive-focus-name">{selectedNode.id}</span>
+              <span className="anix-hive-focus-meta">
                 {focusedLinkCount} {focusedLinkCount === 1 ? 'link' : 'links'}
               </span>
               <button
                 type="button"
-                className="dsh-hive-focus-exit"
+                className="anix-hive-focus-exit"
                 onClick={() => onSelectNode(null)}
                 title="Exit focus mode (Esc)"
                 aria-label="Exit focus mode"
@@ -1249,13 +1381,13 @@ export function HiveCanvas({
 
         {/* Crawl errors banner */}
         {mesh && mesh.errors.length > 0 && (
-          <div className="dsh-hive-err-banner">{mesh.errors.slice(0, 2).join(' · ')}</div>
+          <div className="anix-hive-err-banner">{mesh.errors.slice(0, 2).join(' · ')}</div>
         )}
 
         {/* Interactive Honeycomb SVG */}
         <svg
           ref={svgRef}
-          className="dsh-hive-svg"
+          className="anix-hive-svg"
           onPointerDown={handleBgPointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -1272,7 +1404,7 @@ export function HiveCanvas({
               <path
                 d="M24 0 L48 13.86 L48 41.57 M24 0 L0 13.86 L0 41.57"
                 fill="none"
-                stroke="var(--dsh-hive-grid)"
+                stroke="var(--anix-hive-grid)"
                 strokeWidth="1"
               />
             </pattern>
@@ -1285,7 +1417,7 @@ export function HiveCanvas({
               markerHeight="6"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsh-hive-amber)" />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--anix-hive-amber)" />
             </marker>
             <marker
               id="dshArrowRelay"
@@ -1296,7 +1428,7 @@ export function HiveCanvas({
               markerHeight="6"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsh-hive-violet)" />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--anix-hive-violet)" />
             </marker>
             <marker
               id="dshArrowLocal"
@@ -1307,7 +1439,7 @@ export function HiveCanvas({
               markerHeight="5"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsh-hive-cyan)" />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--anix-hive-cyan)" />
             </marker>
             <marker
               id="dshArrowChannel"
@@ -1318,7 +1450,7 @@ export function HiveCanvas({
               markerHeight="5"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsh-hive-emerald)" />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--anix-hive-emerald)" />
             </marker>
           </defs>
 
@@ -1367,7 +1499,7 @@ export function HiveCanvas({
                       strokeWidth={width}
                       markerEnd={item.showArrow ? item.markerEnd : undefined}
                       markerStart={item.showArrow ? item.markerStart : undefined}
-                      className={item.isRelay && !item.isDimmed ? 'dsh-hive-edge-flow' : undefined}
+                      className={item.isRelay && !item.isDimmed ? 'anix-hive-edge-flow' : undefined}
                       strokeDasharray={item.isRelay && item.isDimmed ? '5 6' : undefined}
                     />
                     {item.label && (
@@ -1381,7 +1513,7 @@ export function HiveCanvas({
                           width={labelWidth.toFixed(1)}
                           height="19"
                           rx="9.5"
-                          fill="var(--dsh-hive-node-bg)"
+                          fill="var(--anix-hive-node-bg)"
                           fillOpacity="0.92"
                           stroke={item.stroke}
                           strokeOpacity="0.45"
@@ -1390,7 +1522,7 @@ export function HiveCanvas({
                         <text
                           y="3.5"
                           textAnchor="middle"
-                          className="dsh-hive-edge-pill-text"
+                          className="anix-hive-edge-pill-text"
                           fill={item.stroke}
                         >
                           {item.label}
@@ -1407,12 +1539,12 @@ export function HiveCanvas({
                 if (!pathD) return null;
                 const fill =
                   p.kind === 'reject'
-                    ? 'var(--dsh-hive-rose)'
+                    ? 'var(--anix-hive-rose)'
                     : p.kind === 'complete' || p.kind === 'local_self'
-                      ? 'var(--dsh-hive-emerald)'
+                      ? 'var(--anix-hive-emerald)'
                       : p.kind === 'reroute'
-                        ? 'var(--dsh-hive-violet)'
-                        : 'var(--dsh-hive-amber)';
+                        ? 'var(--anix-hive-violet)'
+                        : 'var(--anix-hive-amber)';
                 return (
                   <g key={p.id}>
                     <circle r="4.5" fill={fill} opacity="0.96">
@@ -1440,17 +1572,20 @@ export function HiveCanvas({
 
                 const stroke = isGw
                   ? node.online
-                    ? 'var(--dsh-hive-amber)'
-                    : 'var(--dsh-hive-rose)'
+                    ? 'var(--anix-hive-amber)'
+                    : 'var(--anix-hive-rose)'
                   : isCh
-                    ? 'var(--dsh-hive-emerald)'
+                    ? 'var(--anix-hive-emerald)'
                     : isSp
-                      ? 'var(--dsh-hive-violet)'
-                      : 'var(--dsh-hive-cyan)';
+                      ? 'var(--anix-hive-violet)'
+                      : 'var(--anix-hive-cyan)';
 
                 const nodeAgents = isGw ? agentsByNode[node.id] ?? [] : [];
-                const visibleAgents = nodeAgents.slice(0, MAX_VISIBLE_AGENTS_PER_NODE);
-                const overflowAgents = Math.max(0, nodeAgents.length - MAX_VISIBLE_AGENTS_PER_NODE);
+                const agentLimit = displayPrefs.hiveShowAllAgents
+                  ? nodeAgents.length
+                  : Math.max(1, displayPrefs.hiveMaxAgentsPerNode);
+                const visibleAgents = nodeAgents.slice(0, agentLimit);
+                const overflowAgents = Math.max(0, nodeAgents.length - visibleAgents.length);
                 const nameplateLabel =
                   node.id.length > 20 ? `${node.id.slice(0, 19)}…` : node.id;
                 const subtitle = formatHostSubtitle(node);
@@ -1462,7 +1597,7 @@ export function HiveCanvas({
                 return (
                   <g
                     key={node.id}
-                    className="dsh-hive-node"
+                    className="anix-hive-node"
                     opacity={isConnectedToFocus ? 1 : 0.28}
                     style={{ transition: 'opacity 180ms ease' }}
                     transform={`translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`}
@@ -1512,7 +1647,7 @@ export function HiveCanvas({
                                 strokeWidth="1.2"
                               />
                               <g
-                                className="dsh-hive-agent-hex"
+                                className="anix-hive-agent-hex"
                                 transform={`translate(${offset.x.toFixed(1)}, ${offset.y.toFixed(1)})`}
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
@@ -1549,19 +1684,19 @@ export function HiveCanvas({
                                     fill="none"
                                     stroke={accent}
                                     strokeWidth="1.8"
-                                    className="dsh-hive-agent-pulse"
+                                    className="anix-hive-agent-pulse"
                                   />
                                 )}
                                 <polygon
                                   points={hexPoints(13.5)}
-                                  fill="var(--dsh-hive-node-bg)"
+                                  fill="var(--anix-hive-node-bg)"
                                   stroke={accent}
                                   strokeWidth={isBusy || needsAttn ? '2' : '1.4'}
                                 />
                                 <text
                                   y="3.2"
                                   textAnchor="middle"
-                                  className="dsh-hive-agent-glyph"
+                                  className="anix-hive-agent-glyph"
                                   fill={accent}
                                 >
                                   {agentMonogram(agent)}
@@ -1574,12 +1709,12 @@ export function HiveCanvas({
                           );
                         })}
 
-                        {/* Overflow mini-hex (+N) when a node has > 12 active agents */}
+                        {/* Overflow mini-hex (+N) when `+N collapse` is enabled in Display settings */}
                         {overflowAgents > 0 && (() => {
-                          const offset = agentOrbitOffset(MAX_VISIBLE_AGENTS_PER_NODE);
+                          const offset = agentOrbitOffset(visibleAgents.length);
                           return (
                             <g
-                              className="dsh-hive-agent-hex"
+                              className="anix-hive-agent-hex"
                               transform={`translate(${offset.x.toFixed(1)}, ${offset.y.toFixed(1)})`}
                               onPointerDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
@@ -1589,14 +1724,14 @@ export function HiveCanvas({
                             >
                               <polygon
                                 points={hexPoints(13)}
-                                fill="var(--dsh-hive-node-bg)"
+                                fill="var(--anix-hive-node-bg)"
                                 stroke="var(--dsw-alias-border-l3)"
                                 strokeWidth="1.2"
                               />
                               <text
                                 y="3.2"
                                 textAnchor="middle"
-                                className="dsh-hive-agent-glyph"
+                                className="anix-hive-agent-glyph"
                                 fill="var(--dsw-alias-label-secondary)"
                               >
                                 +{overflowAgents}
@@ -1619,8 +1754,8 @@ export function HiveCanvas({
                           points={hexPoints(40)}
                           fill={
                             isSelected
-                              ? 'var(--dsh-hive-node-selected-amber)'
-                              : 'var(--dsh-hive-node-bg)'
+                              ? 'var(--anix-hive-node-selected-amber)'
+                              : 'var(--anix-hive-node-bg)'
                           }
                           stroke={stroke}
                           strokeWidth={isSelected ? '2.6' : '2'}
@@ -1636,18 +1771,18 @@ export function HiveCanvas({
                           />
                         )}
 
-                        <text y="-6" textAnchor="middle" className="dsh-hive-node-os" fill={stroke}>
+                        <text y="-6" textAnchor="middle" className="anix-hive-node-os" fill={stroke}>
                           {formatOsShort(node.os)}
                         </text>
-                        <text y="9" textAnchor="middle" className="dsh-hive-node-arch">
+                        <text y="9" textAnchor="middle" className="anix-hive-node-arch">
                           {formatArchShort(node.arch) || 'gw'}
                         </text>
                         {nodeAgents.length > 0 ? (
                           <text
                             y="22"
                             textAnchor="middle"
-                            className="dsh-hive-node-agent-cnt"
-                            fill="var(--dsh-hive-cyan)"
+                            className="anix-hive-node-agent-cnt"
+                            fill="var(--anix-hive-cyan)"
                           >
                             {nodeAgents.length} ag
                           </text>
@@ -1655,8 +1790,8 @@ export function HiveCanvas({
                           <text
                             y="22"
                             textAnchor="middle"
-                            className="dsh-hive-node-agent-cnt"
-                            fill="var(--dsh-hive-cyan)"
+                            className="anix-hive-node-agent-cnt"
+                            fill="var(--anix-hive-cyan)"
                           >
                             IOT
                           </text>
@@ -1667,8 +1802,8 @@ export function HiveCanvas({
                           cx="24"
                           cy="-24"
                           r="4.5"
-                          fill={node.online ? 'var(--dsh-hive-emerald)' : 'var(--dsh-hive-rose)'}
-                          stroke="var(--dsh-hive-node-bg)"
+                          fill={node.online ? 'var(--anix-hive-emerald)' : 'var(--anix-hive-rose)'}
+                          stroke="var(--anix-hive-node-bg)"
                           strokeWidth="1.5"
                         />
 
@@ -1680,15 +1815,15 @@ export function HiveCanvas({
                             width={plateWidth.toFixed(1)}
                             height="32"
                             rx="9"
-                            fill="var(--dsh-hive-node-bg)"
+                            fill="var(--anix-hive-node-bg)"
                             fillOpacity="0.92"
                             stroke={isSelected ? stroke : 'var(--dsw-alias-border-l2)'}
                             strokeWidth={isSelected ? '1.2' : '0.7'}
                           />
-                          <text y="0" textAnchor="middle" className="dsh-hive-node-title">
+                          <text y="0" textAnchor="middle" className="anix-hive-node-title">
                             {nameplateLabel}
                           </text>
-                          <text y="13" textAnchor="middle" className="dsh-hive-node-sub">
+                          <text y="13" textAnchor="middle" className="anix-hive-node-sub">
                             {subtitle}
                           </text>
                         </g>
@@ -1702,22 +1837,22 @@ export function HiveCanvas({
                           height="50"
                           rx={isCh ? 20 : isSp ? 12 : 9}
                           fill={
-                            isSelected ? 'var(--dsh-hive-node-selected)' : 'var(--dsh-hive-node-bg)'
+                            isSelected ? 'var(--anix-hive-node-selected)' : 'var(--anix-hive-node-bg)'
                           }
                           stroke={stroke}
                           strokeWidth={isSelected ? '2.5' : '1.7'}
                         />
-                        <text y="-7" textAnchor="middle" className="dsh-hive-node-kicker" fill={stroke}>
+                        <text y="-7" textAnchor="middle" className="anix-hive-node-kicker" fill={stroke}>
                           {isCh ? 'CHANNEL' : isSp ? 'SPAWNER' : 'AGENT'}
                         </text>
-                        <text y="11" textAnchor="middle" className="dsh-hive-node-title">
+                        <text y="11" textAnchor="middle" className="anix-hive-node-title">
                           {node.id.length > 17 ? `${node.id.slice(0, 16)}…` : node.id}
                         </text>
                         <circle
                           cx="54"
                           cy="-14"
                           r="4"
-                          fill={node.online ? 'var(--dsh-hive-emerald)' : 'var(--dsh-hive-rose)'}
+                          fill={node.online ? 'var(--anix-hive-emerald)' : 'var(--anix-hive-rose)'}
                         />
                       </>
                     )}
@@ -1731,7 +1866,7 @@ export function HiveCanvas({
         {/* Floating Tooltip for Hovered Active Agent Mini-Hexagon */}
         {hoveredAgent && (
           <div
-            className="dsh-hive-agent-tooltip"
+            className="anix-hive-agent-tooltip"
             style={{
               left: Math.min(
                 hoveredAgent.clientX - (wrapRef.current?.getBoundingClientRect().left ?? 0) + 14,
@@ -1743,16 +1878,16 @@ export function HiveCanvas({
               ),
             }}
           >
-            <div className="dsh-hive-agent-tooltip-head">
+            <div className="anix-hive-agent-tooltip-head">
               <span
-                className="dsh-hive-dot"
+                className="anix-hive-dot"
                 style={{ background: agentAccentColor(hoveredAgent.agent) }}
               />
-              <span className="dsh-hive-agent-tooltip-title">
+              <span className="anix-hive-agent-tooltip-title">
                 {agentCleanTitle(hoveredAgent.agent.title)}
               </span>
             </div>
-            <div className="dsh-hive-agent-tooltip-meta">
+            <div className="anix-hive-agent-tooltip-meta">
               <span>{hoveredAgent.hostNode.id}</span>
               <span>·</span>
               <span>
@@ -1773,7 +1908,7 @@ export function HiveCanvas({
               </span>
             </div>
             {hoveredAgent.agent.cwd && (
-              <div className="dsh-hive-agent-tooltip-cwd">
+              <div className="anix-hive-agent-tooltip-cwd">
                 {folderBase(hoveredAgent.agent.cwd)} · Click to open chat
               </div>
             )}
@@ -1782,8 +1917,8 @@ export function HiveCanvas({
 
         {/* Empty state when Hive disabled */}
         {mesh && !mesh.ok && mesh.nodes.length === 0 && (
-          <div className="dsh-hive-empty">
-            <Sparkles size={20} style={{ color: 'var(--dsh-hive-amber)' }} />
+          <div className="anix-hive-empty">
+            <Sparkles size={20} style={{ color: 'var(--anix-hive-amber)' }} />
             <div style={{ fontWeight: 500, fontSize: 14 }}>Hive Mesh Not Active</div>
             <div
               style={{
@@ -1799,30 +1934,30 @@ export function HiveCanvas({
         )}
 
         {/* Bottom-left Legend */}
-        <div className="dsh-hive-legend">
-          <span className="dsh-hive-legend-item">
-            <span className="dsh-hive-legend-line direct" />
+        <div className="anix-hive-legend">
+          <span className="anix-hive-legend-item">
+            <span className="anix-hive-legend-line direct" />
             Direct
           </span>
-          <span className="dsh-hive-legend-item">
-            <span className="dsh-hive-legend-line relay" />
+          <span className="anix-hive-legend-item">
+            <span className="anix-hive-legend-line relay" />
             Relay
           </span>
-          <span className="dsh-hive-legend-item">
-            <span className="dsh-hive-dot" style={{ background: 'var(--dsh-hive-cyan)' }} />
+          <span className="anix-hive-legend-item">
+            <span className="anix-hive-dot" style={{ background: 'var(--anix-hive-cyan)' }} />
             Agent
           </span>
           {!selectedNode && !isMobile && (
-            <span className="dsh-hive-legend-hint">Click node to focus links</span>
+            <span className="anix-hive-legend-hint">Click node to focus links</span>
           )}
         </div>
 
         {/* Bottom-right Zoom & Quick Chat on Selected Node */}
-        <div className="dsh-hive-bottom-right">
+        <div className="anix-hive-bottom-right">
           {isMobile && selectedNode && (
             <button
               type="button"
-              className="dsh-hive-btn"
+              className="anix-hive-btn"
               style={{ height: 30, borderRadius: 999 }}
               onClick={onOpenInspector}
             >
@@ -1835,7 +1970,7 @@ export function HiveCanvas({
             (selectedNode.online || isLightNode(selectedNode)) && (
               <button
                 type="button"
-                className="dsh-hive-chat-cta"
+                className="anix-hive-chat-cta"
                 onClick={() => onChatOnNode(selectedNode.is_local ? null : selectedNode.id)}
                 title={
                   isLightNode(selectedNode)
@@ -1854,31 +1989,21 @@ export function HiveCanvas({
               </button>
             )}
 
-          <div className="dsh-hive-zoom-group">
+          <div className="anix-hive-zoom-group">
             <button
               type="button"
-              className="dsh-hive-zoom-btn"
+              className="anix-hive-zoom-btn"
               title="Zoom out"
-              onClick={() =>
-                setViewport((v) => ({
-                  ...v,
-                  scale: Math.max(0.2, +(v.scale * 0.86).toFixed(2)),
-                }))
-              }
+              onClick={() => zoomAroundCenter(0.86)}
             >
               <Minus size={12} />
             </button>
-            <span className="dsh-hive-zoom-pct">{Math.round(viewport.scale * 100)}%</span>
+            <span className="anix-hive-zoom-pct">{Math.round(viewport.scale * 100)}%</span>
             <button
               type="button"
-              className="dsh-hive-zoom-btn"
+              className="anix-hive-zoom-btn"
               title="Zoom in"
-              onClick={() =>
-                setViewport((v) => ({
-                  ...v,
-                  scale: Math.min(2.4, +(v.scale * 1.14).toFixed(2)),
-                }))
-              }
+              onClick={() => zoomAroundCenter(1.14)}
             >
               <Plus size={12} />
             </button>

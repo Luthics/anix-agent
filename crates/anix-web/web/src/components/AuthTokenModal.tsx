@@ -6,6 +6,49 @@ import {
   startDevicePairing,
   type PairingChallengeDto,
 } from '../api';
+import { copyTextToClipboard } from '../lib/clipboard';
+
+const PAIRING_STORAGE_KEY = 'anix.pairing.challenge';
+
+function readStoredChallenge(): PairingChallengeDto | null {
+  try {
+    const raw = window.sessionStorage.getItem(PAIRING_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PairingChallengeDto>;
+    if (
+      typeof parsed.challenge_id !== 'string' ||
+      typeof parsed.code !== 'string' ||
+      typeof parsed.expires_at !== 'number'
+    ) {
+      return null;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.expires_at <= nowSec + 5) {
+      window.sessionStorage.removeItem(PAIRING_STORAGE_KEY);
+      return null;
+    }
+    return {
+      challenge_id: parsed.challenge_id,
+      code: parsed.code,
+      expires_at: parsed.expires_at,
+      status: 'pending',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredChallenge(ch: PairingChallengeDto | null): void {
+  try {
+    if (ch) {
+      window.sessionStorage.setItem(PAIRING_STORAGE_KEY, JSON.stringify(ch));
+    } else {
+      window.sessionStorage.removeItem(PAIRING_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore restricted storage
+  }
+}
 
 interface AuthTokenModalProps {
   open: boolean;
@@ -20,15 +63,39 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
 
-  const beginPairing = useCallback(async () => {
+  const beginPairing = useCallback(async (forceNew = false) => {
     setPairError(null);
-    setChallenge(null);
+    if (forceNew) {
+      saveStoredChallenge(null);
+      setChallenge(null);
+    }
     try {
-      const [st, ch] = await Promise.all([fetchAuthStatus(), startDevicePairing()]);
+      const st = await fetchAuthStatus();
       if (st.authenticated) {
+        saveStoredChallenge(null);
         onPairedRef.current();
         return;
       }
+
+      if (!forceNew) {
+        const stored = readStoredChallenge();
+        if (stored) {
+          const res = await pollDevicePairing(stored.challenge_id);
+          if (res.status === 'approved') {
+            saveStoredChallenge(null);
+            onPairedRef.current();
+            return;
+          }
+          if (res.status === 'pending') {
+            setChallenge(stored);
+            return;
+          }
+          saveStoredChallenge(null);
+        }
+      }
+
+      const ch = await startDevicePairing();
+      saveStoredChallenge(ch);
       setChallenge(ch);
     } catch {
       setPairError('Could not start device pairing — check that the Anix host is reachable.');
@@ -37,7 +104,7 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
 
   useEffect(() => {
     if (!open) return;
-    void beginPairing();
+    void beginPairing(false);
   }, [open, beginPairing]);
 
   useEffect(() => {
@@ -49,9 +116,11 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
       if (cancelled) return;
       if (res.status === 'approved') {
         window.clearInterval(timer);
+        saveStoredChallenge(null);
         onPairedRef.current();
       } else if (res.status === 'expired' || res.status === 'denied') {
         window.clearInterval(timer);
+        saveStoredChallenge(null);
         setChallenge((prev) => (prev ? { ...prev, status: res.status } : null));
       }
     }, 1800);
@@ -67,27 +136,29 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
 
   const handleCopyCmd = () => {
     if (!approveCmd) return;
-    void navigator.clipboard?.writeText(approveCmd);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    void copyTextToClipboard(approveCmd).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
   };
 
   return (
     <div
-      className="dsh-modal-backdrop"
+      className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Pair browser with Anix host"
     >
-      <div className="dsh-modal" style={{ maxWidth: 440 }}>
-        <div className="dsh-modal-header">
+      <div className="anix-modal" style={{ maxWidth: 440 }}>
+        <div className="anix-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} />
             <span style={{ fontWeight: 600, fontSize: 14.5 }}>Pair This Browser</span>
           </div>
         </div>
 
-        <div className="dsh-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <p
             style={{
               margin: 0,
@@ -165,7 +236,7 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
                 </code>
                 <button
                   type="button"
-                  className="dsh-btn"
+                  className="anix-btn"
                   onClick={handleCopyCmd}
                   style={{ padding: '4px 8px', fontSize: 12, flexShrink: 0 }}
                 >
@@ -183,8 +254,8 @@ export function AuthTokenModal({ open, onPaired }: AuthTokenModalProps) {
               </span>
               <button
                 type="button"
-                className="dsh-btn primary"
-                onClick={() => void beginPairing()}
+                className="anix-btn primary"
+                onClick={() => void beginPairing(true)}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
               >
                 <RefreshCw size={13} />

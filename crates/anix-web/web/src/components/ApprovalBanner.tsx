@@ -28,9 +28,9 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
   };
 
   return (
-    <div className="dsh-approval-outer">
-      <div className={`dsh-approval-card${isExpanded ? ' is-expanded' : ''}`}>
-        <div className="dsh-approval-strip">
+    <div className="anix-approval-outer">
+      <div className={`anix-approval-card${isExpanded ? ' is-expanded' : ''}`}>
+        <div className="anix-approval-strip">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
             <ShieldAlert size={15} style={{ flex: 'none' }} />
             <span>
@@ -38,14 +38,14 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               {approvals.length > 1 ? ` · +${approvals.length - 1} queued` : ''}
             </span>
           </span>
-          <span className="dsh-approval-strip-meta">
-            <span className="dsh-approval-cwd" title={front.cwd}>
+          <span className="anix-approval-strip-meta">
+            <span className="anix-approval-cwd" title={front.cwd}>
               {front.cwd}
             </span>
             {isLongCmd && !isEditing && (
               <button
                 type="button"
-                className="dsh-approval-expand-btn"
+                className="anix-approval-expand-btn"
                 onClick={() => setExpandedId(isExpanded ? null : front.approval_id)}
               >
                 {isExpanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
@@ -55,11 +55,11 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
           </span>
         </div>
 
-        <div className="dsh-approval-body">
+        <div className="anix-approval-body">
           {isEditing ? (
             <>
               <textarea
-                className="dsh-approval-editor"
+                className="anix-approval-editor"
                 rows={editorRows}
                 value={editedCmd}
                 autoFocus
@@ -75,28 +75,28 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                   }
                 }}
               />
-              <span className="dsh-approval-editor-hint">
+              <span className="anix-approval-editor-hint">
                 Cmd/Ctrl+Enter to run · Esc to cancel
               </span>
             </>
           ) : (
-            <pre className="dsh-approval-cmd">$ {front.cmd}</pre>
+            <pre className="anix-approval-cmd">$ {front.cmd}</pre>
           )}
         </div>
 
-        <div className="dsh-approval-actions">
+        <div className="anix-approval-actions">
           {isEditing ? (
             <>
               <button
                 type="button"
-                className="dsh-btn-ghost"
+                className="anix-btn-ghost"
                 onClick={() => setEditingId(null)}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="dsh-btn-primary"
+                className="anix-btn-primary"
                 onClick={submitEdited}
               >
                 Run edited
@@ -106,7 +106,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
             <>
               <button
                 type="button"
-                className="dsh-btn-ghost danger"
+                className="anix-btn-ghost danger"
                 onClick={() =>
                   onResolve(front.approval_id, { action: 'deny', reason: 'Denied by user in WebUI' })
                 }
@@ -115,7 +115,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               </button>
               <button
                 type="button"
-                className="dsh-btn-ghost"
+                className="anix-btn-ghost"
                 onClick={() => {
                   setEditedCmd(front.cmd);
                   setEditingId(front.approval_id);
@@ -127,14 +127,14 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 <>
                   <button
                     type="button"
-                    className="dsh-btn-ghost"
+                    className="anix-btn-ghost"
                     onClick={() => onResolve(front.approval_id, { action: 'allow_always_session' })}
                   >
                     Allow `{front.always_allow_bin}` (session)
                   </button>
                   <button
                     type="button"
-                    className="dsh-btn-ghost"
+                    className="anix-btn-ghost"
                     onClick={() => onResolve(front.approval_id, { action: 'allow_always_persistent' })}
                   >
                     Always
@@ -143,7 +143,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               )}
               <button
                 type="button"
-                className="dsh-btn-primary"
+                className="anix-btn-primary"
                 onClick={() => onResolve(front.approval_id, { action: 'allow_once' })}
               >
                 Allow once

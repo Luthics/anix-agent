@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { buildHiveStreamUrl, fetchHiveInvite, fetchHiveMesh } from '../api';
+import { ApiError, buildHiveStreamUrl, fetchHiveInvite, fetchHiveMesh } from '../api';
 import type { GlobalMeshNode, GlobalMeshView, HiveInviteResponse } from '../types';
 
 export interface EdgePulse {
@@ -22,6 +22,7 @@ export function useHiveMesh(enabled = true) {
 
   const seenEventKeysRef = useRef<Set<string>>(new Set());
   const pulseCounterRef = useRef(1);
+  const lastCrawledAtRef = useRef<number>(0);
 
   const triggerPulse = useCallback((from: string, to: string, kind = 'forward') => {
     const id = `p-${pulseCounterRef.current++}`;
@@ -33,7 +34,17 @@ export function useHiveMesh(enabled = true) {
   }, []);
 
   const ingestMesh = useCallback(
-    (next: GlobalMeshView) => {
+    (next: GlobalMeshView, fromStream = false) => {
+      // Guard against stale REST fetches overwriting a newer SSE mesh snapshot, while allowing
+      // live SSE updates to recover cleanly after a host clock step backwards (> 60s).
+      const ts = typeof next.crawled_at_ms === 'number' ? next.crawled_at_ms : 0;
+      const clockRolledBack = fromStream && ts > 0 && lastCrawledAtRef.current - ts > 60_000;
+      if (!clockRolledBack && ts > 0 && ts < lastCrawledAtRef.current) {
+        return;
+      }
+      if (ts > 0) {
+        lastCrawledAtRef.current = ts;
+      }
       const seen = seenEventKeysRef.current;
       const isInitial = seen.size === 0;
       const newPulses: Array<{ from: string; to: string; kind: string }> = [];
@@ -89,33 +100,49 @@ export function useHiveMesh(enabled = true) {
   // Persistent SSE stream to /api/hive/stream
   useEffect(() => {
     if (!enabled) return;
+    lastCrawledAtRef.current = 0;
     let closed = false;
+    let disabledByHost = false;
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let attempt = 0;
 
-    // Immediate initial REST fetch for fast first paint
+    // Immediate initial REST fetch for fast first paint (also detects standalone non-Hive mode).
     void fetchHiveMesh(entry)
       .then((view) => {
         if (!closed) ingestMesh(view);
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 400) {
+          disabledByHost = true;
+          if (!closed) {
+            setSseStatus('offline');
+            if (retryTimer !== null) {
+              window.clearTimeout(retryTimer);
+              retryTimer = null;
+            }
+            es?.close();
+            es = null;
+          }
+        }
+      });
 
     const connect = () => {
-      if (closed) return;
+      if (closed || disabledByHost) return;
       setSseStatus(attempt === 0 ? 'connecting' : 'reconnecting');
       const url = buildHiveStreamUrl(entry);
       es = new EventSource(url);
 
       es.onopen = () => {
         attempt = 0;
+        lastCrawledAtRef.current = 0;
         setSseStatus('live');
       };
 
       es.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(ev.data as string) as GlobalMeshView;
-          ingestMesh(parsed);
+          ingestMesh(parsed, true);
           setSseStatus('live');
         } catch {
           // Ignore malformed event

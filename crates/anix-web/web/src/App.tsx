@@ -17,6 +17,7 @@ import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
+import { UsageDashboard } from './components/UsageDashboard';
 import {
   ackHiveNotification,
   deleteHiveNotification,
@@ -25,6 +26,7 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useClusterSessions } from './hooks/useClusterSessions';
+import { useDisplayPrefs } from './hooks/useDisplayPrefs';
 import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
@@ -59,11 +61,19 @@ export function App() {
   const lastSyncedPathRef = useRef<string | null>(null);
 
   const { pref: themePref, setPref: setThemePref } = useTheme();
+  const {
+    prefs: displayPrefs,
+    updatePrefs: updateDisplayPrefs,
+    resetPrefs: resetDisplayPrefs,
+  } = useDisplayPrefs();
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'hive'>(() =>
-    initialRoute.view === 'hive' ? 'hive' : 'chat',
+  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'usage'>(() =>
+    initialRoute.view === 'hive' ? 'hive' : initialRoute.view === 'usage' ? 'usage' : 'chat',
+  );
+  const [usageNodeId, setUsageNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'usage' ? initialRoute.usageNodeId : null,
   );
   const [activeNodeId, setActiveNodeId] = useState<string | null>(() =>
     initialRoute.view === 'chat' ? initialRoute.nodeId : null,
@@ -108,6 +118,7 @@ export function App() {
   const {
     host,
     sessions,
+    sessionsLoaded,
     snapshot,
     wsStatus,
     authRequired,
@@ -116,13 +127,15 @@ export function App() {
     retryNode,
     toasts,
     switchingSessionId,
+    loadingEarlier,
     sendingPrompt,
     primeTargetSession,
     sendCommand,
     sendPrompt,
     selectSession,
     markRead,
-    loadFullHistory,
+    loadEarlierHistory,
+    hydrateTimelineItem,
     createNewSession,
     removeSession,
     pushToast,
@@ -135,7 +148,8 @@ export function App() {
     (activeView === 'hive' ||
       commandPaletteOpen ||
       sidebarNodeScope === '__all__' ||
-      sidebarViewMode === 'priority');
+      sidebarViewMode === 'priority' ||
+      (sidebarNodeScope !== '' && sidebarNodeScope !== (hiveMesh.mesh?.local_node_id ?? 'local')));
   const {
     localGatewayId,
     allClusterSessions,
@@ -148,8 +162,10 @@ export function App() {
     needsClusterPolling,
     selectedHiveNodeId,
     sessions,
+    sessionsLoaded,
     activeNodeId,
     hiveMesh.mesh?.local_node_id ?? null,
+    displayPrefs.hiveActiveWindow,
   );
   const handleChangeSidebarViewMode = useCallback((mode: SidebarViewMode) => {
     setSidebarViewMode(mode);
@@ -193,10 +209,32 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [authRequired, refreshNotifications]);
 
-  // Automatically acknowledge unread replies when the user is actively viewing that session
-  // in a visible browser tab (never clears while tab is hidden or on another session/Hive view).
+  // Auto-recover persisted `sidebarNodeScope` if that remote node went offline or disappeared,
+  // preventing the sidebar from getting bricked empty with no visible scope dropdown.
   useEffect(() => {
-    if (authRequired || activeView !== 'chat' || !snapshot?.session_id) return;
+    if (sidebarNodeScope === '__all__') return;
+    const onlineWb = hiveMesh.gateways.filter(
+      (g) => g.online && g.workbench_available !== false && !isLightNode(g),
+    );
+    if (onlineWb.length === 0) return;
+    const scopeStillOnline = onlineWb.some((g) => g.id === sidebarNodeScope);
+    if (!scopeStillOnline && sidebarNodeScope !== activeNodeId) {
+      const fallback = onlineWb.length > 1 ? '__all__' : localGatewayId;
+      setSidebarNodeScope(fallback);
+      try {
+        window.localStorage.setItem('anix.sidebar.nodeScope', fallback);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, [sidebarNodeScope, hiveMesh.gateways, activeNodeId, localGatewayId]);
+
+  // Automatically acknowledge unread replies when the user is actively viewing that session
+  // in a visible browser tab (never clears while tab is hidden or on another session/Hive/IoT view).
+  useEffect(() => {
+    if (authRequired || activeView !== 'chat' || activeLightNodeId !== null || !snapshot?.session_id) {
+      return;
+    }
     const activeSid = snapshot.session_id;
     const activeItem = sessions.find((s) => s.id === activeSid);
     if (!activeItem?.has_unread) return;
@@ -212,7 +250,7 @@ export function App() {
       document.removeEventListener('visibilitychange', syncReadIfVisible);
       window.removeEventListener('focus', syncReadIfVisible);
     };
-  }, [authRequired, activeView, snapshot?.session_id, sessions, markRead]);
+  }, [authRequired, activeView, activeLightNodeId, snapshot?.session_id, sessions, markRead]);
 
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
   useEffect(() => {
@@ -233,11 +271,15 @@ export function App() {
         ? selectedHiveNodeId
           ? `Hive · ${selectedHiveNodeId}`
           : 'Hive'
-        : activeLightNodeId
-          ? activeLightNodeId
-          : snapshot?.title
-            ? snapshot.title.replace(/^\[acp:[^\]]+\]\s*/, '').trim()
-            : '';
+        : activeView === 'usage'
+          ? usageNodeId
+            ? `Usage · ${usageNodeId}`
+            : 'Token Usage'
+          : activeLightNodeId
+            ? activeLightNodeId
+            : snapshot?.title
+              ? snapshot.title.replace(/^\[acp:[^\]]+\]\s*/, '').trim()
+              : '';
 
     const baseTitle = contextTitle ? `${contextTitle} · Anix` : 'Anix';
     document.title =
@@ -256,11 +298,12 @@ export function App() {
     unreadNotifications,
     activeView,
     selectedHiveNodeId,
+    usageNodeId,
     activeLightNodeId,
     snapshot?.title,
   ]);
 
-  const handleChangeView = useCallback((view: 'chat' | 'hive') => {
+  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'usage') => {
     setActiveView(view);
   }, []);
 
@@ -270,13 +313,15 @@ export function App() {
     const targetPath =
       activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
-        : activeLightNodeId
-          ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
-          : formatAppRoute({
-              view: 'chat',
-              nodeId: activeNodeId,
-              sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
-            });
+        : activeView === 'usage'
+          ? formatAppRoute({ view: 'usage', usageNodeId })
+          : activeLightNodeId
+            ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
+            : formatAppRoute({
+                view: 'chat',
+                nodeId: activeNodeId,
+                sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
+              });
 
     const curPath = window.location.pathname;
     const curHash = window.location.hash;
@@ -302,16 +347,31 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedHiveNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
+    let popstateTimeout: number | null = null;
     const onPopState = () => {
       const route = parseAppRoute(window.location.pathname, window.location.hash);
       restoringFromPopstateRef.current = true;
+      if (popstateTimeout !== null) {
+        window.clearTimeout(popstateTimeout);
+      }
+      // Keep the restoration flag latched across async session/node hydration so `replaceState`
+      // does not overwrite Forward history, with a bounded fallback if the URL already matches.
+      popstateTimeout = window.setTimeout(() => {
+        restoringFromPopstateRef.current = false;
+        popstateTimeout = null;
+      }, 3000);
       if (route.view === 'hive') {
         setActiveView('hive');
         setSelectedHiveNodeId(route.selectedHiveNodeId);
+        return;
+      }
+      if (route.view === 'usage') {
+        setActiveView('usage');
+        setUsageNodeId(route.usageNodeId);
         return;
       }
       if (route.view === 'iot') {
@@ -331,7 +391,12 @@ export function App() {
       }
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (popstateTimeout !== null) {
+        window.clearTimeout(popstateTimeout);
+      }
+    };
   }, [activeNodeId, primeTargetSession, selectSession]);
 
   const activeLightNode = useMemo(() => {
@@ -405,6 +470,7 @@ export function App() {
 
   const handleOpenAgentSession = useCallback(
     (hostNodeId: string | null, sessionId: string) => {
+      setActiveLightNodeId(null);
       if (hostNodeId === activeNodeId) {
         selectSession(sessionId);
         handleChangeView('chat');
@@ -491,6 +557,9 @@ export function App() {
       } else if (mod && e.key === '2') {
         e.preventDefault();
         handleChangeView('hive');
+      } else if (mod && e.key === '3') {
+        e.preventDefault();
+        handleChangeView('usage');
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         if (activeView === 'chat') {
@@ -836,7 +905,7 @@ export function App() {
   );
 
   return (
-    <div className="dsh-frame">
+    <div className="anix-frame">
       <Sidebar
         width={sidebarWidth}
         dragging={sidebarDragging}
@@ -848,7 +917,7 @@ export function App() {
         activeView={activeView}
         onChangeView={handleChangeView}
         hiveOnlineCount={hiveOnlineCount}
-        activeNodeId={activeLightNodeId ?? activeNodeId}
+        activeNodeId={activeNodeId}
         localGatewayId={localGatewayId}
         gateways={hiveMesh.gateways}
         sidebarNodeScope={sidebarNodeScope}
@@ -879,18 +948,24 @@ export function App() {
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
+        displayPrefs={displayPrefs}
+        activeLightNodeId={activeLightNode?.id ?? null}
+        onSelectLightNode={(nid) => {
+          setActiveLightNodeId(nid);
+          handleChangeView('chat');
+        }}
       />
 
       {!sidebarCollapsed && !isMobile && (
         <div
-          className={`dsh-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
+          className={`anix-sidebar-sash${sidebarDragging ? ' dragging' : ''}`}
           onMouseDown={() => setSidebarDragging(true)}
         />
       )}
 
       {activeView === 'hive' ? (
         <>
-          <main className="dsh-center">
+          <main className="anix-center">
             <HiveCanvas
               isMobile={isMobile}
               onOpenMobileMenu={() => setMobileSidebarOpen(true)}
@@ -925,6 +1000,12 @@ export function App() {
               }}
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
               onChatOnNode={handleChatOnNode}
+              displayPrefs={displayPrefs}
+              onOpenDisplaySettings={() => {
+                setSettingsTargetNodeId(activeNodeId);
+                setSettingsInitialTab('display');
+                setSettingsModalOpen(true);
+              }}
             />
           </main>
 
@@ -948,23 +1029,49 @@ export function App() {
             onToast={pushToast}
           />
         </>
-      ) : activeLightNode ? (
-        <main className="dsh-center">
-          <LightNodeWorkspace
-            node={activeLightNode}
+      ) : activeView === 'usage' ? (
+        <main className="anix-center">
+          <UsageDashboard
             isMobile={isMobile}
             onOpenMobileMenu={() => setMobileSidebarOpen(true)}
-            onBackToLocal={() => setActiveLightNodeId(null)}
-            onOpenHiveTopology={(nid) => {
-              setSelectedHiveNodeId(nid);
-              handleChangeView('hive');
-            }}
-            onToast={pushToast}
+            gateways={hiveMesh.gateways}
+            localGatewayId={localGatewayId}
+            selectedNodeId={usageNodeId}
+            onSelectNodeId={setUsageNodeId}
+            onOpenSession={handleOpenAgentSession}
           />
         </main>
+      ) : activeLightNode ? (
+        <LightNodeWorkspace
+          node={activeLightNode}
+          isMobile={isMobile}
+          onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+          onBackToLocal={() => setActiveLightNodeId(null)}
+          onOpenHiveTopology={(nid) => {
+            setSelectedHiveNodeId(nid);
+            handleChangeView('hive');
+          }}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          unreadNotifications={unreadNotifications}
+          onOpenNotifications={() => {
+            setInboxModalOpen(true);
+            void refreshNotifications();
+          }}
+          onOpenSecurity={() => {
+            setSecurityInitialTab('nodes');
+            setSecurityModalOpen(true);
+          }}
+          onOpenSettings={() => {
+            setSettingsTargetNodeId(activeNodeId);
+            setSettingsInitialTab('display');
+            setSettingsModalOpen(true);
+          }}
+          suggestedModels={host?.known_models}
+          onToast={pushToast}
+        />
       ) : (
         <>
-          <main className="dsh-center">
+          <main className="anix-center">
             <Header
               isHero={isHero}
               isMobile={isMobile}
@@ -1007,10 +1114,10 @@ export function App() {
             />
 
             {(switchingSessionId !== null || wsStatus === 'reconnecting') && snapshot && (
-              <div className="dsh-loading-strip" role="status" aria-live="polite">
-                <div className="dsh-loading-bar" />
-                <div className="dsh-switching-pill">
-                  <Loader2 size={12} className="dsh-spin" />
+              <div className="anix-loading-strip" role="status" aria-live="polite">
+                <div className="anix-loading-bar" />
+                <div className="anix-switching-pill">
+                  <Loader2 size={12} className="anix-spin" />
                   <span>
                     {switchingSessionId
                       ? `Loading session${activeNodeId ? ` on ${activeNodeId}` : ''}…`
@@ -1021,7 +1128,7 @@ export function App() {
             )}
 
             {!snapshot ? (
-              <div className="dsh-hero-root">
+              <div className="anix-hero-root">
                 {nodeError ? (
                   <div
                     style={{
@@ -1073,7 +1180,7 @@ export function App() {
                     <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
                       <button
                         type="button"
-                        className="dsh-starter-pill"
+                        className="anix-starter-pill"
                         onClick={retryNode}
                       >
                         Retry
@@ -1081,7 +1188,7 @@ export function App() {
                       {activeNodeId && (
                         <button
                           type="button"
-                          className="dsh-starter-pill"
+                          className="anix-starter-pill"
                           onClick={() => handleSwitchNode(null)}
                         >
                           Back to Local
@@ -1090,7 +1197,7 @@ export function App() {
                       {nodeError.status === 403 && (
                         <button
                           type="button"
-                          className="dsh-starter-pill"
+                          className="anix-starter-pill"
                           onClick={() => {
                             setSecurityInitialTab('nodes');
                             setSecurityModalOpen(true);
@@ -1104,7 +1211,7 @@ export function App() {
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, color: 'var(--dsw-alias-label-tertiary)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <Loader2 size={16} className="dsh-spin" />
+                      <Loader2 size={16} className="anix-spin" />
                       <span>
                         {switchingSessionId
                           ? `Loading session${activeNodeId ? ` on ${activeNodeId}` : ''}…`
@@ -1120,14 +1227,14 @@ export function App() {
                 )}
               </div>
             ) : isHero ? (
-              <div className="dsh-hero-root">
-                <div className="dsh-hero-stack">
-                  <div className="dsh-hero-headline">
-                    <span className="dsh-hero-mark">
+              <div className="anix-hero-root">
+                <div className="anix-hero-stack">
+                  <div className="anix-hero-headline">
+                    <span className="anix-hero-mark">
                       <HeroBrandMark />
                     </span>
                     <span>Anix Workbench</span>
-                    <span className="dsh-hero-sup">
+                    <span className="anix-hero-sup">
                       {activeNodeId
                         ? activeNodeId
                         : acpProfile
@@ -1140,12 +1247,12 @@ export function App() {
 
                   {composerElement('hero')}
 
-                  <div className="dsh-hero-starters">
+                  <div className="anix-hero-starters">
                     {STARTERS.map((s) => (
                       <button
                         key={s}
                         type="button"
-                        className="dsh-starter-pill"
+                        className="anix-starter-pill"
                         onClick={() => handleSend(s, [])}
                       >
                         {s}
@@ -1158,8 +1265,13 @@ export function App() {
               <>
                 <Timeline
                   snapshot={snapshot}
+                  activeNodeId={activeNodeId}
+                  expandThinkingByDefault={displayPrefs.expandThinkingByDefault}
+                  expandToolsByDefault={displayPrefs.expandToolsByDefault}
+                  loadingEarlier={loadingEarlier}
                   onInspectCompaction={() => setInspectorTab('tree')}
-                  onLoadEarlier={loadFullHistory}
+                  onLoadEarlier={loadEarlierHistory}
+                  onHydrateItem={hydrateTimelineItem}
                 />
                 <ApprovalBanner
                   approvals={snapshot.pending_approvals}
@@ -1264,6 +1376,11 @@ export function App() {
         initialTab={settingsInitialTab}
         localNodeId={hiveMesh.mesh?.local_node_id ?? null}
         gateways={hiveMesh.gateways}
+        displayPrefs={displayPrefs}
+        onUpdateDisplayPrefs={updateDisplayPrefs}
+        onResetDisplayPrefs={resetDisplayPrefs}
+        themePref={themePref}
+        onChangeTheme={setThemePref}
         onClose={() => setSettingsModalOpen(false)}
         onConfigChanged={() => {
           void hiveMesh.refresh();
@@ -1328,10 +1445,14 @@ export function App() {
         hasActiveSession={snapshot !== null}
         onClose={() => setInboxModalOpen(false)}
         onAck={(id) => {
-          void ackHiveNotification(id).then(() => refreshNotifications());
+          void ackHiveNotification(id)
+            .then(() => refreshNotifications())
+            .catch(() => {});
         }}
         onDelete={(id) => {
-          void deleteHiveNotification(id).then(() => refreshNotifications());
+          void deleteHiveNotification(id)
+            .then(() => refreshNotifications())
+            .catch(() => {});
         }}
         onHandToAgent={(rec) => {
           if (!snapshot) return;
@@ -1345,13 +1466,16 @@ export function App() {
             '',
             'Please analyze this report and suggest or apply the appropriate fix.',
           ].join('\n');
-          sendCommand({
+          const sent = sendCommand({
             type: 'send_prompt',
             session_id: snapshot.session_id,
             text: prompt,
             media_ids: [],
           });
-          void ackHiveNotification(rec.id).then(() => refreshNotifications());
+          if (!sent) return;
+          void ackHiveNotification(rec.id)
+            .then(() => refreshNotifications())
+            .catch(() => {});
           setInboxModalOpen(false);
           pushToast(`Forwarded report from ${rec.from_node} to active dev session`, 'success');
         }}
@@ -1366,9 +1490,9 @@ export function App() {
       />
 
       {toasts.length > 0 && (
-        <div className="dsh-toasts">
+        <div className="anix-toasts">
           {toasts.map((t) => (
-            <div key={t.id} className={`dsh-toast${t.kind === 'error' ? ' error' : ''}`}>
+            <div key={t.id} className={`anix-toast${t.kind === 'error' ? ' error' : ''}`}>
               <span>{t.text}</span>
               <button type="button" onClick={() => dismissToast(t.id)}>
                 <X size={13} />

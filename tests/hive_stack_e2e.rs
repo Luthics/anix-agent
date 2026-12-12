@@ -60,6 +60,7 @@ fn stack_up_runs_daemon_spawner_and_sidecar_and_shuts_down_cleanly() {
         acl: Vec::new(),
         seeds: Vec::new(),
         relay: None,
+        relays: Vec::new(),
         direct_reachable: None,
         labels: Default::default(),
         taints: Vec::new(),

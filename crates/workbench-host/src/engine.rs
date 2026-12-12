@@ -16,7 +16,9 @@ use workbench_core::approve::{
     ApprovalResponseWire, ApprovalServer, PendingApproval, PendingElicitation,
 };
 use workbench_core::config::{AgentConfig, AgentState};
-use workbench_core::import::discover_all_sessions;
+use workbench_core::import::{
+    ImportSource, ImportedRole, discover_all_sessions, find_dsh_session_file, load_external_session,
+};
 use workbench_core::models::{
     ModelsCacheFile, ModelsFile, evaluate_session_cost, format_money, query_anix_models,
     resolve_context_window,
@@ -43,8 +45,8 @@ use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_is
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
-    SessionListItem, SessionSnapshot, TimelineMedia, TimelinePatch, UploadedMediaDto,
-    WalTreeNodeDto, WalTreeResponse,
+    SessionListItem, SessionSnapshot, SnapshotOptions, TimelineHistoryPage, TimelineItem,
+    TimelineMedia, TimelinePatch, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
 };
 
 const MAX_EVENT_RING: usize = 512;
@@ -256,6 +258,18 @@ impl WorkbenchEngine {
 
         let initial_acp_replay =
             is_persisted && meta.acp_profile.is_some() && meta.acp_session_id.is_some();
+        let initial_acp_tel = if is_persisted {
+            meta.acp_profile.as_deref().map(|prof| {
+                inspect_acp_session_telemetry(
+                    &store.home_dir,
+                    Some(&session_dir),
+                    prof,
+                    meta.acp_session_id.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
         let mut initial_session = SessionRuntime::new(
             session_dir,
             meta,
@@ -267,6 +281,9 @@ impl WorkbenchEngine {
             always_allowed,
             initial_acp_replay,
         );
+        if let Some(tel) = initial_acp_tel {
+            initial_session.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context);
+        }
         if is_persisted && initial_session.meta.acp_profile.is_none() {
             let replay = load_recent_replay(
                 &initial_session.meta.active_wal,
@@ -408,6 +425,25 @@ impl WorkbenchEngine {
         since_seq: Option<u64>,
         limit_turns: Option<usize>,
     ) -> Result<Vec<(u64, ServerEvent)>, String> {
+        self.subscribe_session_with_options(
+            session_id,
+            since_seq,
+            SnapshotOptions {
+                limit_turns,
+                limit_items: None,
+                slim: false,
+            },
+        )
+    }
+
+    /// Replay missed events since `since_seq` if still in the ring buffer, or return a fresh
+    /// `SessionSnapshot` shaped by `opts` (turn/item window + optional slimming).
+    pub fn subscribe_session_with_options(
+        &self,
+        session_id: &str,
+        since_seq: Option<u64>,
+        opts: SnapshotOptions,
+    ) -> Result<Vec<(u64, ServerEvent)>, String> {
         let already_open = self
             .inner
             .lock()
@@ -423,7 +459,7 @@ impl WorkbenchEngine {
             // never treat that as caught up — fall through to a full `SessionSnapshot`.
             if last_seq == cur {
                 drop(ring);
-                let _ = self.open_or_get_session_limited(session_id, limit_turns)?;
+                let _ = self.open_or_get_session_with_options(session_id, opts)?;
                 return Ok(Vec::new());
             }
             if last_seq < cur
@@ -436,14 +472,14 @@ impl WorkbenchEngine {
                     .cloned()
                     .collect();
                 drop(ring);
-                let _ = self.open_or_get_session_limited(session_id, limit_turns)?;
+                let _ = self.open_or_get_session_with_options(session_id, opts)?;
                 return Ok(replayed);
             }
         }
 
-        let snap = self.open_or_get_session_limited(session_id, limit_turns)?;
+        let (snap, snap_seq) = self.open_or_get_session_with_options_with_seq(session_id, opts)?;
         Ok(vec![(
-            self.current_seq(),
+            snap_seq,
             ServerEvent::Snapshot {
                 snapshot: Box::new(snap),
             },
@@ -546,6 +582,16 @@ impl WorkbenchEngine {
             workbench_core::worker::WorkerEvent::TextDelta { .. }
                 | workbench_core::worker::WorkerEvent::ReasoningDelta { .. }
         );
+        let is_activity_transition = matches!(
+            msg.event,
+            workbench_core::worker::WorkerEvent::ToolStart { .. }
+                | workbench_core::worker::WorkerEvent::ToolInput { .. }
+                | workbench_core::worker::WorkerEvent::ToolWaiting { .. }
+                | workbench_core::worker::WorkerEvent::ToolEnd { .. }
+                | workbench_core::worker::WorkerEvent::Compact { .. }
+                | workbench_core::worker::WorkerEvent::SubagentUpdate { .. }
+                | workbench_core::worker::WorkerEvent::CycleStart { .. }
+        );
         let wid_for_delta = msg.event.worker_id().to_owned();
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut buffered_only = false;
@@ -587,7 +633,7 @@ impl WorkbenchEngine {
                     });
                 }
             }
-            let mut sessions_changed = false;
+            let mut sessions_changed = is_activity_transition || outcome.activity_touched;
             for effect in outcome.effects {
                 match effect {
                     RuntimeEffect::RecordRecentModel { canonical } => {
@@ -617,6 +663,41 @@ impl WorkbenchEngine {
                         sessions_changed = true;
                     }
                     RuntimeEffect::NotifyCycleDone { .. } => {
+                        let home_dir = guard.host.store.home_dir.clone();
+                        if let Some(sess) = guard.host.session_mut(session_id)
+                            && sess
+                                .meta
+                                .acp_profile
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case("dsh"))
+                            && let Some(ref resume_id) = sess.meta.acp_session_id
+                        {
+                            let tel = inspect_acp_session_telemetry(
+                                &home_dir,
+                                Some(&sess.session_dir),
+                                "dsh",
+                                Some(resume_id),
+                            );
+                            if let Some(w) = sess.workers.get_mut("main") {
+                                if let Some(u) = tel.usage
+                                    && u.input_tokens.saturating_add(u.output_tokens)
+                                        >= w.handle
+                                            .session_usage
+                                            .input_tokens
+                                            .saturating_add(w.handle.session_usage.output_tokens)
+                                {
+                                    w.handle.session_usage = u;
+                                }
+                                if let Some(ctx) = tel.context
+                                    && ctx.max_tokens > 0
+                                {
+                                    w.handle.context = Some(ctx);
+                                    sess.meta.last_context_tokens = Some(ctx.tokens);
+                                    sess.meta.last_context_max_tokens = Some(ctx.max_tokens);
+                                    let _ = save_session_meta(&sess.session_dir, &sess.meta);
+                                }
+                            }
+                        }
                         sessions_changed = true;
                     }
                     RuntimeEffect::AcpSessionReplayed { .. } => {
@@ -656,6 +737,9 @@ impl WorkbenchEngine {
                     .get(&wid_for_delta)
                     .is_some_and(|w| w.receiving_reasoning != prev_receiving_reasoning);
                 if !is_delta || reasoning_flipped {
+                    if reasoning_flipped {
+                        sessions_changed = true;
+                    }
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id: session_id.to_owned(),
                         focused_worker: sess.focused_worker.clone(),
@@ -707,6 +791,7 @@ impl WorkbenchEngine {
                 .unwrap_or_else(|| guard.host.active_session_id().to_owned());
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
+                sess.touch_activity(Instant::now(), true, true);
                 match sess.approvals.enqueue(target_session_id.clone(), pending) {
                     EnqueueApprovalOutcome::AutoDecided {
                         worker_id,
@@ -756,6 +841,7 @@ impl WorkbenchEngine {
                 .unwrap_or_else(|| guard.host.active_session_id().to_owned());
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
+                sess.touch_activity(Instant::now(), true, true);
                 let (summary, _) = sess
                     .elicitations
                     .enqueue(target_session_id.clone(), pending);
@@ -1093,7 +1179,27 @@ impl WorkbenchEngine {
             guard.host.kernel_default_provider = default_provider.clone();
             guard.host.kernel_default_model = default_model.clone();
             if probe_network {
-                guard.host.models_cache = ModelsCacheFile::load_default();
+                let mut cache = ModelsCacheFile::load_default();
+                let mut updated = false;
+                for p in &cat.providers {
+                    if p.ok && !p.models.is_empty() {
+                        let entries: Vec<workbench_core::models::CachedModel> = p
+                            .models
+                            .iter()
+                            .map(|m| workbench_core::models::CachedModel {
+                                id: m.id.clone(),
+                                context_length: m.context_length,
+                                pricing: m.pricing.clone(),
+                            })
+                            .collect();
+                        cache.providers.insert(p.id.clone(), entries);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    let _ = cache.save_default();
+                }
+                guard.host.models_cache = cache;
             }
             guard.host.refresh_active_draft_defaults();
             collect_known_models(&guard.host)
@@ -1140,6 +1246,7 @@ impl WorkbenchEngine {
             has_pending_elicitation: bool,
             has_unread: bool,
             last_preview: Option<String>,
+            active_activity: Option<String>,
         }
         let (store, open_meta, drafts) = {
             let guard = self.inner.lock().unwrap();
@@ -1151,6 +1258,7 @@ impl WorkbenchEngine {
                     let has_apr = !sess.approvals.is_empty();
                     let has_elc = !sess.elicitations.is_empty();
                     let has_unread = sess.meta.has_unread();
+                    let active_activity = sess.live_activity_summary();
                     open_meta.insert(
                         sess.meta.id.clone(),
                         OpenSessionState {
@@ -1161,6 +1269,7 @@ impl WorkbenchEngine {
                             has_pending_elicitation: has_elc,
                             has_unread,
                             last_preview: sess.meta.last_preview.clone(),
+                            active_activity: active_activity.clone(),
                         },
                     );
                     if !sess.persisted {
@@ -1194,6 +1303,7 @@ impl WorkbenchEngine {
                             has_pending_elicitation: has_elc,
                             has_unread,
                             last_preview: sess.meta.last_preview.clone(),
+                            active_activity,
                         });
                     }
                 }
@@ -1236,9 +1346,32 @@ impl WorkbenchEngine {
                 last_preview: open
                     .and_then(|o| o.last_preview.clone())
                     .or(item.meta.last_preview),
+                active_activity: open.and_then(|o| o.active_activity.clone()),
             });
         }
         out
+    }
+
+    pub fn collect_usage_stats(
+        &self,
+        node_id: &str,
+        range_days: Option<u32>,
+        include_external: bool,
+    ) -> workbench_core::usage_stats::NodeUsageStats {
+        let (home_dir, sessions_dir) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.host.store.home_dir.clone(),
+                guard.host.store.sessions_dir.clone(),
+            )
+        };
+        workbench_core::usage_stats::collect_node_usage_stats(
+            node_id,
+            &home_dir,
+            &sessions_dir,
+            range_days,
+            include_external,
+        )
     }
 
     pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {
@@ -1277,7 +1410,35 @@ impl WorkbenchEngine {
     }
 
     pub fn open_or_get_session(&self, session_id: &str) -> Result<SessionSnapshot, String> {
-        self.open_or_get_session_limited(session_id, None)
+        self.open_or_get_session_with_options(session_id, SnapshotOptions::default())
+    }
+
+    /// Open/focus a session and return `(snapshot, seq)` where `seq` was captured BEFORE snapshot
+    /// assembly so subsequent broadcast events are never silently dropped on cursor dedup (and any
+    /// overlapping patch already reflected in `snapshot` is idempotently ignored via `item.seq`).
+    pub fn open_or_get_session_limited_with_seq(
+        &self,
+        session_id: &str,
+        limit_turns: Option<usize>,
+    ) -> Result<(SessionSnapshot, u64), String> {
+        self.open_or_get_session_with_options_with_seq(
+            session_id,
+            SnapshotOptions {
+                limit_turns,
+                limit_items: None,
+                slim: false,
+            },
+        )
+    }
+
+    pub fn open_or_get_session_with_options_with_seq(
+        &self,
+        session_id: &str,
+        opts: SnapshotOptions,
+    ) -> Result<(SessionSnapshot, u64), String> {
+        let snap_seq = self.current_seq();
+        let snap = self.open_or_get_session_with_options(session_id, opts)?;
+        Ok((snap, snap_seq))
     }
 
     pub fn open_or_get_session_limited(
@@ -1285,48 +1446,95 @@ impl WorkbenchEngine {
         session_id: &str,
         limit_turns: Option<usize>,
     ) -> Result<SessionSnapshot, String> {
-        let mut guard = self.inner.lock().unwrap();
-        let now = Instant::now();
-        if guard.host.session(session_id).is_some() {
-            guard.host.focus_session(session_id);
-            // Lazy ACP spawn: only eagerly boot `anix-acp` when history has NOT yet been
-            // hydrated locally from `timeline.jsonl` (`acp_replay_pending == true`). Otherwise
-            // viewing history is instant and zero-process; sending a prompt boots on demand.
-            let needs_acp_spawn = guard.host.active_session().meta.acp_profile.is_some()
-                && guard.host.active_session().acp_replay_pending
-                && guard
-                    .host
-                    .active_session()
-                    .workers
-                    .get("main")
-                    .is_none_or(|w| !w.handle.alive);
-            if needs_acp_spawn && let Err(err) = spawn_main_worker_locked(&mut guard, session_id) {
-                let sess = guard.host.session_mut(session_id).unwrap();
-                sess.acp_replay_pending = false;
-                sess.timeline.push_notice(
-                    NoticeSeverity::Error,
-                    Some("main"),
-                    format!("failed to start ACP worker: {err}"),
-                );
-            }
-            return Ok(guard
-                .host
-                .active_session()
-                .snapshot_limited(now, limit_turns));
-        }
+        self.open_or_get_session_with_options(
+            session_id,
+            SnapshotOptions {
+                limit_turns,
+                limit_items: None,
+                slim: false,
+            },
+        )
+    }
 
-        let Some((dir, mut meta)) = guard.host.store.find_session(session_id) else {
-            return Err(format!("session `{session_id}` not found"));
+    pub fn open_or_get_session_with_options(
+        &self,
+        session_id: &str,
+        opts: SnapshotOptions,
+    ) -> Result<SessionSnapshot, String> {
+        let now = Instant::now();
+        // Fast path & cold-load metadata capture under lock (never hold `inner` during disk I/O).
+        let (dir, mut meta, always_allowed, home_dir, native_defaults) = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.host.session(session_id).is_some() {
+                guard.host.focus_session(session_id);
+                let needs_acp_spawn = guard.host.active_session().meta.acp_profile.is_some()
+                    && guard.host.active_session().acp_replay_pending
+                    && guard
+                        .host
+                        .active_session()
+                        .workers
+                        .get("main")
+                        .is_none_or(|w| !w.handle.alive);
+                if needs_acp_spawn
+                    && let Err(err) = spawn_main_worker_locked(&mut guard, session_id)
+                {
+                    let sess = guard.host.session_mut(session_id).unwrap();
+                    sess.acp_replay_pending = false;
+                    sess.timeline.push_notice(
+                        NoticeSeverity::Error,
+                        Some("main"),
+                        format!("failed to start ACP worker: {err}"),
+                    );
+                }
+                return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+            }
+
+            let Some((dir, meta)) = guard.host.store.find_session(session_id) else {
+                return Err(format!("session `{session_id}` not found"));
+            };
+            let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
+            let home_dir = guard.host.store.home_dir.clone();
+            let native_defaults = if meta.acp_profile.is_none() {
+                let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
+                    &meta.agent_path,
+                    guard.host.kernel_default_provider.as_deref(),
+                    guard.host.kernel_default_model.as_deref(),
+                    &guard.host.configured_providers,
+                );
+                let m = meta
+                    .model
+                    .clone()
+                    .or(cfg_model)
+                    .unwrap_or_else(|| "default".into());
+                let p = meta
+                    .provider
+                    .clone()
+                    .or(cfg_provider)
+                    .unwrap_or_else(|| "-".into());
+                if let Some(win) = resolve_context_window(
+                    &guard.host.models_file,
+                    &guard.host.models_cache,
+                    Some(&p),
+                    &m,
+                ) {
+                    max_t = win.tokens;
+                }
+                Some((m, p, max_t))
+            } else {
+                None
+            };
+            (dir, meta, always_allowed, home_dir, native_defaults)
         };
+
+        // Heavy disk I/O (WAL leaf resolution, multi-MB ACP telemetry scan, `timeline.jsonl`
+        // hydration, and WAL replay) runs completely lock-free so other clients never stall.
         let safe_leaf = resolve_resumable_leaf(&meta.active_wal, meta.active_leaf);
         if safe_leaf != meta.active_leaf {
             meta.active_leaf = safe_leaf;
             let _ = save_session_meta(&dir, &meta);
         }
         let policy = meta.approval_policy;
-        let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
         let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
-        let home_dir = guard.host.store.home_dir.clone();
         let acp_telemetry = meta.acp_profile.as_deref().map(|prof| {
             inspect_acp_session_telemetry(
                 &home_dir,
@@ -1372,31 +1580,7 @@ impl WorkbenchEngine {
                     .unwrap_or(0);
                 (m, p, max_t)
             } else {
-                let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
-                    &meta.agent_path,
-                    guard.host.kernel_default_provider.as_deref(),
-                    guard.host.kernel_default_model.as_deref(),
-                    &guard.host.configured_providers,
-                );
-                let m = meta
-                    .model
-                    .clone()
-                    .or(cfg_model)
-                    .unwrap_or_else(|| "default".into());
-                let p = meta
-                    .provider
-                    .clone()
-                    .or(cfg_provider)
-                    .unwrap_or_else(|| "-".into());
-                if let Some(win) = resolve_context_window(
-                    &guard.host.models_file,
-                    &guard.host.models_cache,
-                    Some(&p),
-                    &m,
-                ) {
-                    max_t = win.tokens;
-                }
-                (m, p, max_t)
+                native_defaults.unwrap_or_else(|| ("default".into(), "-".into(), 0))
             };
 
         let mut sess = SessionRuntime::new(
@@ -1410,68 +1594,110 @@ impl WorkbenchEngine {
             always_allowed,
             acp_replay_pending,
         );
+        if let Some(ref tel) = acp_telemetry {
+            let fallback_ctx = sess
+                .meta
+                .last_context_tokens
+                .zip(sess.meta.last_context_max_tokens)
+                .filter(|(_, max)| *max > 0)
+                .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens });
+            sess.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context.or(fallback_ctx));
+        }
         if sess.meta.acp_profile.is_none() {
             let replay = load_recent_replay(&sess.meta.active_wal, sess.meta.active_leaf, 40);
             if !replay.is_empty() {
                 sess.timeline.seed_from_wal_replay("main", &replay);
             }
         }
+
+        let mut guard = self.inner.lock().unwrap();
+        if guard.host.session(session_id).is_some() {
+            guard.host.focus_session(session_id);
+            return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+        }
         let id = guard.host.open_session(sess, true);
-        // Lazy ACP spawn: if `timeline.jsonl` already hydrated history locally, skip spawning the
-        // heavy external ACP CLI until the user actually sends a prompt. Only eagerly spawn when
-        // `acp_replay_pending` is still true (legacy/imported ACP session needing `session/load`).
         if guard
             .host
             .session(&id)
             .is_some_and(|s| s.meta.acp_profile.is_some() && s.acp_replay_pending)
+            && let Err(err) = spawn_main_worker_locked(&mut guard, &id)
         {
-            match spawn_main_worker_locked(&mut guard, &id) {
-                Ok(()) => {
-                    if let Some(s) = guard.host.session_mut(&id)
-                        && let Some(w) = s.workers.get_mut("main")
-                    {
-                        let fallback_ctx = s
-                            .meta
-                            .last_context_tokens
-                            .zip(s.meta.last_context_max_tokens)
-                            .filter(|(_, max)| *max > 0)
-                            .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens });
-                        if let Some(ctx) = acp_telemetry
-                            .as_ref()
-                            .and_then(|t| t.context)
-                            .or(fallback_ctx)
-                        {
-                            w.handle.context = Some(ctx);
-                        }
-                        if let Some(usage) = acp_telemetry.as_ref().and_then(|t| t.usage) {
-                            w.handle.session_usage = usage;
-                        }
-                        if let Some(turns) = acp_telemetry.as_ref().map(|t| t.turn_count)
-                            && turns > 0
-                        {
-                            w.total_turns = turns as u64;
-                        }
-                    }
-                }
-                Err(err) => {
-                    let s = guard.host.session_mut(&id).unwrap();
-                    s.acp_replay_pending = false;
-                    s.timeline.push_notice(
-                        NoticeSeverity::Error,
-                        Some("main"),
-                        format!("failed to start ACP worker: {err}"),
-                    );
-                }
-            }
+            let s = guard.host.session_mut(&id).unwrap();
+            s.acp_replay_pending = false;
+            s.timeline.push_notice(
+                NoticeSeverity::Error,
+                Some("main"),
+                format!("failed to start ACP worker: {err}"),
+            );
         }
         let snap = guard
             .host
             .session(&id)
             .unwrap()
-            .snapshot_limited(now, limit_turns);
+            .snapshot_with_options(now, opts);
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(snap)
+    }
+
+    /// Return one backward-paginated slice of earlier timeline items before `before_id`.
+    pub fn get_session_history(
+        &self,
+        session_id: &str,
+        before_id: Option<&str>,
+        opts: SnapshotOptions,
+    ) -> Result<TimelineHistoryPage, String> {
+        {
+            let guard = self.inner.lock().unwrap();
+            if let Some(sess) = guard.host.session(session_id) {
+                return Ok(sess.timeline.history_before(session_id, before_id, opts));
+            }
+        }
+        let _ = self.open_or_get_session_with_options(
+            session_id,
+            SnapshotOptions {
+                limit_turns: Some(1),
+                limit_items: Some(1),
+                slim: true,
+            },
+        )?;
+        let guard = self.inner.lock().unwrap();
+        let Some(sess) = guard.host.session(session_id) else {
+            return Err(format!("session `{session_id}` not found"));
+        };
+        Ok(sess.timeline.history_before(session_id, before_id, opts))
+    }
+
+    /// Fetch the full, un-slimmed [`TimelineItem`] for lazy card expansion (`GET /api/sessions/{id}/items/{item_id}`).
+    pub fn get_session_timeline_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<TimelineItem, String> {
+        {
+            let guard = self.inner.lock().unwrap();
+            if let Some(sess) = guard.host.session(session_id) {
+                return sess
+                    .timeline
+                    .get_item(item_id)
+                    .ok_or_else(|| format!("timeline item `{item_id}` not found"));
+            }
+        }
+        let _ = self.open_or_get_session_with_options(
+            session_id,
+            SnapshotOptions {
+                limit_turns: Some(1),
+                limit_items: Some(1),
+                slim: true,
+            },
+        )?;
+        let guard = self.inner.lock().unwrap();
+        let Some(sess) = guard.host.session(session_id) else {
+            return Err(format!("session `{session_id}` not found"));
+        };
+        sess.timeline
+            .get_item(item_id)
+            .ok_or_else(|| format!("timeline item `{item_id}` not found"))
     }
 
     pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSnapshot, String> {
@@ -1602,14 +1828,50 @@ impl WorkbenchEngine {
             let _ = save_session_meta(&dir, &meta);
         }
 
+        let mut dsh_hydrated_msgs: Option<Vec<(String, String)>> = None;
+        if meta
+            .acp_profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("dsh"))
+            && let Some(ref resume_id) = meta.acp_session_id
+            && let Some(dsh_path) = find_dsh_session_file(&home_dir, resume_id)
+            && let Ok(conv) = load_external_session(&dsh_path, Some(ImportSource::Dsh))
+        {
+            let mut msgs: Vec<(String, String)> = Vec::new();
+            for turn in conv.turns {
+                match turn.role {
+                    ImportedRole::User => {
+                        if !turn.text.trim().is_empty() {
+                            msgs.push(("user".to_owned(), turn.text));
+                        }
+                    }
+                    ImportedRole::Assistant => {
+                        if let Some(r) = turn.reasoning
+                            && !r.trim().is_empty()
+                        {
+                            msgs.push(("reasoning".to_owned(), r));
+                        }
+                        if !turn.text.trim().is_empty() {
+                            msgs.push(("assistant".to_owned(), turn.text));
+                        }
+                    }
+                }
+            }
+            if !msgs.is_empty() {
+                dsh_hydrated_msgs = Some(msgs);
+            }
+        }
+
         let prev_active_id = req
             .background
             .then(|| guard.host.active_session_id().to_owned());
-        let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
+        let acp_replay_pending = meta.acp_profile.is_some()
+            && meta.acp_session_id.is_some()
+            && dsh_hydrated_msgs.is_none();
         let init_max = meta
             .last_context_max_tokens
             .unwrap_or(if is_acp { 0 } else { 256_000 });
-        let sess = SessionRuntime::new(
+        let mut sess = SessionRuntime::new(
             dir,
             meta,
             persisted,
@@ -1620,6 +1882,13 @@ impl WorkbenchEngine {
             always_allowed,
             acp_replay_pending,
         );
+        if let Some(ref tel) = acp_telemetry {
+            sess.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context);
+        }
+        if let Some(ref msgs) = dsh_hydrated_msgs {
+            sess.timeline
+                .seed_from_acp_replay_preserving_live("main", msgs);
+        }
         let id = guard.host.open_session(sess, !req.background);
         guard.host.refresh_active_draft_defaults();
         if let Some(ref prof) = req.acp_profile {
@@ -1636,20 +1905,6 @@ impl WorkbenchEngine {
                     guard.host.focus_session(prev);
                 }
                 return Err(format!("failed to start ACP `{prof}` worker: {err}"));
-            }
-            if let Some(ref tel) = acp_telemetry
-                && let Some(s) = guard.host.session_mut(&id)
-                && let Some(w) = s.workers.get_mut("main")
-            {
-                if let Some(ctx) = tel.context {
-                    w.handle.context = Some(ctx);
-                }
-                if let Some(usage) = tel.usage {
-                    w.handle.session_usage = usage;
-                }
-                if tel.turn_count > 0 {
-                    w.total_turns = tel.turn_count as u64;
-                }
             }
         }
         if let Some(ref prev) = prev_active_id {
@@ -1725,6 +1980,11 @@ impl WorkbenchEngine {
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(())
+    }
+
+    /// Return the host node's configured default approval policy (`agent_config.default_mode`).
+    pub fn default_approval_policy(&self) -> ApprovalPolicy {
+        self.inner.lock().unwrap().host.agent_config.default_mode
     }
 
     /// Look up the `(cwd, approval_policy)` of an existing session (open or on disk).
@@ -1806,6 +2066,7 @@ impl WorkbenchEngine {
             "id": snap.session_id,
             "profile": profile,
             "workspace": snap.workspace_mode.clone().unwrap_or_else(|| "readonly".to_owned()),
+            "policy": snap.policy.as_str(),
             "status": status,
             "turns": turns,
             "resumable": true,
@@ -1949,38 +2210,63 @@ impl WorkbenchEngine {
         let st = sess.focused();
         let max_tokens = st
             .and_then(|w| w.handle.context.map(|c| u64::from(c.max_tokens)))
+            .or_else(|| sess.seeded_acp_context.map(|c| u64::from(c.max_tokens)))
             .unwrap_or_else(|| u64::from(sess.draft_max_tokens));
-        let reported_tokens = st.and_then(|w| w.handle.context.map(|c| c.tokens));
-        let usage = st.map(|w| w.handle.session_usage).unwrap_or_default();
+        let reported_tokens = st
+            .and_then(|w| w.handle.context.map(|c| c.tokens))
+            .or_else(|| sess.seeded_acp_context.map(|c| c.tokens));
+        let live_usage = st.map(|w| w.handle.session_usage).unwrap_or_default();
+        let usage = match sess.seeded_acp_usage {
+            Some(seeded)
+                if seeded.input_tokens.saturating_add(seeded.output_tokens)
+                    > live_usage
+                        .input_tokens
+                        .saturating_add(live_usage.output_tokens) =>
+            {
+                seeded
+            }
+            _ => live_usage,
+        };
 
-        let cost_display = st.and_then(|w| {
-            let prov = if !w.handle.current_provider.is_empty() {
-                Some(w.handle.current_provider.as_str())
+        let cost_display = {
+            let (prov, model, turn_log, reported_cost) = if let Some(w) = st {
+                let p = if !w.handle.current_provider.is_empty() {
+                    Some(w.handle.current_provider.as_str())
+                } else {
+                    w.handle.spec.provider.as_deref()
+                };
+                let m = if !w.handle.current_model.is_empty() {
+                    w.handle.current_model.as_str()
+                } else {
+                    w.handle.spec.model.as_deref().unwrap_or(&sess.draft_model)
+                };
+                (p, m, w.turn_usage_log.as_slice(), w.handle.session_cost_usd)
             } else {
-                w.handle.spec.provider.as_deref()
-            };
-            let model = if !w.handle.current_model.is_empty() {
-                w.handle.current_model.as_str()
-            } else {
-                w.handle.spec.model.as_deref().unwrap_or(&sess.draft_model)
+                let p = sess.meta.provider.as_deref().or_else(|| {
+                    let dp = sess.draft_provider.trim();
+                    (!dp.is_empty() && dp != "-").then_some(dp)
+                });
+                let m = sess.meta.model.as_deref().unwrap_or(&sess.draft_model);
+                (p, m, &[][..], None)
             };
             let cost = evaluate_session_cost(
-                &w.turn_usage_log,
-                w.handle.session_cost_usd,
+                turn_log,
+                reported_cost,
                 &guard.host.models_file,
                 &guard.host.models_cache,
                 prov,
                 model,
-                Some(&usage),
+                (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(&usage),
                 &guard.host.agent_config.currency,
                 &guard.host.agent_config.fx_rates,
             );
             cost.map(|c| format_money(c.total, &c.currency))
-        });
+        };
 
         if !sess.capabilities.supports_wal_tree {
             let live_or_saved = st
                 .and_then(|w| w.handle.context.filter(|c| c.max_tokens > 0))
+                .or_else(|| sess.seeded_acp_context.filter(|c| c.max_tokens > 0))
                 .or_else(|| {
                     sess.meta
                         .last_context_tokens
@@ -1992,7 +2278,10 @@ impl WorkbenchEngine {
                 Some(c) => (true, c.tokens, u64::from(c.max_tokens)),
                 None => (false, 0, 0),
             };
-            let live_turns = st.map(|w| w.total_turns as usize).unwrap_or(0);
+            let live_turns = st
+                .map(|w| w.total_turns as usize)
+                .unwrap_or(0)
+                .max(sess.seeded_acp_turns as usize);
             let timeline_user_turns = sess
                 .timeline
                 .items()
@@ -2129,9 +2418,18 @@ impl WorkbenchEngine {
             ClientCommand::Subscribe {
                 session_id,
                 limit_turns,
+                limit_items,
+                slim,
                 ..
             } => {
-                let snap = self.open_or_get_session_limited(&session_id, limit_turns)?;
+                let snap = self.open_or_get_session_with_options(
+                    &session_id,
+                    SnapshotOptions {
+                        limit_turns,
+                        limit_items,
+                        slim,
+                    },
+                )?;
                 Ok(Some(ServerEvent::Snapshot {
                     snapshot: Box::new(snap),
                 }))
@@ -3400,12 +3698,41 @@ fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Re
         &guard.spawn_tx,
         &guard.acp_mux_pool,
     )?;
-    guard
-        .host
-        .session_mut(session_id)
-        .unwrap()
-        .workers
+    let home_dir = guard.host.store.home_dir.clone();
+    let fresh_acp_tel = guard.host.session(session_id).and_then(|sess| {
+        let prof = sess.meta.acp_profile.as_deref()?;
+        // Avoid re-scanning large transcripts when the session already holds a seeded baseline
+        // (e.g. eager spawn right after `select_session`/`create_session`).
+        if sess.seeded_acp_usage.is_some() {
+            return None;
+        }
+        Some(inspect_acp_session_telemetry(
+            &home_dir,
+            Some(&sess.session_dir),
+            prof,
+            sess.meta.acp_session_id.as_deref(),
+        ))
+    });
+    let sess = guard.host.session_mut(session_id).unwrap();
+    sess.workers
         .insert("main".into(), WorkerRuntime::new(handle));
+    if let Some(tel) = fresh_acp_tel {
+        let fallback_ctx = sess
+            .meta
+            .last_context_tokens
+            .zip(sess.meta.last_context_max_tokens)
+            .filter(|(_, max)| *max > 0)
+            .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens });
+        sess.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context.or(fallback_ctx));
+    } else if sess.seeded_acp_usage.is_some()
+        || sess.seeded_acp_turns > 0
+        || sess.seeded_acp_context.is_some()
+    {
+        let u = sess.seeded_acp_usage;
+        let t = sess.seeded_acp_turns as usize;
+        let c = sess.seeded_acp_context;
+        sess.seed_acp_telemetry(u, t, c);
+    }
     Ok(())
 }
 

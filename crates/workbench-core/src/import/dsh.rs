@@ -1,0 +1,866 @@
+//! Import adapter for DeepSeek Harness (`dsh`) Desktop & CLI session transcripts
+//! (`~/.dsh/sessions/<workspace-slug>/<session-id>/session.v4.jsonl[.zstd|.zst]`,
+//!  enriched with `~/.dsh/storages/session_projcache/sessions/<session-id>.json`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::{
+    ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
+    ImportedTurn, coalesce_turns, cwd_matches, epoch_to_rfc3339, file_mtime_epoch_and_rfc3339,
+    format_imported_tool, normalize_title, open_maybe_zstd_reader, single_line_truncate,
+    strip_windows_verbatim_prefix,
+};
+
+/// Upper bound on lines scanned per session during `discover()` so multi-megabyte `.jsonl.zstd`
+/// transcripts resolve metadata quickly without decompressing entire histories to EOF.
+const MAX_DISCOVER_SCAN_LINES: usize = 260;
+
+#[derive(Debug, Clone, Default)]
+struct DshProjCacheEntry {
+    cwd: Option<String>,
+    title: Option<String>,
+    first_prompt: Option<String>,
+    turn_count: Option<usize>,
+    created_at_ms: Option<i64>,
+}
+
+/// Telemetry summary extracted from a local DeepSeek Harness (`~/.dsh`) session.
+#[derive(Debug, Clone, Default)]
+pub struct DshSessionTelemetry {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u32>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub turn_count: usize,
+}
+
+/// Resolve the DeepSeek Harness home directory (`$DSH_HOME` or `<home>/.dsh`).
+pub fn resolve_dsh_home(home: &Path) -> PathBuf {
+    std::env::var_os("DSH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".dsh"))
+}
+
+/// Locate a DeepSeek Harness session transcript file by session ID under `<dsh_home>/sessions/`.
+pub fn find_dsh_session_file(home: &Path, session_id: &str) -> Option<PathBuf> {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return None;
+    }
+    let sessions_root = resolve_dsh_home(home).join("sessions");
+    let rd = fs::read_dir(&sessions_root).ok()?;
+    for ws_entry in rd.flatten() {
+        let ws_path = ws_entry.path();
+        if !ws_path.is_dir() {
+            continue;
+        }
+        let sess_dir = ws_path.join(sid);
+        if sess_dir.is_dir()
+            && let Some(found) = pick_dsh_transcript_in_dir(&sess_dir)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Inspect cached telemetry (`projcache` + transcript header) for a `dsh` session ID.
+pub fn inspect_dsh_session_telemetry(home: &Path, session_id: &str) -> DshSessionTelemetry {
+    let mut out = DshSessionTelemetry::default();
+    let sid = session_id.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return out;
+    }
+    let dsh_home = resolve_dsh_home(home);
+    let cache_path = dsh_home
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions")
+        .join(format!("{sid}.json"));
+    if let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(rows) = v.get("record").and_then(|r| r.get("rows"))
+    {
+        if let Some(usage) = rows
+            .get("tokenUsage")
+            .and_then(|r| r.get("val"))
+            .and_then(|val| val.get("totals"))
+        {
+            let uncached = usage
+                .get("uncachedInputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = usage
+                .get("cacheReadTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = usage
+                .get("outputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.input_tokens = uncached.saturating_add(cache_read);
+            out.cached_tokens = cache_read;
+            out.output_tokens = output;
+        }
+        if let Some(cp) = rows.get("contextPressure").and_then(|r| r.get("val")) {
+            out.context_tokens = cp
+                .get("pressureTokens")
+                .or_else(|| cp.get("surfaceTokens"))
+                .and_then(Value::as_u64);
+            out.context_window = cp
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .and_then(|w| u32::try_from(w.min(u32::MAX as u64)).ok());
+        }
+        if let Some(cnt) = rows
+            .get("titleInput")
+            .and_then(|r| r.get("val"))
+            .and_then(|val| val.get("count"))
+            .and_then(Value::as_u64)
+        {
+            out.turn_count = cnt as usize;
+        }
+    }
+
+    if let Some(transcript) = find_dsh_session_file(home, sid)
+        && let Ok(reader) = open_maybe_zstd_reader(&transcript)
+    {
+        for line in reader.lines().map_while(Result::ok).take(120) {
+            if line.len() > 256 * 1024 {
+                continue;
+            }
+            if !line.contains("\"model/selection\"") && !line.contains("\"request/context\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(data) = v.get("data") else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("model/selection") => {
+                    if let Some(m) = data.get("model").and_then(Value::as_str)
+                        && !m.trim().is_empty()
+                    {
+                        out.model = Some(m.trim().to_owned());
+                    }
+                    if let Some(eff) = data.get("reasoningEffort").and_then(Value::as_str)
+                        && !eff.trim().is_empty()
+                    {
+                        out.effort = Some(eff.trim().to_owned());
+                    }
+                }
+                Some("request/context") => {
+                    if out.model.is_none()
+                        && let Some(m) = data.get("model").and_then(Value::as_str)
+                        && !m.trim().is_empty()
+                    {
+                        out.model = Some(m.trim().to_owned());
+                    }
+                    if out.context_window.is_none()
+                        && let Some(w) = data.get("contextWindow").and_then(Value::as_u64)
+                    {
+                        out.context_window = u32::try_from(w.min(u32::MAX as u64)).ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out
+}
+
+fn is_dsh_transcript_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.starts_with("session.")
+        && (name.ends_with(".jsonl.zstd")
+            || name.ends_with(".jsonl.zst")
+            || name.ends_with(".jsonl"))
+}
+
+fn pick_dsh_transcript_in_dir(dir: &Path) -> Option<PathBuf> {
+    let preferred = [
+        "session.v4.jsonl",
+        "session.v4.jsonl.zstd",
+        "session.v4.jsonl.zst",
+        "session.jsonl",
+        "session.jsonl.zstd",
+        "session.jsonl.zst",
+    ];
+    for name in preferred {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_dsh_transcript_file(p))
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
+fn find_dsh_root_for_transcript(path: &Path) -> Option<PathBuf> {
+    for anc in path.ancestors() {
+        if anc.join("storages").is_dir() && anc.join("sessions").is_dir() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn load_dsh_projcache_entry(dsh_home: &Path, session_id: &str) -> Option<DshProjCacheEntry> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    let path = dsh_home
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions")
+        .join(format!("{session_id}.json"));
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let record = v.get("record")?;
+    let identity = record.get("identity");
+    let rows = record.get("rows");
+
+    let cwd = identity
+        .and_then(|i| i.get("cwd"))
+        .and_then(Value::as_str)
+        .map(strip_windows_verbatim_prefix)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let created_at_ms = identity
+        .and_then(|i| i.get("createdAt"))
+        .and_then(Value::as_i64);
+    let title = rows
+        .and_then(|r| r.get("title"))
+        .and_then(|t| t.get("val"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let first_prompt = rows
+        .and_then(|r| r.get("titleInput"))
+        .and_then(|t| t.get("val"))
+        .and_then(|val| val.get("first"))
+        .and_then(|f| f.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let turn_count = rows
+        .and_then(|r| r.get("titleInput"))
+        .and_then(|t| t.get("val"))
+        .and_then(|val| val.get("count"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
+    Some(DshProjCacheEntry {
+        cwd,
+        title,
+        first_prompt,
+        turn_count,
+        created_at_ms,
+    })
+}
+
+fn load_all_dsh_projcache(dsh_home: &Path) -> HashMap<String, DshProjCacheEntry> {
+    let mut map = HashMap::new();
+    let dir = dsh_home
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions");
+    let Ok(rd) = fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(parsed) = load_dsh_projcache_entry(dsh_home, stem) {
+            map.insert(stem.to_owned(), parsed);
+        }
+    }
+    map
+}
+
+#[derive(Debug, Default)]
+pub struct DshAdapter;
+
+impl ImportAdapter for DshAdapter {
+    fn source(&self) -> ImportSource {
+        ImportSource::Dsh
+    }
+
+    fn can_parse(&self, path: &Path) -> bool {
+        let Ok(reader) = open_maybe_zstd_reader(path) else {
+            return false;
+        };
+        for line in reader.lines().take(20).map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("session")
+                    if v.get("version").and_then(Value::as_u64).is_some()
+                        && (v.get("createdAt").is_some()
+                            || v.get("agentPreset").is_some()
+                            || v.get("delegationDepth").is_some()) =>
+                {
+                    return true;
+                }
+                Some(
+                    "user/message" | "assistant/message" | "model/selection" | "request/context"
+                    | "permission/preset",
+                ) if v.get("data").is_some() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn discover(&self, home: &Path, current_cwd: &Path) -> Vec<ExternalSessionSummary> {
+        let dsh_home = resolve_dsh_home(home);
+        let sessions_dir = dsh_home.join("sessions");
+        if !sessions_dir.is_dir() {
+            return Vec::new();
+        }
+        let cache = load_all_dsh_projcache(&dsh_home);
+        let mut files = Vec::new();
+        collect_dsh_transcripts(&sessions_dir, 0, &mut files);
+
+        // Sort newest mtime first so dedup preserves the freshest copy of each session ID.
+        files.sort_by(|a, b| {
+            let a_mtime = fs::metadata(a).and_then(|m| m.modified()).ok();
+            let b_mtime = fs::metadata(b).and_then(|m| m.modified()).ok();
+            b_mtime.cmp(&a_mtime)
+        });
+
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+        for path in files {
+            if let Some(summary) = scan_dsh_summary(&path, current_cwd, &cache)
+                && seen_ids.insert(summary.id.clone())
+            {
+                out.push(summary);
+            }
+        }
+        out
+    }
+
+    fn load(&self, path: &Path) -> Result<ImportedConversation, String> {
+        let reader =
+            open_maybe_zstd_reader(path).map_err(|e| format!("open dsh session failed: {e}"))?;
+
+        let mut session_id = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("dsh-session")
+            .to_owned();
+        let mut original_cwd: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut event_title: Option<String> = None;
+
+        let mut records: Vec<Value> = Vec::new();
+        let mut tool_results: HashMap<String, (String, bool)> = HashMap::new();
+
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("read dsh session failed: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("session") => {
+                    if let Some(sid) = v.get("id").and_then(Value::as_str)
+                        && !sid.trim().is_empty()
+                    {
+                        session_id = sid.trim().to_owned();
+                    }
+                    if original_cwd.is_none()
+                        && let Some(c) = v.get("cwd").and_then(Value::as_str)
+                    {
+                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        if !clean.is_empty() {
+                            original_cwd = Some(clean.to_owned());
+                        }
+                    }
+                }
+                Some("model/selection") => {
+                    if let Some(m) = v
+                        .get("data")
+                        .and_then(|d| d.get("model"))
+                        .and_then(Value::as_str)
+                        && !m.trim().is_empty()
+                    {
+                        model = Some(m.trim().to_owned());
+                    }
+                }
+                Some("request/context") => {
+                    if let Some(m) = v
+                        .get("data")
+                        .and_then(|d| d.get("model"))
+                        .and_then(Value::as_str)
+                        && !m.trim().is_empty()
+                    {
+                        model = Some(m.trim().to_owned());
+                    }
+                }
+                Some("session/title") => {
+                    if let Some(t) = v
+                        .get("data")
+                        .and_then(|d| d.get("title"))
+                        .and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        event_title = Some(t.trim().to_owned());
+                    }
+                }
+                Some("tool/result") => {
+                    if let Some(msg) = v.get("data").and_then(|d| d.get("message"))
+                        && let Some(cid) = msg
+                            .get("toolCallId")
+                            .or_else(|| msg.get("source").and_then(|s| s.get("callId")))
+                            .and_then(Value::as_str)
+                    {
+                        let text = extract_dsh_text_blocks(msg.get("content"));
+                        let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        tool_results.insert(cid.to_owned(), (text, is_err));
+                    }
+                }
+                Some("user/message" | "assistant/message" | "tool/call") => {
+                    records.push(v);
+                }
+                _ => {}
+            }
+        }
+
+        let mut raw_turns: Vec<ImportedTurn> = Vec::new();
+        let mut first_user_prompt: Option<String> = None;
+
+        for v in &records {
+            let ts = v
+                .get("time")
+                .and_then(Value::as_i64)
+                .map(ms_to_rfc3339)
+                .unwrap_or_default();
+            let Some(data) = v.get("data") else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("user/message") => {
+                    if let Some(kind) = data
+                        .get("source")
+                        .and_then(|s| s.get("kind"))
+                        .and_then(Value::as_str)
+                        && kind != "user"
+                    {
+                        continue;
+                    }
+                    let text = extract_dsh_text_blocks(data.get("content"));
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if first_user_prompt.is_none() {
+                        first_user_prompt = Some(trimmed.to_owned());
+                    }
+                    raw_turns.push(ImportedTurn {
+                        role: ImportedRole::User,
+                        ts,
+                        text: trimmed.to_owned(),
+                        reasoning: None,
+                        usage: None,
+                    });
+                }
+                Some("assistant/message") => {
+                    let content = data
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .or_else(|| data.get("content"));
+                    let (text, reasoning) = extract_dsh_assistant_blocks(content);
+                    if text.is_empty() && reasoning.is_none() {
+                        continue;
+                    }
+                    raw_turns.push(ImportedTurn {
+                        role: ImportedRole::Assistant,
+                        ts,
+                        text,
+                        reasoning,
+                        usage: None,
+                    });
+                }
+                Some("tool/call") => {
+                    let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let args_raw = data
+                        .get("arguments")
+                        .map(|a| match a {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let args_preview = summarize_dsh_args(&args_raw);
+                    let (out, is_err) = data
+                        .get("callId")
+                        .and_then(Value::as_str)
+                        .and_then(|cid| tool_results.get(cid))
+                        .map(|(t, e)| (Some(t.as_str()), *e))
+                        .unwrap_or((None, false));
+                    raw_turns.push(ImportedTurn {
+                        role: ImportedRole::Assistant,
+                        ts,
+                        text: format_imported_tool(name, &args_preview, out, is_err),
+                        reasoning: None,
+                        usage: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let turns = coalesce_turns(raw_turns);
+        if turns.is_empty() {
+            return Err("no user/assistant messages found in DeepSeek Harness session".into());
+        }
+
+        let cached = find_dsh_root_for_transcript(path)
+            .and_then(|root| load_dsh_projcache_entry(&root, &session_id));
+        if original_cwd.is_none()
+            && let Some(ref c) = cached
+        {
+            original_cwd = c.cwd.clone();
+        }
+        let title = cached
+            .and_then(|c| c.title)
+            .or(event_title)
+            .or_else(|| {
+                first_user_prompt
+                    .as_deref()
+                    .map(|t| normalize_title(t, &session_id))
+            })
+            .unwrap_or_else(|| session_id.clone());
+
+        Ok(ImportedConversation {
+            source: ImportSource::Dsh,
+            original_id: session_id,
+            title,
+            original_cwd,
+            model,
+            turns,
+        })
+    }
+}
+
+fn collect_dsh_transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || !dir.is_dir() {
+        return;
+    }
+    if depth == 2 {
+        if let Some(found) = pick_dsh_transcript_in_dir(dir) {
+            out.push(found);
+        }
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_dsh_transcripts(&p, depth + 1, out);
+        } else if p.is_file() && is_dsh_transcript_file(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn scan_dsh_summary(
+    path: &Path,
+    current_cwd: &Path,
+    cache: &HashMap<String, DshProjCacheEntry>,
+) -> Option<ExternalSessionSummary> {
+    let reader = open_maybe_zstd_reader(path).ok()?;
+    let mut id = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("dsh-session")
+        .to_owned();
+    let mut cwd: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut event_title: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
+    let mut last_time_ms: Option<i64> = None;
+    let mut turns = 0usize;
+
+    let mut bytes_read = 0usize;
+    for (line_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+        bytes_read = bytes_read.saturating_add(line.len());
+        let cached_entry = cache.get(&id);
+        let has_cached_title = cached_entry.and_then(|c| c.title.as_deref()).is_some();
+        if line_idx >= MAX_DISCOVER_SCAN_LINES
+            || (bytes_read > 2 * 1024 * 1024 && line_idx >= 5)
+            || (line_idx >= 60
+                && turns > 0
+                && cwd.is_some()
+                && model.is_some()
+                && (has_cached_title || event_title.is_some() || first_prompt.is_some()))
+        {
+            break;
+        }
+        if line.len() > 256 * 1024 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.contains("\"session\"")
+            && !trimmed.contains("\"model/selection\"")
+            && !trimmed.contains("\"request/context\"")
+            && !trimmed.contains("\"session/title\"")
+            && !trimmed.contains("\"user/message\"")
+            && !trimmed.contains("\"assistant/message\"")
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(t_ms) = v.get("time").and_then(Value::as_i64) {
+            last_time_ms = Some(last_time_ms.map_or(t_ms, |prev| prev.max(t_ms)));
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("session") => {
+                if let Some(sid) = v.get("id").and_then(Value::as_str)
+                    && !sid.trim().is_empty()
+                {
+                    id = sid.trim().to_owned();
+                }
+                if cwd.is_none()
+                    && let Some(c) = v.get("cwd").and_then(Value::as_str)
+                {
+                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    if !clean.is_empty() {
+                        cwd = Some(clean.to_owned());
+                    }
+                }
+                if let Some(t_ms) = v.get("createdAt").and_then(Value::as_i64) {
+                    last_time_ms = Some(last_time_ms.map_or(t_ms, |prev| prev.max(t_ms)));
+                }
+            }
+            Some("model/selection" | "request/context") => {
+                if let Some(m) = v
+                    .get("data")
+                    .and_then(|d| d.get("model"))
+                    .and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    model = Some(m.trim().to_owned());
+                }
+            }
+            Some("session/title") => {
+                if let Some(t) = v
+                    .get("data")
+                    .and_then(|d| d.get("title"))
+                    .and_then(Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    event_title = Some(t.trim().to_owned());
+                }
+            }
+            Some("user/message") => {
+                if let Some(data) = v.get("data") {
+                    let is_human = data
+                        .get("source")
+                        .and_then(|s| s.get("kind"))
+                        .and_then(Value::as_str)
+                        .is_none_or(|k| k == "user");
+                    if is_human {
+                        let text = extract_dsh_text_blocks(data.get("content"));
+                        let clean = text.trim();
+                        if !clean.is_empty() {
+                            turns += 1;
+                            if first_prompt.is_none() {
+                                first_prompt = Some(clean.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Some("assistant/message") => {
+                if let Some(data) = v.get("data") {
+                    let content = data
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .or_else(|| data.get("content"));
+                    let (text, reasoning) = extract_dsh_assistant_blocks(content);
+                    if !text.is_empty() || reasoning.is_some() {
+                        turns += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cached_entry = cache.get(&id);
+    if cwd.is_none()
+        && let Some(c) = cached_entry.and_then(|e| e.cwd.clone())
+    {
+        cwd = Some(c);
+    }
+    if first_prompt.is_none()
+        && let Some(p) = cached_entry.and_then(|e| e.first_prompt.clone())
+    {
+        first_prompt = Some(p);
+    }
+    let effective_turns = cached_entry
+        .and_then(|e| e.turn_count)
+        .map(|c| c.max(turns))
+        .unwrap_or(turns);
+    if effective_turns == 0 {
+        return None;
+    }
+
+    let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
+    let event_epoch = last_time_ms
+        .or_else(|| cached_entry.and_then(|e| e.created_at_ms))
+        .map(|ms| ms / 1000);
+    let (updated_epoch, updated_at) = match event_epoch {
+        Some(ep) if ep > mtime_epoch => (ep, epoch_to_rfc3339(ep)),
+        _ if mtime_epoch > 0 => (mtime_epoch, mtime_rfc),
+        Some(ep) => (ep, epoch_to_rfc3339(ep)),
+        None => (0, String::new()),
+    };
+
+    let title = cached_entry
+        .and_then(|e| e.title.clone())
+        .or(event_title)
+        .unwrap_or_else(|| normalize_title(first_prompt.as_deref().unwrap_or(&id), &id));
+    let matches = cwd_matches(cwd.as_deref(), current_cwd);
+
+    Some(ExternalSessionSummary {
+        source: ImportSource::Dsh,
+        id,
+        title,
+        cwd,
+        updated_at,
+        updated_epoch,
+        model,
+        turn_count: effective_turns,
+        path: path.to_path_buf(),
+        matches_cwd: matches,
+    })
+}
+
+fn ms_to_rfc3339(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    epoch_to_rfc3339(ms / 1000)
+}
+
+fn extract_dsh_text_blocks(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| {
+                let kind = b.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("text") | None) {
+                    b.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn extract_dsh_assistant_blocks(content: Option<&Value>) -> (String, Option<String>) {
+    match content {
+        Some(Value::String(s)) => (s.trim().to_owned(), None),
+        Some(Value::Array(blocks)) => {
+            let mut texts = Vec::new();
+            let mut reasonings = Vec::new();
+            for b in blocks {
+                let Some(text) = b.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match b.get("type").and_then(Value::as_str) {
+                    Some("reasoning" | "thinking") => reasonings.push(trimmed),
+                    Some("text") | None => texts.push(trimmed),
+                    _ => {}
+                }
+            }
+            let reasoning = (!reasonings.is_empty()).then(|| reasonings.join("\n\n"));
+            (texts.join("\n\n"), reasoning)
+        }
+        _ => (String::new(), None),
+    }
+}
+
+fn summarize_dsh_args(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        for key in [
+            "command",
+            "cmd",
+            "file_path",
+            "path",
+            "pattern",
+            "query",
+            "url",
+            "description",
+        ] {
+            if let Some(s) = v.get(key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return single_line_truncate(s, 140);
+            }
+        }
+    }
+    single_line_truncate(raw, 140)
+}

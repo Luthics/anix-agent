@@ -1,15 +1,13 @@
-/* DeepSeek Harness (dsh) Desktop design platform tokens
- * Ported directly from packages/client/ui-theme/src/styles/
- * (base.css, design-platform.css, gradient-shadow-text.css, shiki.css)
- */
+/* Anix Workbench WebUI design tokens */
 
 :root {
-  --dsh-font-family-text-default: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+  --anix-font-family-text-default: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --dsw-font-family: var(--dsh-font-family-text-default);
-  --dsh-font-family-code-default: 'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas,
-    'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei';
-  --ds-font-family-code: var(--dsh-font-family-code-default);
+  --dsw-font-family: var(--anix-font-family-text-default);
+  --anix-font-family-code-default: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Fira Code',
+    Menlo, Monaco, Consolas, 'Roboto Mono', 'Droid Sans Mono', 'Liberation Mono',
+    'Courier New', monospace;
+  --ds-font-family-code: var(--anix-font-family-code-default);
 
   --ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --ds-transition-duration: 0.2s;
@@ -23,16 +21,16 @@
   --dsw-radius-xl: 20px;
   --dsw-radius-panel: 28px;
 
-  --dsh-chat-content-width: 748px;
-  --dsh-composer-card-max-width: 764px;
-  --dsh-composer-side-clearance: 24px;
-  --dsh-composer-text-max-height: 280px;
+  --anix-chat-content-width: 748px;
+  --anix-composer-card-max-width: 764px;
+  --anix-composer-side-clearance: 24px;
+  --anix-composer-text-max-height: 280px;
 
-  --dsh-content-font-size: 14px;
-  --dsh-content-font-delta: 0px;
-  --dsh-content-font-size-secondary: 13px;
-  --dsh-content-font-delta-secondary: 0px;
-  --dsh-code-font-size: 12px;
+  --anix-content-font-size: 14px;
+  --anix-content-font-delta: 0px;
+  --anix-content-font-size-secondary: 13px;
+  --anix-content-font-delta-secondary: 0px;
+  --anix-code-font-size: 12px;
 
   /* Shiki syntax palette (Light) */
   --shiki-token-constant: #1c7ed6;
@@ -206,9 +204,11 @@ body {
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l4);
 
   background-color: var(--dsw-alias-bg-base);
+  color-scheme: light;
 }
 
 body[data-ds-dark-theme] {
+  color-scheme: dark;
   --dsw-alias-bg-base: var(--dsw-static-neutral-bluish-950);
   --dsw-alias-bg-layer-1: var(--dsw-static-neutral-bluish-875);
   --dsw-alias-bg-layer-2: var(--dsw-static-neutral-bluish-850);

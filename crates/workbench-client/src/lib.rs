@@ -410,6 +410,8 @@ impl ReconnectClient {
             session_id,
             since_seq,
             limit_turns,
+            limit_items: None,
+            slim: false,
         })
     }
 

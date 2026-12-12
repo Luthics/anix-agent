@@ -1,7 +1,10 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
+  ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Folder,
   Laptop,
   Layers,
@@ -26,9 +29,12 @@ import {
 import {
   type ClusterSessionEntry,
   isSessionPriority,
+  parseIsoMs,
   sessionPriorityRank,
 } from '../hooks/useClusterSessions';
+import type { DisplayPrefs } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtRelativeTime } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshNode, HostInfo } from '../types';
@@ -43,8 +49,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'hive';
-  onChangeView: (view: 'chat' | 'hive') => void;
+  activeView: 'chat' | 'hive' | 'usage';
+  onChangeView: (view: 'chat' | 'hive' | 'usage') => void;
   hiveOnlineCount: number;
   activeNodeId: string | null;
   localGatewayId: string;
@@ -66,9 +72,11 @@ interface SidebarProps {
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
+  displayPrefs: DisplayPrefs;
+  activeLightNodeId?: string | null;
+  onSelectLightNode?: (nodeId: string) => void;
 }
 
-const DEFAULT_VISIBLE_PER_PROJECT = 5;
 const PINNED_PROJECTS_KEY = 'anix.sidebar.pinnedProjects';
 
 function loadPinnedProjects(): string[] {
@@ -103,13 +111,37 @@ function cleanSessionTitle(raw: string): string {
   return (
     raw
       .replace(/^\[acp:[^\]]+\]\s*/, '')
-      .replace(/^\[(agy|claude|codex|sub)\]\s*/i, '')
+      .replace(/^\[(agy|claude|codex|dsh|sub)\]\s*/i, '')
       .trim() || 'New session'
   );
 }
 
 function shortNodeTag(nodeId: string): string {
-  return nodeId.length > 16 ? `${nodeId.slice(0, 15)}…` : nodeId;
+  return nodeId.length > 14 ? `${nodeId.slice(0, 13)}…` : nodeId;
+}
+
+/**
+ * Defense-in-depth preview sanitizer so even older remote nodes (pre-v0.0.17) never leak raw
+ * Markdown `[label](file://...)` URLs or table pipes into Priority Inbox cards.
+ */
+function cleanPreviewText(raw?: string | null): string | null {
+  if (!raw) return null;
+  let text = raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*|__|~~|`/g, '');
+  // If a table starts mid-preview after existing prose, trim the noisy pipe fragment.
+  const tableStart = text.search(/\s\|\s[^|]+\s\|/);
+  if (tableStart > 20) {
+    text = `${text.slice(0, tableStart).trimEnd()}…`;
+  } else if (text.includes('|')) {
+    text = text
+      .replace(/\|[-:\s|]+\|/g, ' ')
+      .replace(/\s*\|\s*/g, ' · ')
+      .replace(/^·\s*|\s*·$/g, '');
+  }
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  return collapsed || null;
 }
 
 function timeBucketLabel(iso: string): string {
@@ -158,8 +190,16 @@ export function Sidebar({
   onToast,
   themePref,
   onChangeTheme,
+  displayPrefs,
+  activeLightNodeId = null,
+  onSelectLightNode,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
+  const [, setTimeTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setTimeTick((n) => (n + 1) % 10000), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
@@ -186,9 +226,12 @@ export function Sidebar({
     };
   }, [openMenuKey]);
 
-  const togglePinProject = (pinKey: string) => {
+  const togglePinProject = (pinKey: string, legacyCwd?: string) => {
     setPinnedProjects((prev) => {
-      const next = prev.includes(pinKey) ? prev.filter((x) => x !== pinKey) : [pinKey, ...prev];
+      const hasAny = prev.includes(pinKey) || Boolean(legacyCwd && prev.includes(legacyCwd));
+      const next = hasAny
+        ? prev.filter((x) => x !== pinKey && x !== legacyCwd)
+        : [pinKey, ...prev];
       try {
         window.localStorage.setItem(PINNED_PROJECTS_KEY, JSON.stringify(next));
       } catch {
@@ -209,15 +252,56 @@ export function Sidebar({
   }, [gateways]);
 
   const showNodeScopeBar = workbenchGateways.length > 1 || activeNodeId !== null;
-  const isAllNodesScope = sidebarNodeScope === '__all__' && workbenchGateways.length > 1;
+  const effectiveNodeScope = useMemo(() => {
+    if (sidebarNodeScope === '__all__' && workbenchGateways.length > 1) return '__all__';
+    if (
+      sidebarNodeScope !== '__all__' &&
+      workbenchGateways.some((g) => g.id === sidebarNodeScope)
+    ) {
+      return sidebarNodeScope;
+    }
+    return activeNodeId ?? localGatewayId;
+  }, [sidebarNodeScope, workbenchGateways, activeNodeId, localGatewayId]);
+  const isAllNodesScope = effectiveNodeScope === '__all__';
+
+  // IoT / Light devices shown as fixed 1-folder + 1-conversation entries in the sidebar.
+  const visibleIotNodes = useMemo(() => {
+    if (showNodeScopeBar && !isAllNodesScope) return [];
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return gateways
+      .filter((g) => isLightNode(g))
+      .filter((g) => {
+        if (tokens.length === 0) return true;
+        const hay = [
+          g.id,
+          g.os ?? '',
+          g.arch ?? '',
+          g.labels?.chip ?? '',
+          g.labels?.runtime ?? '',
+          ...(g.capabilities ?? []),
+          'iot',
+          'esp',
+          'device',
+        ]
+          .join(' ')
+          .toLowerCase();
+        return tokens.every((t) => hay.includes(t));
+      })
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.id.localeCompare(b.id);
+      });
+  }, [gateways, showNodeScopeBar, isAllNodesScope, query]);
 
   // Scope-filtered sessions (All online workbench nodes OR one specific machine).
   const scopedEntries = useMemo(() => {
     if (isAllNodesScope) return clusterSessions;
-    const targetId =
-      sidebarNodeScope === '__all__' ? (activeNodeId ?? localGatewayId) : sidebarNodeScope;
-    return clusterSessions.filter((e) => e.nodeId === targetId);
-  }, [clusterSessions, isAllNodesScope, sidebarNodeScope, activeNodeId, localGatewayId]);
+    return clusterSessions.filter((e) => e.nodeId === effectiveNodeScope);
+  }, [clusterSessions, isAllNodesScope, effectiveNodeScope]);
 
   // Search-filtered entries (matches title, preview, node, cwd, profile, worktree branch).
   const filteredEntries = useMemo(() => {
@@ -229,6 +313,7 @@ export function Sidebar({
       const hay = [
         s.title,
         s.last_preview ?? '',
+        s.active_activity ?? '',
         s.id,
         s.cwd,
         e.nodeId,
@@ -291,7 +376,7 @@ export function Sidebar({
       const s = entry.session;
       const cwd = s.cwd || (entry.isLocal ? host?.cwd : undefined) || 'Workspace';
       const groupKey = isAllNodesScope ? `${entry.nodeId}::${cwd}` : cwd;
-      const pinKey = isAllNodesScope ? `${entry.nodeId}::${cwd}` : cwd;
+      const pinKey = `${entry.nodeId}::${cwd}`;
       let grp = map.get(groupKey);
       if (!grp) {
         grp = {
@@ -303,27 +388,56 @@ export function Sidebar({
           hostNodeId: entry.hostNodeId,
           isLocalNode: entry.isLocal,
           isCurrent: s.is_current_project && entry.hostNodeId === activeNodeId,
-          isPinned: pinnedSet.has(pinKey) || (!isAllNodesScope && pinnedSet.has(cwd)),
+          isPinned: pinnedSet.has(pinKey) || pinnedSet.has(cwd),
           latestUpdated: s.updated_at,
           items: [],
         };
         map.set(groupKey, grp);
       }
       if (s.is_current_project && entry.hostNodeId === activeNodeId) grp.isCurrent = true;
-      if (s.updated_at > grp.latestUpdated) grp.latestUpdated = s.updated_at;
+      if (parseIsoMs(s.updated_at) > parseIsoMs(grp.latestUpdated)) {
+        grp.latestUpdated = s.updated_at;
+      }
       grp.items.push(entry);
     }
 
     const sorted = Array.from(map.values()).sort((a, b) => {
       if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
       if (isAllNodesScope) {
-        return b.latestUpdated.localeCompare(a.latestUpdated);
+        // Keep folder ordering strictly stable in All-Nodes view: never jump folders to the top
+        // just because `activeNodeId` switched when clicking a session on another machine.
+        return (
+          parseIsoMs(b.latestUpdated) - parseIsoMs(a.latestUpdated) ||
+          a.groupKey.localeCompare(b.groupKey)
+        );
       }
-      return a.name.localeCompare(b.name);
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      return a.name.localeCompare(b.name) || a.groupKey.localeCompare(b.groupKey);
     });
     return { workspaceGroups: sorted, childrenByParent: childrenMap };
   }, [filteredEntries, host?.cwd, pinnedProjects, isAllNodesScope, activeNodeId]);
+
+  // Freeze each Priority session's intra-tier sort timestamp while it remains in the same
+  // priority tier (`approval` / `elicitation` / `unread` / `running`). Without this, `updated_at`
+  // ticks every ~15s on concurrent running sessions and causes top cards to constantly swap order.
+  const priorityStableKeyRef = useRef<Map<string, { rank: number; sortMs: number }>>(new Map());
+  const priorityStableOrder = useMemo(() => {
+    const prev = priorityStableKeyRef.current;
+    const next = new Map<string, { rank: number; sortMs: number }>();
+    for (const entry of clusterSessions) {
+      const rank = sessionPriorityRank(entry.session);
+      if (rank <= 0) continue;
+      const compositeId = `${entry.nodeId}:${entry.session.id}`;
+      const existing = prev.get(compositeId);
+      if (existing && existing.rank === rank) {
+        next.set(compositeId, existing);
+      } else {
+        next.set(compositeId, { rank, sortMs: parseIsoMs(entry.session.updated_at) });
+      }
+    }
+    priorityStableKeyRef.current = next;
+    return next;
+  }, [clusterSessions]);
 
   // Priority / Triage feed data (Priority section + chronological time buckets).
   const { priorityEntries, timeBuckets } = useMemo(() => {
@@ -342,10 +456,25 @@ export function Sidebar({
       const ar = sessionPriorityRank(a.session);
       const br = sessionPriorityRank(b.session);
       if (ar !== br) return br - ar;
-      return b.session.updated_at.localeCompare(a.session.updated_at);
+      const aSortMs =
+        priorityStableOrder.get(`${a.nodeId}:${a.session.id}`)?.sortMs ??
+        parseIsoMs(a.session.updated_at);
+      const bSortMs =
+        priorityStableOrder.get(`${b.nodeId}:${b.session.id}`)?.sortMs ??
+        parseIsoMs(b.session.updated_at);
+      return (
+        bSortMs - aSortMs ||
+        a.nodeId.localeCompare(b.nodeId) ||
+        a.session.id.localeCompare(b.session.id)
+      );
     });
 
-    rest.sort((a, b) => b.session.updated_at.localeCompare(a.session.updated_at));
+    rest.sort(
+      (a, b) =>
+        parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+        a.nodeId.localeCompare(b.nodeId) ||
+        a.session.id.localeCompare(b.session.id),
+    );
 
     const buckets: Array<{ label: string; items: ClusterSessionEntry[] }> = [];
     const bucketMap = new Map<string, ClusterSessionEntry[]>();
@@ -361,7 +490,7 @@ export function Sidebar({
     }
 
     return { priorityEntries: prio, timeBuckets: buckets };
-  }, [filteredEntries]);
+  }, [filteredEntries, priorityStableOrder]);
 
   const isEntryActive = (entry: ClusterSessionEntry) => {
     const sameHost = entry.hostNodeId === activeNodeId;
@@ -403,10 +532,10 @@ export function Sidebar({
     return (
       <div
         key={compositeId}
-        className={depth > 0 ? 'dsh-session-tree-node child' : 'dsh-session-tree-node'}
+        className={depth > 0 ? 'anix-session-tree-node child' : 'anix-session-tree-node'}
       >
         <div
-          className={`dsh-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${depth > 0 ? ' child' : ''}`}
+          className={`anix-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${depth > 0 ? ' child' : ''}`}
           onClick={() => {
             onSelectClusterSession(entry.hostNodeId, s.id);
             if (isMobile) onCloseMobile();
@@ -416,7 +545,7 @@ export function Sidebar({
           {hasChildren && (
             <button
               type="button"
-              className="dsh-tree-caret-btn"
+              className="anix-tree-caret-btn"
               title={
                 isParentCollapsed
                   ? `Expand ${children.length} sub-session(s)`
@@ -438,9 +567,9 @@ export function Sidebar({
           )}
 
           {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy || isUnread) && (
-            <span className="dsh-session-slot">
+            <span className="anix-session-slot">
               <span
-                className={`dsh-state-dot ${
+                className={`anix-state-dot ${
                   s.has_pending_approval
                     ? 'approval'
                     : s.has_pending_elicitation
@@ -462,17 +591,17 @@ export function Sidebar({
             </span>
           )}
 
-          <span className="dsh-session-title">{cleanTitle}</span>
+          <span className="anix-session-title">{cleanTitle}</span>
 
           {isUnread && (
-            <span className="dsh-unread-chip" title="New unread reply">
+            <span className="anix-unread-chip" title="New unread reply">
               new
             </span>
           )}
 
           {hasChildren && isParentCollapsed && (
             <span
-              className="dsh-sub-count-chip"
+              className="anix-sub-count-chip"
               title={`${children.length} delegated sub-session(s)`}
             >
               +{children.length}
@@ -481,7 +610,7 @@ export function Sidebar({
 
           {isSub && (
             <span
-              className="dsh-sub-chip"
+              className="anix-sub-chip"
               title={
                 s.worktree_branch
                   ? `Delegated worktree (${s.worktree_branch})`
@@ -492,26 +621,29 @@ export function Sidebar({
             </span>
           )}
 
-          {s.acp_profile ? (
-            <span className="dsh-acp-chip" title={`Live ACP (${s.acp_profile})`}>
-              {s.acp_profile}
-            </span>
-          ) : s.import_source ? (
-            <span
-              className="dsh-import-chip"
-              title={`Static WAL snapshot imported from ${s.import_source}`}
-            >
-              import
-            </span>
-          ) : null}
+          {displayPrefs.sidebarShowAcpChip &&
+            (s.acp_profile ? (
+              <span className="anix-acp-chip" title={`Live ACP (${s.acp_profile})`}>
+                {s.acp_profile}
+              </span>
+            ) : s.import_source ? (
+              <span
+                className="anix-import-chip"
+                title={`Static WAL snapshot imported from ${s.import_source}`}
+              >
+                import
+              </span>
+            ) : null)}
 
-          <span className="dsh-session-time">{fmtRelativeTime(s.updated_at)}</span>
+          {displayPrefs.sidebarShowTimestamps && (
+            <span className="anix-session-time">{fmtRelativeTime(s.updated_at)}</span>
+          )}
 
           {!isSelected && (
-            <span className="dsh-session-actions">
+            <span className="anix-session-actions">
               <button
                 type="button"
-                className="dsh-row-action-btn danger"
+                className="anix-row-action-btn danger"
                 title="Delete session"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -527,7 +659,7 @@ export function Sidebar({
         </div>
 
         {hasChildren && !isParentCollapsed && (
-          <div className="dsh-session-children">
+          <div className="anix-session-children">
             {children.map((child) => renderSessionNode(child, depth + 1, nextVisited))}
           </div>
         )}
@@ -550,19 +682,32 @@ export function Sidebar({
           : s.has_unread
             ? 'unread'
             : null;
-    const previewText =
-      s.last_preview ||
-      (s.is_busy
-        ? 'Agent is currently working…'
-        : s.model
-          ? `${s.acp_profile ? `acp:${s.acp_profile} · ` : ''}${s.model}`
-          : folder);
+    const cleanedReply = cleanPreviewText(s.last_preview);
+    let previewTone: 'default' | 'running' | 'approval' | 'elicitation' | 'muted' = 'default';
+    let previewText: string;
+    if (s.has_pending_approval) {
+      previewTone = 'approval';
+      previewText = s.active_activity || 'Waiting for tool approval…';
+    } else if (s.has_pending_elicitation) {
+      previewTone = 'elicitation';
+      previewText = s.active_activity || 'Waiting for your input…';
+    } else if (s.is_busy) {
+      previewTone = 'running';
+      previewText = s.active_activity || 'Running…';
+    } else if (cleanedReply) {
+      previewText = cleanedReply;
+    } else {
+      previewTone = 'muted';
+      previewText = s.model
+        ? `${s.acp_profile ? `acp:${s.acp_profile} · ` : ''}${s.model}`
+        : 'No replies yet';
+    }
 
     return (
       <button
         key={compositeId}
         type="button"
-        className={`dsh-triage-card${isSelected ? ' selected' : ''}${isPrioritySection ? ' priority' : ''}`}
+        className={`anix-triage-card${isSelected ? ' selected' : ''}${isPrioritySection ? ' priority' : ''}`}
         onClick={() => {
           onSelectClusterSession(entry.hostNodeId, s.id);
           if (isMobile) onCloseMobile();
@@ -571,50 +716,61 @@ export function Sidebar({
           s.title,
           `Node: ${entry.nodeId}${entry.isLocal ? ' (local)' : ''}`,
           s.cwd,
-          s.last_preview || null,
+          s.active_activity || cleanedReply || null,
         ]
           .filter(Boolean)
           .join('\n')}
       >
-        <div className="dsh-triage-top">
-          <span className="dsh-triage-title">{cleanTitle}</span>
-          <span className="dsh-triage-right">
-            {!isPrioritySection && (
-              <span className="dsh-triage-folder" title={s.cwd}>
-                {folder}
-              </span>
-            )}
-            {statusKind && (
-              <span
-                className={`dsh-triage-dot ${statusKind}`}
-                title={
-                  statusKind === 'approval'
-                    ? 'Pending approval'
-                    : statusKind === 'elicitation'
-                      ? 'Waiting for input'
-                      : statusKind === 'busy'
-                        ? 'Running'
-                        : 'Unread reply'
-                }
+        <div className="anix-triage-top">
+          <span className="anix-triage-title">{cleanTitle}</span>
+          <span className="anix-triage-right">
+            {statusKind === 'busy' ? (
+              <Loader2
+                size={12}
+                className="anix-spin anix-triage-spin"
+                aria-label="Running"
               />
+            ) : (
+              statusKind && (
+                <span
+                  className={`anix-triage-dot ${statusKind}`}
+                  title={
+                    statusKind === 'approval'
+                      ? 'Pending approval'
+                      : statusKind === 'elicitation'
+                        ? 'Waiting for input'
+                        : 'Unread reply'
+                  }
+                />
+              )
             )}
           </span>
         </div>
 
-        <div className="dsh-triage-preview">{previewText}</div>
+        <div className={`anix-triage-preview tone-${previewTone}`}>{previewText}</div>
 
-        {(isAllNodesScope || isPrioritySection) && (
-          <div className="dsh-triage-meta">
+        <div className="anix-triage-meta">
+          <span className="anix-triage-meta-loc">
             {isAllNodesScope && (
-              <span className="dsh-triage-node">{shortNodeTag(entry.nodeId)}</span>
+              <span className="anix-triage-node" title={entry.nodeId}>
+                {shortNodeTag(entry.nodeId)}
+              </span>
             )}
-            {isPrioritySection && <span className="dsh-triage-meta-folder">{folder}</span>}
-            {s.has_pending_approval && <span className="dsh-triage-pill error">approval</span>}
-            {s.has_pending_elicitation && <span className="dsh-triage-pill warn">input</span>}
-            {s.is_busy && <span className="dsh-triage-pill success">busy</span>}
-            <span className="dsh-triage-time">{fmtRelativeTime(s.updated_at)}</span>
-          </div>
-        )}
+            <span className="anix-triage-meta-folder" title={s.cwd}>
+              {folder}
+            </span>
+          </span>
+          <span className="anix-triage-meta-right">
+            {s.has_pending_approval && <span className="anix-triage-pill error">approval</span>}
+            {!s.has_pending_approval && s.has_pending_elicitation && (
+              <span className="anix-triage-pill warn">input</span>
+            )}
+            {!s.has_pending_approval && !s.has_pending_elicitation && s.is_busy && (
+              <span className="anix-triage-pill success">running</span>
+            )}
+            <span className="anix-triage-time">{fmtRelativeTime(s.updated_at)}</span>
+          </span>
+        </div>
       </button>
     );
   };
@@ -627,18 +783,18 @@ export function Sidebar({
 
   if (collapsed && !isMobile) {
     return (
-      <aside className="dsh-sidebar collapsed">
-        <div className="dsh-logo-row">
+      <aside className="anix-sidebar collapsed">
+        <div className="anix-logo-row">
           <button
             type="button"
-            className="dsh-rail-btn dsh-rail-toggle"
+            className="anix-rail-btn anix-rail-toggle"
             title="Expand sidebar (⌘B)"
             onClick={onToggleCollapse}
           >
-            <span className="dsh-rail-mark">
+            <span className="anix-rail-mark">
               <AnixMark size={22} />
             </span>
-            <span className="dsh-rail-expand">
+            <span className="anix-rail-expand">
               <PanelLeft size={18} />
             </span>
           </button>
@@ -646,7 +802,7 @@ export function Sidebar({
 
         <button
           type="button"
-          className={`dsh-rail-btn${activeView === 'chat' ? ' active' : ''}`}
+          className={`anix-rail-btn${activeView === 'chat' ? ' active' : ''}`}
           title="Chat Workbench (⌘1)"
           onClick={() => onChangeView('chat')}
         >
@@ -655,7 +811,7 @@ export function Sidebar({
 
         <button
           type="button"
-          className={`dsh-rail-btn${activeView === 'hive' ? ' active' : ''}`}
+          className={`anix-rail-btn${activeView === 'hive' ? ' active' : ''}`}
           title={`Hive Mesh Topology (⌘2 · ${hiveOnlineCount} online)`}
           style={{ marginTop: 4 }}
           onClick={() => onChangeView('hive')}
@@ -665,7 +821,17 @@ export function Sidebar({
 
         <button
           type="button"
-          className="dsh-rail-btn"
+          className={`anix-rail-btn${activeView === 'usage' ? ' active' : ''}`}
+          title="Token Usage Analytics (⌘3)"
+          style={{ marginTop: 4 }}
+          onClick={() => onChangeView('usage')}
+        >
+          <BarChart3 size={17} />
+        </button>
+
+        <button
+          type="button"
+          className="anix-rail-btn"
           title="New Session"
           style={{ marginTop: 8 }}
           onClick={() => {
@@ -679,7 +845,7 @@ export function Sidebar({
 
         <button
           type="button"
-          className="dsh-rail-btn"
+          className="anix-rail-btn"
           title="Command Palette (⌘K)"
           style={{ marginTop: 4 }}
           onClick={onOpenCommandPalette}
@@ -691,7 +857,7 @@ export function Sidebar({
 
         <button
           type="button"
-          className="dsh-rail-btn"
+          className="anix-rail-btn"
           title={`Appearance: ${themePref} (click to cycle)`}
           onClick={cycleTheme}
         >
@@ -710,24 +876,24 @@ export function Sidebar({
   return (
     <>
       {isMobile && mobileOpen && (
-        <div className="dsh-mobile-backdrop" onClick={onCloseMobile} aria-hidden="true" />
+        <div className="anix-mobile-backdrop" onClick={onCloseMobile} aria-hidden="true" />
       )}
       <aside
-        className={`dsh-sidebar${dragging ? ' dragging' : ''}${
+        className={`anix-sidebar${dragging ? ' dragging' : ''}${
           isMobile ? ` mobile-drawer${mobileOpen ? ' open' : ''}` : ''
         }`}
         style={isMobile ? undefined : { width }}
       >
-        <div className="dsh-logo-row">
-          <div className="dsh-brand">
-            <AnixMark size={21} />
-            <span className="dsh-brand-name">Anix</span>
-            {host && <span className="dsh-brand-ver">v{host.version}</span>}
+        <div className="anix-logo-row">
+          <div className="anix-brand">
+            <AnixMark size={20} />
+            <span className="anix-brand-name">Anix</span>
+            {host && <span className="anix-brand-ver">v{host.version}</span>}
           </div>
-          <div className="dsh-logo-actions">
+          <div className="anix-logo-actions">
             <button
               type="button"
-              className={`dsh-triage-toggle-btn${sidebarViewMode === 'priority' ? ' active' : ''}`}
+              className={`anix-triage-toggle-btn${sidebarViewMode === 'priority' ? ' active' : ''}`}
               title={
                 sidebarViewMode === 'priority'
                   ? 'Switch to Project Folder view'
@@ -740,118 +906,77 @@ export function Sidebar({
             >
               <ListFilter size={15} />
               {sidebarViewMode !== 'priority' && priorityCount > 0 && (
-                <span className="dsh-triage-toggle-badge">
+                <span className="anix-triage-toggle-badge">
                   {priorityCount > 9 ? '9+' : priorityCount}
                 </span>
               )}
             </button>
             <button
               type="button"
-              className="dsh-icon-btn"
-              title="Command Palette (⌘K)"
-              onClick={onOpenCommandPalette}
-            >
-              <Search size={15} />
-            </button>
-            <button
-              type="button"
-              className="dsh-icon-btn"
+              className="anix-icon-btn"
               title={isMobile ? 'Close menu' : 'Collapse sidebar (⌘B)'}
               onClick={isMobile ? onCloseMobile : onToggleCollapse}
             >
-              {isMobile ? <X size={17} /> : <PanelLeft size={16} />}
+              {isMobile ? <X size={17} /> : <PanelLeft size={15} />}
             </button>
           </div>
         </div>
 
-        <div className="dsh-mode-switch" role="tablist" aria-label="Workspace View">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'chat'}
-            className={`dsh-mode-tab${activeView === 'chat' ? ' active' : ''}`}
-            onClick={() => {
-              onChangeView('chat');
-              if (isMobile) onCloseMobile();
-            }}
-            title="Chat Workbench (⌘1)"
-          >
-            <MessageSquare size={13} />
-            <span>Chat</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === 'hive'}
-            className={`dsh-mode-tab${activeView === 'hive' ? ' active' : ''}`}
-            onClick={() => {
-              onChangeView('hive');
-              if (isMobile) onCloseMobile();
-            }}
-            title="Hive Mesh Topology (⌘2)"
-          >
-            <Network size={13} />
-            <span>Hive</span>
-            {hiveOnlineCount > 0 && <span className="dsh-mode-badge">{hiveOnlineCount}</span>}
-          </button>
-        </div>
-
-        {/* Multi-node scope switcher (All Nodes vs specific machine) */}
-        {showNodeScopeBar && (
-          <div className="dsh-node-scope-row">
-            <span className="dsh-node-scope-ico">
-              {isAllNodesScope ? (
-                <Layers size={13} />
-              ) : sidebarNodeScope === localGatewayId ? (
-                <Laptop size={13} />
-              ) : (
-                <Server size={13} />
-              )}
-            </span>
-            <select
-              className="dsh-node-scope-select"
-              aria-label="Filter sessions by Hive node"
-              value={isAllNodesScope ? '__all__' : sidebarNodeScope}
-              onChange={(e) => onChangeSidebarNodeScope(e.target.value)}
+        <div className="anix-sidebar-controls">
+          <div className="anix-mode-switch" role="tablist" aria-label="Workspace View">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'chat'}
+              className={`anix-mode-tab${activeView === 'chat' ? ' active' : ''}`}
+              onClick={() => {
+                onChangeView('chat');
+                if (isMobile) onCloseMobile();
+              }}
+              title="Chat Workbench (⌘1)"
             >
-              {workbenchGateways.length > 1 && (
-                <option value="__all__">
-                  All nodes ({workbenchGateways.length} online)
-                </option>
+              <MessageSquare size={13} />
+              <span>Chat</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'hive'}
+              className={`anix-mode-tab${activeView === 'hive' ? ' active' : ''}`}
+              onClick={() => {
+                onChangeView('hive');
+                if (isMobile) onCloseMobile();
+              }}
+              title="Hive Mesh Topology (⌘2)"
+            >
+              <Network size={13} />
+              <span>Hive</span>
+              {hiveOnlineCount > 0 && (
+                <span className="anix-mode-badge">
+                  <span className="anix-mode-badge-dot" aria-hidden="true" />
+                  {hiveOnlineCount}
+                </span>
               )}
-              {workbenchGateways.map((gw) => (
-                <option key={gw.id} value={gw.id}>
-                  {gw.is_local ? `${gw.id} (This computer)` : gw.id}
-                </option>
-              ))}
-            </select>
-            {syncProgress && (
-              <Loader2
-                size={12}
-                className="dsh-spin dsh-node-scope-spin"
-                aria-label={`Syncing ${syncProgress.done}/${syncProgress.total} nodes`}
-              />
-            )}
-            {!isAllNodesScope && activeNodeId && (
-              <button
-                type="button"
-                className="dsh-remote-node-back"
-                onClick={() => {
-                  onChangeSidebarNodeScope(localGatewayId);
-                  onSwitchLocalNode();
-                }}
-                title="Switch back to this computer"
-              >
-                Local
-              </button>
-            )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'usage'}
+              className={`anix-mode-tab${activeView === 'usage' ? ' active' : ''}`}
+              onClick={() => {
+                onChangeView('usage');
+                if (isMobile) onCloseMobile();
+              }}
+              title="Token Usage Analytics (⌘3)"
+            >
+              <BarChart3 size={13} />
+              <span>Usage</span>
+            </button>
           </div>
-        )}
 
-        <div className="dsh-new-session-wrap">
           <button
             type="button"
-            className="dsh-new-session-btn"
+            className="anix-new-session-btn"
             onClick={() => {
               onChangeView('chat');
               const targetHost =
@@ -864,28 +989,98 @@ export function Sidebar({
               if (isMobile) onCloseMobile();
             }}
           >
-            <Plus size={16} strokeWidth={2} />
-            <span>New Session</span>
+            <span className="anix-new-session-main">
+              <SquarePen size={14} strokeWidth={1.85} />
+              <span>New session</span>
+            </span>
+            <Plus size={13} className="anix-new-session-plus" aria-hidden="true" />
           </button>
 
-          <div className="dsh-search-box">
-            <Search size={13} className="dsh-search-icon" />
+          {/* Multi-node scope switcher (All Nodes vs specific machine) */}
+          {showNodeScopeBar && (
+            <div className="anix-node-scope-row">
+              <span className="anix-node-scope-ico">
+                {isAllNodesScope ? (
+                  <Layers size={13} />
+                ) : effectiveNodeScope === localGatewayId ? (
+                  <Laptop size={13} />
+                ) : (
+                  <Server size={13} />
+                )}
+              </span>
+              <select
+                className="anix-node-scope-select"
+                aria-label="Filter sessions by Hive node"
+                value={effectiveNodeScope}
+                onChange={(e) => onChangeSidebarNodeScope(e.target.value)}
+              >
+                {workbenchGateways.length > 1 && (
+                  <option value="__all__">
+                    All nodes ({workbenchGateways.length} online)
+                  </option>
+                )}
+                {workbenchGateways.map((gw) => (
+                  <option key={gw.id} value={gw.id}>
+                    {gw.is_local ? `${gw.id} (This computer)` : gw.id}
+                  </option>
+                ))}
+              </select>
+              {syncProgress ? (
+                <Loader2
+                  size={12}
+                  className="anix-spin anix-node-scope-spin"
+                  aria-label={`Syncing ${syncProgress.done}/${syncProgress.total} nodes`}
+                />
+              ) : (
+                <ChevronDown size={12} className="anix-node-scope-caret" aria-hidden="true" />
+              )}
+              {!isAllNodesScope && effectiveNodeScope !== localGatewayId && (
+                <button
+                  type="button"
+                  className="anix-remote-node-back"
+                  onClick={() => {
+                    onChangeSidebarNodeScope(localGatewayId);
+                    onSwitchLocalNode();
+                  }}
+                  title="Switch back to this computer"
+                >
+                  Local
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="anix-search-box">
+            <Search size={12.5} className="anix-search-icon" />
             <input
               ref={searchInputRef}
               type="text"
-              className="dsh-search-input"
+              className="anix-search-input"
               placeholder={
                 isAllNodesScope
-                  ? 'Filter all nodes & sessions…'
+                  ? 'Filter nodes & sessions…'
                   : 'Filter sessions…'
               }
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            {query && (
+              <button
+                type="button"
+                className="anix-search-clear"
+                aria-label="Clear filter"
+                onClick={() => {
+                  setQuery('');
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="dsh-sidebar-scroll">
+        <div className="anix-sidebar-scroll">
           {sidebarViewMode === 'priority' ? (
             /* ─────────────────── PRIORITY / TRIAGE INBOX VIEW ─────────────────── */
             priorityEntries.length === 0 && timeBuckets.length === 0 ? (
@@ -900,32 +1095,32 @@ export function Sidebar({
                 {query ? 'No matching sessions' : 'No sessions yet'}
               </div>
             ) : (
-              <div className="dsh-triage-feed">
+              <div className="anix-triage-feed">
                 {priorityEntries.length > 0 && (
-                  <div className="dsh-triage-section">
-                    <div className="dsh-triage-section-hdr">
+                  <div className="anix-triage-section">
+                    <div className="anix-triage-section-hdr">
                       <span>Priority</span>
-                      <span className="dsh-triage-section-count">{priorityEntries.length}</span>
+                      <span className="anix-triage-section-count">{priorityEntries.length}</span>
                     </div>
-                    <div className="dsh-triage-list">
+                    <div className="anix-triage-list">
                       {priorityEntries.map((entry) => renderTriageCard(entry, true))}
                     </div>
                   </div>
                 )}
 
                 {timeBuckets.map((bucket) => (
-                  <div key={bucket.label} className="dsh-triage-section">
-                    <div className="dsh-triage-section-hdr">
+                  <div key={bucket.label} className="anix-triage-section">
+                    <div className="anix-triage-section-hdr">
                       <span>{bucket.label}</span>
                     </div>
-                    <div className="dsh-triage-list">
+                    <div className="anix-triage-list">
                       {bucket.items.map((entry) => renderTriageCard(entry, false))}
                     </div>
                   </div>
                 ))}
               </div>
             )
-          ) : workspaceGroups.length === 0 ? (
+          ) : workspaceGroups.length === 0 && visibleIotNodes.length === 0 ? (
             <div
               style={{
                 padding: '28px 12px',
@@ -938,18 +1133,20 @@ export function Sidebar({
             </div>
           ) : (
             /* ─────────────────── PROJECT FOLDER TREE VIEW (SCHEME A) ─────────────────── */
-            workspaceGroups.map((grp) => {
+            <>
+              {workspaceGroups.map((grp) => {
               const hasQuery = Boolean(query.trim());
               const isClosed = Boolean(collapsedGroups[grp.groupKey]) && !hasQuery;
               const isExpanded = Boolean(expandedProjects[grp.groupKey]) || hasQuery;
               const menuOpen = openMenuKey === grp.groupKey;
+              const perFolderLimit = displayPrefs.sidebarSessionsPerFolder;
               const visibleItems = (() => {
-                if (isExpanded || grp.items.length <= DEFAULT_VISIBLE_PER_PROJECT) {
+                if (isExpanded || perFolderLimit === 0 || grp.items.length <= perFolderLimit) {
                   return grp.items;
                 }
-                const head = grp.items.slice(0, DEFAULT_VISIBLE_PER_PROJECT);
+                const head = grp.items.slice(0, perFolderLimit);
                 const extras: ClusterSessionEntry[] = [];
-                for (const it of grp.items.slice(DEFAULT_VISIBLE_PER_PROJECT)) {
+                for (const it of grp.items.slice(perFolderLimit)) {
                   if (isEntryActive(it) || it.session.has_unread) {
                     extras.push(it);
                   }
@@ -959,17 +1156,20 @@ export function Sidebar({
               const unreadInGroup = grp.items.filter(
                 (it) => Boolean(it.session.has_unread) && !it.session.is_busy,
               ).length;
+              const hasActiveSession = grp.items.some((it) => isEntryActive(it));
               const hiddenCount = grp.items.length - visibleItems.length;
               const deletableItems = grp.items.filter((it) => !isEntryActive(it));
 
               return (
                 <div
                   key={grp.groupKey}
-                  className={`dsh-project-group${menuOpen ? ' has-open-menu' : ''}`}
+                  className={`anix-project-group${menuOpen ? ' has-open-menu' : ''}`}
                   ref={menuOpen ? menuContainerRef : undefined}
                 >
                   <div
-                    className={`dsh-project-row${menuOpen ? ' menu-open' : ''}`}
+                    className={`anix-project-row${menuOpen ? ' menu-open' : ''}${
+                      hasActiveSession ? ' has-active' : ''
+                    }`}
                     title={`${grp.nodeId}: ${grp.cwd}`}
                     onClick={() =>
                       setCollapsedGroups((prev) => ({
@@ -978,21 +1178,21 @@ export function Sidebar({
                       }))
                     }
                   >
-                    <span className={`dsh-project-slot${grp.isCurrent ? ' active-folder' : ''}`}>
-                      <Folder size={14} className="dsh-project-folder" />
+                    <span className={`anix-project-slot${hasActiveSession ? ' active-folder' : ''}`}>
+                      <Folder size={13.5} className="anix-project-folder" />
                       <ChevronRight
-                        size={14}
-                        className="dsh-project-chevron"
+                        size={13.5}
+                        className="anix-project-chevron"
                         style={{
                           transform: isClosed ? undefined : 'rotate(90deg)',
                           transition: 'transform 150ms ease',
                         }}
                       />
                     </span>
-                    <span className="dsh-project-name">{grp.name}</span>
-                    {isAllNodesScope && (
+                    <span className="anix-project-name">{grp.name}</span>
+                    {isAllNodesScope && displayPrefs.sidebarShowNodeTag && (
                       <span
-                        className="dsh-folder-node-pill"
+                        className="anix-folder-node-pill"
                         title={`Hosted on ${grp.nodeId}`}
                       >
                         {shortNodeTag(grp.nodeId)}
@@ -1000,7 +1200,7 @@ export function Sidebar({
                     )}
                     {isClosed && unreadInGroup > 0 && (
                       <span
-                        className="dsh-folder-unread-badge"
+                        className="anix-folder-unread-badge"
                         title={`${unreadInGroup} session(s) with unread reply`}
                       >
                         {unreadInGroup}
@@ -1009,14 +1209,14 @@ export function Sidebar({
                     {grp.isPinned && (
                       <Pin
                         size={11}
-                        className="dsh-project-pin-icon"
+                        className="anix-project-pin-icon"
                         aria-label="Pinned project"
                       />
                     )}
-                    <span className="dsh-project-actions">
+                    <span className="anix-project-actions">
                       <button
                         type="button"
-                        className="dsh-row-action-btn"
+                        className="anix-row-action-btn"
                         title="Project actions"
                         aria-expanded={menuOpen}
                         onClick={(e) => {
@@ -1028,7 +1228,7 @@ export function Sidebar({
                       </button>
                       <button
                         type="button"
-                        className="dsh-row-action-btn"
+                        className="anix-row-action-btn"
                         title={`New session in ${grp.name}${isAllNodesScope ? ` (${grp.nodeId})` : ''}`}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1044,13 +1244,13 @@ export function Sidebar({
                   </div>
 
                   {menuOpen && (
-                    <div className="dsh-project-menu" role="menu">
+                    <div className="anix-project-menu" role="menu">
                       <button
                         type="button"
                         role="menuitem"
-                        className="dsh-project-menu-item"
+                        className="anix-project-menu-item"
                         onClick={() => {
-                          togglePinProject(grp.pinKey);
+                          togglePinProject(grp.pinKey, grp.cwd);
                           setOpenMenuKey(null);
                         }}
                       >
@@ -1060,7 +1260,7 @@ export function Sidebar({
                       <button
                         type="button"
                         role="menuitem"
-                        className="dsh-project-menu-item"
+                        className="anix-project-menu-item"
                         onClick={() => {
                           setOpenMenuKey(null);
                           onChangeView('chat');
@@ -1076,11 +1276,11 @@ export function Sidebar({
                       <button
                         type="button"
                         role="menuitem"
-                        className="dsh-project-menu-item"
+                        className="anix-project-menu-item"
                         onClick={() => {
                           setOpenMenuKey(null);
-                          void navigator.clipboard.writeText(grp.cwd).then(() => {
-                            onToast?.(`Copied ${grp.cwd}`, 'info');
+                          void copyTextToClipboard(grp.cwd).then((ok) => {
+                            if (ok) onToast?.(`Copied ${grp.cwd}`, 'info');
                           });
                         }}
                       >
@@ -1089,11 +1289,11 @@ export function Sidebar({
                       </button>
                       {deletableItems.length > 0 && (
                         <>
-                          <div className="dsh-project-menu-sep" />
+                          <div className="anix-project-menu-sep" />
                           <button
                             type="button"
                             role="menuitem"
-                            className="dsh-project-menu-item danger"
+                            className="anix-project-menu-item danger"
                             onClick={() => {
                               setOpenMenuKey(null);
                               if (
@@ -1118,10 +1318,13 @@ export function Sidebar({
                   {!isClosed &&
                     visibleItems.map((entry) => renderSessionNode(entry, 0, new Set()))}
 
-                  {!isClosed && !hasQuery && grp.items.length > DEFAULT_VISIBLE_PER_PROJECT && (
+                  {!isClosed &&
+                    !hasQuery &&
+                    perFolderLimit > 0 &&
+                    grp.items.length > perFolderLimit && (
                     <button
                       type="button"
-                      className="dsh-project-more-btn"
+                      className="anix-project-more-btn"
                       onClick={() =>
                         setExpandedProjects((prev) => ({
                           ...prev,
@@ -1134,12 +1337,80 @@ export function Sidebar({
                   )}
                 </div>
               );
-            })
+            })}
+
+              {visibleIotNodes.map((iot) => {
+                const iotKey = `iot::${iot.id}`;
+                const isClosed = Boolean(collapsedGroups[iotKey]) && !query.trim();
+                const isSelected = activeLightNodeId === iot.id;
+                const chipHint = iot.labels?.chip || iot.os || 'iot';
+                return (
+                  <div key={iotKey} className="anix-project-group">
+                    <div
+                      className={`anix-project-row${isSelected ? ' has-active' : ''}`}
+                      title={`${iot.id} (${chipHint} · ${iot.online ? 'online' : 'offline'})`}
+                      onClick={() =>
+                        setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [iotKey]: !prev[iotKey],
+                        }))
+                      }
+                    >
+                      <span className={`anix-project-slot${isSelected ? ' active-folder' : ''}`}>
+                        <Cpu size={13.5} className="anix-project-folder" />
+                        <ChevronRight
+                          size={13.5}
+                          className="anix-project-chevron"
+                          style={{
+                            transform: isClosed ? undefined : 'rotate(90deg)',
+                            transition: 'transform 150ms ease',
+                          }}
+                        />
+                      </span>
+                      <span className="anix-project-name">{iot.id}</span>
+                      {displayPrefs.sidebarShowNodeTag && (
+                        <span className="anix-folder-node-pill" title={chipHint}>
+                          iot
+                        </span>
+                      )}
+                    </div>
+
+                    {!isClosed && (
+                      <div className="anix-session-tree-node">
+                        <div
+                          className={`anix-session-row${isSelected ? ' selected' : ''}`}
+                          onClick={() => {
+                            onSelectLightNode?.(iot.id);
+                            if (isMobile) onCloseMobile();
+                          }}
+                          title={`Chat & Device Controls · ${iot.id} (${iot.online ? 'online' : 'offline'})`}
+                        >
+                          <span className="anix-session-slot">
+                            <span
+                              className={`anix-state-dot ${iot.online ? 'unread' : 'offline'}`}
+                              title={iot.online ? 'Online' : 'Offline'}
+                            />
+                          </span>
+                          <span className="anix-session-title">
+                            {iot.labels?.session_id || `${iot.id} · main`}
+                          </span>
+                          {displayPrefs.sidebarShowAcpChip && (
+                            <span className="anix-acp-chip" title={chipHint}>
+                              {iot.os || 'iot'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </>
           )}
         </div>
 
-        <div className="dsh-sidebar-footer">
-          <div className="dsh-segmented" role="radiogroup" aria-label="Appearance">
+        <div className="anix-sidebar-footer">
+          <div className="anix-segmented" role="radiogroup" aria-label="Appearance">
             {(
               [
                 ['light', Sun, 'Light'],
@@ -1150,7 +1421,7 @@ export function Sidebar({
               <button
                 key={val}
                 type="button"
-                className={`dsh-seg-btn${themePref === val ? ' active' : ''}`}
+                className={`anix-seg-btn${themePref === val ? ' active' : ''}`}
                 onClick={() => onChangeTheme(val)}
               >
                 <Icon size={12} />

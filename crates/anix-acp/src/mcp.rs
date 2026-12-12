@@ -175,6 +175,11 @@ fn tool_definitions() -> Value {
                         "enum": ["readonly", "worktree"],
                         "description": "`readonly` (default, safe inspection) or `worktree` (isolated git worktree branch; never auto-merged)."
                     },
+                    "policy": {
+                        "type": "string",
+                        "enum": ["auto", "ask", "plan"],
+                        "description": "Optional permission policy (`auto`, `ask`, `plan`). When omitted: `readonly` defaults to `plan`; `worktree` inherits the parent session's policy (or target node default_mode)."
+                    },
                     "model": {
                         "type": "string",
                         "description": "Optional target model ID (e.g. `gpt-6.2-sol`, `claude-opus-5-5`, or `provider/model` for `anix`)."
@@ -490,8 +495,49 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .unwrap_or(45)
                 .clamp(1, 120);
             let mut payload = args.clone();
+            let env_parent_sid = std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let explicit_parent = args
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(env_parent_sid);
+            let has_explicit_policy = args
+                .get("policy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let is_worktree = args
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|w| {
+                    w.eq_ignore_ascii_case("worktree") || w.eq_ignore_ascii_case("wt")
+                });
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("delegated_by".to_owned(), json!("mcp:anix"));
+                if node.is_none()
+                    && !obj.contains_key("parent_session_id")
+                    && let Some(ref pid) = explicit_parent
+                {
+                    obj.insert("parent_session_id".to_owned(), json!(pid));
+                }
+                if node.is_some() && !has_explicit_policy && is_worktree {
+                    let cwd_hint = args
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(parent_pol) =
+                        infer_local_parent_policy(web_sock, explicit_parent.as_deref(), cwd_hint)
+                    {
+                        obj.insert("policy".to_owned(), json!(parent_pol));
+                    }
+                }
             }
             let prefix = daemon_node_prefix(node);
             let path = format!("{prefix}/api/sessions/delegate");
@@ -708,6 +754,50 @@ fn daemon_ipc_json(
     Ok((status, decoded))
 }
 
+/// Best-effort lookup of the local parent session's permission policy (`"auto" | "ask" | "plan"`)
+/// so cross-node `delegate(..., workspace="worktree")` inherits the caller's policy across machines.
+fn infer_local_parent_policy(
+    web_sock: &Path,
+    explicit_parent: Option<&str>,
+    cwd_hint: Option<&str>,
+) -> Option<String> {
+    let parent_id = if let Some(pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid.to_owned())
+    } else if let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5)
+        && let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body)
+    {
+        let busy: Vec<&Value> = arr
+            .iter()
+            .filter(|s| s.get("is_busy").and_then(Value::as_bool) == Some(true))
+            .collect();
+        if let Some(want_cwd) = cwd_hint
+            && let Some(matched) = busy
+                .iter()
+                .find(|s| s.get("cwd").and_then(Value::as_str) == Some(want_cwd))
+        {
+            matched.get("id").and_then(Value::as_str).map(str::to_owned)
+        } else if busy.len() == 1 {
+            busy[0].get("id").and_then(Value::as_str).map(str::to_owned)
+        } else {
+            None
+        }
+    } else {
+        None
+    }?;
+
+    let path = format!("/api/sessions/{parent_id}?limit_turns=1");
+    let (200, body) = daemon_ipc_json(web_sock, "GET", &path, None, 5).ok()? else {
+        return None;
+    };
+    let snap: Value = serde_json::from_str(&body).ok()?;
+    let pol = snap.get("policy").and_then(Value::as_str)?.trim();
+    if matches!(pol, "auto" | "ask" | "plan") {
+        Some(pol.to_owned())
+    } else {
+        None
+    }
+}
+
 fn decode_http_chunked(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
@@ -734,6 +824,11 @@ mod tests {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
         assert_eq!(arr.len(), 5, "keep MCP minimal (no tool schema bloat)");
+        let delegate_props = &arr[1]["inputSchema"]["properties"];
+        assert!(
+            delegate_props.get("policy").is_some(),
+            "delegate tool must expose optional permission `policy`"
+        );
 
         let instr = build_mcp_instructions();
         assert!(instr.contains("anix-agent hive exec"));

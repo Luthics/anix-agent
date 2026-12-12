@@ -402,6 +402,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         .or_else(|| init.agent_capabilities.get("load_session"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let supports_resume = init
+        .agent_capabilities
+        .get("sessionCapabilities")
+        .or_else(|| init.agent_capabilities.get("session_capabilities"))
+        .and_then(|sc| sc.get("resume"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let supports_restore = supports_load || supports_resume;
     let supports_image = init
         .agent_capabilities
         .get("promptCapabilities")
@@ -413,9 +420,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut replayed_msgs: Vec<(String, String)> = Vec::new();
     let mut latest_context: Option<ContextWatermark> = None;
     let session = if let Some(ref resume_id) = opts.resume_session {
-        if !supports_load {
+        if !supports_restore {
             let msg = format!(
-                "ACP server `{}` does not support `session/load`; refusing to replace bound session `{resume_id}` with a fresh empty session",
+                "ACP server `{}` supports neither `session/load` nor `session/resume`; refusing to replace bound session `{resume_id}` with a fresh empty session",
                 opts.name
             );
             trace.emit(
@@ -435,6 +442,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             return Err(msg);
         }
 
+        let restore_method = if supports_load {
+            "session/load"
+        } else {
+            "session/resume"
+        };
         const MAX_LOAD_ATTEMPTS: usize = 3;
         let mut loaded = None;
         let mut last_err = String::new();
@@ -445,62 +457,72 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             // chunk of the same role. Any intermediate tool call or role switch breaks
             // coalescing so interrupted turns never glue consecutive user prompts together.
             let mut can_merge_role: Option<&'static str> = None;
-            match proc.load_session_with_events(
-                resume_id,
-                &effective_mcp_servers,
-                boot_timeout,
-                |ev| {
-                    if let AcpEvent::SessionUpdate { update, .. } = ev {
-                        match update {
-                            SessionUpdate::UserMessageChunk { text } if !text.is_empty() => {
-                                if can_merge_role == Some("user")
-                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
-                                {
-                                    last_buf.push_str(text);
-                                } else {
-                                    replayed_msgs.push(("user".to_owned(), text.clone()));
-                                    can_merge_role = Some("user");
-                                }
+            let on_replay_event = |ev: &AcpEvent| {
+                if let AcpEvent::SessionUpdate { update, .. } = ev {
+                    match update {
+                        SessionUpdate::UserMessageChunk { text } if !text.is_empty() => {
+                            if can_merge_role == Some("user")
+                                && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                            {
+                                last_buf.push_str(text);
+                            } else {
+                                replayed_msgs.push(("user".to_owned(), text.clone()));
+                                can_merge_role = Some("user");
                             }
-                            SessionUpdate::AgentMessageChunk { text } if !text.is_empty() => {
-                                if can_merge_role == Some("assistant")
-                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
-                                {
-                                    last_buf.push_str(text);
-                                } else {
-                                    replayed_msgs.push(("assistant".to_owned(), text.clone()));
-                                    can_merge_role = Some("assistant");
-                                }
-                            }
-                            SessionUpdate::AgentThoughtChunk { text } if !text.is_empty() => {
-                                if can_merge_role == Some("reasoning")
-                                    && let Some((_, last_buf)) = replayed_msgs.last_mut()
-                                {
-                                    last_buf.push_str(text);
-                                } else {
-                                    replayed_msgs.push(("reasoning".to_owned(), text.clone()));
-                                    can_merge_role = Some("reasoning");
-                                }
-                            }
-                            SessionUpdate::ToolCall { .. }
-                            | SessionUpdate::ToolCallUpdate { .. } => {
-                                can_merge_role = None;
-                            }
-                            SessionUpdate::UsageUpdate {
-                                used: Some(u),
-                                size: Some(s),
-                                ..
-                            } if *s > 0 => {
-                                latest_context = Some(ContextWatermark {
-                                    tokens: *u,
-                                    max_tokens: (*s).min(u32::MAX as u64) as u32,
-                                });
-                            }
-                            _ => {}
                         }
+                        SessionUpdate::AgentMessageChunk { text } if !text.is_empty() => {
+                            if can_merge_role == Some("assistant")
+                                && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                            {
+                                last_buf.push_str(text);
+                            } else {
+                                replayed_msgs.push(("assistant".to_owned(), text.clone()));
+                                can_merge_role = Some("assistant");
+                            }
+                        }
+                        SessionUpdate::AgentThoughtChunk { text } if !text.is_empty() => {
+                            if can_merge_role == Some("reasoning")
+                                && let Some((_, last_buf)) = replayed_msgs.last_mut()
+                            {
+                                last_buf.push_str(text);
+                            } else {
+                                replayed_msgs.push(("reasoning".to_owned(), text.clone()));
+                                can_merge_role = Some("reasoning");
+                            }
+                        }
+                        SessionUpdate::ToolCall { .. } | SessionUpdate::ToolCallUpdate { .. } => {
+                            can_merge_role = None;
+                        }
+                        SessionUpdate::UsageUpdate {
+                            used: Some(u),
+                            size: Some(s),
+                            ..
+                        } if *s > 0 => {
+                            latest_context = Some(ContextWatermark {
+                                tokens: *u,
+                                max_tokens: (*s).min(u32::MAX as u64) as u32,
+                            });
+                        }
+                        _ => {}
                     }
-                },
-            ) {
+                }
+            };
+            let restore_res = if supports_load {
+                proc.load_session_with_events(
+                    resume_id,
+                    &effective_mcp_servers,
+                    boot_timeout,
+                    on_replay_event,
+                )
+            } else {
+                proc.resume_session_with_events(
+                    resume_id,
+                    &effective_mcp_servers,
+                    boot_timeout,
+                    on_replay_event,
+                )
+            };
+            match restore_res {
                 Ok(s) => {
                     loaded = Some(s);
                     break;
@@ -516,7 +538,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "warning",
                             json!({
                                 "message": format!(
-                                    "ACP session/load `{resume_id}` failed (attempt {}/{MAX_LOAD_ATTEMPTS}: {last_err}); retrying…",
+                                    "ACP {restore_method} `{resume_id}` failed (attempt {}/{MAX_LOAD_ATTEMPTS}: {last_err}); retrying…",
                                     attempt + 1
                                 )
                             }),
@@ -530,7 +552,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             Some(s) => s,
             None => {
                 let msg = format!(
-                    "ACP session/load `{resume_id}` failed after {MAX_LOAD_ATTEMPTS} attempts ({last_err}); refusing to overwrite session with a fresh empty session"
+                    "ACP {restore_method} `{resume_id}` failed after {MAX_LOAD_ATTEMPTS} attempts ({last_err}); refusing to overwrite session with a fresh empty session"
                 );
                 trace.emit(
                     "provider_error",
@@ -580,7 +602,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_level": session_opts.active_thought_level,
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
-            "supports_load_session": supports_load,
+            "supports_load_session": supports_restore,
             "available_commands": last_announced_commands,
             "context": latest_context,
         }),
@@ -687,7 +709,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "thought_level": session_opts.active_thought_level,
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
-                            "supports_load_session": supports_load,
+                            "supports_load_session": supports_restore,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),
@@ -794,7 +816,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "thought_level": session_opts.active_thought_level,
                     "thought_config_id": session_opts.thought_config_id,
                     "available_thought_levels": session_opts.available_thought_levels,
-                    "supports_load_session": supports_load,
+                    "supports_load_session": supports_restore,
                     "available_commands": last_announced_commands,
                     "context": latest_context,
                 }),
@@ -921,6 +943,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let in_flight_count = AtomicUsize::new(0);
         let inbox_for_steer = opts.inbox.clone();
 
+        let mut last_usage_update_cost: Option<f64> = None;
         let turn_res = proc.run_prompt_with_steering(
             &session.session_id,
             &prompt_blocks,
@@ -955,6 +978,17 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw_input,
                             raw,
                         } => {
+                            let cmd = extract_tool_cmd(
+                                title,
+                                raw_input.as_ref(),
+                                raw.get("args"),
+                                raw.get("locations"),
+                            );
+                            let input_detail = extract_tool_input_detail(
+                                raw_input.as_ref(),
+                                raw.get("args"),
+                                raw.get("locations"),
+                            );
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
                                 let tool_name = raw
@@ -962,14 +996,28 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     .and_then(Value::as_str)
                                     .or(kind.as_deref())
                                     .unwrap_or("tool");
-                                let cmd =
-                                    extract_tool_cmd(title, raw_input.as_ref(), raw.get("args"));
                                 trace.emit(
                                     "tool_start",
                                     json!({
                                         "tool_call_id": tool_call_id,
                                         "tool_name": tool_name,
                                         "cmd": cmd,
+                                        "input": input_detail,
+                                    }),
+                                );
+                            } else if input_detail.is_some()
+                                || (!cmd.is_empty() && !is_generic_tool_title(&cmd))
+                            {
+                                trace.emit(
+                                    "tool_input",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "cmd": if cmd.is_empty() || is_generic_tool_title(&cmd) {
+                                            Value::Null
+                                        } else {
+                                            Value::String(cmd)
+                                        },
+                                        "input": input_detail,
                                     }),
                                 );
                             }
@@ -1054,24 +1102,51 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             raw_output,
                             raw,
                         } => {
+                            let raw_input = raw.get("rawInput");
+                            let args = raw.get("args");
+                            let locations = raw.get("locations");
+                            let tool_name = raw
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| raw.get("kind").and_then(Value::as_str))
+                                .unwrap_or("tool");
+                            let cmd = extract_tool_cmd(
+                                title.as_deref().unwrap_or(""),
+                                raw_input,
+                                args,
+                                locations,
+                            );
+                            let input_detail =
+                                extract_tool_input_detail(raw_input, args, locations);
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
-                                let tool_name = raw
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| raw.get("kind").and_then(Value::as_str))
-                                    .unwrap_or("tool");
-                                let cmd = extract_tool_cmd(
-                                    title.as_deref().unwrap_or(tool_name),
-                                    raw.get("rawInput"),
-                                    raw.get("args"),
-                                );
+                                let start_cmd = if cmd.is_empty() {
+                                    title.as_deref().unwrap_or(tool_name).to_owned()
+                                } else {
+                                    cmd
+                                };
                                 trace.emit(
                                     "tool_start",
                                     json!({
                                         "tool_call_id": tool_call_id,
                                         "tool_name": tool_name,
-                                        "cmd": cmd,
+                                        "cmd": start_cmd,
+                                        "input": input_detail,
+                                    }),
+                                );
+                            } else if input_detail.is_some()
+                                || (!cmd.is_empty() && !is_generic_tool_title(&cmd))
+                            {
+                                trace.emit(
+                                    "tool_input",
+                                    json!({
+                                        "tool_call_id": tool_call_id,
+                                        "cmd": if cmd.is_empty() || is_generic_tool_title(&cmd) {
+                                            Value::Null
+                                        } else {
+                                            Value::String(cmd)
+                                        },
+                                        "input": input_detail,
                                     }),
                                 );
                             }
@@ -1175,6 +1250,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 latest_context = Some(cw);
                                 trace.emit("context_update", json!({ "context": cw }));
                             }
+                            if let Some(c) = cost.as_ref().and_then(parse_acp_cost_usd) {
+                                last_usage_update_cost = Some(c);
+                            }
                             append_log(
                                 log_path,
                                 &json!({
@@ -1219,7 +1297,19 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
         match turn_res {
             Ok(turn) => {
-                let cycle_usage = turn.usage.as_ref().and_then(parse_acp_usage);
+                let mut cycle_usage = turn.usage.as_ref().and_then(parse_acp_usage);
+                if let Some(cost_usd) = last_usage_update_cost {
+                    if let Some(ref mut u) = cycle_usage {
+                        if u.cost.is_none() {
+                            u.cost = Some(cost_usd);
+                        }
+                    } else if cost_usd > 0.0 {
+                        cycle_usage = Some(TokenUsage {
+                            cost: Some(cost_usd),
+                            ..TokenUsage::default()
+                        });
+                    }
+                }
                 if let Some(ref u) = cycle_usage {
                     accumulate_usage(&mut session_usage, u);
                 }
@@ -1239,6 +1329,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "ts": now_rfc3339(),
                         "event": "prompt_done",
                         "peer": opts.name,
+                        "model": session_opts.active_model,
                         "session_id": session.session_id,
                         "stop_reason": turn.stop_reason,
                         "steered": turn.steered,
@@ -1274,7 +1365,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "thought_level": session_opts.active_thought_level,
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
-                            "supports_load_session": supports_load,
+                            "supports_load_session": supports_restore,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),
@@ -1327,7 +1418,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "thought_level": session_opts.active_thought_level,
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
-                            "supports_load_session": supports_load,
+                            "supports_load_session": supports_restore,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),
@@ -1711,23 +1802,198 @@ fn is_terminal_tool_status(status: &str) -> bool {
     )
 }
 
-fn extract_tool_cmd(title: &str, raw_input: Option<&Value>, args: Option<&Value>) -> String {
+fn is_generic_tool_title(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t.starts_with("Run ")
+        || t.eq_ignore_ascii_case("Editing files")
+        || t.eq_ignore_ascii_case("Web search")
+        || t.eq_ignore_ascii_case("Guardian Review")
+}
+
+fn compact_scalar_preview(v: &Value, max_chars: usize) -> Option<String> {
+    let raw = match v {
+        Value::Null => return None,
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            if arr.iter().all(Value::is_string) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                format!("[{} items]", arr.len())
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            format!(
+                "{{{}}}",
+                map.keys().take(3).cloned().collect::<Vec<_>>().join(", ")
+            )
+        }
+    };
+    if raw.chars().count() <= max_chars {
+        Some(raw)
+    } else {
+        let cut: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        Some(format!("{}…", cut.trim_end()))
+    }
+}
+
+fn summarize_locations(locations: Option<&Value>) -> Option<String> {
+    let arr = locations.and_then(Value::as_array)?;
+    let mut parts = Vec::new();
+    for loc in arr.iter().take(3) {
+        if let Some(p) = loc.get("path").and_then(Value::as_str).map(str::trim)
+            && !p.is_empty()
+        {
+            if let Some(line) = loc.get("line").and_then(Value::as_u64) {
+                parts.push(format!("{p}:{line}"));
+            } else {
+                parts.push(p.to_owned());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if arr.len() > 3 {
+        parts.push(format!("+{}", arr.len() - 3));
+    }
+    Some(parts.join(", "))
+}
+
+fn extract_tool_cmd(
+    title: &str,
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+    locations: Option<&Value>,
+) -> String {
     for container in [raw_input, args] {
         if let Some(obj) = container.and_then(Value::as_object) {
+            // 1. Shell / command (supports both string and argv array like `["/bin/zsh", "-lc", ...]`).
+            for key in ["CommandLine", "command", "cmd"] {
+                if let Some(val) = obj.get(key) {
+                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return s.to_owned();
+                    }
+                    if let Some(arr) = val.as_array() {
+                        let strs: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                        if !strs.is_empty() {
+                            return strs.join(" ");
+                        }
+                    }
+                }
+            }
+            // 2. MCP tool invocation (`ServerName.ToolName`).
+            if let (Some(srv), Some(tool)) = (
+                obj.get("ServerName").and_then(Value::as_str),
+                obj.get("ToolName").and_then(Value::as_str),
+            ) {
+                return format!("{srv}.{tool}");
+            }
+            // 3. Subagent delegation (`Role (TypeName)`).
+            if let Some(role) = obj.get("Role").and_then(Value::as_str).map(str::trim)
+                && !role.is_empty()
+            {
+                let tn = obj
+                    .get("TypeName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return match tn {
+                    Some(t) => format!("{role} ({t})"),
+                    None => role.to_owned(),
+                };
+            }
+            // 4. Checklist steps (`update_steps`).
+            if let Some(steps) = obj.get("steps").and_then(Value::as_array)
+                && !steps.is_empty()
+            {
+                let done = steps
+                    .iter()
+                    .filter(|s| s.get("status").and_then(Value::as_str) == Some("done"))
+                    .count();
+                let active = steps
+                    .iter()
+                    .find(|s| s.get("status").and_then(Value::as_str) == Some("in_progress"))
+                    .or_else(|| steps.first())
+                    .and_then(|s| s.get("title").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(cur) = active {
+                    return format!("{cur} ({done}/{})", steps.len());
+                }
+            }
+            // 5. File path with optional line range or edit count (`read_file`, `edit_file`, `write_file`).
+            for key in ["Path", "path", "file_path", "target_file"] {
+                if let Some(p) = obj.get(key).and_then(Value::as_str).map(str::trim)
+                    && !p.is_empty()
+                {
+                    let start = obj.get("StartLine").and_then(Value::as_u64);
+                    let end = obj.get("EndLine").and_then(Value::as_u64);
+                    if let (Some(s), Some(e)) = (start, end) {
+                        return format!("{p} (L{s}-{e})");
+                    } else if let Some(s) = start {
+                        return format!("{p} (L{s}+)");
+                    }
+                    if let Some(edits) = obj.get("Edits").and_then(Value::as_array)
+                        && !edits.is_empty()
+                    {
+                        return format!("{p} ({} edits)", edits.len());
+                    }
+                    return p.to_owned();
+                }
+            }
+            // 6. Task management / scheduling / search / prompts.
+            if let Some(action) = obj.get("Action").and_then(Value::as_str).map(str::trim)
+                && !action.is_empty()
+            {
+                if let Some(tid) = obj
+                    .get("TaskId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let short = tid.rsplit('/').next().unwrap_or(tid);
+                    return format!("{action} {short}");
+                }
+                return action.to_owned();
+            }
+            if let Some(sec) = obj.get("DurationSeconds").and_then(Value::as_u64) {
+                let p = obj
+                    .get("Prompt")
+                    .and_then(Value::as_str)
+                    .and_then(|s| compact_scalar_preview(&Value::String(s.to_owned()), 72));
+                return match p {
+                    Some(msg) => format!("in {sec}s: {msg}"),
+                    None => format!("in {sec}s"),
+                };
+            }
+            if let Some(cron) = obj
+                .get("CronExpression")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && !cron.is_empty()
+            {
+                return format!("cron `{cron}`");
+            }
             for key in [
-                "CommandLine",
-                "command",
-                "cmd",
-                "Path",
-                "path",
-                "file_path",
-                "target_file",
-                "query",
-                "pattern",
-                "url",
-                "question",
-                "message",
-                "prompt",
+                "query", "pattern", "url", "question", "message", "prompt", "Prompt",
             ] {
                 if let Some(s) = obj.get(key).and_then(Value::as_str)
                     && !s.trim().is_empty()
@@ -1753,9 +2019,61 @@ fn extract_tool_cmd(title: &str, raw_input: Option<&Value>, args: Option<&Value>
                     return q.to_owned();
                 }
             }
+            // 7. Generic fallback: compact `key=val` pairs from any remaining JSON arguments.
+            if !obj.is_empty() {
+                let mut kvs = Vec::new();
+                for (k, v) in obj {
+                    if let Some(val_s) = compact_scalar_preview(v, 48) {
+                        kvs.push(format!("{k}={val_s}"));
+                    }
+                    if kvs.len() >= 3 {
+                        break;
+                    }
+                }
+                if !kvs.is_empty() {
+                    return kvs.join(", ");
+                }
+            }
         }
     }
+    if let Some(loc_summary) = summarize_locations(locations) {
+        return loc_summary;
+    }
     title.trim().to_owned()
+}
+
+/// Format structured tool input arguments (bounded to 4 KiB) for expanded tool call inspection.
+fn extract_tool_input_detail(
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+    locations: Option<&Value>,
+) -> Option<String> {
+    const MAX_INPUT_BYTES: usize = 4096;
+    let chosen = [raw_input, args].into_iter().flatten().find(|v| match v {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    let mut rendered = match chosen {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(other) => serde_json::to_string_pretty(other).ok()?,
+        None => summarize_locations(locations)?,
+    };
+    if rendered.is_empty() {
+        return None;
+    }
+    if rendered.len() > MAX_INPUT_BYTES {
+        let mut end = MAX_INPUT_BYTES;
+        while end > 0 && !rendered.is_char_boundary(end) {
+            end -= 1;
+        }
+        let omitted = rendered.len().saturating_sub(end);
+        rendered.truncate(end);
+        rendered.push_str(&format!("\n… [truncated {omitted} bytes]"));
+    }
+    Some(rendered)
 }
 
 fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> Option<String> {
@@ -1786,30 +2104,67 @@ fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> O
     None
 }
 
+fn parse_acp_cost_usd(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+        return Some(n);
+    }
+    let obj = v.as_object()?;
+    let amt = obj
+        .get("amount")
+        .or_else(|| obj.get("usd"))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)?;
+    if let Some(cur) = obj.get("currency").and_then(Value::as_str)
+        && !cur.trim().is_empty()
+        && !cur.eq_ignore_ascii_case("USD")
+    {
+        return None;
+    }
+    Some(amt)
+}
+
 fn parse_acp_usage(v: &Value) -> Option<TokenUsage> {
     let raw_input = v
         .get("inputTokens")
         .or_else(|| v.get("input_tokens"))
+        .or_else(|| v.get("promptTokens"))
+        .or_else(|| v.get("prompt_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let output = v
         .get("outputTokens")
         .or_else(|| v.get("output_tokens"))
+        .or_else(|| v.get("completionTokens"))
+        .or_else(|| v.get("completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cached = v
         .get("cachedReadTokens")
         .or_else(|| v.get("cached_tokens"))
+        .or_else(|| v.get("cached_input_tokens"))
+        .or_else(|| v.get("cache_read_input_tokens"))
+        .or_else(|| v.get("cacheReadTokens"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     let cache_write = v
         .get("cachedWriteTokens")
         .or_else(|| v.get("cache_write_tokens"))
+        .or_else(|| v.get("cache_creation_input_tokens"))
+        .or_else(|| v.get("cache_write_input_tokens"))
+        .or_else(|| v.get("cacheWriteTokens"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     let reasoning = v
         .get("thoughtTokens")
+        .or_else(|| v.get("thoughtsTokens"))
         .or_else(|| v.get("reasoning_tokens"))
+        .or_else(|| v.get("reasoning_output_tokens"))
+        .or_else(|| {
+            v.get("output_tokens_details").and_then(|d| {
+                d.get("thinking_tokens")
+                    .or_else(|| d.get("reasoning_tokens"))
+            })
+        })
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     let total_tokens = v
@@ -1817,7 +2172,7 @@ fn parse_acp_usage(v: &Value) -> Option<TokenUsage> {
         .or_else(|| v.get("total_tokens"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
-    let cost = v.get("cost").and_then(Value::as_f64);
+    let cost = v.get("cost").and_then(parse_acp_cost_usd);
 
     if raw_input == 0 && output == 0 && cached.is_none() && reasoning.is_none() && cost.is_none() {
         return None;
@@ -2174,8 +2529,33 @@ mod tests {
             ]
         });
         assert_eq!(
-            extract_tool_cmd("Run ask_question", Some(&input), None),
+            extract_tool_cmd("Run ask_question", Some(&input), None, None),
             "Keep --no-host flag? (+1 more)"
+        );
+        let steps_input = json!({
+            "steps": [
+                { "title": "Inspect Codex", "status": "done" },
+                { "title": "Fix tool args", "status": "in_progress" }
+            ]
+        });
+        assert_eq!(
+            extract_tool_cmd("Run update_steps", Some(&steps_input), None, None),
+            "Fix tool args (1/2)"
+        );
+        let read_input = json!({ "Path": "/tmp/a.rs", "StartLine": 10, "EndLine": 40 });
+        assert_eq!(
+            extract_tool_cmd("File a.rs", Some(&read_input), None, None),
+            "/tmp/a.rs (L10-40)"
+        );
+        let locs = json!([{ "path": "src/main.rs", "line": 42 }]);
+        assert_eq!(
+            extract_tool_cmd("Editing files", None, None, Some(&locs)),
+            "src/main.rs:42"
+        );
+        assert!(
+            extract_tool_input_detail(Some(&read_input), None, None)
+                .unwrap()
+                .contains("\"StartLine\": 10")
         );
         assert!(is_waiting_tool_status("pending"));
         assert!(is_waiting_tool_status("waiting_input"));

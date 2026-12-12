@@ -16,11 +16,21 @@ use serde::{Deserialize, Serialize};
 use crate::relay::RelayClientHandle;
 use crate::{maildir, mesh_http};
 
+/// Maximum HTTP submission timeout when attempting direct `anixh://` envelope delivery
+/// while a connected Blind-E2E `anixr://` Relay fallback is available.
+const DIRECT_SUBMIT_TIMEOUT_WITH_RELAY_MS: u64 = 4_000;
+/// Maximum HTTP submission timeout when attempting direct `anixh://` envelope delivery
+/// without a Relay fallback (`POST /v1/envelope` only enqueues and returns 202 Accepted).
+const DIRECT_SUBMIT_TIMEOUT_MS: u64 = 10_000;
+
 /// Outcome of delivering an outbound routed envelope to a next-hop `Endpoint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     /// Delivered asynchronously; peer will send a correlated reply to `Anix-Reply-To`.
     AsyncAccepted,
+    /// Direct `anixh://` delivery failed and the envelope was delivered over Blind-E2E `anixr://`
+    /// Relay fallback instead.
+    AsyncAcceptedViaRelay { direct_error: String },
     /// Transport plugin returned a synchronous reply immediately (e.g. HTTP/RPC bridge).
     SyncReply { exit_code: i32, body: String },
 }
@@ -55,6 +65,7 @@ struct PluginReply {
 pub struct TransportDispatcher {
     plugins_dir: Option<PathBuf>,
     mesh_token: Option<String>,
+    local_node_id: Option<String>,
     pq_config: Option<Arc<PqServerConfig>>,
     pq_pool: Option<Arc<PqClientPool>>,
     relay: Option<RelayClientHandle>,
@@ -65,10 +76,19 @@ impl TransportDispatcher {
         Self {
             plugins_dir,
             mesh_token,
+            local_node_id: None,
             pq_config: None,
             pq_pool: None,
             relay: None,
         }
+    }
+
+    pub fn with_local_node_id(mut self, node_id: impl Into<String>) -> Self {
+        let id = node_id.into();
+        if !id.is_empty() {
+            self.local_node_id = Some(id);
+        }
+        self
     }
 
     pub fn with_pq(
@@ -144,23 +164,58 @@ impl TransportDispatcher {
                 Ok(DeliveryOutcome::AsyncAccepted)
             }
             Some("anixh") => {
+                // Only shorten the direct submit cap when a connected Relay actually hosts `peer_id`.
+                let has_relay_fallback = !peer_id.is_empty()
+                    && self.relay.as_ref().is_some_and(|rc| rc.has_peer(peer_id));
+                let submit_cap = if has_relay_fallback {
+                    DIRECT_SUBMIT_TIMEOUT_WITH_RELAY_MS
+                } else {
+                    DIRECT_SUBMIT_TIMEOUT_MS
+                };
+                let submit_timeout_ms = if timeout_ms == 0 {
+                    submit_cap
+                } else {
+                    timeout_ms.min(submit_cap)
+                };
                 match mesh_http::send_remote_envelope_pq(
                     endpoint.as_str(),
                     self.mesh_token.as_deref(),
                     self.pq_config.as_deref(),
                     self.pq_pool.as_deref(),
                     envelope,
-                    timeout_ms,
+                    submit_timeout_ms,
                 ) {
                     Ok(()) => Ok(DeliveryOutcome::AsyncAccepted),
                     Err(direct_err) => {
-                        // Direct-first + DERP fallback (just like Tailscale!).
-                        if !peer_id.is_empty()
+                        // Do not fall back on remote HTTP 4xx (ACL/validation rejection) or on a
+                        // read-response timeout for non-idempotent requests (where the remote side
+                        // may have already queued execution before its 202 response timed out).
+                        let is_client_rejection = direct_err.contains("(HTTP 400)")
+                            || direct_err.contains("(HTTP 401)")
+                            || direct_err.contains("(HTTP 403)");
+                        let is_ambiguous_post_send_timeout =
+                            !envelope.headers.extra.contains_key("idempotency-key")
+                                && direct_err.contains("reading HTTP response");
+                        // Direct-first + Blind-E2E Relay fallback (just like Tailscale DERP).
+                        if !is_client_rejection
+                            && !is_ambiguous_post_send_timeout
+                            && has_relay_fallback
                             && let Some(ref relay) = self.relay
-                            && relay.is_connected()
-                            && relay.deliver(peer_id, envelope.clone()).is_ok()
                         {
-                            return Ok(DeliveryOutcome::AsyncAccepted);
+                            let mut relay_env = envelope.clone();
+                            if let Some(ref self_id) = self.local_node_id
+                                && relay_env.headers.reply_to.as_deref().is_some_and(|rt| {
+                                    rt.starts_with("anixh://") || rt.starts_with("http://")
+                                })
+                            {
+                                relay_env.headers.reply_to =
+                                    Some(format!("anixr-reply://{self_id}"));
+                            }
+                            if relay.deliver(peer_id, relay_env).is_ok() {
+                                return Ok(DeliveryOutcome::AsyncAcceptedViaRelay {
+                                    direct_error: direct_err,
+                                });
+                            }
                         }
                         Err(direct_err)
                     }

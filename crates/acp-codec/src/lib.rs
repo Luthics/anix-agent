@@ -373,6 +373,7 @@ enum PendingMethod {
     Initialize,
     SessionNew,
     SessionLoad,
+    SessionResume,
     SessionSetModel,
     SessionSetConfigOption,
     SessionPrompt,
@@ -385,6 +386,7 @@ impl PendingMethod {
             Self::Initialize => "initialize",
             Self::SessionNew => "session/new",
             Self::SessionLoad => "session/load",
+            Self::SessionResume => "session/resume",
             Self::SessionSetModel => "session/set_model",
             Self::SessionSetConfigOption => "session/set_config_option",
             Self::SessionPrompt => "session/prompt",
@@ -519,6 +521,23 @@ impl AcpClient {
             "mcpServers": mcp_servers,
         });
         let line = encode_request_line(&id, "session/load", params)?;
+        Ok((id, line))
+    }
+
+    /// Encode a `session/resume` request frame (ACP `sessionCapabilities.resume`).
+    pub fn encode_session_resume(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerSpec],
+    ) -> Result<(RpcId, String), CodecError> {
+        let id = self.alloc_id(PendingMethod::SessionResume);
+        let params = json!({
+            "sessionId": session_id,
+            "cwd": cwd,
+            "mcpServers": mcp_servers,
+        });
+        let line = encode_request_line(&id, "session/resume", params)?;
         Ok((id, line))
     }
 
@@ -763,7 +782,7 @@ fn dispatch_line(
                         raw: result,
                     });
                 }
-                Some(PendingMethod::SessionLoad) => {
+                Some(PendingMethod::SessionLoad | PendingMethod::SessionResume) => {
                     out.push(AcpEvent::SessionLoaded { id, raw: result });
                 }
                 Some(PendingMethod::SessionSetModel) => {

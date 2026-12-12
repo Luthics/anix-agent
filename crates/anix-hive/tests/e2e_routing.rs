@@ -976,3 +976,123 @@ fn e2e_idempotency_progress_cancel_and_dlq() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn e2e_discovered_peers_default_not_relay_and_pinned_exec_no_detour() {
+    let ann = anix_hive::mesh_http::PeerAnnouncement {
+        node_id: "win-node".into(),
+        advertise: "100.64.0.4:19001".into(),
+        revision: 1,
+        capabilities: vec![],
+        labels: Default::default(),
+        taints: Vec::new(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        known_peers: Vec::new(),
+        relay_url: None,
+        known_relays: Vec::new(),
+    };
+    let direct_card = ann.into_peer_card();
+    assert!(
+        !direct_card.is_relay,
+        "ordinary direct mesh peers must not default to transit relays"
+    );
+
+    let relay_info = anix_hive::relay::RelayPeerInfo {
+        node_id: "nat-node".into(),
+        advertise_addr: None,
+        direct_reachable: false,
+        capabilities: vec![],
+        labels: Default::default(),
+        taints: Vec::new(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        last_seen_sec: 1,
+        session_epoch: 1,
+        cert: None,
+    };
+    let relay_card = relay_info.to_relay_card();
+    assert!(
+        !relay_card.is_relay,
+        "relay-discovered peers must not default to transit relays"
+    );
+
+    let root = temp_workspace("pinned-exec-no-detour");
+    let gw_inbox = root.join("gw");
+    let target_inbox = root.join("win-node");
+    let other_inbox = root.join("vm-relay");
+    let caller_reply = root.join("caller-reply");
+    maildir::ensure_maildir(&target_inbox).unwrap();
+    maildir::ensure_maildir(&other_inbox).unwrap();
+    maildir::ensure_maildir(&caller_reply).unwrap();
+
+    let mut gw = HiveGateway::open(DaemonConfig {
+        node_id: "mac-local".into(),
+        inbox_dir: gw_inbox.clone(),
+        max_attempts: 3,
+        ..Default::default()
+    })
+    .unwrap();
+
+    gw.router_mut().register_peer(PeerCard {
+        id: "win-node".into(),
+        endpoint: Endpoint::from(format!("maildir://{}", target_inbox.display())),
+        capabilities: vec!["ping.win-node".into(), "exec.win-node".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
+        is_relay: false,
+        cost_tier: 1,
+        max_concurrency: 4,
+        timeout_ms: 10_000,
+        enabled: true,
+    });
+    gw.router_mut().register_peer(PeerCard {
+        id: "vm-relay".into(),
+        endpoint: Endpoint::from(format!("maildir://{}", other_inbox.display())),
+        capabilities: vec!["ping.vm-relay".into()],
+        labels: Default::default(),
+        taints: Vec::new(),
+        is_relay: true,
+        cost_tier: 1,
+        max_concurrency: 4,
+        timeout_ms: 10_000,
+        enabled: true,
+    });
+
+    send_routed(
+        &gw_inbox,
+        &caller_reply,
+        "exec-fail-1",
+        "cap://exec.win-node",
+        "4",
+        r#"{"cmd":"where nope"}"#,
+    );
+    assert_eq!(gw.step_once(), 1);
+
+    let target_msgs = maildir::claim_new(&target_inbox).unwrap();
+    assert_eq!(target_msgs.len(), 1);
+    let hop = &target_msgs[0].envelope;
+    maildir::deliver_reply(
+        Path::new(hop.headers.reply_to.as_deref().unwrap()),
+        hop.message_id(),
+        "win-node",
+        1,
+        r#"{"ok":false,"exit_code":1}"#,
+    )
+    .unwrap();
+
+    assert_eq!(gw.step_once(), 1);
+    assert!(
+        maildir::claim_new(&other_inbox).unwrap().is_empty(),
+        "non-zero exit from cap://exec.<node> must never detour to vm-relay"
+    );
+    let replies = maildir::claim_new(&caller_reply).unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].envelope.headers.exit_code, Some(1));
+    assert!(
+        maildir::claim_new(gw.dlq_dir()).unwrap().is_empty(),
+        "application exit_code=1 from pinned exec must not pollute DLQ"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

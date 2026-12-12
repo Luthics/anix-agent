@@ -26,7 +26,10 @@ use crate::mesh_http::{
     PeerAnnouncement, RouteEventRecord, TopologyPeerView, TopologySnapshot, WakeSignal,
 };
 use crate::notifications::{NotificationRecord, NotifyPayload};
-use crate::relay::{RelayClientHandle, RelayPeerInfo, RelaySelfInfo, start_relay_client_pq};
+use crate::relay::{
+    RelayClientHandle, RelayPeerInfo, RelaySelfInfo, is_public_relay_url, normalize_relay_url,
+    start_relay_pool_pq,
+};
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
 use crate::{maildir, mesh_http, registry};
@@ -62,6 +65,8 @@ pub struct DaemonConfig {
     /// Optional public Relay/DERP hub URL (e.g. `https://vps:3777` or `http://vps:3777`) for
     /// outbound WebSocket directory sync and NAT/firewall traversal.
     pub relay_url: Option<String>,
+    /// Optional additional cluster Relay/DERP hub URLs for multi-Relay redundancy & auto-failover.
+    pub extra_relays: Vec<String>,
     /// Whether this node's `advertise_addr` can be dialed directly by other nodes (Tailscale/LAN).
     pub direct_reachable: bool,
     /// Node scheduling labels advertised across the cluster (e.g. `os=macos`, `gpu=m3`).
@@ -97,6 +102,7 @@ impl Default for DaemonConfig {
             acl_rules: Vec::new(),
             seeds: Vec::new(),
             relay_url: None,
+            extra_relays: Vec::new(),
             direct_reachable: false,
             labels: BTreeMap::new(),
             taints: Vec::new(),
@@ -124,8 +130,8 @@ pub struct HiveGateway {
     mesh_shared: Option<Arc<MeshSharedState>>,
     wakeup: Arc<WakeSignal>,
     gossip_rx: mpsc::Receiver<PeerAnnouncement>,
-    probe_tx: mpsc::Sender<PeerAnnouncement>,
-    probe_rx: mpsc::Receiver<PeerAnnouncement>,
+    probe_tx: mpsc::Sender<(PeerAnnouncement, u64)>,
+    probe_rx: mpsc::Receiver<(PeerAnnouncement, u64)>,
     local_peer_rx: mpsc::Receiver<LocalPeerCmd>,
     remote_envelope_tx: mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>,
     remote_envelope_rx: mpsc::Receiver<(VerifiedCaller, MaildirEnvelope)>,
@@ -136,6 +142,14 @@ pub struct HiveGateway {
     relay_dir_rx: mpsc::Receiver<Vec<RelayPeerInfo>>,
     relay_client: Option<RelayClientHandle>,
     last_relay_connected: bool,
+    /// Public remote cluster Relay URLs learned via gossip (`canonical_url -> last_seen_unix_sec`),
+    /// persisted on disk with a 7-day TTL. Local loopback aliases and explicitly configured Relays
+    /// are intentionally excluded so restarts never duplicate local hubs or resurrect removed URLs.
+    discovered_relays: BTreeMap<String, u64>,
+    /// Explicitly removed configured Relay URLs that must not be re-added by peer gossip unless
+    /// re-added to `hive.toml` by the user.
+    excluded_relays: BTreeSet<String>,
+    last_advertised_relays: Vec<String>,
     /// Peer IDs learned dynamically via Mesh gossip + last-seen monotonic lease timestamp.
     dynamic_peer_ids: BTreeSet<String>,
     dynamic_peer_last_seen: BTreeMap<String, Instant>,
@@ -316,21 +330,34 @@ impl HiveGateway {
                 .map(|s| s.advertise())
                 .filter(|a| !a.is_empty() && !a.starts_with("local://"))
         });
-        let relay_client = cfg.relay_url.clone().map(|url| {
+        let (discovered_relays, mut excluded_relays) = load_discovered_relays(&cfg.inbox_dir);
+        for u in cfg
+            .relay_url
+            .iter()
+            .chain(cfg.extra_relays.iter())
+            .filter_map(|r| normalize_relay_url(r))
+        {
+            excluded_relays.remove(&u);
+        }
+        let initial_relays = collect_initial_relay_urls(
+            cfg.relay_url.as_deref(),
+            &cfg.extra_relays,
+            &discovered_relays,
+            &excluded_relays,
+        );
+        let relay_client = if initial_relays.is_empty() {
+            None
+        } else {
             let init_self = RelaySelfInfo {
                 node_id: cfg.node_id.clone(),
                 advertise_addr: effective_init_adv.clone(),
-                direct_reachable: effective_relay_direct_reachable(
-                    cfg.direct_reachable,
-                    effective_init_adv.as_deref(),
-                    Some(&url),
-                ),
+                direct_reachable: cfg.direct_reachable,
                 capabilities: vec![format!("ping.{}", cfg.node_id.to_ascii_lowercase())],
                 labels: cfg.labels.clone(),
                 taints: cfg.taints.clone(),
             };
-            start_relay_client_pq(
-                url,
+            Some(start_relay_pool_pq(
+                initial_relays,
                 cfg.token.clone(),
                 pq_config.clone(),
                 init_self,
@@ -340,17 +367,18 @@ impl HiveGateway {
                 relay_dir_tx.clone(),
                 Some(remote_envelope_tx.clone()),
                 mesh_shared.clone(),
-            )
-        });
+            ))
+        };
         if let Some(ref shared) = mesh_shared {
             shared.set_relay_client(relay_client.clone());
         }
 
         let dispatcher = TransportDispatcher::new(cfg.plugins_dir.clone(), cfg.token.clone())
+            .with_local_node_id(cfg.node_id.clone())
             .with_pq(pq_config.clone(), pq_pool.clone())
             .with_relay(relay_client.clone());
         let now = Instant::now();
-        let gw = Self {
+        let mut gw = Self {
             cfg,
             reply_inbox_dir,
             dlq_dir,
@@ -372,6 +400,9 @@ impl HiveGateway {
             relay_dir_rx,
             relay_client,
             last_relay_connected: false,
+            discovered_relays,
+            excluded_relays,
+            last_advertised_relays: Vec::new(),
             dynamic_peer_ids: BTreeSet::new(),
             dynamic_peer_last_seen: BTreeMap::new(),
             verified_direct_peer_ids: BTreeSet::new(),
@@ -392,6 +423,7 @@ impl HiveGateway {
             last_gossip: None,
             last_gossip_failed: false,
         };
+        gw.last_advertised_relays = gw.collect_shareable_relays();
         gw.refresh_self_announcement();
         gw.publish_topology();
         Ok(gw)
@@ -485,8 +517,10 @@ impl HiveGateway {
                 transitive_discovered = true;
             }
         }
-        while let Ok(ann) = self.probe_rx.try_recv() {
+        while let Ok((ann, rtt_ms)) = self.probe_rx.try_recv() {
+            let peer_id = ann.node_id.clone();
             let (changed, new_hints) = self.upsert_dynamic_peer(ann, "probe");
+            self.router.record_probe_latency(&peer_id, rtt_ms);
             if changed {
                 topology_changed = true;
                 inbound_peer_changed = true;
@@ -567,6 +601,58 @@ impl HiveGateway {
             if self.apply_relay_directory(peers) {
                 topology_changed = true;
             }
+        }
+        // Refresh `last_seen` timestamps for actively connected learned Relays (throttled to 1h),
+        // evict any local loopback aliases that may have leaked into older caches, and re-gossip
+        // immediately whenever our shareable Relay set changes.
+        let now_sec = unix_now_secs();
+        let mut cache_dirty = false;
+        if let Some(ref rc) = self.relay_client {
+            let stale_aliases: Vec<String> = self
+                .discovered_relays
+                .keys()
+                .filter(|u| rc.is_local_alias(u))
+                .cloned()
+                .collect();
+            for alias in stale_aliases {
+                self.discovered_relays.remove(&alias);
+                cache_dirty = true;
+            }
+            for st in rc.relay_statuses() {
+                if st.connected
+                    && let Some(ts) = self.discovered_relays.get_mut(&st.url)
+                    && now_sec.saturating_sub(*ts) >= 3600
+                {
+                    *ts = now_sec;
+                    cache_dirty = true;
+                }
+            }
+        }
+        let expired_urls = prune_expired_relays(&mut self.discovered_relays, now_sec);
+        if !expired_urls.is_empty() {
+            cache_dirty = true;
+            if let Some(ref rc) = self.relay_client {
+                for url in &expired_urls {
+                    if !self.is_configured_relay(url) {
+                        rc.remove_relay(url);
+                    }
+                }
+            }
+        }
+        if cache_dirty {
+            save_discovered_relays(
+                &self.cfg.inbox_dir,
+                &self.discovered_relays,
+                &self.excluded_relays,
+            );
+        }
+
+        let current_relays = self.collect_shareable_relays();
+        if current_relays != self.last_advertised_relays {
+            self.last_advertised_relays = current_relays;
+            self.refresh_self_announcement();
+            topology_changed = true;
+            transitive_discovered = true;
         }
         let cur_relay_conn = self
             .relay_client
@@ -1034,6 +1120,7 @@ impl HiveGateway {
     fn apply_network_reload(&mut self, reload: NetworkReloadConfig) {
         let listen_changed = self.cfg.listen_addr != reload.listen_addr;
         let relay_config_changed = self.cfg.relay_url != reload.relay_url
+            || self.cfg.extra_relays != reload.extra_relays
             || self.cfg.token != reload.token
             || self.cfg.identity_dir != reload.identity_dir;
         let old_pq_key = self.pq_config.as_ref().map(|c| {
@@ -1044,12 +1131,55 @@ impl HiveGateway {
             )
         });
 
+        let old_configured_relays: BTreeSet<String> = self
+            .cfg
+            .relay_url
+            .iter()
+            .chain(self.cfg.extra_relays.iter())
+            .filter_map(|u| normalize_relay_url(u))
+            .collect();
+
         self.cfg.listen_addr = reload.listen_addr;
         self.cfg.advertise_addr = reload.advertise_addr;
         self.cfg.token = reload.token;
         self.cfg.seeds = reload.seeds;
         self.cfg.relay_url = reload.relay_url;
+        self.cfg.extra_relays = reload.extra_relays;
         self.cfg.direct_reachable = reload.direct_reachable;
+
+        // If the user explicitly removed a configured Relay URL, evict it from the learned cache
+        // and record it in `excluded_relays` so peer gossip does not immediately resurrect it.
+        // If they re-added a URL to config, clear any prior exclusion.
+        if relay_config_changed {
+            let new_configured_relays: BTreeSet<String> = self
+                .cfg
+                .relay_url
+                .iter()
+                .chain(self.cfg.extra_relays.iter())
+                .filter_map(|u| normalize_relay_url(u))
+                .collect();
+            let mut cache_updated = false;
+            for added in &new_configured_relays {
+                if self.excluded_relays.remove(added) {
+                    cache_updated = true;
+                }
+            }
+            for removed in old_configured_relays.difference(&new_configured_relays) {
+                if self.discovered_relays.remove(removed).is_some() {
+                    cache_updated = true;
+                }
+                if is_public_relay_url(removed) && self.excluded_relays.insert(removed.clone()) {
+                    cache_updated = true;
+                }
+            }
+            if cache_updated {
+                save_discovered_relays(
+                    &self.cfg.inbox_dir,
+                    &self.discovered_relays,
+                    &self.excluded_relays,
+                );
+            }
+        }
         self.cfg.identity_dir = reload.identity_dir;
         self.cfg.acl_rules = reload.acl_rules;
         self.acl = AclEngine::new(self.cfg.acl_rules.clone());
@@ -1134,23 +1264,25 @@ impl HiveGateway {
                     self.router.remove_peer(&id);
                 }
             }
-            if let Some(ref url) = self.cfg.relay_url {
+            let all_relays = collect_initial_relay_urls(
+                self.cfg.relay_url.as_deref(),
+                &self.cfg.extra_relays,
+                &self.discovered_relays,
+                &self.excluded_relays,
+            );
+            if !all_relays.is_empty() {
                 let ann = self.current_announcement();
                 let adv = self.relay_advertise_addr();
                 let init_self = RelaySelfInfo {
                     node_id: self.cfg.node_id.clone(),
                     advertise_addr: adv.clone(),
-                    direct_reachable: effective_relay_direct_reachable(
-                        self.cfg.direct_reachable,
-                        adv.as_deref(),
-                        Some(url),
-                    ),
+                    direct_reachable: self.cfg.direct_reachable,
                     capabilities: ann.capabilities,
                     labels: ann.labels,
                     taints: ann.taints,
                 };
-                self.relay_client = Some(start_relay_client_pq(
-                    url.clone(),
+                self.relay_client = Some(start_relay_pool_pq(
+                    all_relays,
                     self.cfg.token.clone(),
                     self.pq_config.clone(),
                     init_self,
@@ -1260,12 +1392,8 @@ impl HiveGateway {
                 }
             }
         }
-        let advertised_relay = self
-            .cfg
-            .relay_url
-            .as_deref()
-            .filter(|u| is_shareable_relay_url(u))
-            .map(str::to_owned);
+        let known_relays = self.collect_shareable_relays();
+        let advertised_relay = known_relays.first().cloned();
         PeerAnnouncement {
             node_id: self.cfg.node_id.clone(),
             advertise: self
@@ -1279,7 +1407,110 @@ impl HiveGateway {
             arch: std::env::consts::ARCH.to_string(),
             known_peers,
             relay_url: advertised_relay,
+            known_relays,
         }
+    }
+
+    fn collect_shareable_relays(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_if_public = |raw: &str| {
+            if is_public_relay_url(raw)
+                && let Some(norm) = normalize_relay_url(raw)
+                && !out.iter().any(|u| u.eq_ignore_ascii_case(&norm))
+            {
+                out.push(norm);
+            }
+        };
+        if let Some(ref rc) = self.relay_client {
+            for u in rc.public_relay_urls() {
+                push_if_public(&u);
+            }
+        }
+        if let Some(ref u) = self.cfg.relay_url {
+            push_if_public(u);
+        }
+        for u in &self.cfg.extra_relays {
+            push_if_public(u);
+        }
+        for u in self.discovered_relays.keys() {
+            push_if_public(u);
+        }
+        out
+    }
+
+    fn is_configured_relay(&self, canonical: &str) -> bool {
+        self.cfg
+            .relay_url
+            .iter()
+            .chain(self.cfg.extra_relays.iter())
+            .filter_map(|u| normalize_relay_url(u))
+            .any(|u| u.eq_ignore_ascii_case(canonical))
+    }
+
+    fn adopt_cluster_relay(&mut self, raw_url: &str) -> bool {
+        if !is_public_relay_url(raw_url) {
+            return false;
+        }
+        let Some(url) = normalize_relay_url(raw_url) else {
+            return false;
+        };
+        if self.excluded_relays.contains(&url) {
+            return false;
+        }
+        // Never persist our own local loopback Relay's public alias or an explicitly configured
+        // Relay into `discovered-relays.json` (prevents restart hairpin kick-loops and ensures
+        // removing a configured Relay from `hive.toml` sticks).
+        let is_local_alias = self
+            .relay_client
+            .as_ref()
+            .is_some_and(|rc| rc.is_local_alias(&url));
+        let mut newly_learned = false;
+        if !is_local_alias && !self.is_configured_relay(&url) {
+            let now_sec = unix_now_secs();
+            let prev = self.discovered_relays.insert(url.clone(), now_sec);
+            newly_learned = prev.is_none();
+            if newly_learned || prev.is_some_and(|t| now_sec.saturating_sub(t) >= 3600) {
+                save_discovered_relays(
+                    &self.cfg.inbox_dir,
+                    &self.discovered_relays,
+                    &self.excluded_relays,
+                );
+            }
+        }
+        if let Some(ref rc) = self.relay_client {
+            return rc.add_relay(&url) || newly_learned;
+        }
+        if self.cfg.relay_url.is_none() {
+            self.cfg.relay_url = Some(url.clone());
+        }
+        let ann_self = self.current_announcement();
+        let adv = self.relay_advertise_addr();
+        let init_self = RelaySelfInfo {
+            node_id: self.cfg.node_id.clone(),
+            advertise_addr: adv.clone(),
+            direct_reachable: self.cfg.direct_reachable,
+            capabilities: ann_self.capabilities,
+            labels: ann_self.labels,
+            taints: ann_self.taints,
+        };
+        let handle = start_relay_pool_pq(
+            vec![url],
+            self.cfg.token.clone(),
+            self.pq_config.clone(),
+            init_self,
+            self.cfg.inbox_dir.clone(),
+            self.reply_inbox_dir.clone(),
+            Arc::clone(&self.wakeup),
+            self.relay_dir_tx.clone(),
+            Some(self.remote_envelope_tx.clone()),
+            self.mesh_shared.clone(),
+        );
+        self.dispatcher = self.dispatcher.clone().with_relay(Some(handle.clone()));
+        if let Some(ref shared) = self.mesh_shared {
+            shared.set_relay_client(Some(handle.clone()));
+        }
+        self.relay_client = Some(handle);
+        true
     }
 
     fn record_event(
@@ -1346,7 +1577,17 @@ impl HiveGateway {
                 .map(|s| s.local_addr().to_string())
                 .or_else(|| self.cfg.listen_addr.clone()),
             seeds: self.cfg.seeds.clone(),
-            relay_url: self.cfg.relay_url.clone(),
+            relay_url: self
+                .relay_client
+                .as_ref()
+                .map(RelayClientHandle::relay_url)
+                .filter(|u| !u.is_empty())
+                .or_else(|| self.cfg.relay_url.clone()),
+            relays: self
+                .relay_client
+                .as_ref()
+                .map(RelayClientHandle::relay_statuses)
+                .unwrap_or_default(),
             relay_connected: self
                 .relay_client
                 .as_ref()
@@ -1376,6 +1617,7 @@ impl HiveGateway {
                 ann.taints.clone(),
                 ann.known_peers.clone(),
                 ann.relay_url.clone(),
+                ann.known_relays.clone(),
             );
             if let Some(ref path) = self.cfg.join_md_path
                 && let Ok(md) = fs::read_to_string(path)
@@ -1388,11 +1630,7 @@ impl HiveGateway {
             relay.update_self(RelaySelfInfo {
                 node_id: self.cfg.node_id.clone(),
                 advertise_addr: adv.clone(),
-                direct_reachable: effective_relay_direct_reachable(
-                    self.cfg.direct_reachable,
-                    adv.as_deref(),
-                    self.cfg.relay_url.as_deref(),
-                ),
+                direct_reachable: self.cfg.direct_reachable,
                 capabilities: ann.capabilities,
                 labels: ann.labels,
                 taints: ann.taints,
@@ -1438,6 +1676,7 @@ impl HiveGateway {
         let _ = std::thread::Builder::new()
             .name(format!("hive-probe-{peer_id}"))
             .spawn(move || {
+                let t0 = Instant::now();
                 if let Ok(remote) = mesh_http::gossip_with_seed_pq_timeout(
                     &direct_ep,
                     token.as_deref(),
@@ -1446,7 +1685,8 @@ impl HiveGateway {
                     &mine,
                     1_500,
                 ) {
-                    let _ = probe_tx.send(remote);
+                    let rtt_ms = (t0.elapsed().as_millis() as u64).max(1);
+                    let _ = probe_tx.send((remote, rtt_ms));
                     wakeup.notify();
                 }
             });
@@ -1543,6 +1783,7 @@ impl HiveGateway {
         let revision = ann.revision;
         let known_peers = ann.known_peers.clone();
         let learned_relay = ann.relay_url.clone();
+        let learned_relays = ann.known_relays.clone();
         let new_card = ann.into_peer_card();
         let prev = self
             .router
@@ -1618,46 +1859,12 @@ impl HiveGateway {
             }
         }
 
-        // Auto-adopt a cluster Relay Hub learned from an authenticated peer if this node
-        // doesn't already have a Relay configured locally.
-        if self.cfg.relay_url.is_none()
-            && self.relay_client.is_none()
-            && let Some(ref rurl) = learned_relay
-            && is_shareable_relay_url(rurl)
-        {
-            self.cfg.relay_url = Some(rurl.clone());
-            let ann_self = self.current_announcement();
-            let adv = self.relay_advertise_addr();
-            let init_self = RelaySelfInfo {
-                node_id: self.cfg.node_id.clone(),
-                advertise_addr: adv.clone(),
-                direct_reachable: effective_relay_direct_reachable(
-                    self.cfg.direct_reachable,
-                    adv.as_deref(),
-                    Some(rurl),
-                ),
-                capabilities: ann_self.capabilities,
-                labels: ann_self.labels,
-                taints: ann_self.taints,
-            };
-            let handle = start_relay_client_pq(
-                rurl.clone(),
-                self.cfg.token.clone(),
-                self.pq_config.clone(),
-                init_self,
-                self.cfg.inbox_dir.clone(),
-                self.reply_inbox_dir.clone(),
-                Arc::clone(&self.wakeup),
-                self.relay_dir_tx.clone(),
-                Some(self.remote_envelope_tx.clone()),
-                self.mesh_shared.clone(),
-            );
-            self.dispatcher = self.dispatcher.clone().with_relay(Some(handle.clone()));
-            if let Some(ref shared) = self.mesh_shared {
-                shared.set_relay_client(Some(handle.clone()));
+        // Tailscale-style automatic DERPMap convergence: adopt ALL public cluster Relays
+        // advertised by authenticated peers into our live multi-Relay pool with zero manual config.
+        for rurl in learned_relays.into_iter().chain(learned_relay) {
+            if self.adopt_cluster_relay(&rurl) {
+                new_hints = true;
             }
-            self.relay_client = Some(handle);
-            new_hints = true;
         }
         (changed, new_hints)
     }
@@ -1767,6 +1974,7 @@ impl HiveGateway {
             {
                 continue;
             }
+            let gossip_started = Instant::now();
             match mesh_http::gossip_with_seed_pq(
                 &target,
                 self.cfg.token.as_deref(),
@@ -1775,7 +1983,10 @@ impl HiveGateway {
                 &mine,
             ) {
                 Ok(remote) => {
+                    let rtt_ms = (gossip_started.elapsed().as_millis() as u64).max(1);
+                    let peer_id = remote.node_id.clone();
                     let (peer_changed, _) = self.upsert_dynamic_peer(remote, "seed");
+                    self.router.record_probe_latency(&peer_id, rtt_ms);
                     if peer_changed {
                         changed = true;
                     }
@@ -2140,6 +2351,37 @@ impl HiveGateway {
             .deliver_to_peer(peer_id, endpoint, &envelope, timeout_ms)
         {
             Ok(DeliveryOutcome::AsyncAccepted) => {}
+            Ok(DeliveryOutcome::AsyncAcceptedViaRelay { direct_error }) => {
+                self.record_event(
+                    "relay_fallback",
+                    envelope
+                        .headers
+                        .extra
+                        .get("to")
+                        .cloned()
+                        .unwrap_or_default(),
+                    Some(peer_id.to_owned()),
+                    None,
+                    format!(
+                        "hop={hop_message_id} direct failed ({direct_error}); delivered via anixr://{peer_id}"
+                    ),
+                );
+                if self.cfg.verbose {
+                    eprintln!(
+                        "[anix-hive:{}] direct delivery to `{peer_id}` failed ({direct_error}); fell back to anixr://{peer_id}",
+                        self.cfg.node_id
+                    );
+                }
+                // Demote stale direct `anixh://` card to Relay immediately so subsequent hops
+                // don't keep stalling on the dead direct endpoint until background probe succeeds.
+                self.verified_direct_peer_ids.remove(peer_id);
+                self.dynamic_peer_ids.remove(peer_id);
+                self.dynamic_peer_last_seen.remove(peer_id);
+                if let Some(fallback_card) = self.relay_peer_cards.get(peer_id).cloned() {
+                    self.router.register_peer(fallback_card);
+                    self.publish_topology();
+                }
+            }
             Ok(DeliveryOutcome::SyncReply { exit_code, body }) => {
                 let synthetic_reply = MaildirEnvelope {
                     headers: MaildirHeaders {
@@ -2294,9 +2536,21 @@ fn deliver_reply_envelope(
             eprintln!("[anix-hive:{from}] failed delivering relay reply to `{target_node}`: {err}");
         }
     } else if reply_to.starts_with("anixh://") || reply_to.starts_with("http://") {
-        if let Err(err) =
-            mesh_http::send_remote_reply_pq(reply_to, None, pq_config, pq_pool, &env, 10_000)
+        let direct_reply_timeout_ms = if relay_client.is_some_and(RelayClientHandle::is_connected)
+            && fallback_relay_node.is_some()
         {
+            4_000
+        } else {
+            10_000
+        };
+        if let Err(err) = mesh_http::send_remote_reply_pq(
+            reply_to,
+            None,
+            pq_config,
+            pq_pool,
+            &env,
+            direct_reply_timeout_ms,
+        ) {
             // Automatic Blind-E2E Relay fallback when direct reply fails (e.g. NAT / private IP).
             if let Some(relay) = relay_client
                 && let Some(node) = fallback_relay_node
@@ -2564,29 +2818,130 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     (exit_code, body)
 }
 
-/// Returns `true` if `url` is a valid non-loopback Relay URL safe to propagate to cluster peers.
-fn is_shareable_relay_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("wss://"))
-    else {
-        return false;
+const DISCOVERED_RELAY_TTL_SECS: u64 = 7 * 24 * 3600;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct DiscoveredRelaysCache {
+    version: u32,
+    relays: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded: Vec<String>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn discovered_relays_path(inbox_dir: &Path) -> PathBuf {
+    inbox_dir
+        .parent()
+        .unwrap_or(inbox_dir)
+        .join("discovered-relays.json")
+}
+
+fn prune_expired_relays(relays: &mut BTreeMap<String, u64>, now_sec: u64) -> Vec<String> {
+    let expired: Vec<String> = relays
+        .iter()
+        .filter(|(url, ts)| {
+            !is_public_relay_url(url)
+                || (**ts > 0 && now_sec.saturating_sub(**ts) > DISCOVERED_RELAY_TTL_SECS)
+        })
+        .map(|(url, _)| url.clone())
+        .collect();
+    for u in &expired {
+        relays.remove(u);
+    }
+    expired
+}
+
+fn load_discovered_relays(inbox_dir: &Path) -> (BTreeMap<String, u64>, BTreeSet<String>) {
+    let path = discovered_relays_path(inbox_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (BTreeMap::new(), BTreeSet::new());
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host_port)
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
-    !host.is_empty()
-        && host != "localhost"
-        && host != "127.0.0.1"
-        && host != "::1"
-        && host != "0.0.0.0"
+    let now_sec = unix_now_secs();
+    let mut out = BTreeMap::new();
+    let mut excluded = BTreeSet::new();
+    if let Ok(cache) = serde_json::from_str::<DiscoveredRelaysCache>(&raw) {
+        for u in cache.excluded {
+            if is_public_relay_url(&u)
+                && let Some(norm) = normalize_relay_url(&u)
+            {
+                excluded.insert(norm);
+            }
+        }
+        for (u, ts) in cache.relays {
+            if is_public_relay_url(&u)
+                && let Some(norm) = normalize_relay_url(&u)
+                && !excluded.contains(&norm)
+                && now_sec.saturating_sub(ts) <= DISCOVERED_RELAY_TTL_SECS
+            {
+                out.insert(norm, ts);
+            }
+        }
+        return (out, excluded);
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        for u in list {
+            if is_public_relay_url(&u)
+                && let Some(norm) = normalize_relay_url(&u)
+            {
+                out.insert(norm, now_sec);
+            }
+        }
+    }
+    (out, excluded)
+}
+
+fn save_discovered_relays(
+    inbox_dir: &Path,
+    relays: &BTreeMap<String, u64>,
+    excluded: &BTreeSet<String>,
+) {
+    let path = discovered_relays_path(inbox_dir);
+    let payload = DiscoveredRelaysCache {
+        version: 2,
+        relays: relays.clone(),
+        excluded: excluded.iter().cloned().collect(),
+    };
+    let Ok(body) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn collect_initial_relay_urls(
+    primary: Option<&str>,
+    extra: &[String],
+    discovered: &BTreeMap<String, u64>,
+    excluded: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        if let Some(norm) = normalize_relay_url(raw)
+            && !out.iter().any(|u: &String| u.eq_ignore_ascii_case(&norm))
+        {
+            out.push(norm);
+        }
+    };
+    if let Some(p) = primary {
+        push_unique(p);
+    }
+    for u in extra {
+        push_unique(u);
+    }
+    for u in discovered.keys() {
+        if is_public_relay_url(u) && !excluded.contains(u) {
+            push_unique(u);
+        }
+    }
+    out
 }
 
 /// Determine whether this node should advertise `direct_reachable = true` in the Relay directory.
@@ -2596,6 +2951,7 @@ fn is_shareable_relay_url(url: &str) -> bool {
 /// is NOT directly reachable by public Relay peers — so we automatically advertise
 /// `direct_reachable = false` on the Relay without requiring manual `hive.toml` tweaks, while
 /// keeping direct P2P gossip intact for LAN/Tailscale peers.
+#[cfg(test)]
 fn effective_relay_direct_reachable(
     direct_reachable: bool,
     advertise_addr: Option<&str>,

@@ -30,7 +30,9 @@ pub use workbench_proto::{
 
 use super::approval::ApprovalQueue;
 use super::elicitation::ElicitationQueue;
-use super::timeline::{NoticeSeverity, TIMELINE_JOURNAL_FILE, TimelinePatch, TimelineProjection};
+use super::timeline::{
+    NoticeSeverity, SnapshotOptions, TIMELINE_JOURNAL_FILE, TimelinePatch, TimelineProjection,
+};
 
 /// Active or recently finished shell/tool invocation tracked by a worker.
 #[derive(Debug, Clone)]
@@ -568,11 +570,16 @@ pub enum RuntimeEffect {
 pub struct WorkerEventOutcome {
     /// False if the message belonged to a stale/replaced `instance_id` and was ignored.
     pub accepted: bool,
+    /// True when `meta.updated_at` was bumped by throttled activity tracking (signals sidebar refresh).
+    pub activity_touched: bool,
     /// Incremental timeline patches for live WebUI / Desktop / attach sync.
     pub patches: Vec<TimelinePatch>,
     /// UI-agnostic side effects for the active frontend to execute.
     pub effects: Vec<RuntimeEffect>,
 }
+
+const ACTIVITY_TOUCH_THROTTLE: Duration = Duration::from_secs(15);
+const ACTIVITY_PERSIST_THROTTLE: Duration = Duration::from_secs(60);
 
 /// Single-session headless runtime owned by [`super::WorkbenchHost`].
 #[derive(Debug)]
@@ -595,6 +602,14 @@ pub struct SessionRuntime {
     pub approvals: ApprovalQueue,
     pub elicitations: ElicitationQueue,
     pub timeline: TimelineProjection,
+    /// Cached historical ACP telemetry seeded from disk (`transcript.jsonl`, Codex rollout, Claude
+    /// JSONL, DSH projcache, `acp-bridge.jsonl`) so lazy ACP sessions display exact cumulative
+    /// usage/turns BEFORE the main worker spawns and seed the worker when it eventually starts.
+    pub seeded_acp_usage: Option<TokenUsage>,
+    pub seeded_acp_turns: u64,
+    pub seeded_acp_context: Option<ContextWatermark>,
+    last_activity_touch: Option<Instant>,
+    last_activity_persist: Option<Instant>,
 }
 
 impl SessionRuntime {
@@ -624,6 +639,9 @@ impl SessionRuntime {
                 effective_acp_replay_pending = false;
                 if meta.last_preview.is_none() {
                     meta.last_preview = latest_assistant_preview_from_timeline(&timeline);
+                    if meta.last_preview.is_some() {
+                        let _ = save_session_meta(&session_dir, &meta);
+                    }
                 }
             }
         }
@@ -643,7 +661,110 @@ impl SessionRuntime {
             approvals: ApprovalQueue::new(policy, always_allowed),
             elicitations: ElicitationQueue::new(),
             timeline,
+            seeded_acp_usage: None,
+            seeded_acp_turns: 0,
+            seeded_acp_context: None,
+            last_activity_touch: None,
+            last_activity_persist: None,
         }
+    }
+
+    /// Seed (or monotonically raise) cached historical ACP telemetry on this session and propagate
+    /// it to the live `main` worker if already spawned.
+    pub fn seed_acp_telemetry(
+        &mut self,
+        usage: Option<TokenUsage>,
+        turns: usize,
+        context: Option<ContextWatermark>,
+    ) {
+        if let Some(u) = usage {
+            let new_tot = u.input_tokens.saturating_add(u.output_tokens);
+            let prev_tot = self
+                .seeded_acp_usage
+                .map(|p| p.input_tokens.saturating_add(p.output_tokens))
+                .unwrap_or(0);
+            if new_tot >= prev_tot && new_tot > 0 {
+                self.seeded_acp_usage = Some(u);
+            }
+        }
+        let turns_u64 = turns as u64;
+        if turns_u64 > self.seeded_acp_turns {
+            self.seeded_acp_turns = turns_u64;
+        }
+        if let Some(ctx) = context
+            && ctx.max_tokens > 0
+        {
+            self.seeded_acp_context = Some(ctx);
+        }
+
+        if let Some(w) = self.workers.get_mut("main") {
+            if let Some(u) = self.seeded_acp_usage {
+                let cur_tot = w
+                    .handle
+                    .session_usage
+                    .input_tokens
+                    .saturating_add(w.handle.session_usage.output_tokens);
+                if u.input_tokens.saturating_add(u.output_tokens) > cur_tot {
+                    w.handle.session_usage = u;
+                }
+            }
+            if self.seeded_acp_turns > w.total_turns {
+                w.total_turns = self.seeded_acp_turns;
+            }
+            if w.handle.context.is_none()
+                && let Some(ctx) = self.seeded_acp_context
+            {
+                w.handle.context = Some(ctx);
+            }
+        }
+    }
+
+    /// Monotonically snapshot the live `main` ACP worker's telemetry back onto the session cache
+    /// so idle worker sleep or reconnect never loses accumulated tokens/turns.
+    fn sync_seeded_acp_from_main(&mut self) {
+        if self.meta.acp_profile.is_none() {
+            return;
+        }
+        let Some(w) = self.workers.get("main") else {
+            return;
+        };
+        let usage = w.handle.session_usage;
+        let turns = w.total_turns as usize;
+        let ctx = w.handle.context;
+        self.seed_acp_telemetry(
+            (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(usage),
+            turns,
+            ctx,
+        );
+    }
+
+    /// Record substantive session activity into `meta.updated_at` with anti-flicker throttling.
+    ///
+    /// - When `force` is `false` (streaming deltas / tool output), updates at most once every
+    ///   [`ACTIVITY_TOUCH_THROTTLE`] (15s) to prevent sidebar flicker and SSE churn.
+    /// - Persists `meta.json` to disk at most once every [`ACTIVITY_PERSIST_THROTTLE`] (60s)
+    ///   when `allow_persist` is true so long-running sessions survive restarts with accurate
+    ///   last-active timestamps without disk I/O storms.
+    pub fn touch_activity(&mut self, now: Instant, force: bool, allow_persist: bool) -> bool {
+        let should_touch = force
+            || self
+                .last_activity_touch
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= ACTIVITY_TOUCH_THROTTLE);
+        if !should_touch {
+            return false;
+        }
+        self.meta.updated_at = now_rfc3339();
+        self.last_activity_touch = Some(now);
+        if allow_persist
+            && self.persisted
+            && self
+                .last_activity_persist
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= ACTIVITY_PERSIST_THROTTLE)
+        {
+            let _ = save_session_meta(&self.session_dir, &self.meta);
+            self.last_activity_persist = Some(now);
+        }
+        true
     }
 
     pub fn id(&self) -> &str {
@@ -660,6 +781,116 @@ impl SessionRuntime {
 
     pub fn any_worker_busy(&self) -> bool {
         self.workers.values().any(|w| w.handle.busy)
+    }
+
+    /// Summarize the live running activity for Priority Inbox & Command Palette cards.
+    /// Returns `None` when the session is completely idle with no pending approvals/inputs.
+    pub fn live_activity_summary(&self) -> Option<String> {
+        const MAX_ACTIVITY_CHARS: usize = 96;
+        let clamp = |s: String| -> String {
+            let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.chars().count() <= MAX_ACTIVITY_CHARS {
+                collapsed
+            } else {
+                let cut: String = collapsed.chars().take(MAX_ACTIVITY_CHARS - 1).collect();
+                format!("{}…", cut.trim_end())
+            }
+        };
+
+        if let Some(apr) = self.approvals.front() {
+            let cmd = apr.pending.cmd.trim();
+            return Some(if cmd.is_empty() {
+                "Approval needed".to_owned()
+            } else {
+                clamp(format!("Approval needed: {cmd}"))
+            });
+        }
+        if let Some(elc) = self.elicitations.front() {
+            let msg = elc.pending.message.trim();
+            return Some(if msg.is_empty() {
+                "Waiting for your input…".to_owned()
+            } else {
+                clamp(format!("Input needed: {msg}"))
+            });
+        }
+
+        // Prefer `main` worker, then any other busy worker.
+        let ordered_workers = self.workers.get("main").into_iter().chain(
+            self.workers
+                .iter()
+                .filter(|(k, _)| *k != "main")
+                .map(|(_, v)| v),
+        );
+
+        let mut any_compacting = false;
+        let mut any_reasoning = false;
+        let mut streaming_buf: Option<&str> = None;
+        let mut active_subagent_desc: Option<&str> = None;
+
+        for w in ordered_workers {
+            if let Some(tool) = w.active_tools.last() {
+                let extra = w.active_tools.len().saturating_sub(1);
+                let suffix = if extra > 0 {
+                    format!(" (+{extra})")
+                } else {
+                    String::new()
+                };
+                let name = tool.name.trim();
+                let cmd = tool.cmd.trim();
+                let label = if !name.is_empty() && !cmd.is_empty() {
+                    if cmd.eq_ignore_ascii_case(name) {
+                        format!("Running {name}{suffix}")
+                    } else {
+                        format!("Running {name}{suffix}: {cmd}")
+                    }
+                } else if !cmd.is_empty() {
+                    format!("Running{suffix}: {cmd}")
+                } else if !name.is_empty() {
+                    format!("Running {name}{suffix}…")
+                } else {
+                    format!("Running tool{suffix}…")
+                };
+                return Some(clamp(label));
+            }
+            if w.compacting {
+                any_compacting = true;
+            }
+            if active_subagent_desc.is_none()
+                && let Some(sub) = w.active_subagents.last()
+            {
+                active_subagent_desc = Some(sub.task.as_str());
+            }
+            if w.receiving_reasoning {
+                any_reasoning = true;
+            }
+            if streaming_buf.is_none() && w.handle.busy && !w.turn_reply_buf.trim().is_empty() {
+                streaming_buf = Some(w.turn_reply_buf.as_str());
+            }
+        }
+
+        if any_compacting {
+            return Some("Compacting context…".to_owned());
+        }
+        if let Some(desc) = active_subagent_desc {
+            let desc = desc.trim();
+            return Some(if desc.is_empty() {
+                "Running subagent…".to_owned()
+            } else {
+                clamp(format!("Subagent: {desc}"))
+            });
+        }
+        if any_reasoning {
+            return Some("Thinking…".to_owned());
+        }
+        if let Some(buf) = streaming_buf
+            && let Some(preview) = crate::session::summarize_reply_preview(buf)
+        {
+            return Some(clamp(preview));
+        }
+        if self.any_worker_busy() {
+            return Some("Running…".to_owned());
+        }
+        None
     }
 
     pub fn reset_capabilities_from_meta(&mut self) {
@@ -723,10 +954,21 @@ impl SessionRuntime {
     }
 
     pub fn snapshot(&self, now: Instant) -> SessionSnapshot {
-        self.snapshot_limited(now, None)
+        self.snapshot_with_options(now, SnapshotOptions::default())
     }
 
     pub fn snapshot_limited(&self, now: Instant, limit_turns: Option<usize>) -> SessionSnapshot {
+        self.snapshot_with_options(
+            now,
+            SnapshotOptions {
+                limit_turns,
+                limit_items: None,
+                slim: false,
+            },
+        )
+    }
+
+    pub fn snapshot_with_options(&self, now: Instant, opts: SnapshotOptions) -> SessionSnapshot {
         SessionSnapshot {
             session_id: self.meta.id.clone(),
             title: self.meta.title.clone(),
@@ -747,7 +989,7 @@ impl SessionRuntime {
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
             pending_elicitations: self.elicitations.summaries(),
-            timeline: self.timeline.snapshot_limited(limit_turns),
+            timeline: self.timeline.snapshot_with_options(opts),
         }
     }
 
@@ -767,9 +1009,29 @@ impl SessionRuntime {
         }
         let mut out = WorkerEventOutcome {
             accepted: true,
+            activity_touched: false,
             patches: Vec::new(),
             effects: Vec::new(),
         };
+
+        // Track last-active timestamp across substantive model/tool activity (not only final
+        // CycleEnd replies), throttled to avoid UI flicker and excessive SSE/disk churn.
+        let activity_kind = match &msg.event {
+            WorkerEvent::CycleStart { .. } | WorkerEvent::LlmResponse { .. } => Some((true, true)),
+            WorkerEvent::TextDelta { text, .. } | WorkerEvent::ReasoningDelta { text, .. } => {
+                (!text.is_empty()).then_some((false, true))
+            }
+            WorkerEvent::ToolStart { .. }
+            | WorkerEvent::ToolOutput { .. }
+            | WorkerEvent::ToolEnd { .. }
+            | WorkerEvent::Compact { .. }
+            | WorkerEvent::SubagentUpdate { .. }
+            | WorkerEvent::PlanUpdate { .. } => Some((false, true)),
+            _ => None,
+        };
+        if let Some((force, allow_persist)) = activity_kind {
+            out.activity_touched = self.touch_activity(now, force, allow_persist);
+        }
 
         match msg.event {
             WorkerEvent::RunStart {
@@ -873,7 +1135,14 @@ impl SessionRuntime {
                         st.handle.current_leaf =
                             resolve_resumable_leaf(&st.handle.spec.wal_path, Some(lid));
                     }
-                    if let Some(u) = session_usage {
+                    if let Some(u) = session_usage
+                        && (self.meta.acp_profile.is_none()
+                            || u.input_tokens.saturating_add(u.output_tokens)
+                                > st.handle
+                                    .session_usage
+                                    .input_tokens
+                                    .saturating_add(st.handle.session_usage.output_tokens))
+                    {
                         st.handle.session_usage = u;
                     }
                     if session_cost_usd.is_some() {
@@ -882,6 +1151,9 @@ impl SessionRuntime {
                     if let Some(c) = context {
                         st.handle.context = Some(c);
                     }
+                }
+                if worker_id == "main" {
+                    self.sync_seeded_acp_from_main();
                 }
             }
             WorkerEvent::CycleStart {
@@ -1061,6 +1333,7 @@ impl SessionRuntime {
                 tool_call_id,
                 tool_name,
                 cmd,
+                input,
             } => {
                 let mut flushed_reasoning = String::new();
                 let is_focused = worker_id == self.focused_worker;
@@ -1082,6 +1355,7 @@ impl SessionRuntime {
                     &tool_call_id,
                     &tool_name,
                     &cmd,
+                    input.as_deref(),
                 ));
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.tps.on_tool_start(st.active_tools.len(), now);
@@ -1101,6 +1375,27 @@ impl SessionRuntime {
                         started_at: now,
                         duration: None,
                     });
+                }
+            }
+            WorkerEvent::ToolInput {
+                worker_id,
+                tool_call_id,
+                cmd,
+                input,
+            } => {
+                if let Some(ref c) = cmd
+                    && let Some(st) = self.workers.get_mut(&worker_id)
+                    && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tool_call_id)
+                {
+                    t.cmd = c.clone();
+                }
+                if let Some(patch) = self.timeline.on_tool_input(
+                    &worker_id,
+                    &tool_call_id,
+                    cmd.as_deref(),
+                    input.as_deref(),
+                ) {
+                    out.patches.push(patch);
                 }
             }
             WorkerEvent::ToolWaiting {
@@ -1421,7 +1716,14 @@ impl SessionRuntime {
                     } else {
                         st.streaming_reasoning.clear();
                     }
-                    if let Some(u) = session_usage {
+                    if let Some(u) = session_usage
+                        && (self.meta.acp_profile.is_none()
+                            || u.input_tokens.saturating_add(u.output_tokens)
+                                > st.handle
+                                    .session_usage
+                                    .input_tokens
+                                    .saturating_add(st.handle.session_usage.output_tokens))
+                    {
                         st.handle.session_usage = u;
                     }
                     if session_cost_usd.is_some() {
@@ -1436,6 +1738,9 @@ impl SessionRuntime {
                         resolved_leaf = safe_leaf;
                         has_leaf_update = true;
                     }
+                }
+                if worker_id == "main" {
+                    self.sync_seeded_acp_from_main();
                 }
                 out.patches
                     .extend(self.timeline.finalize_streams(&worker_id));
@@ -1467,6 +1772,8 @@ impl SessionRuntime {
                         self.meta.last_preview = fresh_preview;
                     }
                     self.meta.updated_at = now_rfc3339();
+                    self.last_activity_touch = Some(now);
+                    self.last_activity_persist = Some(now);
                     let _ = save_session_meta(&self.session_dir, &self.meta);
                     self.timeline.compact_journal_if_needed();
                     if produced_reply && cycle_elapsed.is_none() {
@@ -1863,14 +2170,40 @@ mod tests {
         sess.meta.read_seq = sess.meta.reply_seq;
         assert!(!sess.meta.has_unread());
 
-        // Markdown reply text is compressed into a clean, bounded `last_preview`.
+        // Markdown reply text is compressed into a clean, bounded `last_preview` with links/tables cleaned.
         let preview = crate::session::summarize_reply_preview(
-            "## Summary\n\n```rust\nfn hidden() {}\n```\n- **Spark** finished at `05:06` cleanly.\nSecond line of detail.",
+            "## Summary\n\n```rust\nfn hidden() {}\n```\n- **Spark** finished in [web_auth.rs](file:///Users/wenl/works/anix/web_auth.rs#L19-L24) at `05:06`.\n| Metric | Value |\n| --- | --- |\n| TPS | 294 |\nSecond line of detail.",
         )
         .expect("preview generated");
         assert!(preview.contains("Summary"));
-        assert!(preview.contains("Spark finished at 05:06 cleanly."));
+        assert!(preview.contains("Spark finished in web_auth.rs at 05:06."));
+        assert!(!preview.contains("file://"));
+        assert!(!preview.contains("| Metric"));
         assert!(!preview.contains("fn hidden"));
         assert!(preview.chars().count() <= crate::session::MAX_REPLY_PREVIEW_CHARS);
+
+        // Live running tool activity is surfaced immediately on `live_activity_summary()`.
+        sess.workers.get_mut("main").unwrap().handle.busy = true;
+        sess.workers
+            .get_mut("main")
+            .unwrap()
+            .active_tools
+            .push(ToolRunState {
+                id: "tc-1".into(),
+                name: "run_command".into(),
+                cmd: "cargo test --workspace".into(),
+                output: None,
+                exit_code: None,
+                turn_id: None,
+                started_at: Instant::now(),
+                duration: None,
+            });
+        assert_eq!(
+            sess.live_activity_summary().as_deref(),
+            Some("Running run_command: cargo test --workspace")
+        );
+        sess.workers.get_mut("main").unwrap().active_tools.clear();
+        sess.workers.get_mut("main").unwrap().receiving_reasoning = true;
+        assert_eq!(sess.live_activity_summary().as_deref(), Some("Thinking…"));
     }
 }

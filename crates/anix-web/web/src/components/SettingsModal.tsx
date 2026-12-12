@@ -7,7 +7,10 @@ import {
   History,
   KeyRound,
   Loader2,
+  Monitor,
+  Moon,
   Network,
+  Palette,
   Pencil,
   Pin,
   PinOff,
@@ -17,6 +20,7 @@ import {
   RotateCcw,
   Settings,
   SlidersHorizontal,
+  Sun,
   Trash2,
   Upload,
   X,
@@ -44,9 +48,11 @@ import {
   type NodeSyncPolicyDto,
   type ProviderConfigViewDto,
 } from '../api';
+import type { DisplayPrefs, HiveActiveWindow, ChatWidthPreset } from '../hooks/useDisplayPrefs';
+import type { ThemePref } from '../hooks/useTheme';
 import type { GlobalMeshNode } from '../types';
 
-export type SettingsTab = 'providers' | 'anix' | 'agent' | 'cluster';
+export type SettingsTab = 'display' | 'providers' | 'anix' | 'agent' | 'cluster';
 
 interface SettingsModalProps {
   open: boolean;
@@ -54,6 +60,11 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   localNodeId: string | null;
   gateways: GlobalMeshNode[];
+  displayPrefs: DisplayPrefs;
+  onUpdateDisplayPrefs: (patch: Partial<DisplayPrefs>) => void;
+  onResetDisplayPrefs: () => void;
+  themePref: ThemePref;
+  onChangeTheme: (pref: ThemePref) => void;
   onClose: () => void;
   onConfigChanged?: (nodeId: string | null) => void;
   onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
@@ -123,6 +134,11 @@ export function SettingsModal({
   initialTab = 'providers',
   localNodeId,
   gateways,
+  displayPrefs,
+  onUpdateDisplayPrefs,
+  onResetDisplayPrefs,
+  themePref,
+  onChangeTheme,
   onClose,
   onConfigChanged,
   onToast,
@@ -134,13 +150,11 @@ export function SettingsModal({
   const [snap, setSnap] = useState<NodeConfigSnapshotDto | null>(null);
 
   // Anix kernel draft (defaults + compact + models.toml)
-  const [defProvider, setDefProvider] = useState('');
   const [defModel, setDefModel] = useState('');
   const [defShell, setDefShell] = useState('');
   const [defMaxTurns, setDefMaxTurns] = useState('');
   const [defMaxTokens, setDefMaxTokens] = useState('');
   const [defCompactThreshold, setDefCompactThreshold] = useState('');
-  const [compProvider, setCompProvider] = useState('');
   const [compModel, setCompModel] = useState('');
   const [compPrompt, setCompPrompt] = useState('');
   const [compPromptFile, setCompPromptFile] = useState('');
@@ -229,7 +243,6 @@ export function SettingsModal({
 
   const hydrateFromSnapshot = useCallback((s: NodeConfigSnapshotDto) => {
     setSnap(s);
-    setDefProvider(s.defaults.provider ?? '');
     setDefModel(s.defaults.model ?? '');
     setDefShell(s.defaults.shell ?? '');
     setDefMaxTurns(s.defaults.max_turns != null ? String(s.defaults.max_turns) : '');
@@ -237,7 +250,6 @@ export function SettingsModal({
     setDefCompactThreshold(
       s.defaults.compact_threshold != null ? String(s.defaults.compact_threshold) : '',
     );
-    setCompProvider(s.compact?.provider ?? '');
     setCompModel(s.compact?.model ?? '');
     setCompPrompt(s.compact?.prompt ?? '');
     setCompPromptFile(s.compact?.prompt_file ?? '');
@@ -489,7 +501,6 @@ export function SettingsModal({
       const ct = defCompactThreshold.trim() ? Number.parseFloat(defCompactThreshold.trim()) : null;
       const res = await updateNodeAnixConfig(targetNodeId, {
         defaults: {
-          provider: defProvider.trim(),
           model: defModel.trim(),
           shell: defShell.trim() || null,
           max_turns: mt && !Number.isNaN(mt) ? mt : null,
@@ -497,7 +508,6 @@ export function SettingsModal({
           compact_threshold: ct && !Number.isNaN(ct) ? ct : null,
         },
         compact: {
-          provider: compProvider.trim() || null,
           model: compModel.trim() || null,
           prompt: compPrompt.trim() || null,
           prompt_file: compPromptFile.trim() || null,
@@ -775,7 +785,7 @@ export function SettingsModal({
 
   return (
     <div
-      className="dsh-modal-backdrop"
+      className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Node & Cluster Settings"
@@ -784,7 +794,7 @@ export function SettingsModal({
       }}
     >
       <div
-        className="dsh-modal-card"
+        className="anix-modal-card"
         style={{
           width: 'min(860px, 94vw)',
           maxHeight: '88vh',
@@ -838,13 +848,13 @@ export function SettingsModal({
             </select>
             <button
               type="button"
-              className="dsh-icon-btn"
+              className="anix-icon-btn"
               title="Reload config"
               onClick={() => void loadConfig(targetNodeId)}
             >
-              <RefreshCw size={15} className={loading ? 'dsh-spin' : undefined} />
+              <RefreshCw size={15} className={loading ? 'anix-spin' : undefined} />
             </button>
-            <button type="button" className="dsh-icon-btn" title="Close" onClick={onClose}>
+            <button type="button" className="anix-icon-btn" title="Close" onClick={onClose}>
               <X size={16} />
             </button>
           </div>
@@ -862,6 +872,7 @@ export function SettingsModal({
         >
           {(
             [
+              ['display', 'Display', Palette],
               ['providers', 'Providers', KeyRound],
               ['anix', 'Anix Kernel', Cpu],
               ['agent', 'Agent', SlidersHorizontal],
@@ -914,9 +925,314 @@ export function SettingsModal({
 
         {/* Body */}
         <div style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {loading && !snap ? (
+          {tab === 'display' ? (
+            <div className="anix-display-settings">
+              {/* Appearance & Typography */}
+              <div style={CARD_STYLE}>
+                <div className="anix-disp-card-hdr">
+                  <div>
+                    <div className="anix-disp-card-title">Appearance & Typography</div>
+                    <div className="anix-disp-card-sub">
+                      Browser-local preferences — apply immediately without restarting any daemon.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="anix-btn"
+                    style={{ fontSize: 11.5, padding: '4px 9px', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    onClick={() => {
+                      onResetDisplayPrefs();
+                      onToast('Display settings reset to defaults', 'info');
+                    }}
+                  >
+                    <RotateCcw size={12} />
+                    Reset defaults
+                  </button>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Theme</span>
+                    <span className="anix-disp-row-desc">Color scheme for this browser</span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['light', 'Light', Sun],
+                        ['dark', 'Dark', Moon],
+                        ['system', 'Auto', Monitor],
+                      ] as const
+                    ).map(([val, label, Icon]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${themePref === val ? ' active' : ''}`}
+                        onClick={() => onChangeTheme(val)}
+                      >
+                        <Icon size={12} />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Message font size</span>
+                    <span className="anix-disp-row-desc">Body text size in conversations</span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        [13, 'Compact'],
+                        [14, 'Default'],
+                        [15, 'Large'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.contentFontSize === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ contentFontSize: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Code font size</span>
+                    <span className="anix-disp-row-desc">Monospace text in code blocks & diffs</span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {([11, 12, 13] as const).map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.codeFontSize === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ codeFontSize: val })}
+                      >
+                        {val}px
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Chat reading width</span>
+                    <span className="anix-disp-row-desc">Wider columns help with diffs, tables & code</span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['default', 'Default'],
+                        ['wide', 'Wide'],
+                        ['full', 'Full'],
+                      ] as const satisfies ReadonlyArray<readonly [ChatWidthPreset, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.chatWidth === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ chatWidth: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Hive Honeycomb Canvas */}
+              <div style={CARD_STYLE}>
+                <div className="anix-disp-card-title">Hive Topology Canvas</div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Active agent time window</span>
+                    <span className="anix-disp-row-desc">
+                      Show agents active within this window (running, unread & pending approval are always shown)
+                    </span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['live', 'Live'],
+                        ['1h', '1h'],
+                        ['6h', '6h'],
+                        ['24h', '24h'],
+                        ['7d', '7d'],
+                        ['all', 'All'],
+                      ] as const satisfies ReadonlyArray<readonly [HiveActiveWindow, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.hiveActiveWindow === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ hiveActiveWindow: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Show all orbiting agents (no +N collapse)</span>
+                    <span className="anix-disp-row-desc">
+                      Expand concentric rings around each node instead of truncating into a +N badge
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.hiveShowAllAgents}
+                      onChange={(e) => onUpdateDisplayPrefs({ hiveShowAllAgents: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                {!displayPrefs.hiveShowAllAgents && (
+                  <div className="anix-disp-row">
+                    <div className="anix-disp-row-info">
+                      <span className="anix-disp-row-label">Max orbiting agents per node</span>
+                      <span className="anix-disp-row-desc">Excess agents fold into a +N badge</span>
+                    </div>
+                    <div className="anix-disp-seg">
+                      {([6, 12, 18, 24] as const).map((val) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`anix-disp-seg-btn${displayPrefs.hiveMaxAgentsPerNode === val ? ' active' : ''}`}
+                          onClick={() => onUpdateDisplayPrefs({ hiveMaxAgentsPerNode: val })}
+                        >
+                          {val}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Sidebar */}
+              <div style={CARD_STYLE}>
+                <div className="anix-disp-card-title">Sidebar</div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Sessions shown per folder</span>
+                    <span className="anix-disp-row-desc">Initial visible rows before “Show more”</span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        [3, '3'],
+                        [5, '5'],
+                        [10, '10'],
+                        [0, 'All'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.sidebarSessionsPerFolder === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ sidebarSessionsPerFolder: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Show node label on folders</span>
+                    <span className="anix-disp-row-desc">Display muted host tag next to folder names in All-Nodes view</span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.sidebarShowNodeTag}
+                      onChange={(e) => onUpdateDisplayPrefs({ sidebarShowNodeTag: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Show runtime badge (agy / codex)</span>
+                    <span className="anix-disp-row-desc">Show compact backend tag on session rows</span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.sidebarShowAcpChip}
+                      onChange={(e) => onUpdateDisplayPrefs({ sidebarShowAcpChip: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Show last-active timestamps</span>
+                    <span className="anix-disp-row-desc">Display relative last-active time on session rows</span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.sidebarShowTimestamps}
+                      onChange={(e) => onUpdateDisplayPrefs({ sidebarShowTimestamps: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+              </div>
+
+              {/* Conversation Behavior */}
+              <div style={CARD_STYLE}>
+                <div className="anix-disp-card-title">Conversation</div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Expand thinking blocks by default</span>
+                    <span className="anix-disp-row-desc">Keep reasoning sections open instead of collapsed</span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.expandThinkingByDefault}
+                      onChange={(e) => onUpdateDisplayPrefs({ expandThinkingByDefault: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">Expand tool calls by default</span>
+                    <span className="anix-disp-row-desc">Show tool command & output automatically</span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.expandToolsByDefault}
+                      onChange={(e) => onUpdateDisplayPrefs({ expandToolsByDefault: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          ) : loading && !snap ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--dsw-alias-label-secondary)' }}>
-              <Loader2 size={16} className="dsh-spin" />
+              <Loader2 size={16} className="anix-spin" />
               Loading configuration from {targetLabel}...
             </div>
           ) : loadError ? (
@@ -972,17 +1288,17 @@ export function SettingsModal({
                       )}
                       <button
                         type="button"
-                        className="dsh-btn-secondary"
+                        className="anix-btn-secondary"
                         style={{ padding: '4px 10px', fontSize: 12 }}
                         disabled={testingProviders}
                         onClick={() => void handleTestProviders()}
                       >
-                        {testingProviders ? <Loader2 size={12} className="dsh-spin" /> : <CheckCircle2 size={12} />}
+                        {testingProviders ? <Loader2 size={12} className="anix-spin" /> : <CheckCircle2 size={12} />}
                         Test Providers
                       </button>
                       <button
                         type="button"
-                        className="dsh-btn-primary"
+                        className="anix-btn-primary"
                         style={{ padding: '4px 10px', fontSize: 12 }}
                         onClick={openAddProvider}
                       >
@@ -1095,7 +1411,7 @@ export function SettingsModal({
                           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title={pinned ? 'Unpin (allow cluster sync)' : 'Pin local override (skip cluster sync)'}
                               disabled={savingPolicy}
                               onClick={() => togglePinProvider(p.name)}
@@ -1104,7 +1420,7 @@ export function SettingsModal({
                             </button>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title="Edit provider"
                               onClick={() => openEditProvider(p)}
                             >
@@ -1112,7 +1428,7 @@ export function SettingsModal({
                             </button>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title="Delete provider"
                               onClick={() => void handleDeleteProvider(p.name)}
                             >
@@ -1214,7 +1530,7 @@ export function SettingsModal({
                         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                           <button
                             type="button"
-                            className="dsh-btn-secondary"
+                            className="anix-btn-secondary"
                             onClick={() => {
                               setAddingProvider(false);
                               setEditingProvider(null);
@@ -1224,11 +1540,11 @@ export function SettingsModal({
                           </button>
                           <button
                             type="button"
-                            className="dsh-btn-primary"
+                            className="anix-btn-primary"
                             disabled={savingProvider}
                             onClick={() => void handleSaveProvider()}
                           >
-                            {savingProvider ? <Loader2 size={13} className="dsh-spin" /> : null}
+                            {savingProvider ? <Loader2 size={13} className="anix-spin" /> : null}
                             Save Provider
                           </button>
                         </div>
@@ -1289,22 +1605,13 @@ export function SettingsModal({
                   <div style={CARD_STYLE}>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[defaults]`</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Default Provider</span>
-                        <input
-                          style={INPUT_STYLE}
-                          value={defProvider}
-                          onChange={(e) => setDefProvider(e.target.value)}
-                          placeholder="openai-responses"
-                        />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Default Model</span>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: 'span 2' }}>
+                        <span>Default Model (`provider/model`)</span>
                         <input
                           style={INPUT_STYLE}
                           value={defModel}
                           onChange={(e) => setDefModel(e.target.value)}
-                          placeholder="deepseek-v4.1-flash"
+                          placeholder="openai-responses/deepseek-v4.1-flash"
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
@@ -1349,18 +1656,9 @@ export function SettingsModal({
                   {/* [compact] */}
                   <div style={CARD_STYLE}>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[compact]`</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Compact Provider</span>
-                        <input
-                          style={INPUT_STYLE}
-                          value={compProvider}
-                          onChange={(e) => setCompProvider(e.target.value)}
-                          placeholder="(reuse session)"
-                        />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Compact Model</span>
+                        <span>Compact Model (`provider/model`)</span>
                         <input
                           style={INPUT_STYLE}
                           value={compModel}
@@ -1421,11 +1719,11 @@ export function SettingsModal({
                     <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                       <button
                         type="button"
-                        className="dsh-btn-primary"
+                        className="anix-btn-primary"
                         disabled={savingAnix}
                         onClick={() => void handleSaveAnix()}
                       >
-                        {savingAnix ? <Loader2 size={13} className="dsh-spin" /> : null}
+                        {savingAnix ? <Loader2 size={13} className="anix-spin" /> : null}
                         Save Anix Config
                       </button>
                     </div>
@@ -1559,11 +1857,11 @@ export function SettingsModal({
                     <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                       <button
                         type="button"
-                        className="dsh-btn-primary"
+                        className="anix-btn-primary"
                         disabled={savingAgent}
                         onClick={() => void handleSaveAgent()}
                       >
-                        {savingAgent ? <Loader2 size={13} className="dsh-spin" /> : null}
+                        {savingAgent ? <Loader2 size={13} className="anix-spin" /> : null}
                         Save Agent Prefs
                       </button>
                     </div>
@@ -1578,7 +1876,7 @@ export function SettingsModal({
                       </div>
                       <button
                         type="button"
-                        className="dsh-btn-secondary"
+                        className="anix-btn-secondary"
                         style={{ padding: '4px 10px', fontSize: 12 }}
                         onClick={openAddAgentFile}
                       >
@@ -1634,7 +1932,7 @@ export function SettingsModal({
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title={pinned ? 'Unpin' : 'Pin local override'}
                               onClick={() => togglePinAgentFile(f.name)}
                             >
@@ -1642,7 +1940,7 @@ export function SettingsModal({
                             </button>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title="Edit"
                               onClick={() => openEditAgentFile(f)}
                             >
@@ -1650,7 +1948,7 @@ export function SettingsModal({
                             </button>
                             <button
                               type="button"
-                              className="dsh-icon-btn"
+                              className="anix-icon-btn"
                               title="Delete"
                               onClick={() => void handleDeleteAgentFile(f.name)}
                             >
@@ -1694,7 +1992,7 @@ export function SettingsModal({
                         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                           <button
                             type="button"
-                            className="dsh-btn-secondary"
+                            className="anix-btn-secondary"
                             onClick={() => {
                               setAddingAgentFile(false);
                               setEditingAgentFile(null);
@@ -1704,11 +2002,11 @@ export function SettingsModal({
                           </button>
                           <button
                             type="button"
-                            className="dsh-btn-primary"
+                            className="anix-btn-primary"
                             disabled={savingAgentFile}
                             onClick={() => void handleSaveAgentFile()}
                           >
-                            {savingAgentFile ? <Loader2 size={13} className="dsh-spin" /> : null}
+                            {savingAgentFile ? <Loader2 size={13} className="anix-spin" /> : null}
                             Save File
                           </button>
                         </div>
@@ -1759,22 +2057,22 @@ export function SettingsModal({
                         )}
                         <button
                           type="button"
-                          className="dsh-btn-secondary"
+                          className="anix-btn-secondary"
                           style={{ padding: '4px 9px', fontSize: 11.5 }}
                           disabled={fleetCheckingLatest}
                           onClick={() => void checkFleetLatest(true)}
                         >
-                          {fleetCheckingLatest ? <Loader2 size={12} className="dsh-spin" /> : <Download size={12} />}
+                          {fleetCheckingLatest ? <Loader2 size={12} className="anix-spin" /> : <Download size={12} />}
                           Check Latest
                         </button>
                         <button
                           type="button"
-                          className="dsh-btn-secondary"
+                          className="anix-btn-secondary"
                           style={{ padding: '4px 9px', fontSize: 11.5 }}
                           disabled={fleetLoading}
                           onClick={() => void loadFleetMatrix(false)}
                         >
-                          <RefreshCw size={12} className={fleetLoading ? 'dsh-spin' : undefined} />
+                          <RefreshCw size={12} className={fleetLoading ? 'anix-spin' : undefined} />
                           Refresh
                         </button>
                       </div>
@@ -1856,12 +2154,12 @@ export function SettingsModal({
                         </label>
                         <button
                           type="button"
-                          className="dsh-btn-primary"
+                          className="anix-btn-primary"
                           style={{ padding: '5px 11px', fontSize: 12 }}
                           disabled={fleetPushing || fleetSelectedNodes.length === 0}
                           onClick={() => void handleFleetPush(fleetSelectedNodes)}
                         >
-                          {fleetPushing ? <Loader2 size={13} className="dsh-spin" /> : <Upload size={13} />}
+                          {fleetPushing ? <Loader2 size={13} className="anix-spin" /> : <Upload size={13} />}
                           Push Upgrade ({fleetSelectedNodes.length})
                         </button>
                       </div>
@@ -1935,7 +2233,7 @@ export function SettingsModal({
                                   color: 'var(--dsw-alias-label-tertiary)',
                                 }}
                               >
-                                <Loader2 size={14} className="dsh-spin" style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                                <Loader2 size={14} className="anix-spin" style={{ verticalAlign: 'middle', marginRight: 6 }} />
                                 Probing cluster nodes...
                               </td>
                             </tr>
@@ -2101,7 +2399,7 @@ export function SettingsModal({
                                         {cfgBehind && (
                                           <button
                                             type="button"
-                                            className="dsh-btn-secondary"
+                                            className="anix-btn-secondary"
                                             style={{ padding: '2px 7px', fontSize: 10.5 }}
                                             disabled={fleetApplyingNodeId === node.node_id}
                                             onClick={() =>
@@ -2109,7 +2407,7 @@ export function SettingsModal({
                                             }
                                           >
                                             {fleetApplyingNodeId === node.node_id ? (
-                                              <Loader2 size={10} className="dsh-spin" />
+                                              <Loader2 size={10} className="anix-spin" />
                                             ) : (
                                               'Apply'
                                             )}
@@ -2123,7 +2421,7 @@ export function SettingsModal({
                                   <td style={{ padding: '7px 8px', textAlign: 'right' }}>
                                     <button
                                       type="button"
-                                      className="dsh-btn-secondary"
+                                      className="anix-btn-secondary"
                                       style={{ padding: '3px 8px', fontSize: 11 }}
                                       disabled={!node.fleet_supported || fleetPushing}
                                       onClick={() => void handleFleetPush([node.node_id])}
@@ -2159,7 +2457,7 @@ export function SettingsModal({
                           </span>
                           <button
                             type="button"
-                            className="dsh-icon-btn"
+                            className="anix-icon-btn"
                             title="Dismiss result"
                             onClick={() => setFleetPushResult(null)}
                           >
@@ -2240,7 +2538,7 @@ export function SettingsModal({
                         }}
                       >
                         <span>
-                          <b>Anix:</b> {snap.cluster_baseline.anix ? `${snap.cluster_baseline.anix.defaults.provider || '-'}/${snap.cluster_baseline.anix.defaults.model || '-'}` : 'not included'}
+                          <b>Anix:</b> {snap.cluster_baseline.anix ? (snap.cluster_baseline.anix.defaults.model || '-') : 'not included'}
                         </span>
                         <span>
                           <b>Providers:</b>{' '}
@@ -2295,20 +2593,20 @@ export function SettingsModal({
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                       <button
                         type="button"
-                        className="dsh-btn-primary"
+                        className="anix-btn-primary"
                         disabled={promoting}
                         onClick={() => void handlePromoteToCluster()}
                       >
-                        {promoting ? <Loader2 size={13} className="dsh-spin" /> : <Upload size={13} />}
+                        {promoting ? <Loader2 size={13} className="anix-spin" /> : <Upload size={13} />}
                         Promote {effectiveSourceNodeId || 'This Node'} → Cluster Baseline
                       </button>
                       <button
                         type="button"
-                        className="dsh-btn-secondary"
+                        className="anix-btn-secondary"
                         disabled={applyingBaseline}
                         onClick={() => void handleApplyBaseline()}
                       >
-                        {applyingBaseline ? <Loader2 size={13} className="dsh-spin" /> : <Download size={13} />}
+                        {applyingBaseline ? <Loader2 size={13} className="anix-spin" /> : <Download size={13} />}
                         Apply Baseline → {targetLabel}
                       </button>
                     </div>
@@ -2349,13 +2647,13 @@ export function SettingsModal({
                             </div>
                             <button
                               type="button"
-                              className="dsh-btn-secondary"
+                              className="anix-btn-secondary"
                               style={{ padding: '3px 9px', fontSize: 11.5 }}
                               disabled={rollingBackId === s.id}
                               onClick={() => void handleRollback(s.id, s.reason)}
                             >
                               {rollingBackId === s.id ? (
-                                <Loader2 size={12} className="dsh-spin" />
+                                <Loader2 size={12} className="anix-spin" />
                               ) : (
                                 <RotateCcw size={12} />
                               )}
@@ -2426,11 +2724,11 @@ export function SettingsModal({
                       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                         <button
                           type="button"
-                          className="dsh-btn-primary"
+                          className="anix-btn-primary"
                           disabled={savingHive}
                           onClick={() => void handleSaveHive()}
                         >
-                          {savingHive ? <Loader2 size={13} className="dsh-spin" /> : null}
+                          {savingHive ? <Loader2 size={13} className="anix-spin" /> : null}
                           Save Hive Config
                         </button>
                       </div>

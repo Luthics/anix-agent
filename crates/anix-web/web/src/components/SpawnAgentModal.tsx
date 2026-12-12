@@ -9,7 +9,7 @@ interface SpawnAgentModalProps {
   onSpawned: (agentId: string) => void;
 }
 
-const ACP_PROFILES = ['claude', 'codex', 'agy', 'gemini'];
+const ACP_PROFILES = ['claude', 'codex', 'agy', 'gemini', 'dsh'];
 const ANIX_PRESETS = ['bash', 'review'];
 
 export function SpawnAgentModal({
@@ -102,16 +102,16 @@ export function SpawnAgentModal({
   };
 
   return (
-    <div className="dsh-modal-backdrop" onClick={() => !submitting && onClose()}>
-      <div className="dsh-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
-        <div className="dsh-modal-header">
-          <h2 className="dsh-modal-title">Spawn Resident Agent</h2>
-          <button type="button" className="dsh-icon-btn" onClick={onClose} disabled={submitting}>
+    <div className="anix-modal-backdrop" onClick={() => !submitting && onClose()}>
+      <div className="anix-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480 }}>
+        <div className="anix-modal-header">
+          <h2 className="anix-modal-title">Spawn Resident Agent</h2>
+          <button type="button" className="anix-icon-btn" onClick={onClose} disabled={submitting}>
             <X size={16} />
           </button>
         </div>
 
-        <div className="dsh-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="anix-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {error && (
             <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary)' }}>
               {error}
@@ -119,9 +119,9 @@ export function SpawnAgentModal({
           )}
 
           <div>
-            <label className="dsh-field-label">Target Host</label>
+            <label className="anix-field-label">Target Host</label>
             <select
-              className="dsh-modal-input"
+              className="anix-modal-input"
               value={host}
               onChange={(e) => setHost(e.target.value)}
             >
@@ -135,10 +135,10 @@ export function SpawnAgentModal({
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
-              <label className="dsh-field-label">Agent ID</label>
+              <label className="anix-field-label">Agent ID</label>
               <input
                 type="text"
-                className="dsh-modal-input"
+                className="anix-modal-input"
                 placeholder="e.g. mac-reviewer"
                 value={agentId}
                 onChange={(e) => setAgentId(e.target.value)}
@@ -146,14 +146,14 @@ export function SpawnAgentModal({
             </div>
 
             <div>
-              <label className="dsh-field-label">Backend</label>
+              <label className="anix-field-label">Backend</label>
               <select
-                className="dsh-modal-input"
+                className="anix-modal-input"
                 value={backend}
                 onChange={(e) => setBackend(e.target.value as 'anix' | 'acp' | 'echo')}
               >
                 <option value="anix">anix (Native *.agent)</option>
-                <option value="acp">acp (claude / codex / agy)</option>
+                <option value="acp">acp (claude / codex / agy / dsh)</option>
                 <option value="echo">echo (Lightweight test peer)</option>
               </select>
             </div>
@@ -161,18 +161,18 @@ export function SpawnAgentModal({
 
           {backend !== 'echo' && (
             <div>
-              <label className="dsh-field-label">
+              <label className="anix-field-label">
                 {backend === 'acp' ? 'ACP Profile' : 'Agent Script'}
               </label>
               <input
                 type="text"
-                className="dsh-modal-input"
-                list="dsh-spawn-presets"
+                className="anix-modal-input"
+                list="anix-spawn-presets"
                 value={script}
-                placeholder={backend === 'acp' ? 'claude / codex / agy / gemini' : 'bash / review'}
+                placeholder={backend === 'acp' ? 'claude / codex / agy / gemini / dsh' : 'bash / review'}
                 onChange={(e) => setScript(e.target.value)}
               />
-              <datalist id="dsh-spawn-presets">
+              <datalist id="anix-spawn-presets">
                 {(backend === 'acp' ? ACP_PROFILES : ANIX_PRESETS).map((p) => (
                   <option key={p} value={p} />
                 ))}
@@ -181,10 +181,10 @@ export function SpawnAgentModal({
           )}
 
           <div>
-            <label className="dsh-field-label">Capabilities (comma-separated)</label>
+            <label className="anix-field-label">Capabilities (comma-separated)</label>
             <input
               type="text"
-              className="dsh-modal-input"
+              className="anix-modal-input"
               placeholder="code.review, rust.audit"
               value={caps}
               onChange={(e) => setCaps(e.target.value)}
@@ -193,20 +193,20 @@ export function SpawnAgentModal({
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
-              <label className="dsh-field-label">Model (optional)</label>
+              <label className="anix-field-label">Model (optional)</label>
               <input
                 type="text"
-                className="dsh-modal-input"
+                className="anix-modal-input"
                 placeholder="provider/model"
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
             </div>
             <div>
-              <label className="dsh-field-label">Work Dir (optional)</label>
+              <label className="anix-field-label">Work Dir (optional)</label>
               <input
                 type="text"
-                className="dsh-modal-input"
+                className="anix-modal-input"
                 placeholder="/path/to/repo"
                 value={cwd}
                 onChange={(e) => setCwd(e.target.value)}
@@ -216,10 +216,10 @@ export function SpawnAgentModal({
 
           {backend === 'acp' && (
             <div>
-              <label className="dsh-field-label">Resume Session ID (optional)</label>
+              <label className="anix-field-label">Resume Session ID (optional)</label>
               <input
                 type="text"
-                className="dsh-modal-input"
+                className="anix-modal-input"
                 placeholder="ACP session_id for session/load"
                 value={resumeSession}
                 onChange={(e) => setResumeSession(e.target.value)}
@@ -228,13 +228,13 @@ export function SpawnAgentModal({
           )}
         </div>
 
-        <div className="dsh-modal-footer">
-          <button type="button" className="dsh-btn-ghost" onClick={onClose} disabled={submitting}>
+        <div className="anix-modal-footer">
+          <button type="button" className="anix-btn-ghost" onClick={onClose} disabled={submitting}>
             Cancel
           </button>
           <button
             type="button"
-            className="dsh-btn-primary"
+            className="anix-btn-primary"
             disabled={submitting || !agentId.trim()}
             onClick={() => void handleSubmit()}
           >

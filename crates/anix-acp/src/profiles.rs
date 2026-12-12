@@ -27,9 +27,81 @@ pub struct AgentProfile {
     pub multiplex: bool,
 }
 
-/// Check whether `command` exists as an executable path or on `$PATH`.
+/// Check whether `command` exists as an executable path, on `$PATH`, or in known desktop install
+/// locations for bundled ACP CLIs (such as DeepSeek Harness `dsh`).
 pub fn resolve_command_on_path(command: &str) -> Option<PathBuf> {
-    workbench_proto::resolve_command_on_path(command)
+    if let Some(found) = workbench_proto::resolve_command_on_path(command) {
+        return Some(found);
+    }
+    if command.eq_ignore_ascii_case("dsh") {
+        return resolve_dsh_desktop_cli();
+    }
+    None
+}
+
+fn resolve_dsh_desktop_cli() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        let home = PathBuf::from(home);
+        candidates.push(
+            home.join("AppData")
+                .join("Local")
+                .join("Programs")
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd"),
+        );
+        candidates.push(
+            home.join("Applications")
+                .join("DeepSeek Harness.app")
+                .join("Contents")
+                .join("Resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh"),
+        );
+        candidates.push(
+            home.join(".local")
+                .join("share")
+                .join("deepseek-harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh"),
+        );
+    }
+    candidates.push(PathBuf::from(
+        "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+    ));
+    candidates.push(PathBuf::from(
+        "/opt/DeepSeek Harness/resources/runtime/cli/bin/dsh",
+    ));
+    for cand in candidates {
+        if let Some(found) = workbench_proto::resolve_exe_candidate(&cand) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 const BUILTIN_PROFILES: &[(&str, &str)] = &[
@@ -37,6 +109,7 @@ const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("gemini", include_str!("../profiles/gemini.toml")),
     ("codex", include_str!("../profiles/codex.toml")),
     ("claude", include_str!("../profiles/claude.toml")),
+    ("dsh", include_str!("../profiles/dsh.toml")),
 ];
 
 /// Load a profile from an explicit `.toml` path, `./profiles/`, `~/.config/anix-agent/profiles/`,
@@ -82,7 +155,7 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     }
 
     Err(format!(
-        "profile `{spec}` not found (checked: {}; built-ins: agy, gemini, codex, claude)",
+        "profile `{spec}` not found (checked: {}; built-ins: agy, gemini, codex, claude, dsh)",
         candidates
             .iter()
             .map(|p| p.display().to_string())

@@ -96,6 +96,9 @@ pub struct HiveStackConfig {
     /// Public Relay/DERP hub URL (e.g. `https://vps:3777`) for outbound WS directory & NAT traversal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+    /// Optional additional cluster Relay/DERP hub URLs for multi-Relay redundancy & auto-failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
     /// Whether `advertise` is directly reachable by peers over Tailscale/LAN (defaults to `advertise.is_some()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_reachable: Option<bool>,
@@ -317,6 +320,7 @@ impl HiveStackConfig {
             acl_rules: self.acl.clone(),
             seeds: self.seeds.clone(),
             relay_url: self.relay.clone(),
+            extra_relays: self.relays.clone(),
             direct_reachable: self.direct_reachable.unwrap_or(self.advertise.is_some()),
             labels: self.labels.clone(),
             taints: self.taints.clone(),

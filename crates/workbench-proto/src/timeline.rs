@@ -48,6 +48,10 @@ pub enum TimelineItemKind {
         text: String,
         #[serde(default)]
         streaming: bool,
+        /// When non-empty, `text` is a collapsed preview and the full reasoning (`omitted_bytes`
+        /// original UTF-8 bytes) can be fetched on demand via `/api/sessions/{id}/items/{item_id}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        omitted_bytes: Option<usize>,
     },
     AssistantMessage {
         worker_id: String,
@@ -68,6 +72,9 @@ pub enum TimelineItemKind {
         worker_id: String,
         name: String,
         cmd: String,
+        /// Optional structured/formatted tool input arguments (bounded) shown when expanded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +87,11 @@ pub enum TimelineItemKind {
         running: bool,
         #[serde(default)]
         waiting: bool,
+        /// When non-empty, large `input`/`output` payloads were omitted from a slim snapshot
+        /// (`omitted_bytes` original UTF-8 bytes) and can be hydrated on expand via
+        /// `/api/sessions/{id}/items/{item_id}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        omitted_bytes: Option<usize>,
     },
     Notice {
         severity: NoticeSeverity,
@@ -141,6 +153,14 @@ pub enum TimelinePatch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
     },
+    UpdateToolInput {
+        seq: u64,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
+    },
     UpdateToolOutput {
         seq: u64,
         id: String,
@@ -164,15 +184,32 @@ pub enum TimelinePatch {
     },
 }
 
+/// Options controlling timeline tail slicing and slim wire projection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotOptions {
+    pub limit_turns: Option<usize>,
+    pub limit_items: Option<usize>,
+    pub slim: bool,
+}
+
 /// Serializable point-in-time snapshot of a session's timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineSnapshot {
     pub seq: u64,
     pub items: Vec<TimelineItem>,
-    /// Total number of timeline items held in memory before `limit_turns` tail slicing.
+    /// Total number of timeline items held in memory before `limit_turns` / `limit_items` slicing.
     #[serde(default)]
     pub total_items: usize,
-    /// True when earlier items were omitted due to `limit_turns`.
+    /// True when earlier items were omitted due to tail windowing.
     #[serde(default)]
     pub truncated: bool,
+}
+
+/// One backward-paginated slice of earlier timeline items (`GET /api/sessions/{id}/history`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineHistoryPage {
+    pub session_id: String,
+    pub items: Vec<TimelineItem>,
+    pub total_items: usize,
+    pub has_more: bool,
 }

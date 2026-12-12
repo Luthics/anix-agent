@@ -711,7 +711,11 @@ impl AcpProcess {
         raw_trace: bool,
     ) -> Result<Self, String> {
         let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let mut cmd = Command::new(command);
+        let resolved_program = crate::profiles::resolve_command_on_path(command);
+        let mut cmd = match resolved_program {
+            Some(ref path) => Command::new(path),
+            None => Command::new(command),
+        };
         cmd.args(args)
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())
@@ -1074,9 +1078,53 @@ impl AcpProcess {
         self.load_session_with_events(session_id, mcp_servers, timeout, |_| {})
     }
 
+    /// Resume an existing ACP session (`session/resume`, advertised via `sessionCapabilities.resume`).
+    pub fn resume_session(
+        &mut self,
+        session_id: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+    ) -> Result<SessionInitReport, String> {
+        self.resume_session_with_events(session_id, mcp_servers, timeout, |_| {})
+    }
+
     /// Resume an existing ACP session (`session/load`), forwarding any replayed history events.
     pub fn load_session_with_events<F>(
         &mut self,
+        session_id: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+        on_event: F,
+    ) -> Result<SessionInitReport, String>
+    where
+        F: FnMut(&AcpEvent),
+    {
+        self.restore_session_with_events("session/load", session_id, mcp_servers, timeout, on_event)
+    }
+
+    /// Resume an existing ACP session (`session/resume`), forwarding any server events.
+    pub fn resume_session_with_events<F>(
+        &mut self,
+        session_id: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+        on_event: F,
+    ) -> Result<SessionInitReport, String>
+    where
+        F: FnMut(&AcpEvent),
+    {
+        self.restore_session_with_events(
+            "session/resume",
+            session_id,
+            mcp_servers,
+            timeout,
+            on_event,
+        )
+    }
+
+    fn restore_session_with_events<F>(
+        &mut self,
+        method: &'static str,
         session_id: &str,
         mcp_servers: &[McpServerSpec],
         timeout: Duration,
@@ -1086,10 +1134,14 @@ impl AcpProcess {
         F: FnMut(&AcpEvent),
     {
         let cwd_str = self.cwd.display().to_string();
-        let (req_id, line) = self
-            .codec
-            .encode_session_load(session_id, &cwd_str, mcp_servers)
-            .map_err(|e| e.to_string())?;
+        let (req_id, line) = if method == "session/resume" {
+            self.codec
+                .encode_session_resume(session_id, &cwd_str, mcp_servers)
+        } else {
+            self.codec
+                .encode_session_load(session_id, &cwd_str, mcp_servers)
+        }
+        .map_err(|e| e.to_string())?;
         self.write_line(&line)?;
 
         let mut deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
@@ -1107,12 +1159,12 @@ impl AcpProcess {
                     });
                 }
                 AcpEvent::ResponseError { id, error, .. } if id == req_id => {
-                    return Err(format_rpc_error("session/load", &error));
+                    return Err(format_rpc_error(method, &error));
                 }
                 other => self.handle_side_event(&other)?,
             }
         }
-        Err("ACP server exited before completing session/load".to_owned())
+        Err(format!("ACP server exited before completing {method}"))
     }
 
     /// Request a model switch on an active session (`session/set_model`).

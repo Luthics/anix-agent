@@ -120,6 +120,13 @@ pub enum WorkerEvent {
         tool_call_id: String,
         tool_name: String,
         cmd: String,
+        input: Option<String>,
+    },
+    ToolInput {
+        worker_id: String,
+        tool_call_id: String,
+        cmd: Option<String>,
+        input: Option<String>,
     },
     ToolWaiting {
         worker_id: String,
@@ -241,6 +248,7 @@ impl WorkerEvent {
             | Self::ReasoningDelta { worker_id, .. }
             | Self::TextDelta { worker_id, .. }
             | Self::ToolStart { worker_id, .. }
+            | Self::ToolInput { worker_id, .. }
             | Self::ToolWaiting { worker_id, .. }
             | Self::ToolOutput { worker_id, .. }
             | Self::ToolEnd { worker_id, .. }
@@ -385,6 +393,8 @@ impl WorkerHandle {
                 session_id: session_id.clone(),
                 since_seq: None,
                 limit_turns: Some(30),
+                limit_items: None,
+                slim: false,
             });
         }
 
@@ -1123,6 +1133,25 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             tool_call_id: str_field(f.get("tool_call_id")),
             tool_name: str_field(f.get("tool_name")),
             cmd: str_field(f.get("cmd")),
+            input: f
+                .get("input")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty()),
+        }),
+        "tool_input" => Some(WorkerEvent::ToolInput {
+            worker_id: wid,
+            tool_call_id: str_field(f.get("tool_call_id")),
+            cmd: f
+                .get("cmd")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty()),
+            input: f
+                .get("input")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty()),
         }),
         "tool_waiting" => Some(WorkerEvent::ToolWaiting {
             worker_id: wid,

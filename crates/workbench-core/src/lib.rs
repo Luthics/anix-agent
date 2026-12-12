@@ -16,6 +16,7 @@ pub mod platform;
 pub mod pricing;
 pub mod session;
 pub mod statusbar_presets;
+pub mod usage_stats;
 pub mod wal_view;
 pub mod workbench;
 pub mod worker;

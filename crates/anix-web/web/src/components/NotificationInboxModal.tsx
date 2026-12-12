@@ -35,7 +35,7 @@ export function NotificationInboxModal({
 
   return (
     <div
-      className="dsh-modal-backdrop"
+      className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Hive Notification Inbox"
@@ -43,8 +43,8 @@ export function NotificationInboxModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dsh-modal" style={{ maxWidth: 620, width: '92vw' }}>
-        <div className="dsh-modal-header" style={{ justifyContent: 'space-between' }}>
+      <div className="anix-modal" style={{ maxWidth: 620, width: '92vw' }}>
+        <div className="anix-modal-header" style={{ justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Bell size={16} />
             <span style={{ fontWeight: 600, fontSize: 14.5 }}>
@@ -69,7 +69,7 @@ export function NotificationInboxModal({
             {unreadCount > 0 && (
               <button
                 type="button"
-                className="dsh-btn"
+                className="anix-btn"
                 onClick={() => onAck('all')}
                 style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
               >
@@ -77,14 +77,14 @@ export function NotificationInboxModal({
                 Ack all
               </button>
             )}
-            <button type="button" className="dsh-icon-btn" onClick={onClose} aria-label="Close">
+            <button type="button" className="anix-icon-btn" onClick={onClose} aria-label="Close">
               <X size={15} />
             </button>
           </div>
         </div>
 
         <div
-          className="dsh-modal-body"
+          className="anix-modal-body"
           style={{
             display: 'flex',
             flexDirection: 'column',
@@ -202,7 +202,7 @@ export function NotificationInboxModal({
                     {!rec.read && (
                       <button
                         type="button"
-                        className="dsh-btn"
+                        className="anix-btn"
                         onClick={() => onAck(rec.id)}
                         style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       >
@@ -212,7 +212,7 @@ export function NotificationInboxModal({
                     )}
                     <button
                       type="button"
-                      className="dsh-btn primary"
+                      className="anix-btn primary"
                       disabled={!hasActiveSession}
                       title={
                         hasActiveSession
@@ -227,7 +227,7 @@ export function NotificationInboxModal({
                     </button>
                     <button
                       type="button"
-                      className="dsh-icon-btn"
+                      className="anix-icon-btn"
                       onClick={() => onDelete(rec.id)}
                       title="Delete notification"
                       aria-label="Delete notification"

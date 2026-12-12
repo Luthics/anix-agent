@@ -1591,10 +1591,25 @@ fn run_join(
                     cfg.seeds.push(seed_uri);
                 }
             }
-            if cfg.relay.is_none()
-                && let Some(ref relay_url) = ticket.payload.relay_url
-            {
-                cfg.relay = Some(relay_url.clone());
+            if let Some(ref relay_url) = ticket.payload.relay_url {
+                if cfg.relay.is_none() {
+                    cfg.relay = Some(relay_url.clone());
+                } else if crate::relay::is_public_relay_url(relay_url)
+                    && let Some(norm) = crate::relay::normalize_relay_url(relay_url)
+                {
+                    let already_primary = cfg
+                        .relay
+                        .as_deref()
+                        .and_then(crate::relay::normalize_relay_url)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&norm));
+                    let already_extra = cfg.relays.iter().any(|u| {
+                        crate::relay::normalize_relay_url(u)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&norm))
+                    });
+                    if !already_primary && !already_extra {
+                        cfg.relays.push(norm);
+                    }
+                }
             }
             cfg.token = None;
             enrolled_summary = Some((
@@ -2007,7 +2022,51 @@ fn run_status(as_json: bool, socket: Option<PathBuf>) -> ExitCode {
             if !topo.seeds.is_empty() {
                 println!("  seeds:   {}", topo.seeds.join(", "));
             }
-            if let Some(ref relay) = topo.relay_url {
+            if !topo.relays.is_empty() {
+                if topo.relays.len() == 1 {
+                    let r = &topo.relays[0];
+                    let adv = r
+                        .advertise_url
+                        .as_deref()
+                        .filter(|a| !a.eq_ignore_ascii_case(&r.url))
+                        .map(|a| format!(" (public={a})"))
+                        .unwrap_or_default();
+                    let state = if r.connected {
+                        match r.rtt_ms {
+                            Some(ms) => format!("connected · {ms}ms · {} peer(s)", r.peer_count),
+                            None => format!("connected · {} peer(s)", r.peer_count),
+                        }
+                    } else {
+                        "reconnecting".to_owned()
+                    };
+                    println!("  relay:   {}{adv} ({state})", r.url);
+                } else {
+                    let connected_n = topo.relays.iter().filter(|r| r.connected).count();
+                    println!(
+                        "  relays:  {connected_n}/{} connected (auto lowest-RTT)",
+                        topo.relays.len()
+                    );
+                    for r in &topo.relays {
+                        let adv = r
+                            .advertise_url
+                            .as_deref()
+                            .filter(|a| !a.eq_ignore_ascii_case(&r.url))
+                            .map(|a| format!(" -> {a}"))
+                            .unwrap_or_default();
+                        let state = if r.connected {
+                            match r.rtt_ms {
+                                Some(ms) => {
+                                    format!("connected · {ms}ms · {} peer(s)", r.peer_count)
+                                }
+                                None => format!("connected · {} peer(s)", r.peer_count),
+                            }
+                        } else {
+                            "reconnecting".to_owned()
+                        };
+                        println!("    - {}{adv} [{state}]", r.url);
+                    }
+                }
+            } else if let Some(ref relay) = topo.relay_url {
                 println!(
                     "  relay:   {relay} ({})",
                     if topo.relay_connected {
@@ -2044,7 +2103,7 @@ fn run_status(as_json: bool, socket: Option<PathBuf>) -> ExitCode {
             println!("  peers:   {}", topo.peers.len());
             for p in &topo.peers {
                 let tag = if p.dynamic { "dynamic" } else { "static" };
-                let lat = if p.successes > 0 {
+                let lat = if p.successes > 0 || (p.ewma_latency_ms - 500.0).abs() > 0.01 {
                     format!(" · {:.0}ms", p.ewma_latency_ms)
                 } else {
                     String::new()
@@ -2214,7 +2273,20 @@ fn run_doctor(config: Option<PathBuf>, socket: Option<PathBuf>) -> ExitCode {
             } else {
                 println!("  [info] p2p: listener disabled (zero open inbound ports)");
             }
-            if let Some(ref relay) = t.relay_url {
+            if !t.relays.is_empty() {
+                for r in &t.relays {
+                    if r.connected {
+                        let rtt = r
+                            .rtt_ms
+                            .map(|ms| format!(" ({ms}ms, {} peer(s))", r.peer_count))
+                            .unwrap_or_else(|| format!(" ({} peer(s))", r.peer_count));
+                        println!("  [ok]   relay: connected to {}{rtt}", r.url);
+                    } else {
+                        warnings += 1;
+                        println!("  [warn] relay: NOT connected to {} (reconnecting)", r.url);
+                    }
+                }
+            } else if let Some(ref relay) = t.relay_url {
                 if t.relay_connected {
                     println!("  [ok]   relay: connected to {relay}");
                 } else {

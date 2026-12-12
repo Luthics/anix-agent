@@ -328,4 +328,123 @@ mod tests {
         );
         assert_eq!(r.inflight_count(), 0);
     }
+
+    #[test]
+    fn node_pinned_targets_never_detour_or_poison_pheromone_on_app_exit() {
+        assert_eq!(
+            LogicalTarget::parse("peer://luthics-yii")
+                .unwrap()
+                .pinned_node(),
+            Some("luthics-yii")
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://exec.luthics-yii")
+                .unwrap()
+                .pinned_node(),
+            Some("luthics-yii")
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://tool.esp32-s3?os=espidf")
+                .unwrap()
+                .pinned_node(),
+            Some("esp32-s3")
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://spawn.win-1")
+                .unwrap()
+                .pinned_node(),
+            Some("win-1")
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://spawn.agent")
+                .unwrap()
+                .pinned_node(),
+            None
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://rust.audit")
+                .unwrap()
+                .pinned_node(),
+            None
+        );
+
+        let mut r = HiveRouter::new("mac-host", RouterConfig::default());
+        r.register_peer(mk_peer("luthics-yii", &["ping.luthics-yii"], 1));
+        let mut relay = mk_peer("vm-relay", &[], 1);
+        relay.is_relay = true;
+        r.register_peer(relay);
+
+        // Even when `luthics-yii` only advertised `ping.luthics-yii`, node-pinned `cap://exec.luthics-yii`
+        // resolves deterministically to `luthics-yii` and never to `vm-relay`.
+        let req = mk_req("m-exec-1", "cap://exec.luthics-yii", 4, None);
+        let RouteAction::Forward {
+            peer_id,
+            hop_message_id,
+            ..
+        } = r.route_inbound(req, "hop-exec-1".into(), "/tmp/rep", 1_000)
+        else {
+            panic!("expected forward to luthics-yii");
+        };
+        assert_eq!(peer_id, "luthics-yii");
+
+        let ph_before = r.pheromone("luthics-yii", "exec.luthics-yii");
+
+        // Remote shell command exits with code 1 -> MUST complete directly (no reroute to vm-relay!),
+        // MUST NOT poison pheromone, MUST NOT increment transport failures, and MUST NOT emit DLQ.
+        let app_err_reply = MaildirEnvelope {
+            headers: MaildirHeaders {
+                in_reply_to: Some(hop_message_id),
+                exit_code: Some(1),
+                ..Default::default()
+            },
+            body: r#"{"ok":false,"exit_code":1}"#.into(),
+        };
+        let action = r.handle_reply(app_err_reply, "hop-unused".into(), "/tmp/rep", 1_200);
+        assert_eq!(
+            action,
+            ReplyAction::Complete {
+                peer_id: "luthics-yii".into(),
+                reply_to: Some("/tmp/caller-reply".into()),
+                in_reply_to: "m-exec-1".into(),
+                trace_id: None,
+                exit_code: 1,
+                body: r#"{"ok":false,"exit_code":1}"#.into(),
+                failed_envelope: None,
+            }
+        );
+        assert_eq!(r.pheromone("luthics-yii", "exec.luthics-yii"), ph_before);
+        let st = r
+            .peer_states()
+            .into_iter()
+            .find(|p| p.card.id == "luthics-yii")
+            .unwrap();
+        assert_eq!(st.failures, 0);
+
+        // Even on a hard transport delivery error (`69`), MUST NOT detour to `vm-relay` because
+        // `luthics-yii` is a known direct peer!
+        let req2 = mk_req("m-exec-2", "cap://exec.luthics-yii", 4, None);
+        let RouteAction::Forward {
+            hop_message_id: hop2,
+            ..
+        } = r.route_inbound(req2, "hop-exec-2".into(), "/tmp/rep", 2_000)
+        else {
+            panic!("expected forward");
+        };
+        let err_action = r.report_delivery_error(
+            &hop2,
+            "connection refused",
+            "hop-unused-2".into(),
+            "/tmp/rep",
+            2_100,
+        );
+        assert!(matches!(
+            err_action,
+            ReplyAction::Complete {
+                peer_id,
+                exit_code: 69,
+                failed_envelope: Some(_),
+                ..
+            } if peer_id == "luthics-yii"
+        ));
+    }
 }

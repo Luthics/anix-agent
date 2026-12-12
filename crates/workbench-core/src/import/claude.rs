@@ -16,6 +16,24 @@ use super::{
 #[derive(Debug, Default)]
 pub struct ClaudeCodeAdapter;
 
+/// Locate a Claude Code JSONL transcript by `session_id` under `<home>/.claude/projects/`.
+pub fn find_claude_transcript(home: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return None;
+    }
+    let projects_dir = home.join(".claude/projects");
+    let target = format!("{sid}.jsonl");
+    let rd = fs::read_dir(&projects_dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path().join(&target);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl ImportAdapter for ClaudeCodeAdapter {
     fn source(&self) -> ImportSource {
         ImportSource::Claude

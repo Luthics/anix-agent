@@ -46,11 +46,12 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Resolve an executable candidate at `base`, checking `PATHEXT` extensions on Windows
-/// (`.com`, `.exe`, `.bat`, `.cmd`) when `base` has no extension.
+/// (`.com`, `.exe`, `.bat`, `.cmd`) before falling back to an extensionless file.
+///
+/// Checking `PATHEXT` first on Windows is critical for npm/bun global shims (e.g. `codex-acp`
+/// alongside `codex-acp.cmd`): the extensionless file is a POSIX `#!/bin/sh` script that
+/// Windows `CreateProcessW` cannot execute, whereas `codex-acp.cmd` is the runnable shim.
 pub fn resolve_exe_candidate(base: &Path) -> Option<PathBuf> {
-    if is_executable_file(base) {
-        return Some(base.to_path_buf());
-    }
     #[cfg(windows)]
     {
         if base.extension().is_none() {
@@ -69,6 +70,9 @@ pub fn resolve_exe_candidate(base: &Path) -> Option<PathBuf> {
                 }
             }
         }
+    }
+    if is_executable_file(base) {
+        return Some(base.to_path_buf());
     }
     None
 }

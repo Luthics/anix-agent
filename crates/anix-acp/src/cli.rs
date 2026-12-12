@@ -249,6 +249,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 profile,
                 task: task_text,
                 workspace: Some(workspace),
+                policy: None,
                 model,
                 effort,
                 context_files,

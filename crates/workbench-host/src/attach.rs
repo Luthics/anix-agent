@@ -318,9 +318,19 @@ fn handle_conn(
             session_id,
             since_seq,
             limit_turns,
+            limit_items,
+            slim,
         } = cmd
         {
-            match engine.subscribe_session(&session_id, since_seq, limit_turns) {
+            match engine.subscribe_session_with_options(
+                &session_id,
+                since_seq,
+                workbench_proto::SnapshotOptions {
+                    limit_turns,
+                    limit_items,
+                    slim,
+                },
+            ) {
                 Ok(frames) => {
                     for (seq, event) in frames {
                         let _ = write_frame(&writer, &HostFrame::Event { seq, event });
@@ -494,6 +504,8 @@ mod tests {
             session_id: active_sid.clone(),
             since_seq: Some(seq_after_auto),
             limit_turns: Some(30),
+            limit_items: None,
+            slim: false,
         })
         .expect("send Subscribe since_seq");
 
@@ -525,6 +537,8 @@ mod tests {
             session_id: active_sid.clone(),
             since_seq: Some(99_999),
             limit_turns: Some(30),
+            limit_items: None,
+            slim: false,
         })
         .expect("send Subscribe stale since_seq");
 
@@ -698,6 +712,8 @@ mod tests {
                 session_id: meta.id.clone(),
                 since_seq: None,
                 limit_turns: Some(30),
+                limit_items: None,
+                slim: false,
             })
             .expect("send subscribe");
 

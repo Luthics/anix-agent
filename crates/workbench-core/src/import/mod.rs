@@ -1,14 +1,15 @@
 //! Extensible external-session import adapters (`ClaudeCodeAdapter`, `CodexAdapter`,
-//! `AntigravityAdapter`) converting foreign transcripts into standard `anix-proto` Tree WAL files
-//! verified by `anix fsck` — zero changes required in Layer 1 `anix-core`.
+//! `AntigravityAdapter`, `DshAdapter`) converting foreign transcripts into standard `anix-proto`
+//! Tree WAL files verified by `anix fsck` — zero changes required in Layer 1 `anix-core`.
 
 mod antigravity;
 mod claude;
 mod codex;
+mod dsh;
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -24,8 +25,12 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 use crate::session::now_rfc3339;
 
 pub use antigravity::{AGY_APP_DATA_DIRS, AntigravityAdapter, find_agy_transcript};
-pub use claude::ClaudeCodeAdapter;
-pub use codex::CodexAdapter;
+pub use claude::{ClaudeCodeAdapter, find_claude_transcript};
+pub use codex::{CodexAdapter, find_codex_rollout_file, resolve_codex_home};
+pub use dsh::{
+    DshAdapter, DshSessionTelemetry, find_dsh_session_file, inspect_dsh_session_telemetry,
+    resolve_dsh_home,
+};
 
 /// Max UTF-8 bytes preserved per individual imported tool output (keeps full conversation turns
 /// crisp while avoiding massive single-tool dumps; `anix` handles overall context compaction).
@@ -37,6 +42,7 @@ pub enum ImportSource {
     Claude,
     Codex,
     Antigravity,
+    Dsh,
 }
 
 impl ImportSource {
@@ -45,6 +51,7 @@ impl ImportSource {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -53,6 +60,7 @@ impl ImportSource {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -61,10 +69,11 @@ impl ImportSource {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "agy",
+            Self::Dsh => "dsh",
         }
     }
 
-    /// Matching `anix-acp` profile name for native `session/load` continuation.
+    /// Matching `anix-acp` profile name for native `session/load` / `session/resume` continuation.
     pub const fn acp_profile(self) -> &'static str {
         self.badge()
     }
@@ -74,6 +83,7 @@ impl ImportSource {
             "claude" | "claude-code" | "cc" => Some(Self::Claude),
             "codex" | "codex-cli" => Some(Self::Codex),
             "antigravity" | "agy" | "gemini" => Some(Self::Antigravity),
+            "dsh" | "deepseek-harness" | "deepseek" => Some(Self::Dsh),
             _ => None,
         }
     }
@@ -134,6 +144,7 @@ pub fn builtin_adapters() -> Vec<Box<dyn ImportAdapter>> {
         Box::new(ClaudeCodeAdapter),
         Box::new(CodexAdapter),
         Box::new(AntigravityAdapter),
+        Box::new(DshAdapter),
     ]
 }
 
@@ -182,7 +193,7 @@ pub fn load_external_session(
         }
     }
     Err(format!(
-        "could not recognize transcript format for `{}` (supported: claude, codex, antigravity)",
+        "could not recognize transcript format for `{}` (supported: claude, codex, antigravity, dsh)",
         path.display()
     ))
 }
@@ -578,11 +589,131 @@ pub(crate) fn normalize_title(raw: &str, fallback: &str) -> String {
     }
 }
 
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
+const ZSTD_SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50;
+
+/// Streaming Zstandard reader supporting concatenated standard frames and skippable frames
+/// (RFC 8878 §3.1.2) on top of single-frame `ruzstd::StreamingDecoder`.
+struct MultiFrameZstdReader {
+    decoder: Option<ruzstd::StreamingDecoder<BufReader<File>, ruzstd::FrameDecoder>>,
+    inner: Option<BufReader<File>>,
+}
+
+impl MultiFrameZstdReader {
+    fn new(inner: BufReader<File>) -> io::Result<Self> {
+        let mut reader = Self {
+            decoder: None,
+            inner: Some(inner),
+        };
+        reader.advance_frame()?;
+        Ok(reader)
+    }
+
+    fn advance_frame(&mut self) -> io::Result<bool> {
+        let mut inner = if let Some(dec) = self.decoder.take() {
+            dec.into_inner()
+        } else if let Some(r) = self.inner.take() {
+            r
+        } else {
+            return Ok(false);
+        };
+
+        loop {
+            let buf = inner.fill_buf()?;
+            if buf.is_empty() {
+                self.inner = Some(inner);
+                return Ok(false);
+            }
+            let mut magic = [0u8; 4];
+            if buf.len() >= 4 {
+                magic.copy_from_slice(&buf[..4]);
+            } else {
+                use std::io::Seek;
+                let pos = inner.stream_position()?;
+                inner.read_exact(&mut magic)?;
+                inner.seek(io::SeekFrom::Start(pos))?;
+            }
+            let magic_le = u32::from_le_bytes(magic);
+            if (magic_le & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE {
+                let mut hdr = [0u8; 8];
+                inner.read_exact(&mut hdr)?;
+                let skip_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+                let mut limited = (&mut inner).take(skip_len);
+                let skipped = io::copy(&mut limited, &mut io::sink())?;
+                if skipped < skip_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated zstd skippable frame",
+                    ));
+                }
+                continue;
+            }
+            let dec = ruzstd::StreamingDecoder::new(inner)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.decoder = Some(dec);
+            return Ok(true);
+        }
+    }
+}
+
+impl Read for MultiFrameZstdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(dec) = self.decoder.as_mut() else {
+                return Ok(0);
+            };
+            let n = dec.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if !self.advance_frame()? {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Open a plain or Zstd-compressed (single-frame, multi-frame, or skippable-frame) transcript.
+pub(crate) fn open_maybe_zstd_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic)?;
+    drop(f);
+    let file = File::open(path)?;
+    let magic_le = u32::from_le_bytes(magic);
+    let is_zstd = n == 4
+        && (magic == ZSTD_MAGIC
+            || (magic_le & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE);
+    if is_zstd {
+        let dec = MultiFrameZstdReader::new(BufReader::new(file))?;
+        Ok(Box::new(BufReader::new(dec)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
+/// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`).
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        let _ = rest;
+        raw
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        raw
+    }
+}
+
 pub(crate) fn cwd_matches(session_cwd: Option<&str>, current_cwd: &Path) -> bool {
     let Some(s) = session_cwd else {
         return false;
     };
-    let sp = fs::canonicalize(Path::new(s)).unwrap_or_else(|_| PathBuf::from(s));
+    let clean = strip_windows_verbatim_prefix(s);
+    let sp = fs::canonicalize(Path::new(clean)).unwrap_or_else(|_| PathBuf::from(clean));
     let cp = fs::canonicalize(current_cwd).unwrap_or_else(|_| current_cwd.to_path_buf());
     sp == cp
 }
@@ -622,7 +753,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn epoch_to_rfc3339(secs: i64) -> String {
+pub(crate) fn epoch_to_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hh = rem / 3600;
@@ -823,6 +954,236 @@ mod tests {
             find_agy_transcript(&tmp, desktop_uuid).as_deref(),
             Some(desktop_transcript.as_path())
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        // RFC 8878 Zstandard magic + FHD=0x00 (no FCS/checksum/dict) + Window_Descriptor=0x20
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x20]);
+        // Single last raw block: Last_Block=1, Block_Type=0 (Raw), Block_Size=payload.len()
+        let hdr = ((payload.len() as u32) << 3) | 1;
+        out.extend_from_slice(&[hdr as u8, (hdr >> 8) as u8, (hdr >> 16) as u8]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn codex_desktop_zst_session_index_and_guardian_filter() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-import-codex-zst-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let codex_dir = tmp.join(".codex");
+        let sessions_dir = codex_dir.join("sessions/2026/12/10");
+        let archived_dir = codex_dir.join("archived_sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&archived_dir).unwrap();
+
+        // 1. Codex Desktop session_index.jsonl with human-friendly thread_name & updated_at
+        let index_lines = [
+            r#"{"id":"thread-zst-001","thread_name":"排查 Java 分支拉取缓慢","updated_at":"2026-12-10T10:15:00Z"}"#,
+            r#"{"id":"thread-arch-002","thread_name":"对比 Strata 与 PSV","updated_at":"2026-12-09T08:00:00Z"}"#,
+            r#"{"id":"thread-guardian-999","thread_name":"Guardian review","updated_at":"2026-12-10T11:00:00Z"}"#,
+        ]
+        .join("\n");
+        fs::write(codex_dir.join("session_index.jsonl"), index_lines).unwrap();
+
+        // 2. Active `.jsonl.zst` rollout in `~/.codex/sessions/2026/12/10/`
+        let zst_jsonl = [
+            r#"{"timestamp":"2026-12-10T10:00:00Z","type":"session_meta","payload":{"id":"thread-zst-001","cwd":"/Users/demo/Axen","source":"vscode"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4","cwd":"/Users/demo/Axen"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"看看为什么 git pull 很慢"}]}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"排查完成，是代理超时导致的。"}]}}"#,
+        ]
+        .join("\n");
+        let zst_path = sessions_dir.join("rollout-2026-12-10-thread-zst-001.jsonl.zst");
+        fs::write(&zst_path, wrap_zstd_raw_frame(zst_jsonl.as_bytes())).unwrap();
+
+        // 3. Archived `.jsonl.zst` rollout in `~/.codex/archived_sessions/`
+        let arch_jsonl = [
+            r#"{"timestamp":"2026-12-09T07:50:00Z","type":"session_meta","payload":{"id":"thread-arch-002","cwd":"/Users/demo/MaaS","source":"vscode"}}"#,
+            r#"{"timestamp":"2026-12-09T07:51:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"对比 Strata 和 PSV 架构"}]}}"#,
+            r#"{"timestamp":"2026-12-09T07:52:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"主要差异在控制面与调度粒度。"}]}}"#,
+        ]
+        .join("\n");
+        let arch_path = archived_dir.join("rollout-2026-12-09-thread-arch-002.jsonl.zst");
+        fs::write(&arch_path, wrap_zstd_raw_frame(arch_jsonl.as_bytes())).unwrap();
+
+        // 4. Internal Guardian subagent rollout (must be filtered out from discovery)
+        let guardian_jsonl = [
+            r#"{"timestamp":"2026-12-10T11:00:00Z","type":"session_meta","payload":{"id":"thread-guardian-999","cwd":"/Users/demo/Axen","parent_thread_id":"thread-zst-001","source":{"subagent":{"other":"guardian"}}}}"#,
+            r#"{"timestamp":"2026-12-10T11:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"The following is the Codex agent history whose request you are assessing."}]}}"#,
+            r#"{"timestamp":"2026-12-10T11:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"risk_level\":\"low\"}"}]}}"#,
+        ]
+        .join("\n");
+        fs::write(
+            sessions_dir.join("rollout-2026-12-10-guardian.jsonl"),
+            guardian_jsonl,
+        )
+        .unwrap();
+
+        let discovered = discover_all_sessions(
+            &tmp,
+            Path::new("/Users/demo/Axen"),
+            Some(ImportSource::Codex),
+        );
+        assert_eq!(
+            discovered.len(),
+            2,
+            "expected 2 user sessions, guardian filtered out: {discovered:#?}"
+        );
+
+        let active = discovered
+            .iter()
+            .find(|s| s.id == "thread-zst-001")
+            .expect("active .jsonl.zst session discovered");
+        assert_eq!(active.title, "排查 Java 分支拉取缓慢");
+        assert_eq!(active.updated_at, "2026-12-10T10:15:00Z");
+        assert_eq!(active.cwd.as_deref(), Some("/Users/demo/Axen"));
+        assert!(active.matches_cwd);
+
+        let archived = discovered
+            .iter()
+            .find(|s| s.id == "thread-arch-002")
+            .expect("archived .jsonl.zst session discovered");
+        assert_eq!(archived.title, "对比 Strata 与 PSV");
+        assert_eq!(archived.cwd.as_deref(), Some("/Users/demo/MaaS"));
+
+        // Verify loading the `.jsonl.zst` conversation parses turns & title accurately
+        let loaded = load_external_session(&zst_path, None).expect("load zst codex rollout");
+        assert_eq!(loaded.source, ImportSource::Codex);
+        assert_eq!(loaded.original_id, "thread-zst-001");
+        assert_eq!(loaded.title, "排查 Java 分支拉取缓慢");
+        assert_eq!(loaded.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(loaded.turns.len(), 2);
+        assert_eq!(loaded.turns[0].text, "看看为什么 git pull 很慢");
+        assert_eq!(loaded.turns[1].text, "排查完成，是代理超时导致的。");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dsh_discovers_and_loads_zstd_v4_sessions_with_projcache() {
+        let tmp = std::env::temp_dir().join(format!("anix-dsh-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dsh_dir = tmp.join(".dsh");
+        let sess_id = "session-9e7594fb-6b51-4099-8865-30dccd062b37";
+        let sess_dir = dsh_dir
+            .join("sessions")
+            .join("--C-Users-Demo-workspace--")
+            .join(sess_id);
+        let cache_dir = dsh_dir
+            .join("storages")
+            .join("session_projcache")
+            .join("sessions");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let projcache = r#"{
+            "version": 7,
+            "record": {
+                "identity": {
+                    "formatVersion": 4,
+                    "createdAt": 1796002804244,
+                    "cwd": "C:\\Users\\Demo\\workspace"
+                },
+                "rows": {
+                    "title": { "ver": 1, "seq": 50, "val": "Playwright-cli 查看飞书链接" },
+                    "titleInput": {
+                        "ver": 3,
+                        "seq": 50,
+                        "val": { "first": { "seq": 9, "text": "查看飞书链接" }, "count": 4 }
+                    },
+                    "tokenUsage": {
+                        "ver": 2,
+                        "seq": 50,
+                        "val": {
+                            "totals": {
+                                "uncachedInputTokens": 1200,
+                                "outputTokens": 450,
+                                "cacheReadTokens": 8000
+                            }
+                        }
+                    },
+                    "contextPressure": {
+                        "ver": 5,
+                        "seq": 50,
+                        "val": {
+                            "surfaceTokens": 9200,
+                            "contextWindow": 1048576,
+                            "pressureTokens": 9650
+                        }
+                    }
+                }
+            }
+        }"#;
+        fs::write(cache_dir.join(format!("{sess_id}.json")), projcache).unwrap();
+
+        let dsh_jsonl = [
+            r#"{"type":"session","version":4,"id":"session-9e7594fb-6b51-4099-8865-30dccd062b37","createdAt":1796002804244,"cwd":"C:\\Users\\Demo\\workspace","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}"#,
+            r#"{"type":"model/selection","seq":3,"time":1796267550987,"data":{"provider":"deepseek-account","model":"deepseek-flash","reasoningEffort":"high"}}"#,
+            r#"{"type":"user/message","seq":9,"time":1796267555963,"data":{"content":[{"type":"text","text":"playwright-cli 查看飞书链接"}],"source":{"kind":"user"},"role":"user"}}"#,
+            r#"{"type":"assistant/message","seq":20,"time":1796267557747,"data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"reasoning","text":"先检查 playwright-cli 是否可用。"},{"type":"text","text":"正在检查环境。"}]}}}"#,
+            r#"{"type":"tool/call","seq":21,"time":1796267557748,"data":{"turn":1,"step":1,"callId":"call_1","name":"pwsh","arguments":"{\"command\":\"Get-Command playwright-cli\"}"}}"#,
+            r#"{"type":"tool/result","seq":24,"time":1796267559508,"data":{"turn":1,"step":1,"message":{"role":"tool","toolCallId":"call_1","content":[{"type":"text","text":"playwright-cli.ps1"}]}}}"#,
+            r#"{"type":"assistant/message","seq":25,"time":1796267560508,"data":{"turn":1,"step":2,"message":{"role":"assistant","content":[{"type":"text","text":"已经查看完成。"}]}}}"#,
+        ]
+        .join("\n");
+        let zstd_path = sess_dir.join("session.v4.jsonl.zstd");
+        fs::write(&zstd_path, wrap_zstd_raw_frame(dsh_jsonl.as_bytes())).unwrap();
+
+        let discovered = discover_all_sessions(
+            &tmp,
+            Path::new(r"C:\Users\Demo\workspace"),
+            Some(ImportSource::Dsh),
+        );
+        assert_eq!(
+            discovered.len(),
+            1,
+            "expected 1 dsh session: {discovered:#?}"
+        );
+        assert_eq!(discovered[0].source, ImportSource::Dsh);
+        assert_eq!(discovered[0].id, sess_id);
+        assert_eq!(discovered[0].title, "Playwright-cli 查看飞书链接");
+        assert_eq!(discovered[0].model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(discovered[0].turn_count, 4);
+
+        assert_eq!(
+            find_dsh_session_file(&tmp, sess_id).as_deref(),
+            Some(zstd_path.as_path())
+        );
+
+        let tel = inspect_dsh_session_telemetry(&tmp, sess_id);
+        assert_eq!(tel.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(tel.effort.as_deref(), Some("high"));
+        assert_eq!(tel.context_tokens, Some(9650));
+        assert_eq!(tel.context_window, Some(1_048_576));
+        assert_eq!(tel.input_tokens, 9200);
+        assert_eq!(tel.cached_tokens, 8000);
+        assert_eq!(tel.output_tokens, 450);
+
+        let loaded = load_external_session(&zstd_path, None).expect("load dsh zstd session");
+        assert_eq!(loaded.source, ImportSource::Dsh);
+        assert_eq!(loaded.title, "Playwright-cli 查看飞书链接");
+        assert_eq!(loaded.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(loaded.turns.len(), 2);
+        assert_eq!(loaded.turns[0].text, "playwright-cli 查看飞书链接");
+        assert_eq!(
+            loaded.turns[1].reasoning.as_deref(),
+            Some("先检查 playwright-cli 是否可用。")
+        );
+        assert!(
+            loaded.turns[1]
+                .text
+                .contains("<imported_tool name=\"pwsh\"")
+        );
+        assert!(loaded.turns[1].text.contains("playwright-cli.ps1"));
+        assert!(loaded.turns[1].text.contains("已经查看完成。"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

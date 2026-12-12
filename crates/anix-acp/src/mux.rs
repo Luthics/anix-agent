@@ -350,10 +350,15 @@ impl MuxServer {
             }
         }
 
-        // Spawn shared upstream ACP server process.
+        // Spawn shared upstream ACP server process (resolve via `$PATH`/`PATHEXT` so Windows
+        // `.cmd`/`.bat` shims like `codex-acp.cmd` execute cleanly instead of failing `NotFound`).
         let canonical_cwd =
             fs::canonicalize(&self.spec.cwd).unwrap_or_else(|_| self.spec.cwd.clone());
-        let mut cmd = Command::new(&self.spec.command);
+        let resolved_program = crate::profiles::resolve_command_on_path(&self.spec.command);
+        let mut cmd = match resolved_program {
+            Some(ref path) => Command::new(path),
+            None => Command::new(&self.spec.command),
+        };
         cmd.args(&self.spec.args)
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())
@@ -728,7 +733,10 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
             }) => {
                 let client_tx = {
                     let mut st = state.lock().unwrap();
-                    if method == "session/new" || method == "session/load" {
+                    if method == "session/new"
+                        || method == "session/load"
+                        || method == "session/resume"
+                    {
                         let resp_sid = msg
                             .get("result")
                             .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))

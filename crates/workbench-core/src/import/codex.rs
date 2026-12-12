@@ -1,7 +1,8 @@
-//! Import adapter for OpenAI Codex CLI rollout transcripts
-//! (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` & `~/.codex/archived_sessions/*.jsonl`).
+//! Import adapter for OpenAI Codex Desktop & CLI rollout transcripts
+//! (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]`,
+//!  `~/.codex/archived_sessions/*.jsonl[.zst]`, and `~/.codex/session_index.jsonl`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,144 @@ use serde_json::Value;
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
     ImportedTurn, coalesce_turns, cwd_matches, file_mtime_epoch_and_rfc3339, format_imported_tool,
-    normalize_title, parse_rfc3339_epoch, single_line_truncate,
+    normalize_title, open_maybe_zstd_reader, parse_rfc3339_epoch, single_line_truncate,
+    strip_windows_verbatim_prefix,
 };
+
+/// Upper bound on lines scanned per rollout during `discover()` so multi-megabyte `.jsonl.zst`
+/// transcripts resolve metadata in milliseconds without decompressing to EOF.
+const MAX_DISCOVER_SCAN_LINES: usize = 260;
+
+#[derive(Debug, Clone, Default)]
+struct CodexIndexEntry {
+    thread_name: Option<String>,
+    updated_at: Option<String>,
+}
+
+fn load_codex_session_index(codex_dir: &Path) -> HashMap<String, CodexIndexEntry> {
+    let mut map = HashMap::new();
+    let Ok(f) = File::open(codex_dir.join("session_index.jsonl")) else {
+        return map;
+    };
+    let reader = BufReader::new(f);
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = v.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let thread_name = v
+            .get("thread_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Guardian review"))
+            .map(ToOwned::to_owned);
+        let updated_at = v
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let entry = map
+            .entry(id.to_owned())
+            .or_insert_with(CodexIndexEntry::default);
+        if thread_name.is_some() {
+            entry.thread_name = thread_name;
+        }
+        if updated_at.is_some() {
+            entry.updated_at = updated_at;
+        }
+    }
+    map
+}
+
+fn find_codex_dir_for_rollout(path: &Path) -> Option<PathBuf> {
+    for anc in path.ancestors() {
+        if anc.join("session_index.jsonl").is_file() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn is_codex_subagent_meta(payload: &Value) -> bool {
+    if payload
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(src) = payload.get("source") {
+        if let Some(obj) = src.as_object()
+            && (obj.contains_key("subagent")
+                || obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("subagent")))
+        {
+            return true;
+        }
+        if let Some(s) = src.as_str()
+            && s.to_ascii_lowercase().contains("subagent")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_codex_rollout_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+/// Resolve the Codex home directory (`$CODEX_HOME` or `<home>/.codex`).
+pub fn resolve_codex_home(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
+/// Locate a Codex rollout transcript file matching `thread_id` (active sessions preferred over archived).
+pub fn find_codex_rollout_file(home: &Path, thread_id: &str) -> Option<PathBuf> {
+    let tid = thread_id.trim();
+    if tid.is_empty() || tid.contains('/') || tid.contains('\\') || tid.contains("..") {
+        return None;
+    }
+    let codex_dir = resolve_codex_home(home);
+    let mut files = Vec::new();
+    collect_rollouts_recursive(&codex_dir.join("sessions"), 0, &mut files);
+    collect_rollouts_recursive(&codex_dir.join("archived_sessions"), 0, &mut files);
+    // Prefer uncompressed `.jsonl` over `.jsonl.zst`, and active over archived.
+    let mut matches: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains(tid))
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        let a_arch = a.components().any(|c| c.as_os_str() == "archived_sessions");
+        let b_arch = b.components().any(|c| c.as_os_str() == "archived_sessions");
+        let a_zst = a.extension().and_then(|s| s.to_str()) == Some("zst");
+        let b_zst = b.extension().and_then(|s| s.to_str()) == Some("zst");
+        a_arch.cmp(&b_arch).then_with(|| a_zst.cmp(&b_zst))
+    });
+    matches.into_iter().next()
+}
 
 #[derive(Debug, Default)]
 pub struct CodexAdapter;
@@ -23,10 +160,9 @@ impl ImportAdapter for CodexAdapter {
     }
 
     fn can_parse(&self, path: &Path) -> bool {
-        let Ok(f) = File::open(path) else {
+        let Ok(reader) = open_maybe_zstd_reader(path) else {
             return false;
         };
-        let reader = BufReader::new(f);
         for line in reader.lines().take(20).flatten() {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -43,13 +179,36 @@ impl ImportAdapter for CodexAdapter {
     }
 
     fn discover(&self, home: &Path, current_cwd: &Path) -> Vec<ExternalSessionSummary> {
+        let codex_dir = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        let index = load_codex_session_index(&codex_dir);
         let mut files = Vec::new();
-        collect_jsonl_recursive(&home.join(".codex/sessions"), 0, &mut files);
-        collect_jsonl_recursive(&home.join(".codex/archived_sessions"), 0, &mut files);
+        collect_rollouts_recursive(&codex_dir.join("sessions"), 0, &mut files);
+        collect_rollouts_recursive(&codex_dir.join("archived_sessions"), 0, &mut files);
 
+        // Prefer active sessions over archived, and uncompressed `.jsonl` over `.jsonl.zst`,
+        // then newest mtime first so dedup keeps the freshest copy of each thread ID.
+        files.sort_by(|a, b| {
+            let a_arch = a.components().any(|c| c.as_os_str() == "archived_sessions");
+            let b_arch = b.components().any(|c| c.as_os_str() == "archived_sessions");
+            let a_zst = a.extension().and_then(|s| s.to_str()) == Some("zst");
+            let b_zst = b.extension().and_then(|s| s.to_str()) == Some("zst");
+            let a_mtime = fs::metadata(a).and_then(|m| m.modified()).ok();
+            let b_mtime = fs::metadata(b).and_then(|m| m.modified()).ok();
+            a_arch
+                .cmp(&b_arch)
+                .then_with(|| a_zst.cmp(&b_zst))
+                .then_with(|| b_mtime.cmp(&a_mtime))
+        });
+
+        let mut seen_ids = HashSet::new();
         let mut out = Vec::new();
         for path in files {
-            if let Some(summary) = scan_codex_summary(&path, current_cwd) {
+            if let Some(summary) = scan_codex_summary(&path, current_cwd, &index)
+                && seen_ids.insert(summary.id.clone())
+            {
                 out.push(summary);
             }
         }
@@ -57,8 +216,8 @@ impl ImportAdapter for CodexAdapter {
     }
 
     fn load(&self, path: &Path) -> Result<ImportedConversation, String> {
-        let f = File::open(path).map_err(|e| format!("open codex rollout failed: {e}"))?;
-        let reader = BufReader::new(f);
+        let reader =
+            open_maybe_zstd_reader(path).map_err(|e| format!("open codex rollout failed: {e}"))?;
 
         let mut session_id = path
             .file_stem()
@@ -69,7 +228,8 @@ impl ImportAdapter for CodexAdapter {
         let mut model: Option<String> = None;
 
         let mut items: Vec<(String, Value)> = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("read codex rollout failed: {e}"))?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -97,9 +257,11 @@ impl ImportAdapter for CodexAdapter {
                     }
                     if original_cwd.is_none()
                         && let Some(c) = payload.get("cwd").and_then(Value::as_str)
-                        && !c.is_empty()
                     {
-                        original_cwd = Some(c.to_owned());
+                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        if !clean.is_empty() {
+                            original_cwd = Some(clean.to_owned());
+                        }
                     }
                 }
                 Some("turn_context") => {
@@ -110,9 +272,11 @@ impl ImportAdapter for CodexAdapter {
                     }
                     if original_cwd.is_none()
                         && let Some(c) = payload.get("cwd").and_then(Value::as_str)
-                        && !c.is_empty()
                     {
-                        original_cwd = Some(c.to_owned());
+                        let clean = strip_windows_verbatim_prefix(c).trim();
+                        if !clean.is_empty() {
+                            original_cwd = Some(clean.to_owned());
+                        }
                     }
                 }
                 Some("response_item") => {
@@ -223,9 +387,15 @@ impl ImportAdapter for CodexAdapter {
         if turns.is_empty() {
             return Err("no user/assistant messages found in Codex session".into());
         }
-        let title = first_user_prompt
-            .as_deref()
-            .map(|t| normalize_title(t, &session_id))
+        let indexed_title = find_codex_dir_for_rollout(path)
+            .map(|dir| load_codex_session_index(&dir))
+            .and_then(|idx| idx.get(&session_id).and_then(|e| e.thread_name.clone()));
+        let title = indexed_title
+            .or_else(|| {
+                first_user_prompt
+                    .as_deref()
+                    .map(|t| normalize_title(t, &session_id))
+            })
             .unwrap_or_else(|| session_id.clone());
 
         Ok(ImportedConversation {
@@ -239,7 +409,7 @@ impl ImportAdapter for CodexAdapter {
     }
 }
 
-fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_rollouts_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 5 || !dir.is_dir() {
         return;
     }
@@ -249,28 +419,63 @@ fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_jsonl_recursive(&p, depth + 1, out);
-        } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            collect_rollouts_recursive(&p, depth + 1, out);
+        } else if p.is_file() && is_codex_rollout_file(&p) {
             out.push(p);
         }
     }
 }
 
-fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessionSummary> {
-    let f = File::open(path).ok()?;
-    let reader = BufReader::new(f);
-    let mut id = path.file_stem()?.to_str()?.to_owned();
+fn scan_codex_summary(
+    path: &Path,
+    current_cwd: &Path,
+    index: &HashMap<String, CodexIndexEntry>,
+) -> Option<ExternalSessionSummary> {
+    let reader = open_maybe_zstd_reader(path).ok()?;
+    let raw_stem = path.file_name()?.to_str()?;
+    let mut id = raw_stem
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| raw_stem.strip_suffix(".jsonl"))
+        .unwrap_or(raw_stem)
+        .to_owned();
     let mut cwd: Option<String> = None;
     let mut first_prompt: Option<String> = None;
     let mut last_ts: Option<String> = None;
     let mut model: Option<String> = None;
     let mut turns = 0usize;
 
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
+    let mut bytes_read = 0usize;
+    for (line_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+        bytes_read = bytes_read.saturating_add(line.len());
+        let has_index_title = index
+            .get(&id)
+            .and_then(|e| e.thread_name.as_deref())
+            .is_some();
+        if line_idx >= MAX_DISCOVER_SCAN_LINES
+            || (bytes_read > 2 * 1024 * 1024 && line_idx >= 5)
+            || (line_idx >= 60
+                && turns > 0
+                && cwd.is_some()
+                && (first_prompt.is_some() || has_index_title))
+        {
+            break;
+        }
+        // Skip huge binary/image/tool-output lines during fast metadata discovery.
+        if line.len() > 256 * 1024 {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Fast string prefilter avoids parsing megabytes of `function_call` / `reasoning` JSON.
+        if !trimmed.contains("\"session_meta\"")
+            && !trimmed.contains("\"turn_context\"")
+            && !trimmed.contains("\"message\"")
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
         if let Some(ts) = v.get("timestamp").and_then(Value::as_str) {
@@ -281,6 +486,9 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
         };
         match v.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
+                if is_codex_subagent_meta(pl) {
+                    return None;
+                }
                 if let Some(sid) = pl
                     .get("id")
                     .or_else(|| pl.get("session_id"))
@@ -291,17 +499,21 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
                 }
                 if cwd.is_none()
                     && let Some(c) = pl.get("cwd").and_then(Value::as_str)
-                    && !c.is_empty()
                 {
-                    cwd = Some(c.to_owned());
+                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    if !clean.is_empty() {
+                        cwd = Some(clean.to_owned());
+                    }
                 }
             }
             Some("turn_context") => {
                 if cwd.is_none()
                     && let Some(c) = pl.get("cwd").and_then(Value::as_str)
-                    && !c.is_empty()
                 {
-                    cwd = Some(c.to_owned());
+                    let clean = strip_windows_verbatim_prefix(c).trim();
+                    if !clean.is_empty() {
+                        cwd = Some(clean.to_owned());
+                    }
                 }
                 if let Some(m) = pl.get("model").and_then(Value::as_str)
                     && !m.trim().is_empty()
@@ -332,21 +544,43 @@ fn scan_codex_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSession
             }
             _ => {}
         }
+        if turns >= 1
+            && cwd.is_some()
+            && model.is_some()
+            && (first_prompt.is_some() || has_index_title)
+        {
+            break;
+        }
     }
 
     if turns == 0 {
         return None;
     }
 
+    let idx_entry = index.get(&id);
     let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
-    let (updated_epoch, updated_at) = match last_ts {
-        Some(ts) => {
-            let ep = parse_rfc3339_epoch(&ts).unwrap_or(mtime_epoch);
-            (ep, ts)
+    let is_zst = path.extension().and_then(|s| s.to_str()) == Some("zst");
+    let (updated_epoch, updated_at) = if let Some(ts) =
+        idx_entry.and_then(|e| e.updated_at.as_deref())
+        && let Some(ep) = parse_rfc3339_epoch(ts)
+    {
+        // `session_index.jsonl` stores the authoritative Codex thread update timestamp,
+        // unaffected by later archiving, `.zst` compression, or file copies.
+        (ep, ts.to_owned())
+    } else if let Some(ts) = last_ts.as_deref()
+        && let Some(ep) = parse_rfc3339_epoch(ts)
+    {
+        if is_zst || ep > mtime_epoch {
+            (ep, ts.to_owned())
+        } else {
+            (mtime_epoch, mtime_rfc)
         }
-        None => (mtime_epoch, mtime_rfc),
+    } else {
+        (mtime_epoch, mtime_rfc)
     };
-    let title = normalize_title(first_prompt.as_deref().unwrap_or(&id), &id);
+    let title = idx_entry
+        .and_then(|e| e.thread_name.clone())
+        .unwrap_or_else(|| normalize_title(first_prompt.as_deref().unwrap_or(&id), &id));
     let matches = cwd_matches(cwd.as_deref(), current_cwd);
     Some(ExternalSessionSummary {
         source: ImportSource::Codex,
@@ -410,4 +644,5 @@ fn is_codex_injected_context(trimmed: &str) -> bool {
         || trimmed.starts_with("<permissions instructions>")
         || trimmed.starts_with("# AGENTS.md instructions for ")
         || trimmed.starts_with("<INSTRUCTIONS>")
+        || trimmed.starts_with("The following is the Codex agent history")
 }

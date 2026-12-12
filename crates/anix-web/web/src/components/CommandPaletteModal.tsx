@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   Bell,
   Bot,
   Cpu,
@@ -26,6 +27,7 @@ import {
 import {
   type ClusterSessionEntry,
   isSessionPriority,
+  parseIsoMs,
   sessionPriorityRank,
 } from '../hooks/useClusterSessions';
 import type { ThemePref } from '../hooks/useTheme';
@@ -40,7 +42,7 @@ export type PaletteScope = 'all' | 'attention' | 'sessions' | 'nodes' | 'actions
 interface CommandPaletteModalProps {
   open: boolean;
   onClose: () => void;
-  activeView: 'chat' | 'hive';
+  activeView: 'chat' | 'hive' | 'usage';
   activeNodeId: string | null;
   activeSessionId: string | null;
   gateways: GlobalMeshNode[];
@@ -53,7 +55,7 @@ interface CommandPaletteModalProps {
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onSwitchNode: (nodeId: string | null) => void;
   onFocusNodeInHive: (nodeId: string) => void;
-  onChangeView: (view: 'chat' | 'hive') => void;
+  onChangeView: (view: 'chat' | 'hive' | 'usage') => void;
   onOpenNewSession: () => void;
   onOpenExternalImport: () => void;
   onOpenSpawnModal: () => void;
@@ -169,20 +171,25 @@ export function CommandPaletteModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const refreshSessionsRef = useRef(onRefreshSessions);
+  refreshSessionsRef.current = onRefreshSessions;
+  const selectionFromKeyboardRef = useRef(false);
 
+  // Only reset query/scope when `open` transitions false -> true (never on Hive SSE ticks!).
   useEffect(() => {
     if (!open) return;
     setRawQuery('');
     setManualScope('all');
     setSelectedIndex(0);
-    void onRefreshSessions();
+    selectionFromKeyboardRef.current = false;
+    void refreshSessionsRef.current();
     const raf = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
     return () => {
       window.cancelAnimationFrame(raf);
     };
-  }, [open, onRefreshSessions]);
+  }, [open]);
 
   // Parse optional keyboard scope prefix (`>`, `@`, `!`) cleanly.
   const { effectiveScope, queryText } = useMemo(() => {
@@ -213,7 +220,11 @@ export function CommandPaletteModal({
       const ar = sessionPriorityRank(a.session);
       const br = sessionPriorityRank(b.session);
       if (ar !== br) return br - ar;
-      return b.session.updated_at.localeCompare(a.session.updated_at);
+      return (
+        parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+        a.nodeId.localeCompare(b.nodeId) ||
+        a.session.id.localeCompare(b.session.id)
+      );
     });
   }, [clusterSessions]);
 
@@ -268,7 +279,7 @@ export function CommandPaletteModal({
         if (s.has_pending_elicitation) {
           badges.push({ label: 'INPUT', tone: 'warn' });
         }
-        if (s.has_unread) {
+        if (s.has_unread && !s.is_busy) {
           badges.push({ label: 'NEW', tone: 'accent' });
         }
         if (s.is_busy) {
@@ -286,6 +297,7 @@ export function CommandPaletteModal({
 
         const searchParts = [
           title,
+          s.active_activity ?? '',
           s.last_preview ?? '',
           idx.nodeId,
           idx.isLocal ? 'local this computer' : 'remote',
@@ -306,8 +318,22 @@ export function CommandPaletteModal({
         const matchScore = scoreMatch(queryTokens, titleLower, searchLower);
         if (matchScore < 0) continue;
 
-        const subtitlePieces = [s.last_preview || dir || s.cwd];
-        if (s.last_preview && dir) subtitlePieces.unshift(dir);
+        const liveSummary =
+          s.is_busy || s.has_pending_approval || s.has_pending_elicitation
+            ? s.active_activity || null
+            : null;
+        const cleanReply = s.last_preview
+          ? s.last_preview
+              .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+              .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+              .replace(/\*\*|__|~~|`/g, '')
+              .replace(/\s*\|\s*/g, ' · ')
+              .replace(/\s+/g, ' ')
+              .trim() || null
+          : null;
+        const primarySnippet = liveSummary || cleanReply || null;
+        const subtitlePieces = [primarySnippet || dir || s.cwd];
+        if (primarySnippet && dir) subtitlePieces.unshift(dir);
         else if (s.model) subtitlePieces.push(s.model);
         if (s.delegated_by) subtitlePieces.push(`by ${s.delegated_by}`);
 
@@ -320,7 +346,7 @@ export function CommandPaletteModal({
           badges,
           meta: fmtRelativeTime(s.updated_at),
           icon: s.has_pending_approval ? (
-            <AlertCircle size={15} className="dsh-cmdk-ico-error" />
+            <AlertCircle size={15} className="anix-cmdk-ico-error" />
           ) : s.parent_session_id ? (
             <GitBranch size={15} />
           ) : s.acp_profile ? (
@@ -415,7 +441,7 @@ export function CommandPaletteModal({
           badges,
           meta: light ? 'IoT console' : 'Open node',
           icon: light ? (
-            <Cpu size={15} className="dsh-cmdk-ico-accent" />
+            <Cpu size={15} className="anix-cmdk-ico-accent" />
           ) : gw.is_local ? (
             <Laptop size={15} />
           ) : (
@@ -476,6 +502,18 @@ export function CommandPaletteModal({
           icon: activeView === 'hive' ? <MessageSquare size={15} /> : <Network size={15} />,
           searchText: 'hive topology canvas mesh map chat view switch',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'hive' ? 'chat' : 'hive')),
+        },
+        {
+          id: 'act:usage-analytics',
+          title: activeView === 'usage' ? 'Switch to Chat Workbench' : 'Token Usage & Cost Analytics',
+          subtitle:
+            activeView === 'usage'
+              ? 'Return to active agent conversation'
+              : 'Cluster-wide token heatmap, daily trend, model & machine breakdown',
+          shortcut: activeView === 'usage' ? '⌘1' : '⌘3',
+          icon: activeView === 'usage' ? <MessageSquare size={15} /> : <BarChart3 size={15} />,
+          searchText: 'token usage analytics cost stats heatmap dashboard spend cluster hive',
+          onSelect: () => runAndClose(() => onChangeView(activeView === 'usage' ? 'chat' : 'usage')),
         },
         {
           id: 'act:spawn-agent',
@@ -621,9 +659,10 @@ export function CommandPaletteModal({
     setSelectedIndex(0);
   }, [rawQuery, manualScope]);
 
-  // Smoothly scroll highlighted item into view when navigating with keyboard.
+  // Smoothly scroll highlighted item into view ONLY when navigating with keyboard (never fight mouse wheel).
   useEffect(() => {
-    if (!open || !listRef.current) return;
+    if (!open || !listRef.current || !selectionFromKeyboardRef.current) return;
+    selectionFromKeyboardRef.current = false;
     const activeEl = listRef.current.querySelector<HTMLElement>(
       `[data-cmdk-idx="${selectedIndex}"]`,
     );
@@ -631,6 +670,7 @@ export function CommandPaletteModal({
   }, [open, selectedIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
@@ -638,11 +678,13 @@ export function CommandPaletteModal({
     }
     if (e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'n')) {
       e.preventDefault();
+      selectionFromKeyboardRef.current = true;
       if (items.length > 0) setSelectedIndex((i) => (i + 1) % items.length);
       return;
     }
     if (e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'p')) {
       e.preventDefault();
+      selectionFromKeyboardRef.current = true;
       if (items.length > 0) setSelectedIndex((i) => (i - 1 + items.length) % items.length);
       return;
     }
@@ -683,7 +725,7 @@ export function CommandPaletteModal({
 
   return (
     <div
-      className="dsh-modal-backdrop dsh-cmdk-backdrop"
+      className="anix-modal-backdrop anix-cmdk-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Global Command Palette"
@@ -692,13 +734,13 @@ export function CommandPaletteModal({
       }}
       onKeyDown={handleKeyDown}
     >
-      <div className="dsh-cmdk-card">
+      <div className="anix-cmdk-card">
         {/* Search Bar */}
-        <div className="dsh-cmdk-input-row">
-          <Search size={16} className="dsh-cmdk-search-ico" />
+        <div className="anix-cmdk-input-row">
+          <Search size={16} className="anix-cmdk-search-ico" />
           <input
             ref={inputRef}
-            className="dsh-cmdk-input"
+            className="anix-cmdk-input"
             type="text"
             value={rawQuery}
             onChange={(e) => setRawQuery(e.target.value)}
@@ -707,34 +749,34 @@ export function CommandPaletteModal({
             spellCheck={false}
           />
           {syncProgress ? (
-            <span className="dsh-cmdk-sync-pill" title="Syncing remote Hive node sessions">
-              <Loader2 size={12} className="dsh-spin" />
+            <span className="anix-cmdk-sync-pill" title="Syncing remote Hive node sessions">
+              <Loader2 size={12} className="anix-spin" />
               {syncProgress.done}/{syncProgress.total}
             </span>
           ) : (
             <button
               type="button"
-              className="dsh-icon-btn"
+              className="anix-icon-btn"
               title="Refresh sessions across all online Hive nodes"
               onClick={() => void onRefreshSessions()}
             >
               <RefreshCw size={13} />
             </button>
           )}
-          <button type="button" className="dsh-icon-btn" title="Close (Esc)" onClick={onClose}>
+          <button type="button" className="anix-icon-btn" title="Close (Esc)" onClick={onClose}>
             <X size={15} />
           </button>
         </div>
 
         {/* Scope Filter Pills */}
-        <div className="dsh-cmdk-scopes">
+        <div className="anix-cmdk-scopes">
           {SCOPES.map((sc) => {
             const active = effectiveScope === sc.id;
             return (
               <button
                 key={sc.id}
                 type="button"
-                className={`dsh-cmdk-scope-pill${active ? ' active' : ''}`}
+                className={`anix-cmdk-scope-pill${active ? ' active' : ''}`}
                 onClick={() => {
                   setManualScope(sc.id);
                   if (/^[>@!]/.test(rawQuery.trimStart())) {
@@ -745,21 +787,21 @@ export function CommandPaletteModal({
               >
                 <span>{sc.label}</span>
                 {sc.id === 'attention' && attentionCount > 0 && (
-                  <span className="dsh-cmdk-scope-count">{attentionCount}</span>
+                  <span className="anix-cmdk-scope-count">{attentionCount}</span>
                 )}
-                {sc.prefix && <kbd className="dsh-cmdk-prefix-kbd">{sc.prefix}</kbd>}
+                {sc.prefix && <kbd className="anix-cmdk-prefix-kbd">{sc.prefix}</kbd>}
               </button>
             );
           })}
-          <span className="dsh-cmdk-stats">
+          <span className="anix-cmdk-stats">
             {onlineNodeCount} online · {allIndexedSessions.length} sessions
           </span>
         </div>
 
         {/* Results List */}
-        <div className="dsh-cmdk-list" ref={listRef} role="listbox">
+        <div className="anix-cmdk-list" ref={listRef} role="listbox">
           {renderedRows.length === 0 ? (
-            <div className="dsh-cmdk-empty">
+            <div className="anix-cmdk-empty">
               {effectiveScope === 'attention' && !queryText
                 ? 'All clear — no agents awaiting approval, unread, or busy across online nodes.'
                 : `No matches for "${queryText || rawQuery}".`}
@@ -768,7 +810,7 @@ export function CommandPaletteModal({
             renderedRows.map((row) => {
               if (row.kind === 'header') {
                 return (
-                  <div key={`hdr:${row.label}`} className="dsh-cmdk-group-hdr">
+                  <div key={`hdr:${row.label}`} className="anix-cmdk-group-hdr">
                     {row.label}
                   </div>
                 );
@@ -782,26 +824,29 @@ export function CommandPaletteModal({
                   role="option"
                   aria-selected={isSelected}
                   data-cmdk-idx={flatIndex}
-                  className={`dsh-cmdk-item${isSelected ? ' selected' : ''}`}
-                  onMouseEnter={() => setSelectedIndex(flatIndex)}
+                  className={`anix-cmdk-item${isSelected ? ' selected' : ''}`}
+                  onMouseEnter={() => {
+                    selectionFromKeyboardRef.current = false;
+                    setSelectedIndex(flatIndex);
+                  }}
                   onClick={item.onSelect}
                 >
-                  <span className="dsh-cmdk-item-ico">{item.icon}</span>
-                  <div className="dsh-cmdk-item-main">
-                    <div className="dsh-cmdk-item-top">
-                      <span className="dsh-cmdk-item-title">{item.title}</span>
-                      {item.nodeTag && <span className="dsh-cmdk-node-tag">{item.nodeTag}</span>}
+                  <span className="anix-cmdk-item-ico">{item.icon}</span>
+                  <div className="anix-cmdk-item-main">
+                    <div className="anix-cmdk-item-top">
+                      <span className="anix-cmdk-item-title">{item.title}</span>
+                      {item.nodeTag && <span className="anix-cmdk-node-tag">{item.nodeTag}</span>}
                       {item.badges?.map((b, bi) => (
-                        <span key={`${b.label}-${bi}`} className={`dsh-cmdk-badge ${b.tone}`}>
+                        <span key={`${b.label}-${bi}`} className={`anix-cmdk-badge ${b.tone}`}>
                           {b.label}
                         </span>
                       ))}
                     </div>
-                    {item.subtitle && <div className="dsh-cmdk-item-sub">{item.subtitle}</div>}
+                    {item.subtitle && <div className="anix-cmdk-item-sub">{item.subtitle}</div>}
                   </div>
-                  <div className="dsh-cmdk-item-right">
-                    {item.meta && <span className="dsh-cmdk-item-meta">{item.meta}</span>}
-                    {item.shortcut && <kbd className="dsh-cmdk-kbd">{item.shortcut}</kbd>}
+                  <div className="anix-cmdk-item-right">
+                    {item.meta && <span className="anix-cmdk-item-meta">{item.meta}</span>}
+                    {item.shortcut && <kbd className="anix-cmdk-kbd">{item.shortcut}</kbd>}
                   </div>
                 </button>
               );
@@ -810,18 +855,18 @@ export function CommandPaletteModal({
         </div>
 
         {/* Footer Hints */}
-        <div className="dsh-cmdk-footer">
+        <div className="anix-cmdk-footer">
           <span>
-            <kbd className="dsh-cmdk-kbd">↑↓</kbd> Navigate
+            <kbd className="anix-cmdk-kbd">↑↓</kbd> Navigate
           </span>
           <span>
-            <kbd className="dsh-cmdk-kbd">↵</kbd> Open
+            <kbd className="anix-cmdk-kbd">↵</kbd> Open
           </span>
           <span>
-            <kbd className="dsh-cmdk-kbd">Tab</kbd> Scope
+            <kbd className="anix-cmdk-kbd">Tab</kbd> Scope
           </span>
           <span>
-            <kbd className="dsh-cmdk-kbd">Esc</kbd> Close
+            <kbd className="anix-cmdk-kbd">Esc</kbd> Close
           </span>
         </div>
       </div>

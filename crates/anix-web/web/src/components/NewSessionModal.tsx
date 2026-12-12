@@ -19,7 +19,7 @@ interface NewSessionModalProps {
 }
 
 type ModalTab = 'new' | 'external';
-type EngineChoice = 'native' | 'agy' | 'claude' | 'codex' | 'gemini';
+type EngineChoice = 'native' | 'agy' | 'claude' | 'codex' | 'gemini' | 'dsh';
 
 const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: boolean }> = [
   { id: 'native', title: 'Native Anix', subtitle: 'WAL · Fork · Worktrees' },
@@ -27,6 +27,7 @@ const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: 
   { id: 'claude', title: 'Claude Code', subtitle: 'ACP · claude', acp: true },
   { id: 'codex', title: 'Codex CLI', subtitle: 'ACP · codex', acp: true },
   { id: 'gemini', title: 'Gemini CLI', subtitle: 'ACP · gemini', acp: true },
+  { id: 'dsh', title: 'DeepSeek Harness', subtitle: 'ACP · dsh', acp: true },
 ];
 
 export function NewSessionModal({
@@ -137,30 +138,30 @@ export function NewSessionModal({
 
   return (
     <div
-      className="dsh-modal-backdrop"
+      className="anix-modal-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="dsh-modal" role="dialog" aria-modal="true" aria-label="New Session">
-        <div className="dsh-modal-header">
-          <h2 className="dsh-modal-title">New Session</h2>
-          <button type="button" className="dsh-icon-btn" onClick={onClose} disabled={submitting}>
+      <div className="anix-modal" role="dialog" aria-modal="true" aria-label="New Session">
+        <div className="anix-modal-header">
+          <h2 className="anix-modal-title">New Session</h2>
+          <button type="button" className="anix-icon-btn" onClick={onClose} disabled={submitting}>
             <X size={16} />
           </button>
         </div>
 
-        <div className="dsh-modal-tabs">
+        <div className="anix-modal-tabs">
           <button
             type="button"
-            className={`dsh-modal-tab${tab === 'new' ? ' active' : ''}`}
+            className={`anix-modal-tab${tab === 'new' ? ' active' : ''}`}
             onClick={() => setTab('new')}
           >
             Create
           </button>
           <button
             type="button"
-            className={`dsh-modal-tab${tab === 'external' ? ' active' : ''}`}
+            className={`anix-modal-tab${tab === 'external' ? ' active' : ''}`}
             onClick={() => setTab('external')}
             disabled={host ? !host.acp_available : false}
             title={
@@ -171,7 +172,7 @@ export function NewSessionModal({
           </button>
         </div>
 
-        <div className="dsh-modal-body">
+        <div className="anix-modal-body">
           {error && (
             <div style={{ fontSize: 13, color: 'var(--dsw-alias-state-error-primary)' }}>{error}</div>
           )}
@@ -179,8 +180,8 @@ export function NewSessionModal({
           {tab === 'new' ? (
             <>
               <div>
-                <label className="dsh-field-label">Engine</label>
-                <div className="dsh-engine-grid">
+                <label className="anix-field-label">Engine</label>
+                <div className="anix-engine-grid">
                   {ENGINES.map((eng) => {
                     const disabled = Boolean(eng.acp && host && !host.acp_available);
                     return (
@@ -188,7 +189,7 @@ export function NewSessionModal({
                         key={eng.id}
                         type="button"
                         disabled={disabled}
-                        className={`dsh-engine-card${engine === eng.id ? ' active' : ''}`}
+                        className={`anix-engine-card${engine === eng.id ? ' active' : ''}`}
                         style={{ opacity: disabled ? 0.45 : 1 }}
                         onClick={() => setEngine(eng.id)}
                       >
@@ -203,10 +204,10 @@ export function NewSessionModal({
               </div>
 
               <div>
-                <label className="dsh-field-label">Workspace Directory</label>
+                <label className="anix-field-label">Workspace Directory</label>
                 <input
                   type="text"
-                  className="dsh-modal-input"
+                  className="anix-modal-input"
                   style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
                   value={cwd}
                   onChange={(e) => setCwd(e.target.value)}
@@ -216,10 +217,10 @@ export function NewSessionModal({
 
               {engine !== 'native' && (
                 <div>
-                  <label className="dsh-field-label">Resume ACP Session ID (optional)</label>
+                  <label className="anix-field-label">Resume ACP Session ID (optional)</label>
                   <input
                     type="text"
-                    className="dsh-modal-input"
+                    className="anix-modal-input"
                     style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
                     value={resumeId}
                     onChange={(e) => setResumeId(e.target.value)}
@@ -229,13 +230,13 @@ export function NewSessionModal({
               )}
 
               <div>
-                <label className="dsh-field-label">Approval Policy</label>
+                <label className="anix-field-label">Approval Policy</label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   {(['ask', 'auto', 'plan'] as const).map((p) => (
                     <button
                       key={p}
                       type="button"
-                      className="dsh-btn-ghost"
+                      className="anix-btn-ghost"
                       style={{
                         flex: 1,
                         borderColor:
@@ -256,7 +257,7 @@ export function NewSessionModal({
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
                 <button
                   type="button"
-                  className="dsh-btn-ghost"
+                  className="anix-btn-ghost"
                   onClick={onClose}
                   disabled={submitting}
                 >
@@ -264,11 +265,11 @@ export function NewSessionModal({
                 </button>
                 <button
                   type="button"
-                  className="dsh-btn-primary"
+                  className="anix-btn-primary"
                   onClick={() => void handleSubmitNew()}
                   disabled={submitting}
                 >
-                  {submitting && <Loader2 size={14} className="dsh-spin" />}
+                  {submitting && <Loader2 size={14} className="anix-spin" />}
                   <span>{engine === 'native' ? 'Create' : `Start ACP (${engine})`}</span>
                 </button>
               </div>
@@ -276,11 +277,11 @@ export function NewSessionModal({
           ) : (
             <>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <div className="dsh-search-box" style={{ flex: 1 }}>
-                  <Search size={13} className="dsh-search-icon" />
+                <div className="anix-search-box" style={{ flex: 1 }}>
+                  <Search size={13} className="anix-search-icon" />
                   <input
                     type="text"
-                    className="dsh-search-input"
+                    className="anix-search-input"
                     placeholder="Search title, workspace, or ID…"
                     value={extQuery}
                     onChange={(e) => setExtQuery(e.target.value)}
@@ -293,12 +294,13 @@ export function NewSessionModal({
                       ['agy', 'AGY'],
                       ['claude', 'Claude'],
                       ['codex', 'Codex'],
+                      ['dsh', 'DSH'],
                     ] as const
                   ).map(([val, label]) => (
                     <button
                       key={val}
                       type="button"
-                      className={`dsh-dock-tab${extSource === val ? ' active' : ''}`}
+                      className={`anix-dock-tab${extSource === val ? ' active' : ''}`}
                       onClick={() => setExtSource(val)}
                     >
                       {label}
@@ -318,7 +320,7 @@ export function NewSessionModal({
                     color: 'var(--dsw-alias-label-tertiary)',
                   }}
                 >
-                  <Loader2 size={15} className="dsh-spin" />
+                  <Loader2 size={15} className="anix-spin" />
                   <span>Discovering local agent sessions…</span>
                 </div>
               ) : filteredExternal.length === 0 ? (
@@ -338,7 +340,7 @@ export function NewSessionModal({
                     <button
                       key={`${ext.acp_profile}:${ext.id}`}
                       type="button"
-                      className="dsh-ext-item"
+                      className="anix-ext-item"
                       disabled={submitting}
                       onClick={() => void handleLoadExternal(ext)}
                     >
@@ -364,9 +366,9 @@ export function NewSessionModal({
                         </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
                           {ext.model && (
-                            <span className="dsh-import-chip">{ext.model}</span>
+                            <span className="anix-import-chip">{ext.model}</span>
                           )}
-                          <span className="dsh-acp-chip">{ext.acp_profile}</span>
+                          <span className="anix-acp-chip">{ext.acp_profile}</span>
                         </span>
                       </div>
                       <div

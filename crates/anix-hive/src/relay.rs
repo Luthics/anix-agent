@@ -99,7 +99,9 @@ impl RelayPeerInfo {
             capabilities: caps,
             labels,
             taints: self.taints.clone(),
-            is_relay: true,
+            // Relay-learned peers are reached directly via Blind-E2E `anixr://<node_id>`,
+            // never as multi-hop transit gateways for other nodes.
+            is_relay: false,
             cost_tier: 2,
             max_concurrency: 16,
             timeout_ms: 60_000,
@@ -140,8 +142,12 @@ impl RelayPeerInfo {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayFrame {
     /// Sent immediately by Relay server on WebSocket connect to prevent `node_id` spoofing.
+    /// Carries the hub's public `advertise_url` so local daemons connecting via `127.0.0.1`
+    /// automatically learn and gossip the cluster-routable Relay URL.
     Challenge {
         nonce_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advertise_url: Option<String>,
     },
     /// Authenticated post-quantum node registration proving ML-DSA-65 ownership of `cert.node_id`.
     RegisterAuth {
@@ -625,6 +631,7 @@ async fn handle_relay_socket(hub: Arc<RelayHub>, socket: WebSocket) {
     let challenge = RelayChallenge::generate();
     let _ = out_tx.try_send(RelayFrame::Challenge {
         nonce_b64: challenge.nonce_b64.clone(),
+        advertise_url: (!hub.advertise_url.trim().is_empty()).then(|| hub.advertise_url.clone()),
     });
 
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(RELAY_IDLE_TIMEOUT, ws_rx.next()).await {
@@ -841,42 +848,571 @@ pub struct RelaySelfInfo {
     pub taints: Vec<String>,
 }
 
-/// Cloneable handle used by `HiveGateway` & `TransportDispatcher` to tunnel frames via Relay.
-#[derive(Debug, Clone)]
-pub struct RelayClientHandle {
-    relay_url: String,
-    node_id: String,
-    out_tx: tokio_mpsc::UnboundedSender<RelayFrame>,
-    self_info: Arc<RwLock<RelaySelfInfo>>,
-    connected: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
-    pq_config: Option<Arc<PqServerConfig>>,
-    peer_certs: Arc<RwLock<HashMap<String, NodeCert>>>,
-    e2e_cache: Arc<RelaySessionCache>,
-    last_challenge: Arc<RwLock<Option<String>>>,
-    pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
-    client_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<RelayWsClientEvent>>>>,
+/// Maximum concurrent Relay connections per node (keeps memory tiny while providing full
+/// multi-region redundancy & automatic Tailscale-style DERP failover).
+pub const MAX_RELAY_SLOTS: usize = 6;
+
+/// Normalize a Relay hub URL into canonical form (`http://host[:port]` or `https://host[:port]`),
+/// stripping trailing slashes and `/v1/relay/ws`.
+pub fn normalize_relay_url(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_end_matches('/').to_owned();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = s.strip_suffix("/v1/relay/ws") {
+        s = stripped.trim_end_matches('/').to_owned();
+    } else if let Some(stripped) = s.strip_suffix("/v1/relay") {
+        s = stripped.trim_end_matches('/').to_owned();
+    }
+    if let Some(rest) = s.strip_prefix("ws://") {
+        s = format!("http://{rest}");
+    } else if let Some(rest) = s.strip_prefix("wss://") {
+        s = format!("https://{rest}");
+    } else if !s.contains("://") {
+        s = format!("http://{s}");
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        Some(s)
+    } else {
+        None
+    }
 }
 
-impl RelayClientHandle {
-    pub fn relay_url(&self) -> &str {
-        &self.relay_url
-    }
+/// Returns `true` when `url` is a cluster-routable (non-loopback / non-unspecified) Relay URL
+/// suitable for gossiping to remote peers.
+pub fn is_public_relay_url(url: &str) -> bool {
+    let Some(norm) = normalize_relay_url(url) else {
+        return false;
+    };
+    let after_scheme = norm.split_once("://").map(|(_, r)| r).unwrap_or(&norm);
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && lower != "localhost"
+        && lower != "127.0.0.1"
+        && lower != "0.0.0.0"
+        && lower != "::1"
+        && lower != "::"
+        && !lower.starts_with("127.")
+}
 
-    pub fn is_connected(&self) -> bool {
+/// Status summary of one Relay hub connection inside [`RelayClientHandle`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayEndpointStatus {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_url: Option<String>,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub peer_count: usize,
+}
+
+#[derive(Debug)]
+struct RelaySlot {
+    relay_url: String,
+    advertise_url: RwLock<Option<String>>,
+    out_tx: tokio_mpsc::UnboundedSender<RelayFrame>,
+    connected: AtomicBool,
+    /// Smoothed measured RTT in milliseconds (`0` = not measured yet).
+    rtt_ms: AtomicU64,
+    peers: RwLock<Vec<RelayPeerInfo>>,
+    peer_certs: RwLock<HashMap<String, NodeCert>>,
+    last_challenge: RwLock<Option<String>>,
+    shutdown: AtomicBool,
+}
+
+impl RelaySlot {
+    fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if the Relay is connected and `node_id` has an active PQ certificate in the
-    /// Relay directory (so blind-E2E HTTP/WS tunneling is available).
+    fn effective_rtt_ms(&self) -> u64 {
+        let v = self.rtt_ms.load(Ordering::Acquire);
+        if v == 0 { u64::MAX / 2 } else { v }
+    }
+
+    fn measured_rtt_ms(&self) -> Option<u64> {
+        let v = self.rtt_ms.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
+    fn record_rtt(&self, sample_ms: u64) {
+        let s = sample_ms.max(1);
+        let prev = self.rtt_ms.load(Ordering::Acquire);
+        let next = if prev == 0 {
+            s
+        } else {
+            ((prev * 7) + (s * 3)) / 10
+        };
+        self.rtt_ms.store(next.max(1), Ordering::Release);
+    }
+
+    fn advertise_url(&self) -> Option<String> {
+        self.advertise_url.read().ok().and_then(|g| g.clone())
+    }
+
+    fn matches_url(&self, canonical: &str) -> bool {
+        if self.relay_url.eq_ignore_ascii_case(canonical) {
+            return true;
+        }
+        self.advertise_url()
+            .is_some_and(|adv| adv.eq_ignore_ascii_case(canonical))
+    }
+
+    fn peer_cert(&self, node_id: &str) -> Option<NodeCert> {
+        self.peer_certs
+            .read()
+            .ok()
+            .and_then(|g| g.get(node_id).cloned())
+    }
+}
+
+#[derive(Debug)]
+struct RelayPoolContext {
+    token: Option<String>,
+    inbox_dir: PathBuf,
+    reply_inbox_dir: PathBuf,
+    wakeup: Arc<WakeSignal>,
+    directory_tx: Mutex<std_mpsc::Sender<Vec<RelayPeerInfo>>>,
+    remote_envelope_tx: Option<Mutex<std_mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>>,
+    mesh_shared: Option<Arc<MeshSharedState>>,
+}
+
+type ClientWsStreamMap = HashMap<String, (String, tokio_mpsc::UnboundedSender<RelayWsClientEvent>)>;
+type ServerWsStreamMap = HashMap<String, (String, tokio_mpsc::UnboundedSender<String>)>;
+type PeerSendLockMap = HashMap<String, Arc<Mutex<()>>>;
+
+/// Cloneable multi-Relay pool handle used by `HiveGateway` & `TransportDispatcher`.
+///
+/// Automatically maintains persistent outbound WebSocket connections to all discovered cluster
+/// Relays, measures live RTT per Relay, routes each peer through the lowest-latency connected
+/// Relay hosting that peer, and fails over instantaneously if any Relay drops.
+#[derive(Debug, Clone)]
+pub struct RelayClientHandle {
+    node_id: String,
+    slots: Arc<RwLock<Vec<Arc<RelaySlot>>>>,
+    self_info: Arc<RwLock<RelaySelfInfo>>,
+    shutdown: Arc<AtomicBool>,
+    pq_config: Option<Arc<PqServerConfig>>,
+    e2e_cache: Arc<RelaySessionCache>,
+    /// Serializes `(pick_slot_for_peer -> e2e_cache.seal_for -> slot.out_tx.send)` and failover
+    /// unpin/invalidation per peer so concurrent senders can never interleave monotonic PQ E2E
+    /// sequence numbers out-of-order.
+    peer_send_locks: Arc<Mutex<PeerSendLockMap>>,
+    /// Pins each peer to its active connected Relay slot (`peer_id -> slot.relay_url`) so
+    /// monotonic PQ E2E sequence numbers stay strictly ordered on a single WebSocket.
+    pinned_peer_slots: Arc<Mutex<HashMap<String, String>>>,
+    pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
+    client_ws_streams: Arc<Mutex<ClientWsStreamMap>>,
+    server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
+    ctx: Arc<RelayPoolContext>,
+}
+
+impl RelayClientHandle {
+    /// Primary (fastest connected, or first configured) Relay URL.
+    pub fn relay_url(&self) -> String {
+        let Ok(slots) = self.slots.read() else {
+            return String::new();
+        };
+        if let Some(best) = slots
+            .iter()
+            .filter(|s| s.is_connected())
+            .min_by_key(|s| s.effective_rtt_ms())
+        {
+            return best.relay_url.clone();
+        }
+        slots
+            .first()
+            .map(|s| s.relay_url.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.slots
+            .read()
+            .ok()
+            .is_some_and(|slots| slots.iter().any(|s| s.is_connected()))
+    }
+
+    /// Snapshot status of every Relay endpoint currently in this node's pool (ordered by RTT).
+    pub fn relay_statuses(&self) -> Vec<RelayEndpointStatus> {
+        let Ok(slots) = self.slots.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<RelayEndpointStatus> = slots
+            .iter()
+            .map(|s| RelayEndpointStatus {
+                url: s.relay_url.clone(),
+                advertise_url: s.advertise_url(),
+                connected: s.is_connected(),
+                rtt_ms: s.measured_rtt_ms(),
+                peer_count: s.peers.read().map(|p| p.len()).unwrap_or(0),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| {
+                    a.rtt_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.rtt_ms.unwrap_or(u64::MAX))
+                })
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        out
+    }
+
+    /// Return all cluster-routable (non-loopback) Relay URLs known to this pool — including
+    /// public `advertise_url`s announced by local `127.0.0.1` Relays in `Challenge` frames.
+    pub fn public_relay_urls(&self) -> Vec<String> {
+        let Ok(slots) = self.slots.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in slots.iter() {
+            for cand in [s.advertise_url(), Some(s.relay_url.clone())]
+                .into_iter()
+                .flatten()
+            {
+                if is_public_relay_url(&cand)
+                    && let Some(norm) = normalize_relay_url(&cand)
+                    && !out.iter().any(|u: &String| u.eq_ignore_ascii_case(&norm))
+                {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Dynamically add a newly discovered Relay URL to the live pool (idempotent, zero downtime).
+    /// Returns `true` if a new Relay connection slot was spawned.
+    pub fn add_relay(&self, raw_url: &str) -> bool {
+        if self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(url) = normalize_relay_url(raw_url) else {
+            return false;
+        };
+        let slot = {
+            let Ok(mut slots) = self.slots.write() else {
+                return false;
+            };
+            if slots.len() >= MAX_RELAY_SLOTS || slots.iter().any(|s| s.matches_url(&url)) {
+                return false;
+            }
+            let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<RelayFrame>();
+            let slot = Arc::new(RelaySlot {
+                relay_url: url.clone(),
+                advertise_url: RwLock::new(None),
+                out_tx,
+                connected: AtomicBool::new(false),
+                rtt_ms: AtomicU64::new(0),
+                peers: RwLock::new(Vec::new()),
+                peer_certs: RwLock::new(HashMap::new()),
+                last_challenge: RwLock::new(None),
+                shutdown: AtomicBool::new(false),
+            });
+            slots.push(Arc::clone(&slot));
+            (slot, out_rx)
+        };
+        spawn_relay_slot_worker(self.clone(), slot.0, slot.1);
+        true
+    }
+
+    /// Publish the merged union of peers across all currently connected Relay slots to `HiveGateway`.
+    fn publish_merged_directory(&self) {
+        let Ok(slots) = self.slots.read() else {
+            return;
+        };
+        // Sort connected slots fastest-first so duplicate peers prefer the lowest-RTT slot's view.
+        let mut ordered: Vec<Arc<RelaySlot>> =
+            slots.iter().filter(|s| s.is_connected()).cloned().collect();
+        ordered.sort_by_key(|s| s.effective_rtt_ms());
+
+        let mut merged: BTreeMap<String, RelayPeerInfo> = BTreeMap::new();
+        for s in ordered {
+            let Ok(list) = s.peers.read() else {
+                continue;
+            };
+            for p in list.iter() {
+                merged
+                    .entry(p.node_id.clone())
+                    .and_modify(|cur| {
+                        if cur.cert.is_none() && p.cert.is_some() {
+                            *cur = p.clone();
+                        }
+                    })
+                    .or_insert_with(|| p.clone());
+            }
+        }
+        let peers: Vec<RelayPeerInfo> = merged.into_values().collect();
+        if let Ok(tx) = self.ctx.directory_tx.lock() {
+            let _ = tx.send(peers);
+        }
+        self.ctx.wakeup.notify();
+    }
+
+    /// Returns `true` if `canonical_url` is the announced public `advertise_url` of a local
+    /// (loopback/non-public) Relay slot in this pool — used so nodes broadcast their local Relay's
+    /// public URL to peers without persisting it into their own `discovered-relays.json`.
+    pub fn is_local_alias(&self, raw_url: &str) -> bool {
+        let Some(canonical) = normalize_relay_url(raw_url) else {
+            return false;
+        };
+        self.slots.read().ok().is_some_and(|slots| {
+            slots.iter().any(|s| {
+                !is_public_relay_url(&s.relay_url)
+                    && s.advertise_url()
+                        .is_some_and(|adv| adv.eq_ignore_ascii_case(&canonical))
+            })
+        })
+    }
+
+    fn peer_send_lock(&self, peer: &str) -> Arc<Mutex<()>> {
+        if let Ok(mut locks) = self.peer_send_locks.lock() {
+            return Arc::clone(
+                locks
+                    .entry(peer.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            );
+        }
+        Arc::new(Mutex::new(()))
+    }
+
+    /// Dynamically remove and shut down a Relay slot from the live pool (e.g. when a learned
+    /// Relay's TTL expires or the user removes it from `hive.toml`).
+    pub fn remove_relay(&self, raw_url: &str) -> bool {
+        let Some(canonical) = normalize_relay_url(raw_url) else {
+            return false;
+        };
+        let removed: Vec<Arc<RelaySlot>> = {
+            let Ok(mut slots) = self.slots.write() else {
+                return false;
+            };
+            let mut evicted = Vec::new();
+            let mut i = 0;
+            while i < slots.len() {
+                if slots[i].relay_url.eq_ignore_ascii_case(&canonical) {
+                    evicted.push(slots.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            evicted
+        };
+        if removed.is_empty() {
+            return false;
+        }
+        for s in removed {
+            s.shutdown.store(true, Ordering::Release);
+            s.connected.store(false, Ordering::Release);
+            self.unpin_peers_for_slot(&s.relay_url);
+        }
+        self.publish_merged_directory();
+        true
+    }
+
+    /// Record a slot's `Challenge.advertise_url` and deduplicate if another ALREADY-CONNECTED slot
+    /// connects to the exact same Relay Hub (preferring the local loopback slot over a public
+    /// hairpin). Never retires `slot` when the duplicate candidate is not connected, so a working
+    /// fallback endpoint is never discarded in favor of an unreachable address.
+    /// Returns `true` if `slot` itself was retired as a duplicate and should disconnect.
+    fn reconcile_slot_advertise(&self, slot: &Arc<RelaySlot>, adv: &str) -> bool {
+        let changed = if let Ok(mut slot_adv) = slot.advertise_url.write() {
+            let c = slot_adv.as_deref() != Some(adv);
+            *slot_adv = Some(adv.to_owned());
+            c
+        } else {
+            false
+        };
+
+        let mut self_retired = false;
+        let mut evicted_urls: Vec<String> = Vec::new();
+        if let Ok(mut slots) = self.slots.write() {
+            let self_idx = slots.iter().position(|s| Arc::ptr_eq(s, slot));
+            let dup_idx = slots.iter().enumerate().find_map(|(i, other)| {
+                if Arc::ptr_eq(other, slot) {
+                    return None;
+                }
+                if other.relay_url.eq_ignore_ascii_case(adv)
+                    || other
+                        .advertise_url()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(adv))
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            });
+            if let (Some(si), Some(di)) = (self_idx, dup_idx) {
+                let other_connected = slots[di].is_connected();
+                let self_is_local = !is_public_relay_url(&slots[si].relay_url);
+                let dup_is_local = !is_public_relay_url(&slots[di].relay_url);
+                let remove_idx = if !other_connected {
+                    None
+                } else if self_is_local && !dup_is_local {
+                    Some(di)
+                } else {
+                    Some(si)
+                };
+                if let Some(idx) = remove_idx {
+                    let removed = slots.remove(idx);
+                    removed.shutdown.store(true, Ordering::Release);
+                    removed.connected.store(false, Ordering::Release);
+                    evicted_urls.push(removed.relay_url.clone());
+                    if idx == si {
+                        self_retired = true;
+                    }
+                }
+            }
+        }
+        for url in evicted_urls {
+            self.unpin_peers_for_slot(&url);
+        }
+        if changed || self_retired {
+            self.ctx.wakeup.notify();
+        }
+        self_retired
+    }
+
+    /// Unpin every peer pinned to `slot_url`, invalidate their outbound PQ E2E sessions under each
+    /// peer's send lock so failover establishes a fresh monotonic sequence on the new Relay, and
+    /// close both client-side and server-side WS tunnels belonging to those peers.
+    fn unpin_peers_for_slot(&self, slot_url: &str) {
+        let candidates: Vec<String> = if let Ok(pins) = self.pinned_peer_slots.lock() {
+            pins.iter()
+                .filter(|(_, u)| u.eq_ignore_ascii_case(slot_url))
+                .map(|(p, _)| p.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for peer in &candidates {
+            let lock = self.peer_send_lock(peer);
+            let _guard = lock.lock();
+            let was_still_pinned = if let Ok(mut pins) = self.pinned_peer_slots.lock() {
+                if pins
+                    .get(peer)
+                    .is_some_and(|u| u.eq_ignore_ascii_case(slot_url))
+                {
+                    pins.remove(peer);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if was_still_pinned {
+                self.e2e_cache.invalidate_peer(peer);
+                self.close_ws_tunnels_for_peer(peer);
+            }
+        }
+    }
+
+    fn close_ws_tunnels_for_peer(&self, peer: &str) {
+        if let Ok(mut map) = self.client_ws_streams.lock() {
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, (p, _))| p == peer)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some((_, tx)) = map.remove(&id) {
+                    let _ = tx.send(RelayWsClientEvent::Closed);
+                }
+            }
+        }
+        if let Ok(mut map) = self.server_ws_streams.lock() {
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, (p, _))| p == peer)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                map.remove(&id);
+            }
+        }
+    }
+
+    fn pick_slot_for_peer(&self, to_node: &str) -> Result<(Arc<RelaySlot>, NodeCert), String> {
+        let Ok(slots) = self.slots.read() else {
+            return Err("relay pool lock poisoned".to_owned());
+        };
+        let pinned_url = self
+            .pinned_peer_slots
+            .lock()
+            .ok()
+            .and_then(|pins| pins.get(to_node).cloned());
+
+        // 1. Keep using the peer's pinned connected slot so PQ E2E frames stay strictly ordered
+        //    on a single WebSocket and never trip replay protection across competing hubs.
+        if let Some(ref cur_url) = pinned_url
+            && let Some(slot) = slots
+                .iter()
+                .find(|s| s.relay_url.eq_ignore_ascii_case(cur_url) && s.is_connected())
+            && let Some(cert) = slot.peer_cert(to_node)
+        {
+            return Ok((Arc::clone(slot), cert));
+        }
+
+        // 2. Initial selection or failover: pick lowest-RTT connected slot hosting `to_node`.
+        let mut best: Option<(u64, Arc<RelaySlot>, NodeCert)> = None;
+        let mut any_connected = false;
+        for s in slots.iter() {
+            if !s.is_connected() {
+                continue;
+            }
+            any_connected = true;
+            if let Some(cert) = s.peer_cert(to_node) {
+                let rtt = s.effective_rtt_ms();
+                if best.as_ref().is_none_or(|(b_rtt, _, _)| rtt < *b_rtt) {
+                    best = Some((rtt, Arc::clone(s), cert));
+                }
+            }
+        }
+        if let Some((_, slot, cert)) = best {
+            let switched = pinned_url
+                .as_deref()
+                .is_some_and(|prev| !prev.eq_ignore_ascii_case(&slot.relay_url));
+            if let Ok(mut pins) = self.pinned_peer_slots.lock() {
+                pins.insert(to_node.to_owned(), slot.relay_url.clone());
+            }
+            if switched {
+                self.e2e_cache.invalidate_peer(to_node);
+                self.close_ws_tunnels_for_peer(to_node);
+            }
+            return Ok((slot, cert));
+        }
+        if !any_connected {
+            Err("all relays are currently disconnected".to_owned())
+        } else {
+            Err(format!(
+                "node `{to_node}` is not connected to any active relay in pool"
+            ))
+        }
+    }
+
+    /// Returns `true` if ANY connected Relay in the pool has an active PQ certificate for `node_id`.
     pub fn has_peer(&self, node_id: &str) -> bool {
-        self.is_connected()
-            && self.pq_config.is_some()
-            && self
-                .peer_certs
-                .read()
-                .ok()
-                .is_some_and(|g| g.contains_key(node_id))
+        self.pq_config.is_some()
+            && self.slots.read().ok().is_some_and(|slots| {
+                slots
+                    .iter()
+                    .any(|s| s.is_connected() && s.peer_cert(node_id).is_some())
+            })
     }
 
     pub fn clear_e2e_sessions(&self) {
@@ -884,7 +1420,7 @@ impl RelayClientHandle {
     }
 
     /// Broadcast signed `TrustRing` / `SignedCrl` / `SignedPolicy` updates to all currently
-    /// connected Relay peers over Blind-E2E `SealedTunnel`.
+    /// connected Relay peers across the pool (deduped per `node_id`) over Blind-E2E `SealedTunnel`.
     pub fn broadcast_trust_sync(
         &self,
         ring_updates: &[SignedTrustRing],
@@ -894,12 +1430,14 @@ impl RelayClientHandle {
         if !self.is_connected() || self.pq_config.is_none() {
             return;
         }
-        let peer_ids: Vec<String> = self
-            .peer_certs
-            .read()
-            .ok()
-            .map(|g| g.keys().cloned().collect())
-            .unwrap_or_default();
+        let mut peer_ids = std::collections::BTreeSet::new();
+        if let Ok(slots) = self.slots.read() {
+            for s in slots.iter().filter(|s| s.is_connected()) {
+                if let Ok(g) = s.peer_certs.read() {
+                    peer_ids.extend(g.keys().cloned());
+                }
+            }
+        }
         if peer_ids.is_empty() {
             return;
         }
@@ -918,35 +1456,21 @@ impl RelayClientHandle {
         to_node: &str,
         payload: &RelayTunnelPayload,
     ) -> Result<(), String> {
-        if !self.is_connected() {
-            return Err(format!(
-                "relay `{}` is currently disconnected",
-                self.relay_url
-            ));
-        }
         let Some(ref pq) = self.pq_config else {
             return Err(
                 "blind-E2E Relay tunnel requires enrolled Post-Quantum identity".to_owned(),
             );
         };
-        let peer_cert = self
-            .peer_certs
-            .read()
-            .ok()
-            .and_then(|g| g.get(to_node).cloned())
-            .ok_or_else(|| {
-                format!(
-                    "node `{to_node}` is not connected to relay `{}`",
-                    self.relay_url
-                )
-            })?;
         let plain =
             serde_json::to_vec(payload).map_err(|e| format!("encode relay tunnel payload: {e}"))?;
+        let lock = self.peer_send_lock(to_node);
+        let _send_guard = lock.lock();
+        let (slot, peer_cert) = self.pick_slot_for_peer(to_node)?;
         let sealed = self
             .e2e_cache
             .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
             .map_err(|e| format!("relay tunnel E2E seal failed for `{to_node}`: {e}"))?;
-        self.out_tx
+        slot.out_tx
             .send(RelayFrame::SealedTunnel {
                 from_node: self.node_id.clone(),
                 to_node: to_node.to_owned(),
@@ -1043,7 +1567,7 @@ impl RelayClientHandle {
         let stream_id = Uuid::new_v4().simple().to_string();
         let (tx, mut rx) = tokio_mpsc::unbounded_channel();
         if let Ok(mut guard) = self.client_ws_streams.lock() {
-            guard.insert(stream_id.clone(), tx);
+            guard.insert(stream_id.clone(), (to_node.to_owned(), tx));
         }
         if let Err(err) = self.send_tunnel_payload(
             to_node,
@@ -1092,49 +1616,44 @@ impl RelayClientHandle {
             }
             *slot = info.clone();
         }
-        let frame = build_register_frame(
-            &info,
-            self.pq_config.as_deref(),
-            self.last_challenge
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .as_deref(),
-        );
-        if let Some(f) = frame {
-            let _ = self.out_tx.send(f);
+        let Ok(slots) = self.slots.read() else {
+            return;
+        };
+        for s in slots.iter() {
+            let slot_adv = s.advertise_url();
+            let frame = build_register_frame(
+                &info,
+                self.pq_config.as_deref(),
+                s.last_challenge
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .as_deref(),
+                &s.relay_url,
+                slot_adv.as_deref(),
+            );
+            if let Some(f) = frame {
+                let _ = s.out_tx.send(f);
+            }
         }
     }
 
     pub fn deliver(&self, to_node: &str, envelope: MaildirEnvelope) -> Result<(), String> {
-        if !self.is_connected() {
-            return Err(format!(
-                "relay `{}` is currently disconnected",
-                self.relay_url
-            ));
-        }
         let Some(ref pq) = self.pq_config else {
             return Err(
                 "anixr:// relay delivery requires an enrolled Post-Quantum identity".into(),
             );
         };
-        let peer_cert = self
-            .peer_certs
-            .read()
-            .ok()
-            .and_then(|g| g.get(to_node).cloned())
-            .ok_or_else(|| {
-                format!(
-                    "cannot E2E-encrypt relay message to `{to_node}`: peer certificate not in relay directory"
-                )
-            })?;
         let plain = serde_json::to_vec(&envelope)
             .map_err(|e| format!("encode envelope for relay E2E: {e}"))?;
+        let lock = self.peer_send_lock(to_node);
+        let _send_guard = lock.lock();
+        let (slot, peer_cert) = self.pick_slot_for_peer(to_node)?;
         let sealed = self
             .e2e_cache
             .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
             .map_err(|e| format!("relay E2E seal failed for `{to_node}`: {e}"))?;
-        self.out_tx
+        slot.out_tx
             .send(RelayFrame::SealedDeliver {
                 from_node: self.node_id.clone(),
                 to_node: to_node.to_owned(),
@@ -1144,32 +1663,19 @@ impl RelayClientHandle {
     }
 
     pub fn reply(&self, to_node: &str, envelope: MaildirEnvelope) -> Result<(), String> {
-        if !self.is_connected() {
-            return Err(format!(
-                "relay `{}` is currently disconnected",
-                self.relay_url
-            ));
-        }
         let Some(ref pq) = self.pq_config else {
             return Err("anixr:// relay reply requires an enrolled Post-Quantum identity".into());
         };
-        let peer_cert = self
-            .peer_certs
-            .read()
-            .ok()
-            .and_then(|g| g.get(to_node).cloned())
-            .ok_or_else(|| {
-                format!(
-                    "cannot E2E-encrypt relay reply to `{to_node}`: peer certificate not in relay directory"
-                )
-            })?;
         let plain = serde_json::to_vec(&envelope)
             .map_err(|e| format!("encode reply for relay E2E: {e}"))?;
+        let lock = self.peer_send_lock(to_node);
+        let _send_guard = lock.lock();
+        let (slot, peer_cert) = self.pick_slot_for_peer(to_node)?;
         let sealed = self
             .e2e_cache
             .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
             .map_err(|e| format!("relay E2E reply seal failed for `{to_node}`: {e}"))?;
-        self.out_tx
+        slot.out_tx
             .send(RelayFrame::SealedReply {
                 from_node: self.node_id.clone(),
                 to_node: to_node.to_owned(),
@@ -1180,6 +1686,11 @@ impl RelayClientHandle {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        if let Ok(slots) = self.slots.read() {
+            for s in slots.iter() {
+                s.shutdown.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -1187,14 +1698,26 @@ fn build_register_frame(
     info: &RelaySelfInfo,
     pq_config: Option<&PqServerConfig>,
     challenge_nonce: Option<&str>,
+    slot_relay_url: &str,
+    slot_advertise_url: Option<&str>,
 ) -> Option<RelayFrame> {
     let pq = pq_config?;
     let nonce = challenge_nonce?;
     let proof = RelayRegisterProof::create(&pq.identity, &pq.cert, nonce);
+    let effective_direct = if !info.direct_reachable {
+        false
+    } else if let Some(ref adv) = info.advertise_addr
+        && !adv.trim().is_empty()
+    {
+        let relay_hint = slot_advertise_url.unwrap_or(slot_relay_url);
+        !(crate::net::is_public_endpoint(relay_hint) && !crate::net::is_public_endpoint(adv))
+    } else {
+        false
+    };
     Some(RelayFrame::RegisterAuth {
         proof: Box::new(proof),
         advertise_addr: info.advertise_addr.clone(),
-        direct_reachable: info.direct_reachable,
+        direct_reachable: effective_direct,
         capabilities: info.capabilities.clone(),
         labels: info.labels.clone(),
         taints: info.taints.clone(),
@@ -1229,7 +1752,7 @@ pub fn relay_ws_uri(raw: &str, token: Option<&str>) -> String {
     }
 }
 
-/// Start a PQ-authenticated, blind-E2E outbound WebSocket Relay client in a background thread.
+/// Start a PQ-authenticated, blind-E2E outbound WebSocket Relay pool with a single initial Relay URL.
 #[allow(clippy::too_many_arguments)]
 pub fn start_relay_client_pq(
     relay_url: String,
@@ -1243,40 +1766,71 @@ pub fn start_relay_client_pq(
     remote_envelope_tx: Option<std_mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>,
     mesh_shared: Option<Arc<MeshSharedState>>,
 ) -> RelayClientHandle {
+    start_relay_pool_pq(
+        vec![relay_url],
+        token,
+        pq_config,
+        initial_self,
+        inbox_dir,
+        reply_inbox_dir,
+        wakeup,
+        directory_tx,
+        remote_envelope_tx,
+        mesh_shared,
+    )
+}
+
+/// Start a PQ-authenticated, blind-E2E multi-Relay pool seeded with one or more Relay URLs.
+/// Additional Relays learned later via cluster gossip can be attached live via [`RelayClientHandle::add_relay`].
+#[allow(clippy::too_many_arguments)]
+pub fn start_relay_pool_pq(
+    initial_relays: Vec<String>,
+    token: Option<String>,
+    pq_config: Option<Arc<PqServerConfig>>,
+    initial_self: RelaySelfInfo,
+    inbox_dir: PathBuf,
+    reply_inbox_dir: PathBuf,
+    wakeup: Arc<WakeSignal>,
+    directory_tx: std_mpsc::Sender<Vec<RelayPeerInfo>>,
+    remote_envelope_tx: Option<std_mpsc::Sender<(VerifiedCaller, MaildirEnvelope)>>,
+    mesh_shared: Option<Arc<MeshSharedState>>,
+) -> RelayClientHandle {
     let node_id = initial_self.node_id.clone();
-    let self_info = Arc::new(RwLock::new(initial_self));
-    let connected = Arc::new(AtomicBool::new(false));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let peer_certs: Arc<RwLock<HashMap<String, NodeCert>>> = Arc::new(RwLock::new(HashMap::new()));
-    let peer_epochs: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
-    let e2e_cache = Arc::new(RelaySessionCache::new());
-    let last_challenge: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-    let pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let client_ws_streams: Arc<
-        Mutex<HashMap<String, tokio_mpsc::UnboundedSender<RelayWsClientEvent>>>,
-    > = Arc::new(Mutex::new(HashMap::new()));
-    let server_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<String>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<RelayFrame>();
-
     let handle = RelayClientHandle {
-        relay_url: relay_url.clone(),
-        node_id: node_id.clone(),
-        out_tx: out_tx.clone(),
-        self_info: Arc::clone(&self_info),
-        connected: Arc::clone(&connected),
-        shutdown: Arc::clone(&shutdown),
-        pq_config: pq_config.clone(),
-        peer_certs: Arc::clone(&peer_certs),
-        e2e_cache: Arc::clone(&e2e_cache),
-        last_challenge: Arc::clone(&last_challenge),
-        pending_http: Arc::clone(&pending_http),
-        client_ws_streams: Arc::clone(&client_ws_streams),
+        node_id,
+        slots: Arc::new(RwLock::new(Vec::new())),
+        self_info: Arc::new(RwLock::new(initial_self)),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        pq_config,
+        e2e_cache: Arc::new(RelaySessionCache::new()),
+        peer_send_locks: Arc::new(Mutex::new(HashMap::new())),
+        pinned_peer_slots: Arc::new(Mutex::new(HashMap::new())),
+        pending_http: Arc::new(Mutex::new(HashMap::new())),
+        client_ws_streams: Arc::new(Mutex::new(HashMap::new())),
+        server_ws_streams: Arc::new(Mutex::new(HashMap::new())),
+        ctx: Arc::new(RelayPoolContext {
+            token,
+            inbox_dir,
+            reply_inbox_dir,
+            wakeup,
+            directory_tx: Mutex::new(directory_tx),
+            remote_envelope_tx: remote_envelope_tx.map(Mutex::new),
+            mesh_shared,
+        }),
     };
-    let handle_bg = handle.clone();
+    for url in initial_relays {
+        handle.add_relay(&url);
+    }
+    handle
+}
 
-    let ws_uri = relay_ws_uri(&relay_url, token.as_deref());
+fn spawn_relay_slot_worker(
+    handle: RelayClientHandle,
+    slot: Arc<RelaySlot>,
+    mut out_rx: tokio_mpsc::UnboundedReceiver<RelayFrame>,
+) {
+    let node_id = handle.node_id.clone();
+    let ws_uri = relay_ws_uri(&slot.relay_url, handle.ctx.token.as_deref());
     let _ = thread::Builder::new()
         .name(format!("anix-hive-relay-{node_id}"))
         .spawn(move || {
@@ -1286,13 +1840,18 @@ pub fn start_relay_client_pq(
             else {
                 return;
             };
+            let peer_epochs: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
             rt.block_on(async move {
                 let mut backoff = Duration::from_secs(1);
-                while !shutdown.load(Ordering::Acquire) {
+                while !handle.shutdown.load(Ordering::Acquire)
+                    && !slot.shutdown.load(Ordering::Acquire)
+                {
+                    let connect_started = std::time::Instant::now();
                     match tokio_tungstenite::connect_async(&ws_uri).await {
                         Ok((ws_stream, _)) => {
                             backoff = Duration::from_secs(1);
-                            if let Ok(mut ch) = last_challenge.write() {
+                            let mut probe_sent_at = Some(connect_started);
+                            if let Ok(mut ch) = slot.last_challenge.write() {
                                 *ch = None;
                             }
                             let (mut tx, mut rx) = ws_stream.split();
@@ -1301,7 +1860,9 @@ pub fn start_relay_client_pq(
                             heartbeat.tick().await; // consume immediate tick
 
                             loop {
-                                if shutdown.load(Ordering::Acquire) {
+                                if handle.shutdown.load(Ordering::Acquire)
+                                    || slot.shutdown.load(Ordering::Acquire)
+                                {
                                     let _ = tx.send(TungMsg::Close(None)).await;
                                     break;
                                 }
@@ -1315,12 +1876,17 @@ pub fn start_relay_client_pq(
                                         }
                                     }
                                     _ = heartbeat.tick() => {
-                                        let ch = last_challenge.read().ok().and_then(|g| g.clone());
-                                        if let Ok(info) = self_info.read().map(|g| g.clone())
+                                        probe_sent_at = Some(std::time::Instant::now());
+                                        let _ = tx.send(TungMsg::Ping(Bytes::from_static(b"anix"))).await;
+                                        let ch = slot.last_challenge.read().ok().and_then(|g| g.clone());
+                                        let slot_adv = slot.advertise_url();
+                                        if let Ok(info) = handle.self_info.read().map(|g| g.clone())
                                             && let Some(reg) = build_register_frame(
                                                 &info,
-                                                pq_config.as_deref(),
+                                                handle.pq_config.as_deref(),
                                                 ch.as_deref(),
+                                                &slot.relay_url,
+                                                slot_adv.as_deref(),
                                             )
                                             && let Ok(s) = serde_json::to_string(&reg)
                                             && tx.send(TungMsg::Text(s.into())).await.is_err()
@@ -1332,6 +1898,12 @@ pub fn start_relay_client_pq(
                                         let Some(Ok(msg)) = maybe_in else { break };
                                         let text = match msg {
                                             TungMsg::Text(t) => t.to_string(),
+                                            TungMsg::Pong(_) => {
+                                                if let Some(t0) = probe_sent_at.take() {
+                                                    slot.record_rtt(t0.elapsed().as_millis() as u64);
+                                                }
+                                                continue;
+                                            }
                                             TungMsg::Close(_) => break,
                                             _ => continue,
                                         };
@@ -1339,26 +1911,39 @@ pub fn start_relay_client_pq(
                                             continue;
                                         };
                                         match frame {
-                                            RelayFrame::Challenge { nonce_b64 } => {
-                                                if let Ok(mut ch) = last_challenge.write() {
+                                            RelayFrame::Challenge { nonce_b64, advertise_url } => {
+                                                if let Some(adv) = advertise_url
+                                                    .as_deref()
+                                                    .and_then(normalize_relay_url)
+                                                    && handle.reconcile_slot_advertise(&slot, &adv)
+                                                {
+                                                    let _ = tx.send(TungMsg::Close(None)).await;
+                                                    break;
+                                                }
+                                                if let Ok(mut ch) = slot.last_challenge.write() {
                                                     *ch = Some(nonce_b64.clone());
                                                 }
-                                                if let Ok(info) = self_info.read().map(|g| g.clone())
+                                                let slot_adv = slot.advertise_url();
+                                                if let Ok(info) = handle.self_info.read().map(|g| g.clone())
                                                     && let Some(reg) = build_register_frame(
                                                         &info,
-                                                        pq_config.as_deref(),
+                                                        handle.pq_config.as_deref(),
                                                         Some(&nonce_b64),
+                                                        &slot.relay_url,
+                                                        slot_adv.as_deref(),
                                                     )
                                                     && let Ok(s) = serde_json::to_string(&reg)
                                                 {
+                                                    probe_sent_at = Some(std::time::Instant::now());
                                                     let _ = tx.send(TungMsg::Text(s.into())).await;
                                                 }
                                             }
                                             RelayFrame::Directory { peers } => {
-                                                // Mark connected only after PQ Challenge -> RegisterAuth
-                                                // has been accepted and the Hub confirmed registration.
-                                                connected.store(true, Ordering::Release);
-                                                if let Ok(mut map) = peer_certs.write() {
+                                                if let Some(t0) = probe_sent_at.take() {
+                                                    slot.record_rtt(t0.elapsed().as_millis() as u64);
+                                                }
+                                                slot.connected.store(true, Ordering::Release);
+                                                if let Ok(mut map) = slot.peer_certs.write() {
                                                     map.clear();
                                                     for p in &peers {
                                                         if let Some(ref c) = p.cert {
@@ -1372,26 +1957,23 @@ pub fn start_relay_client_pq(
                                                         if let Some(&prev) = epochs.get(&p.node_id)
                                                             && prev != p.session_epoch
                                                         {
-                                                            e2e_cache.invalidate_peer(&p.node_id);
+                                                            handle.e2e_cache.invalidate_peer(&p.node_id);
                                                         }
                                                         next_epochs.insert(p.node_id.clone(), p.session_epoch);
                                                     }
-                                                    for old_id in epochs.keys() {
-                                                        if !next_epochs.contains_key(old_id) {
-                                                            e2e_cache.invalidate_peer(old_id);
-                                                        }
-                                                    }
                                                     *epochs = next_epochs;
                                                 }
-                                                let _ = directory_tx.send(peers);
-                                                wakeup.notify();
+                                                if let Ok(mut list) = slot.peers.write() {
+                                                    *list = peers;
+                                                }
+                                                handle.publish_merged_directory();
                                             }
                                             RelayFrame::RekeyRequest { from_node, .. } => {
-                                                e2e_cache.invalidate_peer(&from_node);
+                                                handle.e2e_cache.invalidate_peer(&from_node);
                                             }
                                             RelayFrame::SealedDeliver { from_node, sealed, .. } => {
-                                                let Some(ref pq) = pq_config else { continue };
-                                                let (plain, caller) = match e2e_cache.open_from(
+                                                let Some(ref pq) = handle.pq_config else { continue };
+                                                let (plain, caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -1404,7 +1986,7 @@ pub fn start_relay_client_pq(
                                                         if msg.contains("unknown relay E2E session")
                                                             || msg.contains("expired")
                                                         {
-                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
                                                                 from_node: node_id.clone(),
                                                                 to_node: from_node,
                                                             });
@@ -1416,16 +1998,18 @@ pub fn start_relay_client_pq(
                                                     continue;
                                                 };
                                                 envelope.headers.reply_to = Some(format!("anixr-reply://{from_node}"));
-                                                if let Some(ref rtx) = remote_envelope_tx {
-                                                    let _ = rtx.send((caller, envelope));
+                                                if let Some(ref rtx_lock) = handle.ctx.remote_envelope_tx {
+                                                    if let Ok(rtx) = rtx_lock.lock() {
+                                                        let _ = rtx.send((caller, envelope));
+                                                    }
                                                 } else {
-                                                    let _ = maildir::deliver_maildir(&inbox_dir, &envelope);
+                                                    let _ = maildir::deliver_maildir(&handle.ctx.inbox_dir, &envelope);
                                                 }
-                                                wakeup.notify();
+                                                handle.ctx.wakeup.notify();
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
-                                                let Some(ref pq) = pq_config else { continue };
-                                                let (plain, _caller) = match e2e_cache.open_from(
+                                                let Some(ref pq) = handle.pq_config else { continue };
+                                                let (plain, _caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -1438,7 +2022,7 @@ pub fn start_relay_client_pq(
                                                         if msg.contains("unknown relay E2E session")
                                                             || msg.contains("expired")
                                                         {
-                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
                                                                 from_node: node_id.clone(),
                                                                 to_node: from_node,
                                                             });
@@ -1447,13 +2031,13 @@ pub fn start_relay_client_pq(
                                                     }
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
-                                                    let _ = maildir::deliver_maildir(&reply_inbox_dir, &envelope);
-                                                    wakeup.notify();
+                                                    let _ = maildir::deliver_maildir(&handle.ctx.reply_inbox_dir, &envelope);
+                                                    handle.ctx.wakeup.notify();
                                                 }
                                             }
                                             RelayFrame::SealedTunnel { from_node, sealed, .. } => {
-                                                let Some(ref pq) = pq_config else { continue };
-                                                let (plain, caller) = match e2e_cache.open_from(
+                                                let Some(ref pq) = handle.pq_config else { continue };
+                                                let (plain, caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -1466,7 +2050,7 @@ pub fn start_relay_client_pq(
                                                         if msg.contains("unknown relay E2E session")
                                                             || msg.contains("expired")
                                                         {
-                                                            let _ = out_tx.send(RelayFrame::RekeyRequest {
+                                                            let _ = slot.out_tx.send(RelayFrame::RekeyRequest {
                                                                 from_node: node_id.clone(),
                                                                 to_node: from_node,
                                                             });
@@ -1485,7 +2069,7 @@ pub fn start_relay_client_pq(
                                                         body_b64,
                                                     } => {
                                                         let body = BASE64_STD.decode(&body_b64).unwrap_or_default();
-                                                        if let Ok(mut map) = pending_http.lock()
+                                                        if let Ok(mut map) = handle.pending_http.lock()
                                                             && let Some(tx) = map.remove(&req_id)
                                                         {
                                                             let _ = tx.send(RelayHttpResponse {
@@ -1500,26 +2084,26 @@ pub fn start_relay_client_pq(
                                                         ok,
                                                         error,
                                                     } => {
-                                                        if let Ok(map) = client_ws_streams.lock()
-                                                            && let Some(tx) = map.get(&stream_id)
+                                                        if let Ok(map) = handle.client_ws_streams.lock()
+                                                            && let Some((_, tx)) = map.get(&stream_id)
                                                         {
                                                             let _ = tx.send(RelayWsClientEvent::Opened { ok, error });
                                                         }
                                                     }
                                                     RelayTunnelPayload::WsServerText { stream_id, text } => {
-                                                        if let Ok(map) = client_ws_streams.lock()
-                                                            && let Some(tx) = map.get(&stream_id)
+                                                        if let Ok(map) = handle.client_ws_streams.lock()
+                                                            && let Some((_, tx)) = map.get(&stream_id)
                                                         {
                                                             let _ = tx.send(RelayWsClientEvent::Text(text));
                                                         }
                                                     }
                                                     RelayTunnelPayload::WsClose { stream_id } => {
-                                                        if let Ok(mut map) = client_ws_streams.lock()
-                                                            && let Some(tx) = map.remove(&stream_id)
+                                                        if let Ok(mut map) = handle.client_ws_streams.lock()
+                                                            && let Some((_, tx)) = map.remove(&stream_id)
                                                         {
                                                             let _ = tx.send(RelayWsClientEvent::Closed);
                                                         }
-                                                        if let Ok(mut map) = server_ws_streams.lock() {
+                                                        if let Ok(mut map) = handle.server_ws_streams.lock() {
                                                             map.remove(&stream_id);
                                                         }
                                                     }
@@ -1530,9 +2114,9 @@ pub fn start_relay_client_pq(
                                                         headers,
                                                         body_b64,
                                                     } => {
-                                                        if let Some(ref shared) = mesh_shared {
+                                                        if let Some(ref shared) = handle.ctx.mesh_shared {
                                                             let shared_c = Arc::clone(shared);
-                                                            let h_c = handle_bg.clone();
+                                                            let h_c = handle.clone();
                                                             let from_c = from_node.clone();
                                                             tokio::spawn(async move {
                                                                 handle_incoming_tunnel_http(
@@ -1551,11 +2135,11 @@ pub fn start_relay_client_pq(
                                                         }
                                                     }
                                                     RelayTunnelPayload::WsOpen { stream_id, query } => {
-                                                        if let Some(ref shared) = mesh_shared {
+                                                        if let Some(ref shared) = handle.ctx.mesh_shared {
                                                             let shared_c = Arc::clone(shared);
-                                                            let h_c = handle_bg.clone();
+                                                            let h_c = handle.clone();
                                                             let from_c = from_node.clone();
-                                                            let srv_map = Arc::clone(&server_ws_streams);
+                                                            let srv_map = Arc::clone(&handle.server_ws_streams);
                                                             tokio::spawn(async move {
                                                                 handle_incoming_tunnel_ws(
                                                                     shared_c,
@@ -1571,8 +2155,8 @@ pub fn start_relay_client_pq(
                                                         }
                                                     }
                                                     RelayTunnelPayload::WsClientText { stream_id, text } => {
-                                                        if let Ok(map) = server_ws_streams.lock()
-                                                            && let Some(tx) = map.get(&stream_id)
+                                                        if let Ok(map) = handle.server_ws_streams.lock()
+                                                            && let Some((_, tx)) = map.get(&stream_id)
                                                         {
                                                             let _ = tx.send(text);
                                                         }
@@ -1586,7 +2170,7 @@ pub fn start_relay_client_pq(
                                                             && let Ok(true) = pq.verifier.update_trust_ring(&ring_updates)
                                                         {
                                                             let chain = pq.verifier.trust_chain();
-                                                            if let Some(ref shared) = mesh_shared
+                                                            if let Some(ref shared) = handle.ctx.mesh_shared
                                                                 && let Some(store) = shared.identity_store()
                                                             {
                                                                 let _ = store.save_trust_chain(&chain);
@@ -1598,7 +2182,7 @@ pub fn start_relay_client_pq(
                                                         if let Some(c) = crl
                                                             && let Ok(true) = pq.verifier.update_crl(c.clone())
                                                         {
-                                                            if let Some(ref shared) = mesh_shared
+                                                            if let Some(ref shared) = handle.ctx.mesh_shared
                                                                 && let Some(store) = shared.identity_store()
                                                             {
                                                                 let _ = store.save_crl(&c);
@@ -1610,7 +2194,7 @@ pub fn start_relay_client_pq(
                                                         if let Some(p) = policy
                                                             && let Ok(true) = pq.verifier.update_policy(p.clone())
                                                         {
-                                                            if let Some(ref shared) = mesh_shared {
+                                                            if let Some(ref shared) = handle.ctx.mesh_shared {
                                                                 if let Some(store) = shared.identity_store() {
                                                                     let _ = store.save_policy(&p);
                                                                 }
@@ -1624,11 +2208,11 @@ pub fn start_relay_client_pq(
                                                 }
                                             }
                                             RelayFrame::EnrollForward { req_id, request } => {
-                                                let (status, body) = if let Some(ref shared) = mesh_shared {
+                                                let (status, body) = if let Some(ref shared) = handle.ctx.mesh_shared {
                                                     if let Some(auth_arc) = shared.admin_authority() {
                                                         let res = {
                                                             let Ok(mut auth) = auth_arc.lock() else {
-                                                                let _ = out_tx.send(RelayFrame::EnrollReply {
+                                                                let _ = slot.out_tx.send(RelayFrame::EnrollReply {
                                                                     req_id,
                                                                     status: 500,
                                                                     body: r#"{"ok":false,"error":"admin lock poisoned"}"#.into(),
@@ -1675,7 +2259,7 @@ pub fn start_relay_client_pq(
                                                         r#"{"ok":false,"error":"mesh state unavailable"}"#.into(),
                                                     )
                                                 };
-                                                let _ = out_tx.send(RelayFrame::EnrollReply {
+                                                let _ = slot.out_tx.send(RelayFrame::EnrollReply {
                                                     req_id,
                                                     status,
                                                     body,
@@ -1688,36 +2272,46 @@ pub fn start_relay_client_pq(
                                     }
                                 }
                             }
-                            connected.store(false, Ordering::Release);
-                            if let Ok(mut map) = pending_http.lock() {
-                                map.clear();
+                            slot.connected.store(false, Ordering::Release);
+                            if let Ok(mut list) = slot.peers.write() {
+                                list.clear();
                             }
-                            if let Ok(mut map) = client_ws_streams.lock() {
-                                for (_, tx) in map.drain() {
-                                    let _ = tx.send(RelayWsClientEvent::Closed);
+                            if let Ok(mut certs) = slot.peer_certs.write() {
+                                certs.clear();
+                            }
+                            handle.unpin_peers_for_slot(&slot.relay_url);
+                            handle.publish_merged_directory();
+                            if !handle.is_connected() {
+                                if let Ok(mut map) = handle.pending_http.lock() {
+                                    map.clear();
                                 }
-                            }
-                            if let Ok(mut map) = server_ws_streams.lock() {
-                                map.clear();
+                                if let Ok(mut map) = handle.client_ws_streams.lock() {
+                                    for (_, (_, tx)) in map.drain() {
+                                        let _ = tx.send(RelayWsClientEvent::Closed);
+                                    }
+                                }
+                                if let Ok(mut map) = handle.server_ws_streams.lock() {
+                                    map.clear();
+                                }
                             }
                         }
                         Err(_) => {
-                            connected.store(false, Ordering::Release);
-                            if let Ok(mut map) = pending_http.lock() {
-                                map.clear();
-                            }
-                            if let Ok(mut map) = client_ws_streams.lock() {
-                                for (_, tx) in map.drain() {
-                                    let _ = tx.send(RelayWsClientEvent::Closed);
+                            let was_connected = slot.connected.swap(false, Ordering::AcqRel);
+                            if was_connected {
+                                if let Ok(mut list) = slot.peers.write() {
+                                    list.clear();
                                 }
-                            }
-                            if let Ok(mut map) = server_ws_streams.lock() {
-                                map.clear();
+                                if let Ok(mut certs) = slot.peer_certs.write() {
+                                    certs.clear();
+                                }
+                                handle.publish_merged_directory();
                             }
                         }
                     }
 
-                    if shutdown.load(Ordering::Acquire) {
+                    if handle.shutdown.load(Ordering::Acquire)
+                        || slot.shutdown.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     tokio::time::sleep(backoff).await;
@@ -1725,8 +2319,6 @@ pub fn start_relay_client_pq(
                 }
             });
         });
-
-    handle
 }
 
 fn now_unix_sec() -> u64 {
@@ -1913,7 +2505,7 @@ async fn handle_incoming_tunnel_ws(
     caller: VerifiedCaller,
     stream_id: String,
     query: String,
-    server_ws_streams: Arc<Mutex<HashMap<String, tokio_mpsc::UnboundedSender<String>>>>,
+    server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
 ) {
     let send_open_err = |msg: String| {
         let _ = relay.send_tunnel_payload(
@@ -1963,7 +2555,7 @@ async fn handle_incoming_tunnel_ws(
 
     let (client_tx, mut client_rx) = tokio_mpsc::unbounded_channel::<String>();
     if let Ok(mut map) = server_ws_streams.lock() {
-        map.insert(stream_id.clone(), client_tx);
+        map.insert(stream_id.clone(), (from_node.clone(), client_tx));
     }
     if relay
         .send_tunnel_payload(
@@ -2122,5 +2714,27 @@ mod tests {
         );
         assert!(rx_a2.try_recv().is_ok());
         assert!(rx_b.try_recv().is_ok());
+    }
+
+    #[test]
+    fn normalize_and_public_relay_url_rules() {
+        assert_eq!(
+            normalize_relay_url("ws://anix.agent.1e8d.com/v1/relay/ws/").as_deref(),
+            Some("http://anix.agent.1e8d.com")
+        );
+        assert_eq!(
+            normalize_relay_url("https://relay.example.com/v1/relay/").as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            normalize_relay_url("http://49.234.221.216:39777/").as_deref(),
+            Some("http://49.234.221.216:39777")
+        );
+        assert!(is_public_relay_url("http://anix.agent.1e8d.com"));
+        assert!(is_public_relay_url("http://49.234.221.216:39777"));
+        assert!(!is_public_relay_url("http://127.0.0.1:39777"));
+        assert!(!is_public_relay_url("http://localhost:39777"));
+        assert!(!is_public_relay_url("http://0.0.0.0:39777"));
+        assert!(!is_public_relay_url("http://[::1]:39777"));
     }
 }

@@ -313,9 +313,15 @@ pub fn is_light_iot_peer(
         .any(|c| c == &desc_cap || c == &tool_cap)
 }
 
+fn is_measured_peer_latency(ewma_latency_ms: f64, successes: u64) -> bool {
+    ewma_latency_ms > 0.0 && (successes > 0 || (ewma_latency_ms - 500.0).abs() > 0.5)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ingest_topology(
     topo: RemoteTopology,
     local_node_id: Option<&str>,
+    measured_rtt_ms: Option<f64>,
     nodes: &mut BTreeMap<String, MeshNode>,
     edges: &mut BTreeMap<(String, String), MeshEdge>,
     events: &mut Vec<MeshEvent>,
@@ -331,6 +337,17 @@ fn ingest_topology(
 
     let adv_clean = strip_mesh_scheme(&topo.advertise).to_string();
     let existing_stats = nodes.get(&gw_id).cloned();
+    let resolved_latency = measured_rtt_ms
+        .filter(|v| *v > 0.0)
+        .or_else(|| existing_stats.as_ref().and_then(|n| n.ewma_latency_ms));
+
+    if let (Some(rtt), Some(loc)) = (measured_rtt_ms.filter(|v| *v > 0.0), local_node_id)
+        && loc != gw_id
+        && let Some(edge) = edges.get_mut(&(loc.to_owned(), gw_id.clone()))
+        && !is_measured_peer_latency(edge.ewma_latency_ms, edge.successes)
+    {
+        edge.ewma_latency_ms = rtt;
+    }
 
     nodes.insert(
         gw_id.clone(),
@@ -363,7 +380,7 @@ fn ingest_topology(
             cost_tier: existing_stats.as_ref().and_then(|n| n.cost_tier),
             successes: existing_stats.as_ref().map_or(0, |n| n.successes),
             failures: existing_stats.as_ref().map_or(0, |n| n.failures),
-            ewma_latency_ms: existing_stats.as_ref().and_then(|n| n.ewma_latency_ms),
+            ewma_latency_ms: resolved_latency,
             pheromones: existing_stats.map(|n| n.pheromones).unwrap_or_default(),
         },
     );
@@ -404,7 +421,11 @@ fn ingest_topology(
                 dynamic: peer.dynamic,
                 enabled: peer.enabled,
                 inflight: peer.inflight,
-                ewma_latency_ms: peer.ewma_latency_ms,
+                ewma_latency_ms: if is_measured_peer_latency(peer.ewma_latency_ms, peer.successes) {
+                    peer.ewma_latency_ms
+                } else {
+                    0.0
+                },
                 successes: peer.successes,
                 failures: peer.failures,
                 pheromone_avg: ph_avg,
@@ -428,9 +449,13 @@ fn ingest_topology(
                 queue.push_back(next_addr);
             }
             // Merge link metrics onto an already-discovered gateway or insert a placeholder.
+            let peer_measured_lat = is_measured_peer_latency(peer.ewma_latency_ms, peer.successes)
+                .then_some(peer.ewma_latency_ms);
             if let Some(existing) = nodes.get_mut(&peer.id) {
-                if existing.ewma_latency_ms.is_none() && peer.ewma_latency_ms > 0.0 {
-                    existing.ewma_latency_ms = Some(peer.ewma_latency_ms);
+                if existing.ewma_latency_ms.is_none()
+                    && let Some(lat) = peer_measured_lat
+                {
+                    existing.ewma_latency_ms = Some(lat);
                 }
                 existing.successes = existing.successes.max(peer.successes);
                 existing.failures = existing.failures.max(peer.failures);
@@ -469,7 +494,7 @@ fn ingest_topology(
                         cost_tier: Some(peer.cost_tier),
                         successes: peer.successes,
                         failures: peer.failures,
-                        ewma_latency_ms: Some(peer.ewma_latency_ms),
+                        ewma_latency_ms: peer_measured_lat,
                         pheromones: peer.pheromones.clone(),
                     },
                 );
@@ -479,6 +504,8 @@ fn ingest_topology(
             .is_some_and(|existing| existing.kind == "gateway")
         {
             let kind = classify_local_peer(&peer.id, &peer.capabilities);
+            let peer_measured_lat = is_measured_peer_latency(peer.ewma_latency_ms, peer.successes)
+                .then_some(peer.ewma_latency_ms);
             nodes.insert(
                 peer.id.clone(),
                 MeshNode {
@@ -502,7 +529,7 @@ fn ingest_topology(
                     cost_tier: Some(peer.cost_tier),
                     successes: peer.successes,
                     failures: peer.failures,
-                    ewma_latency_ms: Some(peer.ewma_latency_ms),
+                    ewma_latency_ms: peer_measured_lat,
                     pheromones: peer.pheromones.clone(),
                 },
             );
@@ -564,6 +591,7 @@ pub fn crawl_mesh_from_shared(
     ingest_topology(
         RemoteTopology::from(local_topo),
         Some(&local_id),
+        None,
         &mut nodes,
         &mut edges,
         &mut events,
@@ -697,6 +725,7 @@ fn crawl_queue(
             if !relay.has_peer(peer_id) {
                 continue;
             }
+            let probe_started = std::time::Instant::now();
             match relay
                 .fetch_topology_blocking(peer_id, Duration::from_secs(3))
                 .and_then(|body| {
@@ -704,10 +733,12 @@ fn crawl_queue(
                         .map_err(|e| format!("invalid relay topology JSON from `{peer_id}`: {e}"))
                 }) {
                 Ok(topo) => {
+                    let rtt_ms = (probe_started.elapsed().as_secs_f64() * 1000.0).max(0.5);
                     *gateways_crawled += 1;
                     ingest_topology(
                         topo,
                         local_node_id,
+                        Some(rtt_ms),
                         nodes,
                         edges,
                         events,
@@ -729,12 +760,15 @@ fn crawl_queue(
             }
             continue;
         }
+        let probe_started = std::time::Instant::now();
         match fetch_node_topology(&host_port, token, pq_cfg, pq_pool) {
             Ok(NodeFetch::Full(topo)) => {
+                let rtt_ms = (probe_started.elapsed().as_secs_f64() * 1000.0).max(0.5);
                 *gateways_crawled += 1;
                 ingest_topology(
                     topo,
                     local_node_id,
+                    Some(rtt_ms),
                     nodes,
                     edges,
                     events,
@@ -743,6 +777,7 @@ fn crawl_queue(
                 );
             }
             Ok(NodeFetch::HealthOnly(h)) => {
+                let rtt_ms = (probe_started.elapsed().as_secs_f64() * 1000.0).max(0.5);
                 *gateways_crawled += 1;
                 let gw_id = h.node_id.clone();
                 let adv = if h.advertise.is_empty() {
@@ -773,7 +808,7 @@ fn crawl_queue(
                         cost_tier: None,
                         successes: 0,
                         failures: 0,
-                        ewma_latency_ms: None,
+                        ewma_latency_ms: Some(rtt_ms),
                         pheromones: BTreeMap::new(),
                     },
                 );
@@ -1136,6 +1171,7 @@ mod tests {
                 recent_events: Vec::new(),
             },
             Some("luthicszhao-mb3"),
+            None,
             &mut nodes,
             &mut edges,
             &mut events,
@@ -1176,6 +1212,7 @@ mod tests {
                 recent_events: Vec::new(),
             },
             Some("luthicszhao-mb3"),
+            None,
             &mut nodes,
             &mut edges,
             &mut events,
@@ -1250,6 +1287,7 @@ mod tests {
                 recent_events: Vec::new(),
             },
             Some("luthicszhao-mb3"),
+            None,
             &mut nodes,
             &mut edges,
             &mut events,
@@ -1266,5 +1304,101 @@ mod tests {
             !queue.iter().any(|q| q == "anixr://esp32-s3"),
             "light IoT node should not be queued for HTTP /v1/topology crawl"
         );
+    }
+
+    #[test]
+    fn unmeasured_500ms_prior_is_hidden_while_real_crawl_rtt_is_recorded() {
+        let mut nodes = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        // Local gateway sees peer-b with router's synthetic 500ms prior (successes == 0).
+        ingest_topology(
+            RemoteTopology {
+                node_id: "node-a".into(),
+                advertise: "100.64.0.1:19001".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                uptime_ms: 1000,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: vec![RemotePeerView {
+                    id: "node-b".into(),
+                    endpoint: "anixh://100.64.0.2:19001".into(),
+                    scheme: "anixh".into(),
+                    capabilities: vec!["spawn.agent".into()],
+                    labels: BTreeMap::new(),
+                    taints: Vec::new(),
+                    dynamic: true,
+                    enabled: true,
+                    cost_tier: 1,
+                    inflight: 0,
+                    ewma_latency_ms: 500.0,
+                    successes: 0,
+                    failures: 0,
+                    pheromones: BTreeMap::new(),
+                }],
+                recent_events: Vec::new(),
+            },
+            Some("node-a"),
+            None,
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        let b_before = nodes.get("node-b").expect("node-b present");
+        assert_eq!(
+            b_before.ewma_latency_ms, None,
+            "synthetic 500ms router prior must not leak into MeshNode"
+        );
+        let edge_before = edges
+            .get(&("node-a".to_owned(), "node-b".to_owned()))
+            .expect("edge present");
+        assert_eq!(
+            edge_before.ewma_latency_ms, 0.0,
+            "synthetic 500ms router prior must not leak into MeshEdge"
+        );
+
+        // Now crawler fetches node-b's topology with measured RTT = 23.0ms.
+        ingest_topology(
+            RemoteTopology {
+                node_id: "node-b".into(),
+                advertise: "100.64.0.2:19001".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                uptime_ms: 500,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: Vec::new(),
+                recent_events: Vec::new(),
+            },
+            Some("node-a"),
+            Some(23.0),
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        let b_after = nodes.get("node-b").expect("node-b present");
+        assert_eq!(b_after.ewma_latency_ms, Some(23.0));
+        let edge_after = edges
+            .get(&("node-a".to_owned(), "node-b".to_owned()))
+            .expect("edge present");
+        assert_eq!(edge_after.ewma_latency_ms, 23.0);
     }
 }

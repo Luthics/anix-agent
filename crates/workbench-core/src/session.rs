@@ -103,10 +103,101 @@ impl SessionMeta {
 /// Maximum Unicode scalar characters stored in `SessionMeta::last_preview`.
 pub const MAX_REPLY_PREVIEW_CHARS: usize = 140;
 
+/// Replace Markdown links `[label](url)` and images `![alt](url)` with their visible `label`/`alt`.
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_br) = rest.find('[') {
+        let is_img = open_br > 0 && rest.as_bytes()[open_br - 1] == b'!';
+        let prefix_end = if is_img { open_br - 1 } else { open_br };
+        out.push_str(&rest[..prefix_end]);
+        let after_open = &rest[open_br + 1..];
+        let Some(close_br) = after_open.find(']') else {
+            out.push_str(&rest[prefix_end..]);
+            return out;
+        };
+        let label = &after_open[..close_br];
+        let after_br = &after_open[close_br + 1..];
+        if let Some(after_paren) = after_br.strip_prefix('(') {
+            // Find matching closing `)` (allowing simple balanced parens in URLs).
+            let mut depth = 1usize;
+            let mut close_paren = None;
+            for (idx, ch) in after_paren.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_paren = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(cp) = close_paren {
+                if !label.trim().is_empty() {
+                    out.push_str(label.trim());
+                }
+                rest = &after_paren[cp + 1..];
+                continue;
+            }
+        }
+        // Not a valid `[label](url)` link: keep original `[` and advance.
+        if is_img {
+            out.push('!');
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_markdown_rule_or_table_sep(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| matches!(c, '-' | '*' | '_' | ' ')) && trimmed.len() >= 3 {
+        return true;
+    }
+    if trimmed.contains('|')
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_list_marker(s: &str) -> &str {
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim_start();
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')') {
+        let after = &s[i + 1..];
+        if after.starts_with(' ') || after.starts_with('\t') {
+            return after.trim_start();
+        }
+    }
+    s
+}
+
 /// Compress raw assistant markdown/text into a clean, single-line bounded preview (`<= 140` chars)
 /// suitable for Priority Triage cards without inflating `meta.json` or doing WAL scans on list.
 pub fn summarize_reply_preview(raw: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut prose_parts: Vec<String> = Vec::new();
+    let mut table_parts: Vec<String> = Vec::new();
     let mut total_chars = 0usize;
     let mut in_fence = false;
 
@@ -116,26 +207,58 @@ pub fn summarize_reply_preview(raw: &str) -> Option<String> {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence || trimmed.is_empty() {
+        if in_fence || is_markdown_rule_or_table_sep(trimmed) {
+            continue;
+        }
+        // Handle Markdown table rows separately so prose isn't polluted by `| col | col |`.
+        if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+            if table_parts.len() < 3 {
+                let cells: Vec<String> = trimmed
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| {
+                        let c = strip_markdown_links(c.trim());
+                        c.replace("**", "")
+                            .replace("__", "")
+                            .replace("~~", "")
+                            .replace('`', "")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if !cells.is_empty() {
+                    table_parts.push(cells.join(" · "));
+                }
+            }
             continue;
         }
         // Strip common leading markdown block markers (`#`, `>`, `- `, `* `, `1. `).
-        let mut s = trimmed.trim_start_matches(['#', '>', ' ', '\t']);
-        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-            s = rest.trim_start();
-        }
-        let cleaned = s.replace("**", "").replace('`', "");
+        let s = trimmed.trim_start_matches(['#', '>', ' ', '\t']);
+        let s = strip_list_marker(s);
+        let unlinked = strip_markdown_links(s);
+        let cleaned = unlinked
+            .replace("**", "")
+            .replace("__", "")
+            .replace("~~", "")
+            .replace('`', "");
         let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() {
             continue;
         }
         total_chars += collapsed.chars().count() + 1;
-        parts.push(collapsed);
+        prose_parts.push(collapsed);
         if total_chars > MAX_REPLY_PREVIEW_CHARS + 16 {
             break;
         }
     }
 
+    let parts = if !prose_parts.is_empty() {
+        prose_parts
+    } else {
+        table_parts
+    };
     if parts.is_empty() {
         return None;
     }
@@ -147,6 +270,90 @@ pub fn summarize_reply_preview(raw: &str) -> Option<String> {
         let truncated: String = joined.chars().take(MAX_REPLY_PREVIEW_CHARS - 1).collect();
         Some(format!("{}…", truncated.trim_end()))
     }
+}
+
+/// Fast O(1) bounded tail reader for `timeline.jsonl` used to lazily backfill `last_preview`
+/// once for pre-v0.0.16 persisted sessions without loading full multi-megabyte journals.
+fn extract_last_preview_from_timeline_journal(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 64 * 1024;
+
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+
+    // Reconstruct the latest AssistantMessage text from the tail patch stream.
+    let mut assistant_texts: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut assistant_order: Vec<String> = Vec::new();
+    let mut lines = text.lines();
+    if start > 0 {
+        // Discard possibly partial first line when seeking into the middle of the file.
+        let _ = lines.next();
+    }
+    for raw_line in lines {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(patch) = serde_json::from_str::<workbench_proto::timeline::TimelinePatch>(trimmed)
+        else {
+            continue;
+        };
+        match patch {
+            workbench_proto::timeline::TimelinePatch::Append { item } => {
+                if let workbench_proto::timeline::TimelineItemKind::AssistantMessage {
+                    text, ..
+                } = item.kind
+                {
+                    if !assistant_texts.contains_key(&item.id) {
+                        assistant_order.push(item.id.clone());
+                    }
+                    assistant_texts.insert(item.id, text);
+                }
+            }
+            workbench_proto::timeline::TimelinePatch::AppendDelta {
+                id,
+                field: workbench_proto::timeline::DeltaField::AssistantText,
+                delta,
+                ..
+            } => {
+                if let Some(buf) = assistant_texts.get_mut(&id) {
+                    buf.push_str(&delta);
+                }
+            }
+            workbench_proto::timeline::TimelinePatch::Reset { items, .. } => {
+                assistant_texts.clear();
+                assistant_order.clear();
+                for item in items {
+                    if let workbench_proto::timeline::TimelineItemKind::AssistantMessage {
+                        text,
+                        ..
+                    } = item.kind
+                    {
+                        assistant_order.push(item.id.clone());
+                        assistant_texts.insert(item.id, text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assistant_order.into_iter().rev().find_map(|id| {
+        assistant_texts
+            .get(&id)
+            .and_then(|t| summarize_reply_preview(t))
+    })
 }
 
 /// Lightweight provider descriptor returned by `anix models --json` (zero API keys or config parsing).
@@ -939,6 +1146,29 @@ fn read_sessions_in_dir(
                 meta.last_context_max_tokens = Some(ctx.max_tokens);
             }
         }
+        if let Some(ref existing) = meta.last_preview {
+            if existing.contains("](") || existing.contains("| ") {
+                let cleaned = summarize_reply_preview(existing);
+                if cleaned.is_some() && cleaned.as_deref() != Some(existing.as_str()) {
+                    meta.last_preview = cleaned;
+                }
+            }
+        } else {
+            let backfilled = extract_last_preview_from_timeline_journal(
+                &dir.join(crate::workbench::timeline::TIMELINE_JOURNAL_FILE),
+            )
+            .or_else(|| {
+                if wal_bytes > 0 {
+                    crate::wal_view::load_last_assistant_reply(&meta.active_wal, meta.active_leaf)
+                        .and_then(|s| summarize_reply_preview(&s))
+                } else {
+                    None
+                }
+            });
+            if backfilled.is_some() {
+                meta.last_preview = backfilled;
+            }
+        }
         let project_label = meta
             .cwd
             .file_name()
@@ -1047,7 +1277,116 @@ struct BridgeLogSummary {
     model: Option<String>,
     context: Option<anix_proto::trace::ContextWatermark>,
     context_ts: Option<String>,
+    usage: Option<anix_proto::provider::TokenUsage>,
     turn_count: usize,
+}
+
+/// Parse an ACP/vendor `usage` JSON payload into normalized inclusive-input `TokenUsage`.
+pub fn parse_acp_usage_value(v: &serde_json::Value) -> Option<anix_proto::provider::TokenUsage> {
+    let raw_input = v
+        .get("inputTokens")
+        .or_else(|| v.get("input_tokens"))
+        .or_else(|| v.get("promptTokens"))
+        .or_else(|| v.get("prompt_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output = v
+        .get("outputTokens")
+        .or_else(|| v.get("output_tokens"))
+        .or_else(|| v.get("completionTokens"))
+        .or_else(|| v.get("completion_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cached = v
+        .get("cachedReadTokens")
+        .or_else(|| v.get("cached_tokens"))
+        .or_else(|| v.get("cached_input_tokens"))
+        .or_else(|| v.get("cache_read_input_tokens"))
+        .or_else(|| v.get("cacheReadTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0);
+    let cache_write = v
+        .get("cachedWriteTokens")
+        .or_else(|| v.get("cache_write_tokens"))
+        .or_else(|| v.get("cache_creation_input_tokens"))
+        .or_else(|| v.get("cache_write_input_tokens"))
+        .or_else(|| v.get("cacheWriteTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0);
+    let reasoning = v
+        .get("thoughtTokens")
+        .or_else(|| v.get("thoughtsTokens"))
+        .or_else(|| v.get("reasoning_tokens"))
+        .or_else(|| v.get("reasoning_output_tokens"))
+        .or_else(|| {
+            v.get("output_tokens_details").and_then(|d| {
+                d.get("thinking_tokens")
+                    .or_else(|| d.get("reasoning_tokens"))
+            })
+        })
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0);
+    let total_tokens = v
+        .get("totalTokens")
+        .or_else(|| v.get("total_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0);
+    let cost = v.get("cost").and_then(|c| {
+        if let Some(n) = c.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+            return Some(n);
+        }
+        let obj = c.as_object()?;
+        if let Some(cur) = obj.get("currency").and_then(serde_json::Value::as_str)
+            && !cur.trim().is_empty()
+            && !cur.eq_ignore_ascii_case("USD")
+        {
+            return None;
+        }
+        obj.get("amount")
+            .or_else(|| obj.get("usd"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+    });
+
+    if raw_input == 0 && output == 0 && cached.is_none() && reasoning.is_none() && cost.is_none() {
+        return None;
+    }
+
+    let cached_sum = cached.unwrap_or(0).saturating_add(cache_write.unwrap_or(0));
+    let input_is_exclusive = if cached_sum == 0 {
+        false
+    } else if raw_input < cached_sum {
+        true
+    } else if let Some(total) = total_tokens {
+        let thought = reasoning.unwrap_or(0);
+        let excl_base = raw_input.saturating_add(cached_sum).saturating_add(output);
+        let incl_base = raw_input.saturating_add(output);
+        let dist_excl = total
+            .abs_diff(excl_base)
+            .min(total.abs_diff(excl_base.saturating_add(thought)));
+        let dist_incl = total
+            .abs_diff(incl_base)
+            .min(total.abs_diff(incl_base.saturating_add(thought)));
+        dist_excl < dist_incl
+    } else {
+        // Anthropic-style `cache_read_input_tokens` / `cache_creation_input_tokens` are always
+        // reported exclusively outside `input_tokens`.
+        v.get("cache_read_input_tokens").is_some() || v.get("cache_creation_input_tokens").is_some()
+    };
+    let input = if input_is_exclusive {
+        raw_input.saturating_add(cached_sum)
+    } else {
+        raw_input
+    };
+
+    Some(anix_proto::provider::TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        cost,
+    })
 }
 
 fn inspect_acp_bridge_log(path: &Path) -> BridgeLogSummary {
@@ -1055,6 +1394,8 @@ fn inspect_acp_bridge_log(path: &Path) -> BridgeLogSummary {
     let Ok(file) = fs::File::open(path) else {
         return out;
     };
+    let mut acc_usage = anix_proto::provider::TokenUsage::default();
+    let mut has_usage = false;
     let reader = io::BufReader::new(file);
     for line in io::BufRead::lines(reader).map_while(Result::ok) {
         let trimmed = line.trim();
@@ -1088,11 +1429,26 @@ fn inspect_acp_bridge_log(path: &Path) -> BridgeLogSummary {
                         .map(ToOwned::to_owned);
                 }
             }
-            Some("prompt_start" | "prompt_done" | "turn_end") => {
+            Some("prompt_done") => {
+                out.turn_count = out.turn_count.saturating_add(1);
+                if let Some(m) = v.get("model").and_then(serde_json::Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    out.model = Some(m.trim().to_owned());
+                }
+                if let Some(u) = v.get("usage").and_then(parse_acp_usage_value) {
+                    acc_usage.add_assign(&u);
+                    has_usage = true;
+                }
+            }
+            Some("prompt_start" | "turn_end") => {
                 out.turn_count = out.turn_count.saturating_add(1);
             }
             _ => {}
         }
+    }
+    if has_usage {
+        out.usage = Some(acc_usage);
     }
     out
 }
@@ -1129,6 +1485,15 @@ pub fn infer_acp_context_window(acp_profile: &str, model: Option<&str>) -> Optio
         }
         return Some(200_000);
     }
+    if m.starts_with("gpt-6") || m.contains("/gpt-6") {
+        return Some(475_000);
+    }
+    if m.starts_with("gpt-5") || m.contains("/gpt-5") || m.contains("codex") {
+        return Some(400_000);
+    }
+    if m.starts_with("deepseek-") || m.contains("/deepseek-") {
+        return Some(131_072);
+    }
     if acp_profile.eq_ignore_ascii_case("agy") && m.is_empty() {
         return None;
     }
@@ -1151,6 +1516,7 @@ pub fn inspect_acp_session_telemetry(
 
     out.model = bridge.model.clone();
     out.context = bridge.context;
+    out.usage = bridge.usage;
     out.turn_count = bridge.turn_count;
 
     if acp_profile.eq_ignore_ascii_case("agy")
@@ -1264,6 +1630,212 @@ pub fn inspect_acp_session_telemetry(
                     max_tokens: max_toks,
                 });
             }
+        }
+    } else if acp_profile.eq_ignore_ascii_case("dsh")
+        && let Some(conv_id) = acp_session_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let tel = crate::import::inspect_dsh_session_telemetry(home_dir, conv_id);
+        if out.model.is_none() && tel.model.is_some() {
+            out.model = tel.model;
+        }
+        if out.effort.is_none() && tel.effort.is_some() {
+            out.effort = tel.effort;
+        }
+        if tel.turn_count > out.turn_count {
+            out.turn_count = tel.turn_count;
+        }
+        if tel.input_tokens > 0 || tel.output_tokens > 0 {
+            out.usage = Some(anix_proto::provider::TokenUsage {
+                input_tokens: tel.input_tokens,
+                output_tokens: tel.output_tokens,
+                cached_tokens: (tel.cached_tokens > 0).then_some(tel.cached_tokens),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: None,
+            });
+        }
+        if out.context.is_none()
+            && let (Some(toks), Some(max_toks)) = (tel.context_tokens, tel.context_window)
+            && max_toks > 0
+        {
+            out.context = Some(anix_proto::trace::ContextWatermark {
+                tokens: toks,
+                max_tokens: max_toks,
+            });
+        }
+    } else if acp_profile.eq_ignore_ascii_case("codex")
+        && let Some(conv_id) = acp_session_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(rollout) = crate::import::find_codex_rollout_file(home_dir, conv_id)
+        && let Ok(reader) = crate::import::open_maybe_zstd_reader(&rollout)
+    {
+        let mut last_model: Option<String> = None;
+        let mut total_usage: Option<anix_proto::provider::TokenUsage> = None;
+        let mut last_ctx_tokens: Option<u64> = None;
+        let mut ctx_window: Option<u32> = None;
+        let mut turns = 0usize;
+        for line in io::BufRead::lines(reader).map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || (!trimmed.contains("\"token_count\"") && !trimmed.contains("\"turn_context\""))
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let Some(pl) = v.get("payload") else {
+                continue;
+            };
+            match v.get("type").and_then(serde_json::Value::as_str) {
+                Some("turn_context") => {
+                    if let Some(m) = pl.get("model").and_then(serde_json::Value::as_str)
+                        && !m.trim().is_empty()
+                    {
+                        last_model = Some(m.trim().to_owned());
+                    }
+                }
+                Some("event_msg")
+                    if pl.get("type").and_then(serde_json::Value::as_str)
+                        == Some("token_count") =>
+                {
+                    let Some(info) = pl.get("info") else {
+                        continue;
+                    };
+                    turns = turns.saturating_add(1);
+                    if let Some(tot) = info
+                        .get("total_token_usage")
+                        .and_then(parse_acp_usage_value)
+                    {
+                        total_usage = Some(tot);
+                    }
+                    if let Some(last_u) =
+                        info.get("last_token_usage").and_then(parse_acp_usage_value)
+                    {
+                        let step = last_u.input_tokens.saturating_add(last_u.output_tokens);
+                        if step > 0 {
+                            last_ctx_tokens = Some(step);
+                        }
+                    }
+                    if let Some(w) = info
+                        .get("model_context_window")
+                        .and_then(serde_json::Value::as_u64)
+                        && w > 0
+                    {
+                        ctx_window = Some(w.min(u32::MAX as u64) as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.model.is_none() && last_model.is_some() {
+            out.model = last_model;
+        }
+        if turns > out.turn_count {
+            out.turn_count = turns;
+        }
+        if let Some(u) = total_usage {
+            let cur = out
+                .usage
+                .map(|x| x.input_tokens.saturating_add(x.output_tokens))
+                .unwrap_or(0);
+            if u.input_tokens.saturating_add(u.output_tokens) >= cur {
+                out.usage = Some(u);
+            }
+        }
+        if out.context.is_none()
+            && let Some(toks) = last_ctx_tokens
+            && let Some(max_toks) =
+                ctx_window.or_else(|| infer_acp_context_window(acp_profile, out.model.as_deref()))
+            && max_toks > 0
+        {
+            out.context = Some(anix_proto::trace::ContextWatermark {
+                tokens: toks,
+                max_tokens: max_toks,
+            });
+        }
+    } else if acp_profile.eq_ignore_ascii_case("claude")
+        && let Some(conv_id) = acp_session_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(transcript) = crate::import::find_claude_transcript(home_dir, conv_id)
+        && let Ok(file) = fs::File::open(&transcript)
+    {
+        let mut msg_id_to_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut msg_usages: Vec<anix_proto::provider::TokenUsage> = Vec::new();
+        let mut last_model: Option<String> = None;
+        for line in io::BufRead::lines(io::BufReader::new(file)).map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.contains("\"usage\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let Some(msg) = v.get("message") else {
+                continue;
+            };
+            if let Some(m) = msg.get("model").and_then(serde_json::Value::as_str)
+                && !m.trim().is_empty()
+            {
+                last_model = Some(m.trim().to_owned());
+            }
+            let Some(u) = msg.get("usage").and_then(parse_acp_usage_value) else {
+                continue;
+            };
+            if let Some(mid) = msg
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(&idx) = msg_id_to_idx.get(mid) {
+                    let prev = &msg_usages[idx];
+                    if u.input_tokens.saturating_add(u.output_tokens)
+                        >= prev.input_tokens.saturating_add(prev.output_tokens)
+                    {
+                        msg_usages[idx] = u;
+                    }
+                } else {
+                    msg_id_to_idx.insert(mid.to_owned(), msg_usages.len());
+                    msg_usages.push(u);
+                }
+            } else {
+                msg_usages.push(u);
+            }
+        }
+        let mut acc = anix_proto::provider::TokenUsage::default();
+        let mut last_ctx_tokens: Option<u64> = None;
+        for u in &msg_usages {
+            let step = u.input_tokens.saturating_add(u.output_tokens);
+            if step > 0 {
+                last_ctx_tokens = Some(step);
+            }
+            acc.add_assign(u);
+        }
+        let has_usage = !msg_usages.is_empty();
+        let turns = msg_usages.len();
+        if out.model.is_none() && last_model.is_some() {
+            out.model = last_model;
+        }
+        if turns > out.turn_count {
+            out.turn_count = turns;
+        }
+        if has_usage {
+            let cur = out
+                .usage
+                .map(|x| x.input_tokens.saturating_add(x.output_tokens))
+                .unwrap_or(0);
+            if acc.input_tokens.saturating_add(acc.output_tokens) >= cur {
+                out.usage = Some(acc);
+            }
+        }
+        if out.context.is_none()
+            && let Some(toks) = last_ctx_tokens
+            && let Some(max_toks) = infer_acp_context_window(acp_profile, out.model.as_deref())
+            && max_toks > 0
+        {
+            out.context = Some(anix_proto::trace::ContextWatermark {
+                tokens: toks,
+                max_tokens: max_toks,
+            });
         }
     }
 

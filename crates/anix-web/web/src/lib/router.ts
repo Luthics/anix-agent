@@ -4,6 +4,10 @@ export type AppRoute =
       selectedHiveNodeId: string | null;
     }
   | {
+      view: 'usage';
+      usageNodeId: string | null;
+    }
+  | {
       view: 'iot';
       lightNodeId: string;
     }
@@ -54,6 +58,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     };
   }
 
+  if (segs[0] === 'usage') {
+    return {
+      view: 'usage',
+      usageNodeId: segs[1] || null,
+    };
+  }
+
   if (segs[0] === 'iot' && segs[1]) {
     return {
       view: 'iot',
@@ -92,6 +103,11 @@ export function formatAppRoute(route: AppRoute): string {
     return route.selectedHiveNodeId
       ? `/hive/${encodeURIComponent(route.selectedHiveNodeId)}`
       : '/hive';
+  }
+  if (route.view === 'usage') {
+    return route.usageNodeId
+      ? `/usage/${encodeURIComponent(route.usageNodeId)}`
+      : '/usage';
   }
   if (route.view === 'iot') {
     return `/iot/${encodeURIComponent(route.lightNodeId)}`;

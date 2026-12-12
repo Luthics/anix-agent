@@ -1,0 +1,7 @@
+name = "dsh"
+command = "dsh"
+args = ["--profile", "acp"]
+default_permission = "readonly"
+multiplex = false
+notes = "DeepSeek Harness native ACP server (`dsh --profile acp`, protocolVersion=1, sessionCapabilities.resume + sessionCapabilities.list)."
+install_hint = "Install DeepSeek Harness desktop app or ensure `dsh` is on PATH"

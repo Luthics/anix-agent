@@ -147,9 +147,9 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
   };
 
   return (
-    <div className="dsh-approval-outer">
-      <div className="dsh-approval-card is-elicitation">
-        <div className="dsh-approval-strip">
+    <div className="anix-approval-outer">
+      <div className="anix-approval-card is-elicitation">
+        <div className="anix-approval-strip">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <HelpCircle size={15} />
             <span>
@@ -159,7 +159,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
           </span>
         </div>
 
-        <div className="dsh-approval-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="anix-approval-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {front.message && <div style={{ fontSize: 13, fontWeight: 500 }}>{front.message}</div>}
 
           {front.mode === 'url' && front.url && (
@@ -199,7 +199,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
                   {field.otherKey && (
                     <input
                       type="text"
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
                       placeholder="Other / custom answer (optional)…"
                       value={otherValues[field.otherKey] ?? ''}
@@ -241,7 +241,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
                   {field.otherKey && (
                     <input
                       type="text"
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
                       placeholder="Other / custom answer (optional)…"
                       value={otherValues[field.otherKey] ?? ''}
@@ -268,7 +268,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
               {field.kind === 'text' && (
                 <input
                   type="text"
-                  className="dsh-modal-input"
+                  className="anix-modal-input"
                   style={{ height: 34, fontSize: 12.5 }}
                   value={String(values[field.key] ?? '')}
                   onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
@@ -281,22 +281,22 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
           ))}
         </div>
 
-        <div className="dsh-approval-actions">
+        <div className="anix-approval-actions">
           <button
             type="button"
-            className="dsh-btn-ghost"
+            className="anix-btn-ghost"
             onClick={() => onResolve(front.elicitation_id, { action: 'cancel' })}
           >
             Cancel
           </button>
           <button
             type="button"
-            className="dsh-btn-ghost danger"
+            className="anix-btn-ghost danger"
             onClick={() => onResolve(front.elicitation_id, { action: 'decline' })}
           >
             Decline
           </button>
-          <button type="button" className="dsh-btn-primary" onClick={handleSubmit}>
+          <button type="button" className="anix-btn-primary" onClick={handleSubmit}>
             Submit answer
           </button>
         </div>

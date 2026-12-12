@@ -1666,6 +1666,7 @@ fn e2e_inbound_nat_gossip_preserves_relay_and_pq_reload_restarts_relay() {
             token: None,
             seeds: vec![vps_ep.clone()],
             relay_url: Some(relay_url.clone()),
+            extra_relays: Vec::new(),
             direct_reachable: false,
             identity_dir: Some(id_nat_dir.clone()),
             acl_rules: Vec::new(),
@@ -1742,5 +1743,182 @@ fn e2e_inbound_nat_gossip_preserves_relay_and_pq_reload_restarts_relay() {
     let _ = relay_thread.join();
     drop(gw_vps);
     drop(gw_nat);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_multi_relay_pool_failover_and_advertise_discovery() {
+    let root = temp_dir("multi-relay-failover");
+    let id_a_dir = root.join("id-a");
+    let id_b_dir = root.join("id-b");
+    let store_a = IdentityStore::new(&id_a_dir);
+    let (mut auth, _, _) = store_a
+        .bootstrap_or_load_admin("node-a", Some("hive-multi-relay"))
+        .unwrap();
+    let store_b = IdentityStore::new(&id_b_dir);
+    let id_b = store_b.load_or_create_node_identity().unwrap();
+    let (cert_b, _) = auth
+        .issue_node_cert(
+            "node-b",
+            NodeRole::Worker,
+            Vec::new(),
+            id_b.signing.public_key(),
+            id_b.kem.public_key(),
+            3600,
+        )
+        .unwrap();
+    store_a.save_admin_authority(&auth).unwrap();
+    store_b
+        .save_enrolled_bundle(&hive_auth::cert::EnrolledBundle {
+            trust_chain: auth.trust_chain(),
+            node_cert: cert_b,
+            crl: auth.crl(),
+            policy: None,
+        })
+        .unwrap();
+
+    let spawn_relay = |adv_override: Option<String>| {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let adv = adv_override.unwrap_or_else(|| format!("http://{addr}"));
+                let hub = RelayHub::new_pq(None, adv, None);
+                let app = build_relay_router(hub);
+                let _ = addr_tx.send(addr);
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (format!("http://{addr}"), stop_tx, handle)
+    };
+
+    let (relay1_url, stop_tx1, relay_thread1) =
+        spawn_relay(Some("http://relay1.anix.test:39777".into()));
+    let (relay2_url, stop_tx2, relay_thread2) = spawn_relay(None);
+
+    let mut gw_a = HiveGateway::open(DaemonConfig {
+        node_id: "node-a".into(),
+        inbox_dir: root.join("inbox-a"),
+        listen_addr: None,
+        relay_url: Some(relay1_url.clone()),
+        extra_relays: vec![relay2_url.clone()],
+        direct_reachable: false,
+        identity_dir: Some(id_a_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut gw_b = HiveGateway::open(DaemonConfig {
+        node_id: "node-b".into(),
+        inbox_dir: root.join("inbox-b"),
+        listen_addr: None,
+        relay_url: Some(relay1_url.clone()),
+        extra_relays: vec![relay2_url.clone()],
+        direct_reachable: false,
+        identity_dir: Some(id_b_dir),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait until node-a connects to BOTH relays with measured RTTs and sees node-b.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        let rc_a = gw_a.mesh_shared().and_then(|m| m.relay_client());
+        let both_connected = rc_a.as_ref().is_some_and(|rc| {
+            let st = rc.relay_statuses();
+            st.len() == 2 && st.iter().all(|s| s.connected && s.rtt_ms.is_some())
+        });
+        let sees_b = gw_a
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "node-b");
+        let sees_a = gw_b
+            .router()
+            .peer_states()
+            .iter()
+            .any(|p| p.card.id == "node-a");
+        if both_connected && sees_b && sees_a {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let rc_a = gw_a.mesh_shared().unwrap().relay_client().unwrap();
+    let statuses = rc_a.relay_statuses();
+    assert_eq!(statuses.len(), 2, "expected 2 relays in pool: {statuses:?}");
+    assert!(
+        statuses.iter().all(|s| s.connected && s.rtt_ms.is_some()),
+        "both relays should be connected with measured RTT: {statuses:?}"
+    );
+    assert!(
+        rc_a.public_relay_urls()
+            .iter()
+            .any(|u| u == "http://relay1.anix.test:39777"),
+        "Challenge.advertise_url must surface in public_relay_urls: {:?}",
+        rc_a.public_relay_urls()
+    );
+
+    // 1. Ping succeeds with both relays active.
+    let r1 = send_envelope_wait(
+        &mut gw_a,
+        &mut gw_b,
+        &root.join("inbox-a"),
+        "cap://ping.node-b",
+        "before-failover",
+    );
+    assert!(
+        r1.body.contains("node-b"),
+        "initial ping failed: {}",
+        r1.body
+    );
+
+    // 2. Kill relay1 completely — traffic MUST automatically fail over to relay2!
+    let _ = stop_tx1.send(());
+    let _ = relay_thread1.join();
+
+    // Wait briefly until relay1 slot detects disconnect while relay2 stays connected.
+    let drop_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drop_deadline {
+        gw_a.step_once();
+        gw_b.step_once();
+        let st = rc_a.relay_statuses();
+        let r1_down = st.iter().any(|s| s.url == relay1_url && !s.connected);
+        let r2_up = st.iter().any(|s| s.url == relay2_url && s.connected);
+        if r1_down && r2_up {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let r2 = send_envelope_wait(
+        &mut gw_a,
+        &mut gw_b,
+        &root.join("inbox-a"),
+        "cap://ping.node-b",
+        "after-failover",
+    );
+    assert!(
+        r2.body.contains("node-b"),
+        "ping after relay1 shutdown MUST fail over to relay2 automatically, got: {}",
+        r2.body
+    );
+
+    let _ = stop_tx2.send(());
+    let _ = relay_thread2.join();
+    drop(gw_a);
+    drop(gw_b);
     let _ = fs::remove_dir_all(&root);
 }

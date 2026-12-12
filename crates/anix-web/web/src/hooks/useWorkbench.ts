@@ -5,7 +5,9 @@ import {
   createSession as apiCreateSession,
   deleteSession as apiDeleteSession,
   fetchHost,
+  fetchSessionHistory,
   fetchSessions,
+  fetchTimelineItem,
   markSessionRead,
   sendSessionPrompt,
   setActiveApiNode,
@@ -50,7 +52,9 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
       case 'append': {
         const existing = idxById.get(p.item.id);
         if (existing !== undefined) {
-          next[existing] = p.item;
+          if (p.item.seq >= next[existing].seq) {
+            next[existing] = p.item;
+          }
         } else {
           idxById.set(p.item.id, next.length);
           next.push(p.item);
@@ -61,7 +65,10 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'reasoning' || item.kind === 'assistant_message') {
+          if (
+            p.seq > item.seq &&
+            (item.kind === 'reasoning' || item.kind === 'assistant_message')
+          ) {
             next[idx] = { ...item, seq: p.seq, text: item.text + p.delta, streaming: true };
           }
         }
@@ -71,7 +78,10 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'reasoning' || item.kind === 'assistant_message') {
+          if (
+            p.seq > item.seq &&
+            (item.kind === 'reasoning' || item.kind === 'assistant_message')
+          ) {
             next[idx] = { ...item, seq: p.seq, streaming: false };
           }
         }
@@ -81,7 +91,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'assistant_message') {
+          if (p.seq > item.seq && item.kind === 'assistant_message') {
             next[idx] = {
               ...item,
               seq: p.seq,
@@ -94,11 +104,26 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         }
         break;
       }
+      case 'update_tool_input': {
+        const idx = idxById.get(p.id);
+        if (idx !== undefined) {
+          const item = next[idx];
+          if (p.seq > item.seq && item.kind === 'tool_call') {
+            next[idx] = {
+              ...item,
+              seq: p.seq,
+              cmd: p.cmd ?? item.cmd,
+              input: p.input ?? item.input,
+            };
+          }
+        }
+        break;
+      }
       case 'update_tool_output': {
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'tool_call') {
+          if (p.seq > item.seq && item.kind === 'tool_call') {
             next[idx] = { ...item, seq: p.seq, output: p.raw_output };
           }
         }
@@ -108,7 +133,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'tool_call') {
+          if (p.seq > item.seq && item.kind === 'tool_call') {
             next[idx] = { ...item, seq: p.seq, waiting: p.waiting };
           }
         }
@@ -118,7 +143,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
         const idx = idxById.get(p.id);
         if (idx !== undefined) {
           const item = next[idx];
-          if (item.kind === 'tool_call') {
+          if (p.seq > item.seq && item.kind === 'tool_call') {
             next[idx] = {
               ...item,
               seq: p.seq,
@@ -137,7 +162,71 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
   return next;
 }
 
-const DEFAULT_TURN_WINDOW = 30;
+const DEFAULT_TURN_WINDOW = 15;
+const DEFAULT_ITEM_CAP = 120;
+const SNAPSHOT_LRU_MAX = 16;
+const SUPPORTS_WS_GZIP = typeof DecompressionStream === 'function';
+
+function snapshotCacheKey(nodeId: string | null, sessionId: string): string {
+  return `${nodeId ?? '__local__'}:${sessionId}`;
+}
+
+async function decodeWsMessageData(data: unknown): Promise<string | null> {
+  if (typeof data === 'string') return data;
+  if (!SUPPORTS_WS_GZIP) return null;
+  try {
+    if (data instanceof Blob) {
+      const stream = data.stream().pipeThrough(new DecompressionStream('gzip'));
+      return await new Response(stream).text();
+    }
+    if (data instanceof ArrayBuffer) {
+      const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return await new Response(stream).text();
+    }
+  } catch {
+    // Fallback: try decoding raw UTF-8 if binary frame wasn't gzip.
+    try {
+      if (data instanceof Blob) return await data.text();
+      if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Preserve already-hydrated full `tool_call` / `reasoning` items across slim reconnect snapshots. */
+function preserveHydratedItems(
+  prevItems: TimelineItem[] | undefined,
+  nextItems: TimelineItem[],
+): TimelineItem[] {
+  if (!prevItems || prevItems.length === 0) return nextItems;
+  const hydratedById = new Map<string, TimelineItem>();
+  for (const it of prevItems) {
+    if (
+      (it.kind === 'tool_call' || it.kind === 'reasoning') &&
+      (it.omitted_bytes == null || it.omitted_bytes === 0)
+    ) {
+      hydratedById.set(it.id, it);
+    }
+  }
+  if (hydratedById.size === 0) return nextItems;
+  let changed = false;
+  const merged = nextItems.map((it) => {
+    if (
+      (it.kind === 'tool_call' || it.kind === 'reasoning') &&
+      (it.omitted_bytes ?? 0) > 0
+    ) {
+      const prev = hydratedById.get(it.id);
+      if (prev && prev.kind === it.kind && prev.seq >= it.seq) {
+        changed = true;
+        return prev;
+      }
+    }
+    return it;
+  });
+  return changed ? merged : nextItems;
+}
 
 export function useWorkbench(
   activeNodeId: string | null = null,
@@ -145,12 +234,17 @@ export function useWorkbench(
 ) {
   const [host, setHost] = useState<HostInfo | null>(null);
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
+  const [sessionsLoadedNodeId, setSessionsLoadedNodeId] = useState<string | null | undefined>(
+    undefined,
+  );
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
+  const [snapshotNodeId, setSnapshotNodeId] = useState<string | null | undefined>(undefined);
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
   const [authRequired, setAuthRequired] = useState(false);
   const [authEpoch, setAuthEpoch] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(initialSessionId);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [sendingPrompt, setSendingPrompt] = useState(false);
   const [nodeError, setNodeError] = useState<{ status: number; message: string } | null>(null);
   const [retryEpoch, setRetryEpoch] = useState(0);
@@ -158,11 +252,27 @@ export function useWorkbench(
   const wsRef = useRef<WebSocket | null>(null);
   const activeNodeIdRef = useRef<string | null>(activeNodeId);
   const nodeEpochRef = useRef<number>(0);
+  const sessionsCacheRef = useRef<Map<string, SessionListItem[]>>(new Map());
+  const hostCacheRef = useRef<Map<string, HostInfo>>(new Map());
+  const snapshotCacheRef = useRef<Map<string, { snapshot: SessionSnapshot; lastSeq: number }>>(
+    new Map(),
+  );
+  const snapshotRef = useRef<SessionSnapshot | null>(null);
+  const loadingEarlierRef = useRef(false);
+  const hydratingItemsRef = useRef<Set<string>>(new Set());
+  const pendingRevalidateSidRef = useRef<string | null>(null);
+  const revalidateWatchdogRef = useRef<{ retry: number | null; heal: number | null }>({
+    retry: null,
+    heal: null,
+  });
+  const hiddenAtRef = useRef<number | null>(null);
   const primedTargetRef = useRef<{ nodeId: string | null; sessionId: string } | null>(
     initialSessionId ? { nodeId: activeNodeId, sessionId: initialSessionId } : null,
   );
   const hasSnapshotRef = useRef(false);
+  const snapshotSessionIdRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(initialSessionId);
+  const stopWsReconnectRef = useRef(false);
   const expandedSessionsRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef<number>(0);
   const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
@@ -171,6 +281,33 @@ export function useWorkbench(
   const refreshTimerRef = useRef<number | null>(null);
   const sendingPromptRef = useRef(false);
   const forceReconnectRef = useRef<(() => void) | null>(null);
+
+  const putSnapshotCache = useCallback(
+    (nodeId: string | null, snap: SessionSnapshot, seq: number) => {
+      const key = snapshotCacheKey(nodeId, snap.session_id);
+      const map = snapshotCacheRef.current;
+      map.delete(key);
+      map.set(key, { snapshot: snap, lastSeq: seq });
+      while (map.size > SNAPSHOT_LRU_MAX) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    },
+    [],
+  );
+
+  const getSnapshotCache = useCallback((nodeId: string | null, sessionId: string) => {
+    const key = snapshotCacheKey(nodeId, sessionId);
+    const map = snapshotCacheRef.current;
+    const hit = map.get(key);
+    if (!hit) return null;
+    map.delete(key);
+    map.set(key, hit);
+    return hit;
+  }, []);
+
+  snapshotRef.current = snapshot;
 
   // Keep global api.ts prefix synchronized before any requests fire
   activeNodeIdRef.current = activeNodeId;
@@ -197,9 +334,14 @@ export function useWorkbench(
   const markRead = useCallback(
     (sessionId: string) => {
       if (!sessionId) return;
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId && s.has_unread ? { ...s, has_unread: false } : s)),
-      );
+      const cacheKey = activeNodeId ?? '__local__';
+      setSessions((prev) => {
+        const next = prev.map((s) =>
+          s.id === sessionId && s.has_unread ? { ...s, has_unread: false } : s,
+        );
+        sessionsCacheRef.current.set(cacheKey, next);
+        return next;
+      });
       void markSessionRead(sessionId, activeNodeId).catch(() => {
         // ignore transient errors; backend state remains authoritative on next refresh
       });
@@ -226,13 +368,17 @@ export function useWorkbench(
       ]);
       // Discard stale responses if user already switched to another node or retried.
       if (nodeEpochRef.current !== epoch) return;
+      const cacheKey = targetNode ?? '__local__';
+      sessionsCacheRef.current.set(cacheKey, list);
+      hostCacheRef.current.set(cacheKey, info);
       setSessions(list);
+      setSessionsLoadedNodeId(targetNode);
       setHost(info);
       setAuthRequired(false);
       setNodeError(null);
     } catch (err) {
       if (nodeEpochRef.current !== epoch) return;
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && err.status === 401 && targetNode === null) {
         setAuthRequired(true);
       } else if (err instanceof ApiError && err.status !== 0 && err.status !== 408) {
         setNodeError({ status: err.status, message: err.message });
@@ -267,7 +413,7 @@ export function useWorkbench(
       const seq = 'seq' in lastSeq ? lastSeq.seq : lastSeq.item.seq;
       const deltaLen = items.length - prev.timeline.items.length;
       const prevTotal = prev.timeline.total_items ?? prev.timeline.items.length;
-      return {
+      const nextSnap: SessionSnapshot = {
         ...prev,
         timeline: {
           seq,
@@ -276,8 +422,10 @@ export function useWorkbench(
           total_items: hadReset ? items.length : Math.max(items.length, prevTotal + deltaLen),
         },
       };
+      putSnapshotCache(activeNodeIdRef.current, nextSnap, lastSeqRef.current);
+      return nextSnap;
     });
-  }, []);
+  }, [putSnapshotCache]);
 
   const queuePatches = useCallback(
     (sessionId: string, patches: TimelinePatch[]) => {
@@ -310,6 +458,50 @@ export function useWorkbench(
     [authRequired, pushToast],
   );
 
+  const clearRevalidateWatchdog = useCallback(() => {
+    pendingRevalidateSidRef.current = null;
+    if (revalidateWatchdogRef.current.retry !== null) {
+      window.clearTimeout(revalidateWatchdogRef.current.retry);
+      revalidateWatchdogRef.current.retry = null;
+    }
+    if (revalidateWatchdogRef.current.heal !== null) {
+      window.clearTimeout(revalidateWatchdogRef.current.heal);
+      revalidateWatchdogRef.current.heal = null;
+    }
+  }, []);
+
+  const armRevalidateWatchdog = useCallback(
+    (sessionId: string) => {
+      clearRevalidateWatchdog();
+      pendingRevalidateSidRef.current = sessionId;
+      revalidateWatchdogRef.current.retry = window.setTimeout(() => {
+        if (pendingRevalidateSidRef.current !== sessionId) return;
+        if (activeSessionIdRef.current !== sessionId) return;
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              session_id: sessionId,
+              limit_turns: DEFAULT_TURN_WINDOW,
+              limit_items: DEFAULT_ITEM_CAP,
+              slim: true,
+            }),
+          );
+        } else {
+          forceReconnectRef.current?.();
+        }
+      }, 3500);
+      revalidateWatchdogRef.current.heal = window.setTimeout(() => {
+        if (pendingRevalidateSidRef.current !== sessionId) return;
+        if (activeSessionIdRef.current !== sessionId) return;
+        // No fresh snapshot arrived after retry => socket is likely half-open/stalled; reconnect cleanly.
+        forceReconnectRef.current?.();
+      }, 7500);
+    },
+    [clearRevalidateWatchdog],
+  );
+
   const selectSession = useCallback(
     (sessionId: string) => {
       if (
@@ -320,20 +512,41 @@ export function useWorkbench(
         return;
       }
       activeSessionIdRef.current = sessionId;
+      // Always reset session seq cursor on explicit switch and request an authoritative slim
+      // snapshot (stale-while-revalidate): cached preview renders in 0ms while the ~15 KB fresh
+      // snapshot guarantees zero missed messages and zero `since_seq` / `SessionsChanged` races.
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
-      setSwitchingSessionId(sessionId);
-      const limit = expandedSessionsRef.current.has(sessionId) ? undefined : DEFAULT_TURN_WINDOW;
+      const targetNode = activeNodeIdRef.current;
+      const cached = getSnapshotCache(targetNode, sessionId);
+      if (cached) {
+        snapshotSessionIdRef.current = sessionId;
+        hasSnapshotRef.current = true;
+        setSnapshot(cached.snapshot);
+        setSnapshotNodeId(targetNode);
+        setSwitchingSessionId(null);
+      } else {
+        setSwitchingSessionId(sessionId);
+      }
+      armRevalidateWatchdog(sessionId);
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId, limit_turns: limit }));
-      } else {
-        // WS is still connecting or reconnecting; `ws.onopen` will automatically subscribe to
-        // `activeSessionIdRef.current` without dropping the user's selection.
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            session_id: sessionId,
+            limit_turns: DEFAULT_TURN_WINDOW,
+            limit_items: DEFAULT_ITEM_CAP,
+            slim: true,
+          }),
+        );
+      } else if (!ws || ws.readyState !== WebSocket.CONNECTING) {
+        // If WS is closed/reconnecting, kick it immediately; if already CONNECTING, `ws.onopen`
+        // detects `activeSessionIdRef.current !== bootSessionId` and sends `subscribe`.
         forceReconnectRef.current?.();
       }
     },
-    [snapshot?.session_id, switchingSessionId],
+    [snapshot?.session_id, switchingSessionId, getSnapshotCache, armRevalidateWatchdog],
   );
 
   /**
@@ -372,7 +585,7 @@ export function useWorkbench(
         try {
           await attemptHttp();
         } catch (firstErr) {
-          if (firstErr instanceof ApiError && firstErr.status === 401) {
+          if (firstErr instanceof ApiError && firstErr.status === 401 && targetNode === null) {
             setAuthRequired(true);
             return false;
           }
@@ -420,39 +633,103 @@ export function useWorkbench(
     [pushToast],
   );
 
-  const loadFullHistory = useCallback(() => {
+  const loadEarlierHistory = useCallback(async () => {
     const sid = activeSessionIdRef.current;
-    if (!sid) return;
-    expandedSessionsRef.current.add(sid);
-    lastSeqRef.current = 0;
-    pendingPatchesRef.current.clear();
-    sendCommand({ type: 'subscribe', session_id: sid });
-  }, [sendCommand]);
-
-  // Watchdog for slow/lossy networks: if switching sessions stalls waiting for snapshot,
-  // re-send `subscribe` after 4s and force a clean WS reconnect after 9s.
-  useEffect(() => {
-    if (!switchingSessionId) return;
-    const sid = switchingSessionId;
-    const retryTimer = window.setTimeout(() => {
-      if (activeSessionIdRef.current !== sid) return;
-      const ws = wsRef.current;
-      const limit = expandedSessionsRef.current.has(sid) ? undefined : DEFAULT_TURN_WINDOW;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'subscribe', session_id: sid, limit_turns: limit }));
+    const curSnap = snapshotRef.current;
+    if (!sid || !curSnap || curSnap.session_id !== sid || loadingEarlierRef.current) return;
+    const beforeId = curSnap.timeline.items[0]?.id;
+    const targetNode = activeNodeIdRef.current;
+    const epoch = nodeEpochRef.current;
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    try {
+      const page = await fetchSessionHistory(
+        sid,
+        beforeId,
+        {
+          limitTurns: DEFAULT_TURN_WINDOW,
+          limitItems: DEFAULT_ITEM_CAP,
+          slim: true,
+        },
+        targetNode,
+      );
+      if (nodeEpochRef.current !== epoch || activeSessionIdRef.current !== sid) return;
+      setSnapshot((prev) => {
+        if (!prev || prev.session_id !== sid) return prev;
+        const existingIds = new Set(prev.timeline.items.map((it) => it.id));
+        const freshOlder = page.items.filter((it) => !existingIds.has(it.id));
+        const mergedItems = freshOlder.length > 0
+          ? [...freshOlder, ...prev.timeline.items]
+          : prev.timeline.items;
+        const nextSnap: SessionSnapshot = {
+          ...prev,
+          timeline: {
+            ...prev.timeline,
+            items: mergedItems,
+            truncated: page.has_more,
+            total_items: Math.max(page.total_items, mergedItems.length),
+          },
+        };
+        if (!page.has_more) {
+          expandedSessionsRef.current.add(sid);
+        }
+        putSnapshotCache(targetNode, nextSnap, lastSeqRef.current);
+        return nextSnap;
+      });
+    } catch (err) {
+      if (nodeEpochRef.current !== epoch || activeSessionIdRef.current !== sid) return;
+      if (err instanceof ApiError && err.status === 404) {
+        // Older remote daemon without `/history` endpoint: fall back to full WS subscribe.
+        expandedSessionsRef.current.add(sid);
+        lastSeqRef.current = 0;
+        pendingPatchesRef.current.clear();
+        sendCommand({ type: 'subscribe', session_id: sid });
       } else {
-        forceReconnectRef.current?.();
+        const msg = err instanceof Error ? err.message : 'Failed loading earlier history';
+        pushToast(msg, 'error');
       }
-    }, 4000);
-    const healTimer = window.setTimeout(() => {
-      if (activeSessionIdRef.current !== sid) return;
-      forceReconnectRef.current?.();
-    }, 9000);
-    return () => {
-      window.clearTimeout(retryTimer);
-      window.clearTimeout(healTimer);
-    };
-  }, [switchingSessionId]);
+    } finally {
+      loadingEarlierRef.current = false;
+      setLoadingEarlier(false);
+    }
+  }, [putSnapshotCache, sendCommand, pushToast]);
+
+  const hydrateTimelineItem = useCallback(
+    async (itemId: string) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid || !itemId) return;
+      const targetNode = activeNodeIdRef.current;
+      const inflightKey = `${targetNode ?? '__local__'}:${sid}:${itemId}`;
+      if (hydratingItemsRef.current.has(inflightKey)) return;
+      hydratingItemsRef.current.add(inflightKey);
+      const epoch = nodeEpochRef.current;
+      try {
+        const fullItem = await fetchTimelineItem(sid, itemId, targetNode);
+        if (nodeEpochRef.current !== epoch || activeSessionIdRef.current !== sid) return;
+        setSnapshot((prev) => {
+          if (!prev || prev.session_id !== sid) return prev;
+          const idx = prev.timeline.items.findIndex((it) => it.id === itemId);
+          if (idx < 0) return prev;
+          const nextItems = prev.timeline.items.slice();
+          nextItems[idx] = { ...fullItem, seq: Math.max(fullItem.seq, nextItems[idx].seq) };
+          const nextSnap: SessionSnapshot = {
+            ...prev,
+            timeline: {
+              ...prev.timeline,
+              items: nextItems,
+            },
+          };
+          putSnapshotCache(targetNode, nextSnap, lastSeqRef.current);
+          return nextSnap;
+        });
+      } catch {
+        // Keep preview intact on transient network failure; user can collapse/re-expand to retry.
+      } finally {
+        hydratingItemsRef.current.delete(inflightKey);
+      }
+    },
+    [putSnapshotCache],
+  );
 
   const createNewSession = useCallback(
     async (req: CreateSessionRequest) => {
@@ -460,26 +737,46 @@ export function useWorkbench(
       const created = await apiCreateSession(req);
       if (nodeEpochRef.current !== epoch) return created;
       activeSessionIdRef.current = created.session_id;
+      snapshotSessionIdRef.current = created.session_id;
       hasSnapshotRef.current = true;
       lastSeqRef.current = 0;
       pendingPatchesRef.current.clear();
       setSwitchingSessionId(null);
       setSnapshot(created);
+      setSnapshotNodeId(activeNodeIdRef.current);
+      putSnapshotCache(activeNodeIdRef.current, created, 0);
       // Subscribe via WS so live ACP RunStart / SessionReplay / streaming patches arrive.
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'subscribe', session_id: created.session_id }));
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            session_id: created.session_id,
+            limit_turns: DEFAULT_TURN_WINDOW,
+            limit_items: DEFAULT_ITEM_CAP,
+            slim: true,
+          }),
+        );
       }
       scheduleRefreshSessions();
       return created;
     },
-    [scheduleRefreshSessions],
+    [scheduleRefreshSessions, putSnapshotCache],
   );
 
   const removeSession = useCallback(
     async (sessionId: string) => {
-      await apiDeleteSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      const epoch = nodeEpochRef.current;
+      const targetNode = activeNodeIdRef.current;
+      const cacheKey = targetNode ?? '__local__';
+      await apiDeleteSession(sessionId, targetNode);
+      if (nodeEpochRef.current !== epoch) return;
+      snapshotCacheRef.current.delete(snapshotCacheKey(targetNode, sessionId));
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== sessionId);
+        sessionsCacheRef.current.set(cacheKey, next);
+        return next;
+      });
       pushToast('Session deleted', 'info');
     },
     [pushToast],
@@ -488,6 +785,7 @@ export function useWorkbench(
   // Reset state & reload metadata when target device changes
   useEffect(() => {
     const epoch = ++nodeEpochRef.current;
+    stopWsReconnectRef.current = false;
     setActiveApiNode(activeNodeId);
     const primed =
       primedTargetRef.current && primedTargetRef.current.nodeId === activeNodeId
@@ -497,21 +795,57 @@ export function useWorkbench(
       primedTargetRef.current = null;
     }
     activeSessionIdRef.current = primed;
-    hasSnapshotRef.current = false;
-    lastSeqRef.current = 0;
     pendingPatchesRef.current.clear();
-    setSwitchingSessionId(primed);
-    setSnapshot(null);
-    setSessions([]);
-    setHost(null);
+    loadingEarlierRef.current = false;
+    setLoadingEarlier(false);
+    const cacheKey = activeNodeId ?? '__local__';
+    const cachedSessions = sessionsCacheRef.current.get(cacheKey);
+    const cachedHost = hostCacheRef.current.get(cacheKey);
+    const cachedSnap = primed ? getSnapshotCache(activeNodeId, primed) : null;
+    // Always reset `lastSeqRef` on cross-node switch so the new WS handshake fetches a fresh
+    // authoritative slim snapshot (stale-while-revalidate) while cached preview renders in 0ms.
+    lastSeqRef.current = 0;
+    if (cachedSnap && primed) {
+      snapshotSessionIdRef.current = primed;
+      hasSnapshotRef.current = true;
+      setSwitchingSessionId(null);
+      setSnapshot(cachedSnap.snapshot);
+      setSnapshotNodeId(activeNodeId);
+      armRevalidateWatchdog(primed);
+    } else {
+      snapshotSessionIdRef.current = null;
+      hasSnapshotRef.current = false;
+      setSwitchingSessionId(primed);
+      setSnapshot(null);
+      setSnapshotNodeId(undefined);
+      if (primed) {
+        armRevalidateWatchdog(primed);
+      } else {
+        clearRevalidateWatchdog();
+      }
+    }
+    // Keep previous sessions locally only as fallback, and leave `sessionsLoadedNodeId` unset
+    // until fresh `fetchSessions` resolves so stale local cache never overwrites fresher
+    // cluster-polled sessions in `useClusterSessions`.
+    setSessions(cachedSessions ?? []);
+    setSessionsLoadedNodeId(undefined);
+    // Clear `host` for uncached remote nodes so previous node's cwd/models never leak.
+    setHost(cachedHost ?? null);
     setNodeError(null);
 
     let cancelled = false;
     const handleNodeFetchError = (err: unknown) => {
       if (cancelled || nodeEpochRef.current !== epoch) return;
-      if (err instanceof ApiError && err.status === 401) {
+      if (
+        err instanceof ApiError &&
+        err.status === 401 &&
+        (activeNodeId === null || err.authMode === 'pairing')
+      ) {
         setAuthRequired(true);
       } else if (err instanceof ApiError) {
+        if (err.status === 401 || err.status === 403) {
+          stopWsReconnectRef.current = true;
+        }
         setNodeError({ status: err.status, message: err.message });
       } else if (err instanceof Error) {
         setNodeError({ status: 0, message: err.message });
@@ -520,6 +854,7 @@ export function useWorkbench(
     void fetchHost(activeNodeId)
       .then((info) => {
         if (!cancelled && nodeEpochRef.current === epoch) {
+          hostCacheRef.current.set(cacheKey, info);
           setHost(info);
           setAuthRequired(false);
           setNodeError(null);
@@ -529,7 +864,9 @@ export function useWorkbench(
     void fetchSessions(activeNodeId)
       .then((list) => {
         if (!cancelled && nodeEpochRef.current === epoch) {
+          sessionsCacheRef.current.set(cacheKey, list);
           setSessions(list);
+          setSessionsLoadedNodeId(activeNodeId);
           setNodeError(null);
         }
       })
@@ -548,10 +885,11 @@ export function useWorkbench(
     }
     let closed = false;
     let attempt = 0;
+    let hasOpenedOnce = false;
     let reconnectTimer: number | null = null;
 
     const connect = () => {
-      if (closed) return;
+      if (closed || stopWsReconnectRef.current) return;
       setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting');
       const prevWs = wsRef.current;
       if (prevWs) {
@@ -561,39 +899,66 @@ export function useWorkbench(
         prevWs.onerror = null;
         prevWs.close();
       }
-      const ws = new WebSocket(buildWsUrl(activeNodeId));
+      // Pass target `session_id`, slim/window limits, and `gz=1` right on the WS handshake URL so
+      // the remote node delivers an authoritative slim snapshot immediately with zero unsolicited
+      // default-session dump and zero extra subscribe RTT. Only pass `since_seq` on an in-place
+      // reconnect (`attempt > 0`) when we aren't revalidating a stale switch.
+      const bootSessionId = activeSessionIdRef.current;
+      const bootSinceSeq =
+        attempt > 0 &&
+        bootSessionId &&
+        pendingRevalidateSidRef.current !== bootSessionId &&
+        lastSeqRef.current > 0
+          ? lastSeqRef.current
+          : undefined;
+      const ws = new WebSocket(
+        buildWsUrl(activeNodeId, {
+          sessionId: bootSessionId,
+          sinceSeq: bootSinceSeq,
+          limitTurns: DEFAULT_TURN_WINDOW,
+          limitItems: DEFAULT_ITEM_CAP,
+          slim: true,
+          gz: SUPPORTS_WS_GZIP,
+        }),
+      );
       wsRef.current = ws;
+
+      let pendingQueuedFrames = 0;
+      let msgQueue: Promise<void> = Promise.resolve();
 
       ws.onopen = () => {
         if (closed || wsRef.current !== ws) return;
+        const wasReconnect = hasOpenedOnce;
+        hasOpenedOnce = true;
         attempt = 0;
         setWsStatus('connected');
         const wanted = activeSessionIdRef.current;
-        if (wanted) {
-          const since = lastSeqRef.current > 0 ? lastSeqRef.current : undefined;
-          const limit = expandedSessionsRef.current.has(wanted) ? undefined : DEFAULT_TURN_WINDOW;
+        // Only send an explicit `subscribe` if the user switched sessions while WS was still
+        // connecting (otherwise the handshake URL already subscribed to `bootSessionId`).
+        if (wanted && wanted !== bootSessionId) {
+          lastSeqRef.current = 0;
+          armRevalidateWatchdog(wanted);
           ws.send(
             JSON.stringify({
               type: 'subscribe',
               session_id: wanted,
-              since_seq: since,
-              limit_turns: limit,
+              limit_turns: DEFAULT_TURN_WINDOW,
+              limit_items: DEFAULT_ITEM_CAP,
+              slim: true,
             }),
           );
         }
-        void fetchHost(activeNodeId)
-          .then((info) => {
-            if (!closed && wsRef.current === ws) setHost(info);
-          })
-          .catch(() => {});
-        void refreshSessions();
+        // Only re-fetch host/sessions on actual reconnects; initial open already fetched them.
+        if (wasReconnect) {
+          void refreshSessions();
+        }
       };
 
-      ws.onmessage = (ev) => {
+      const processServerJson = (rawText: string) => {
         if (closed || wsRef.current !== ws) return;
         let msg: ServerEvent;
         try {
-          msg = JSON.parse(ev.data as string) as ServerEvent;
+          msg = JSON.parse(rawText) as ServerEvent;
         } catch {
           return;
         }
@@ -604,49 +969,54 @@ export function useWorkbench(
               : 'session_id' in msg
                 ? msg.session_id
                 : null;
-          const matchesActive =
-            msg.type === 'snapshot'
-              ? activeSessionIdRef.current === null || sid === activeSessionIdRef.current
-              : !sid || sid === activeSessionIdRef.current || activeSessionIdRef.current === null;
-          if (matchesActive) {
-            if (msg.type === 'snapshot') {
-              // Always adopt the authoritative snapshot cursor (including after a daemon restart
-              // where server `_seq` resets below our previous `lastSeqRef.current`).
+          if (msg.type === 'snapshot') {
+            if (activeSessionIdRef.current === null || sid === activeSessionIdRef.current) {
               lastSeqRef.current = msg._seq;
-            } else if (msg._seq > lastSeqRef.current) {
+            }
+          } else if (
+            // Never advance `lastSeqRef` from global `sessions_changed` (`sid === null`),
+            // otherwise a global broadcast can overtake session-scoped patches and drop them!
+            sid !== null &&
+            (sid === activeSessionIdRef.current || activeSessionIdRef.current === null)
+          ) {
+            if (msg._seq > lastSeqRef.current) {
               lastSeqRef.current = msg._seq;
-            } else if (msg._seq > 0 && msg._seq < lastSeqRef.current) {
-              // Daemon restarted and sequence counter rolled back; request a full snapshot.
-              lastSeqRef.current = 0;
-              const curSid = activeSessionIdRef.current;
-              if (curSid && ws.readyState === WebSocket.OPEN) {
-                const limit = expandedSessionsRef.current.has(curSid)
-                  ? undefined
-                  : DEFAULT_TURN_WINDOW;
-                ws.send(
-                  JSON.stringify({
-                    type: 'subscribe',
-                    session_id: curSid,
-                    limit_turns: limit,
-                  }),
-                );
+            } else if (msg._seq > 0 && msg._seq <= lastSeqRef.current) {
+              if (msg.type === 'timeline_patches') {
+                return;
               }
             }
           }
         }
         switch (msg.type) {
           case 'snapshot': {
-            const snap = msg.snapshot;
+            const incoming = msg.snapshot;
             if (
               activeSessionIdRef.current === null ||
-              activeSessionIdRef.current === snap.session_id
+              activeSessionIdRef.current === incoming.session_id
             ) {
+              const prevSame =
+                snapshotRef.current?.session_id === incoming.session_id
+                  ? snapshotRef.current.timeline.items
+                  : getSnapshotCache(activeNodeId, incoming.session_id)?.snapshot.timeline.items;
+              const mergedItems = preserveHydratedItems(prevSame, incoming.timeline.items);
+              const snap: SessionSnapshot =
+                mergedItems === incoming.timeline.items
+                  ? incoming
+                  : {
+                      ...incoming,
+                      timeline: { ...incoming.timeline, items: mergedItems },
+                    };
               activeSessionIdRef.current = snap.session_id;
+              snapshotSessionIdRef.current = snap.session_id;
               hasSnapshotRef.current = true;
               pendingPatchesRef.current.clear();
+              clearRevalidateWatchdog();
               setSwitchingSessionId(null);
               setNodeError(null);
               setSnapshot(snap);
+              setSnapshotNodeId(activeNodeId);
+              putSnapshotCache(activeNodeId, snap, lastSeqRef.current);
             }
             break;
           }
@@ -657,7 +1027,7 @@ export function useWorkbench(
           case 'workers_updated': {
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
-              return {
+              const nextSnap: SessionSnapshot = {
                 ...prev,
                 focused_worker: msg.focused_worker,
                 policy: msg.policy,
@@ -665,6 +1035,8 @@ export function useWorkbench(
                 acp_replay_pending: msg.acp_replay_pending,
                 workers: msg.workers,
               };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
             });
             break;
           }
@@ -677,19 +1049,23 @@ export function useWorkbench(
               const pending_approvals = exists
                 ? prev.pending_approvals
                 : [...prev.pending_approvals, msg.approval];
-              return { ...prev, pending_approvals };
+              const nextSnap = { ...prev, pending_approvals };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
             });
             break;
           }
           case 'approval_resolved': {
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
-              return {
+              const nextSnap = {
                 ...prev,
                 pending_approvals: prev.pending_approvals.filter(
                   (a) => a.approval_id !== msg.approval_id,
                 ),
               };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
             });
             break;
           }
@@ -701,19 +1077,23 @@ export function useWorkbench(
                 (e) => e.elicitation_id === msg.elicitation.elicitation_id,
               );
               const pending_elicitations = exists ? existing : [...existing, msg.elicitation];
-              return { ...prev, pending_elicitations };
+              const nextSnap = { ...prev, pending_elicitations };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
             });
             break;
           }
           case 'elicitation_resolved': {
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
-              return {
+              const nextSnap = {
                 ...prev,
                 pending_elicitations: (prev.pending_elicitations ?? []).filter(
                   (e) => e.elicitation_id !== msg.elicitation_id,
                 ),
               };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
             });
             break;
           }
@@ -722,23 +1102,73 @@ export function useWorkbench(
             break;
           }
           case 'error': {
-            setSwitchingSessionId(null);
+            const errSid = msg.session_id ?? null;
+            const targetsCurrent =
+              errSid === null ||
+              activeSessionIdRef.current === null ||
+              errSid === activeSessionIdRef.current;
             pushToast(msg.message, 'error');
-            // If an initial deep-linked URL session no longer exists (no snapshot loaded yet),
-            // clear the missing target and reconnect cleanly to load the node's default session.
+            if (!targetsCurrent) break;
+            setSwitchingSessionId(null);
             if (!hasSnapshotRef.current && activeSessionIdRef.current !== null) {
+              // Deep-linked URL session no longer exists: fall back cleanly to default session.
               activeSessionIdRef.current = null;
               forceReconnectRef.current?.();
+            } else if (
+              hasSnapshotRef.current &&
+              snapshotSessionIdRef.current &&
+              activeSessionIdRef.current !== snapshotSessionIdRef.current
+            ) {
+              // Failed switching to a missing session while another session is still rendered:
+              // re-anchor `activeSessionIdRef` and re-subscribe so the rendered session stays live.
+              const prevSid = snapshotSessionIdRef.current;
+              activeSessionIdRef.current = prevSid;
+              if (ws.readyState === WebSocket.OPEN) {
+                const isExpanded = expandedSessionsRef.current.has(prevSid);
+                ws.send(
+                  JSON.stringify({
+                    type: 'subscribe',
+                    session_id: prevSid,
+                    limit_turns: isExpanded ? undefined : DEFAULT_TURN_WINDOW,
+                    limit_items: isExpanded ? undefined : DEFAULT_ITEM_CAP,
+                    slim: true,
+                  }),
+                );
+              }
             }
             break;
           }
         }
       };
 
+      ws.onmessage = (ev) => {
+        if (closed || wsRef.current !== ws) return;
+        // Fast synchronous path ONLY when the async decode queue is completely empty.
+        if (pendingQueuedFrames === 0 && typeof ev.data === 'string') {
+          processServerJson(ev.data);
+          return;
+        }
+        const rawData = ev.data;
+        pendingQueuedFrames += 1;
+        msgQueue = msgQueue
+          .then(async () => {
+            const text = await decodeWsMessageData(rawData);
+            if (text !== null) {
+              processServerJson(text);
+            }
+          })
+          .catch(() => {
+            // Never allow one malformed frame to reject and stall the WS message queue.
+          })
+          .finally(() => {
+            pendingQueuedFrames = Math.max(0, pendingQueuedFrames - 1);
+          });
+      };
+
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
         wsRef.current = null;
-        if (closed) return;
+        if (closed || stopWsReconnectRef.current) return;
         attempt += 1;
         setWsStatus('reconnecting');
         const delay = Math.min(8000, 400 * Math.pow(1.6, Math.min(attempt, 7)));
@@ -763,10 +1193,33 @@ export function useWorkbench(
 
     const onOnlineOrWake = () => {
       if (closed) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const hiddenForMs =
+        hiddenAtRef.current !== null ? Date.now() - hiddenAtRef.current : 0;
+      hiddenAtRef.current = null;
       const cur = wsRef.current;
       if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
         forceReconnect();
+        return;
+      }
+      // On mobile/CDN wakes after >3s hidden, probe & re-sync the active session over the open WS
+      // (and arm the watchdog to auto-reconnect if the underlying TCP socket went half-open).
+      const sid = activeSessionIdRef.current;
+      if (sid && hiddenForMs > 3000 && cur.readyState === WebSocket.OPEN) {
+        lastSeqRef.current = 0;
+        armRevalidateWatchdog(sid);
+        cur.send(
+          JSON.stringify({
+            type: 'subscribe',
+            session_id: sid,
+            limit_turns: DEFAULT_TURN_WINDOW,
+            limit_items: DEFAULT_ITEM_CAP,
+            slim: true,
+          }),
+        );
       }
     };
     window.addEventListener('online', onOnlineOrWake);
@@ -776,11 +1229,18 @@ export function useWorkbench(
     return () => {
       closed = true;
       forceReconnectRef.current = null;
+      clearRevalidateWatchdog();
       window.removeEventListener('online', onOnlineOrWake);
       document.removeEventListener('visibilitychange', onOnlineOrWake);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
-      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       const cur = wsRef.current;
       if (cur) {
         cur.onopen = null;
@@ -800,12 +1260,18 @@ export function useWorkbench(
     queuePatches,
     refreshSessions,
     scheduleRefreshSessions,
+    getSnapshotCache,
+    putSnapshotCache,
+    armRevalidateWatchdog,
+    clearRevalidateWatchdog,
   ]);
 
   return {
     host,
     sessions,
-    snapshot,
+    sessionsLoaded: sessionsLoadedNodeId === activeNodeId,
+    snapshot: snapshotNodeId === activeNodeId ? snapshot : null,
+    snapshotNodeId,
     wsStatus,
     authRequired,
     nodeError,
@@ -813,13 +1279,15 @@ export function useWorkbench(
     retryNode,
     toasts,
     switchingSessionId,
+    loadingEarlier,
     sendingPrompt,
     primeTargetSession,
     sendCommand,
     sendPrompt,
     selectSession,
     markRead,
-    loadFullHistory,
+    loadEarlierHistory,
+    hydrateTimelineItem,
     createNewSession,
     removeSession,
     refreshSessions,

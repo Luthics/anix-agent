@@ -2,20 +2,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anix_hive::{MeshSharedState, build_mesh_router};
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 use rust_embed::Embed;
@@ -34,7 +40,9 @@ use workbench_core::node_config::{
     read_provider_for_daemon_sync, read_recent_config_audit, update_anix_config,
     update_hive_node_config,
 };
-use workbench_proto::{ClientCommand, CreateSessionRequest, HostInfo, ServerEvent};
+use workbench_proto::{
+    ClientCommand, CreateSessionRequest, HostInfo, ServerEvent, SnapshotOptions,
+};
 
 use crate::engine::WorkbenchEngine;
 use crate::fleet;
@@ -257,6 +265,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fleet/upgrade/apply", post(api_fleet_upgrade_apply))
         .route("/api/fleet/push-upgrade", post(api_fleet_push_upgrade))
         .route("/api/external-sessions", get(api_external_sessions))
+        .route("/api/usage/stats", get(api_usage_stats))
         .route(
             "/api/sessions",
             get(api_list_sessions).post(api_create_session),
@@ -265,6 +274,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/sessions/{id}",
             get(api_get_session).delete(api_delete_session),
+        )
+        .route("/api/sessions/{id}/history", get(api_session_history))
+        .route(
+            "/api/sessions/{id}/items/{item_id}",
+            get(api_session_timeline_item),
         )
         .route("/api/sessions/{id}/read", post(api_mark_session_read))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
@@ -275,6 +289,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))
         .route("/api/files", get(api_files))
+        .route("/api/file", get(api_read_file))
         .route(
             "/api/media",
             post(api_upload_media).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
@@ -284,25 +299,190 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(get(serve_spa_fallback))
         .with_state(state);
 
-    match mesh_router {
+    let router = match mesh_router {
         Some(mesh) => base.merge(mesh),
         None => base,
+    };
+    router.layer(middleware::from_fn(gzip_response_middleware))
+}
+
+const HTTP_GZIP_MIN_BYTES: usize = 1024;
+const HTTP_GZIP_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WS_GZIP_MIN_BYTES: usize = 4096;
+
+fn parse_bool_param(val: Option<&str>) -> bool {
+    matches!(val, Some("1" | "true" | "yes" | "on"))
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+    enc.write_all(raw).ok()?;
+    let gz = enc.finish().ok()?;
+    (gz.len() + 32 < raw.len()).then_some(gz)
+}
+
+pub(crate) fn encode_ws_outgoing(text: String, compress: bool) -> Message {
+    if compress
+        && text.len() >= WS_GZIP_MIN_BYTES
+        && let Some(gz) = gzip_bytes(text.as_bytes())
+    {
+        return Message::Binary(gz.into());
     }
+    Message::Text(text.into())
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    if mime.is_empty() {
+        return true;
+    }
+    if mime.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
+    mime.starts_with("text/")
+        || mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("application/xml")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Response {
+    let accepts_gzip = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ae| {
+            ae.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("gzip")
+            })
+        });
+    let is_upgrade = req.headers().contains_key(header::UPGRADE);
+    let resp = next.run(req).await;
+    if !accepts_gzip || is_upgrade {
+        return resp;
+    }
+    let status = resp.status();
+    if status == StatusCode::SWITCHING_PROTOCOLS
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status.is_informational()
+    {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        && !is_compressible_content_type(ct)
+    {
+        return resp;
+    }
+    if let Some(cl) = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && !(HTTP_GZIP_MIN_BYTES..=HTTP_GZIP_MAX_BYTES).contains(&cl)
+    {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, HTTP_GZIP_MAX_BYTES).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if bytes.len() < HTTP_GZIP_MIN_BYTES {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Some(gz) = gzip_bytes(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    parts
+        .headers
+        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts
+        .headers
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(len_val) = HeaderValue::from_str(&gz.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, len_val);
+    } else {
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
+    Response::from_parts(parts, Body::from(gz))
+}
+
+pub(crate) fn embedded_ui_build_id() -> &'static str {
+    static BUILD_ID: OnceLock<String> = OnceLock::new();
+    BUILD_ID.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        if let Some(file) = WebAssets::get("index.html") {
+            if let Ok(html) = std::str::from_utf8(file.data.as_ref())
+                && let Some(start) = html.find("/assets/index-")
+            {
+                let rest = &html[start + "/assets/".len()..];
+                if let Some(end) = rest.find(".js") {
+                    let asset = &rest[..end + 3];
+                    if asset.len() <= 48 && !asset.contains('"') && !asset.contains(' ') {
+                        return asset.to_owned();
+                    }
+                }
+            }
+            let hash = Sha256::digest(file.data.as_ref());
+            let mut hex = String::with_capacity(12);
+            for b in &hash[..6] {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            hex
+        } else {
+            "dev".to_owned()
+        }
+    })
 }
 
 fn serve_embedded_file(path: &str, immutable: bool) -> Option<Response> {
     let file = WebAssets::get(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if immutable {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache"
-    };
+    if immutable {
+        return Some(
+            (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_owned()),
+                    (
+                        header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable".to_owned(),
+                    ),
+                ],
+                file.data.into_owned(),
+            )
+                .into_response(),
+        );
+    }
     Some(
         (
             [
-                (header::CONTENT_TYPE, mime.as_ref().to_owned()),
-                (header::CACHE_CONTROL, cache.to_owned()),
+                (
+                    header::CONTENT_TYPE,
+                    format!("{}; charset=utf-8", mime.as_ref()),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    "no-store, no-cache, must-revalidate, max-age=0".to_owned(),
+                ),
+                (header::PRAGMA, "no-cache".to_owned()),
+                (header::EXPIRES, "0".to_owned()),
+                (
+                    HeaderName::from_static("x-anix-ui-build"),
+                    embedded_ui_build_id().to_owned(),
+                ),
             ],
             file.data.into_owned(),
         )
@@ -317,7 +497,12 @@ pub(crate) fn serve_ui_index(dev_ui_dir: Option<&std::path::Path>) -> Response {
         return (
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache"),
+                (
+                    header::CACHE_CONTROL,
+                    "no-store, no-cache, must-revalidate, max-age=0",
+                ),
+                (header::PRAGMA, "no-cache"),
+                (header::EXPIRES, "0"),
             ],
             bytes,
         )
@@ -411,13 +596,21 @@ async fn api_auth_status(State(state): State<AppState>, headers: HeaderMap) -> R
         .and_then(|c| state.web_auth.verify_cookie_header(c))
         .is_some();
     let authenticated = !state.auth_required || cookie_ok;
-    Json(serde_json::json!({
-        "ok": true,
-        "auth_required": state.auth_required,
-        "authenticated": authenticated,
-        "pairing_enabled": true,
-    }))
-    .into_response()
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+        ],
+        serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "auth_required": state.auth_required,
+            "authenticated": authenticated,
+            "pairing_enabled": true,
+            "ui_build": embedded_ui_build_id(),
+        }))
+        .unwrap_or_default(),
+    )
+        .into_response()
 }
 
 async fn api_auth_pair_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1823,6 +2016,227 @@ fn query_token_str(query: Option<&str>) -> Option<&str> {
     None
 }
 
+const DIRECT_POOL_IDLE_TTL: Duration = Duration::from_secs(50);
+const DIRECT_POOL_MAX_PER_ADDR: usize = 4;
+
+type DirectHttpSender = hyper::client::conn::http1::SendRequest<Body>;
+type DirectHttpIdleMap = HashMap<String, Vec<(Instant, DirectHttpSender)>>;
+
+struct DirectHttpPool {
+    idle: StdMutex<DirectHttpIdleMap>,
+}
+
+impl DirectHttpPool {
+    fn new() -> Self {
+        Self {
+            idle: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    async fn checkout(&self, key: &str) -> Option<hyper::client::conn::http1::SendRequest<Body>> {
+        let now = Instant::now();
+        loop {
+            let candidate = {
+                let mut map = self.idle.lock().ok()?;
+                let list = map.get_mut(key)?;
+                list.retain(|(ts, s)| {
+                    now.saturating_duration_since(*ts) < DIRECT_POOL_IDLE_TTL && !s.is_closed()
+                });
+                let popped = list.pop().map(|(_, s)| s);
+                if list.is_empty() {
+                    map.remove(key);
+                }
+                popped
+            };
+            let mut sender = candidate?;
+            if sender.ready().await.is_ok() && !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+    }
+
+    fn checkin(&self, key: String, sender: hyper::client::conn::http1::SendRequest<Body>) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(mut map) = self.idle.lock() {
+            let now = Instant::now();
+            let list = map.entry(key).or_default();
+            list.retain(|(ts, s)| {
+                now.saturating_duration_since(*ts) < DIRECT_POOL_IDLE_TTL && !s.is_closed()
+            });
+            if list.len() < DIRECT_POOL_MAX_PER_ADDR {
+                list.push((now, sender));
+            }
+        }
+    }
+}
+
+fn direct_http_pool() -> &'static Arc<DirectHttpPool> {
+    static POOL: OnceLock<Arc<DirectHttpPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(DirectHttpPool::new()))
+}
+
+struct PooledIncomingBody {
+    inner: hyper::body::Incoming,
+    pool: Arc<DirectHttpPool>,
+    key: String,
+    sender: Option<hyper::client::conn::http1::SendRequest<Body>>,
+    eof: bool,
+}
+
+impl PooledIncomingBody {
+    fn maybe_return(&mut self) {
+        if self.eof
+            && let Some(sender) = self.sender.take()
+        {
+            self.pool.checkin(self.key.clone(), sender);
+        }
+    }
+}
+
+impl Drop for PooledIncomingBody {
+    fn drop(&mut self) {
+        self.maybe_return();
+    }
+}
+
+impl hyper::body::Body for PooledIncomingBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let res = Pin::new(&mut self.inner).poll_frame(cx);
+        match &res {
+            Poll::Ready(None) => {
+                self.eof = true;
+                self.maybe_return();
+            }
+            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
+                self.eof = true;
+                self.maybe_return();
+            }
+            Poll::Ready(Some(Err(_))) => {
+                self.sender = None;
+            }
+            _ => {}
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn connect_direct_http_sender(
+    node_id: &str,
+    addr: &str,
+    connect_timeout: Duration,
+    pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
+) -> Result<hyper::client::conn::http1::SendRequest<Body>, (StatusCode, String)> {
+    match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(tcp)) => {
+            let _ = tcp.set_nodelay(true);
+            if let Some(pq_cfg) = pq_cfg {
+                match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
+                    .await
+                {
+                    Ok(Ok(pq_stream)) => {
+                        let io = hyper_util::rt::TokioIo::new(pq_stream);
+                        match hyper::client::conn::http1::handshake(io).await {
+                            Ok((s, conn)) => {
+                                tokio::spawn(async move {
+                                    let _ = conn.await;
+                                });
+                                Ok(s)
+                            }
+                            Err(err) => Err((
+                                StatusCode::BAD_GATEWAY,
+                                format!("HTTP handshake with node `{node_id}` failed: {err}"),
+                            )),
+                        }
+                    }
+                    Ok(Err(err)) => Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                    )),
+                    Err(_) => Err((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                    )),
+                }
+            } else {
+                let io = hyper_util::rt::TokioIo::new(tcp);
+                match hyper::client::conn::http1::handshake(io).await {
+                    Ok((s, conn)) => {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        Ok(s)
+                    }
+                    Err(err) => Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("handshake with node `{node_id}` failed: {err}"),
+                    )),
+                }
+            }
+        }
+        Ok(Err(err)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("cannot connect to node `{node_id}` ({addr}): {err}"),
+        )),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("timed out connecting to node `{node_id}` ({addr})"),
+        )),
+    }
+}
+
+fn build_proxy_upstream_request(
+    method: &hyper::Method,
+    upstream_uri: &Uri,
+    src_headers: &HeaderMap,
+    addr: &str,
+    token: Option<&str>,
+    body: Body,
+) -> Option<hyper::Request<Body>> {
+    let mut out_req = hyper::Request::builder()
+        .method(method.clone())
+        .uri(upstream_uri.clone());
+    if let Some(hdrs) = out_req.headers_mut() {
+        for (name, val) in src_headers {
+            if !is_hop_by_hop_hdr(name)
+                && name != header::HOST
+                && name != header::AUTHORIZATION
+                && name.as_str() != "x-hive-token"
+            {
+                hdrs.append(name.clone(), val.clone());
+            }
+        }
+        if let Ok(hv) = HeaderValue::from_str(addr) {
+            hdrs.insert(header::HOST, hv);
+        }
+        if let Some(tok) = token {
+            if let Ok(hv) = HeaderValue::from_str(tok) {
+                hdrs.insert(HeaderName::from_static("x-hive-token"), hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                hdrs.insert(header::AUTHORIZATION, hv);
+            }
+        }
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    }
+    out_req.body(body).ok()
+}
+
 async fn api_node_http_proxy(
     State(state): State<AppState>,
     Path((node_id, rest)): Path<(String, String)>,
@@ -1870,137 +2284,139 @@ async fn api_node_http_proxy(
     let clean_rest = rest.trim_start_matches('/');
     let query_str = parts.uri.query().map(ToOwned::to_owned);
 
-    // 1. Try direct TCP (+ APQT/1) when a direct address is known; fall back cleanly to Relay
-    //    on connect/handshake failure so mixed Tailscale/NAT topologies never stall.
+    // 1. Try direct TCP (+ APQT/1) with HTTP/1.1 keep-alive pooling when a direct address is known;
+    //    fall back cleanly to Relay on connect/handshake failure so mixed Tailscale/NAT topologies never stall.
     let mut direct_err: Option<(StatusCode, String)> = None;
     if let Some(ref addr) = direct_addr {
+        let path_and_query = match query_str.as_deref() {
+            Some(q) if !q.is_empty() => format!("/v1/workbench/{clean_rest}?{q}"),
+            _ => format!("/v1/workbench/{clean_rest}"),
+        };
+        let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
+            return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
+        };
         let connect_timeout = if relay_fallback.is_some() {
             Duration::from_secs(3)
         } else {
             Duration::from_secs(6)
         };
-        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
-                let sender_res: Result<
-                    hyper::client::conn::http1::SendRequest<Body>,
-                    (StatusCode, String),
-                > = if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
-                    match tokio::time::timeout(
-                        Duration::from_secs(8),
-                        connect_pq_async(tcp, &pq_cfg),
-                    )
-                    .await
-                    {
-                        Ok(Ok(pq_stream)) => {
-                            let io = hyper_util::rt::TokioIo::new(pq_stream);
-                            match hyper::client::conn::http1::handshake(io).await {
-                                Ok((s, conn)) => {
-                                    tokio::spawn(async move {
-                                        let _ = conn.await;
-                                    });
-                                    Ok(s)
-                                }
-                                Err(err) => Err((
-                                    StatusCode::BAD_GATEWAY,
-                                    format!("HTTP handshake with node `{node_id}` failed: {err}"),
-                                )),
-                            }
-                        }
-                        Ok(Err(err)) => Err((
-                            StatusCode::BAD_GATEWAY,
-                            format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
-                        )),
-                        Err(_) => Err((
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
-                        )),
-                    }
-                } else {
-                    let io = hyper_util::rt::TokioIo::new(tcp);
-                    match hyper::client::conn::http1::handshake(io).await {
-                        Ok((s, conn)) => {
-                            tokio::spawn(async move {
-                                let _ = conn.await;
-                            });
-                            Ok(s)
-                        }
-                        Err(err) => Err((
-                            StatusCode::BAD_GATEWAY,
-                            format!("handshake with node `{node_id}` failed: {err}"),
-                        )),
-                    }
-                };
+        let pq_cfg = hive.mesh_shared.pq_config();
+        let hive_token = hive.mesh_shared.token();
+        let pool = direct_http_pool();
+        let pool_key = format!("{}|{}", addr, if pq_cfg.is_some() { "pq" } else { "plain" });
+        let is_idempotent_empty =
+            parts.method == hyper::Method::GET || parts.method == hyper::Method::HEAD;
 
-                match sender_res {
-                    Ok(mut sender) => {
-                        let path_and_query = match query_str.as_deref() {
-                            Some(q) if !q.is_empty() => format!("/v1/workbench/{clean_rest}?{q}"),
-                            _ => format!("/v1/workbench/{clean_rest}"),
-                        };
-                        let Ok(upstream_uri) = path_and_query.parse::<Uri>() else {
-                            return (StatusCode::BAD_REQUEST, "invalid proxy path").into_response();
-                        };
-                        let mut out_req = hyper::Request::builder()
-                            .method(parts.method)
-                            .uri(upstream_uri);
-                        if let Some(hdrs) = out_req.headers_mut() {
-                            for (name, val) in &parts.headers {
-                                if !is_hop_by_hop_hdr(name)
-                                    && name != header::HOST
-                                    && name != header::AUTHORIZATION
-                                    && name.as_str() != "x-hive-token"
-                                {
-                                    hdrs.append(name.clone(), val.clone());
-                                }
+        let pooled_sender = pool.checkout(&pool_key).await;
+        let used_pooled = pooled_sender.is_some();
+        let sender_res = match pooled_sender {
+            Some(s) => Ok(s),
+            None => {
+                connect_direct_http_sender(&node_id, addr, connect_timeout, pq_cfg.clone()).await
+            }
+        };
+
+        match sender_res {
+            Ok(mut sender) => {
+                let Some(out_req) = build_proxy_upstream_request(
+                    &parts.method,
+                    &upstream_uri,
+                    &parts.headers,
+                    addr,
+                    hive_token.as_deref(),
+                    body,
+                ) else {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
+                        .into_response();
+                };
+                let first_resp = sender.send_request(out_req).await;
+                let (active_sender, upstream_resp) = match first_resp {
+                    Ok(r) => (sender, Ok(r)),
+                    Err(_err) if used_pooled && is_idempotent_empty => {
+                        // Pooled keep-alive connection was closed remotely; retry once on a fresh socket.
+                        match connect_direct_http_sender(
+                            &node_id,
+                            addr,
+                            connect_timeout,
+                            pq_cfg.clone(),
+                        )
+                        .await
+                        {
+                            Ok(mut fresh) => {
+                                let Some(retry_req) = build_proxy_upstream_request(
+                                    &parts.method,
+                                    &upstream_uri,
+                                    &parts.headers,
+                                    addr,
+                                    hive_token.as_deref(),
+                                    Body::empty(),
+                                ) else {
+                                    return (
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "proxy build failed",
+                                    )
+                                        .into_response();
+                                };
+                                let retry_res = fresh.send_request(retry_req).await;
+                                (fresh, retry_res)
                             }
-                            if let Ok(hv) = HeaderValue::from_str(addr) {
-                                hdrs.insert(header::HOST, hv);
-                            }
-                            if let Some(tok) = hive.mesh_shared.token() {
-                                if let Ok(hv) = HeaderValue::from_str(&tok) {
-                                    hdrs.insert(HeaderName::from_static("x-hive-token"), hv);
+                            Err(e) => {
+                                if let Some(relay) = relay_fallback {
+                                    // Body was empty for GET/HEAD; fall back to relay directly.
+                                    return relay_http_fallback(
+                                        relay,
+                                        &node_id,
+                                        &parts,
+                                        clean_rest,
+                                        query_str.as_deref(),
+                                        Vec::new(),
+                                    )
+                                    .await;
                                 }
-                                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                                    hdrs.insert(header::AUTHORIZATION, hv);
-                                }
+                                return e.into_response();
                             }
-                            hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
                         }
-                        let Ok(out_req) = out_req.body(body) else {
-                            return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
-                                .into_response();
-                        };
-                        let upstream_resp = match sender.send_request(out_req).await {
-                            Ok(r) => r,
-                            Err(err) => {
-                                return (
-                                    StatusCode::BAD_GATEWAY,
-                                    format!("remote node `{node_id}` request failed: {err}"),
-                                )
-                                    .into_response();
-                            }
-                        };
-                        let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+                    }
+                    Err(err) => (sender, Err(err)),
+                };
+                match upstream_resp {
+                    Ok(r) => {
+                        let (mut resp_parts, resp_body) = r.into_parts();
+                        let server_wants_close = resp_parts
+                            .headers
+                            .get(header::CONNECTION)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
                         resp_parts
                             .headers
                             .retain(|name, _| !is_hop_by_hop_hdr(name));
-                        return Response::from_parts(resp_parts, Body::new(resp_body));
+                        if server_wants_close || active_sender.is_closed() {
+                            return Response::from_parts(resp_parts, Body::new(resp_body));
+                        }
+                        if resp_body.is_end_stream() {
+                            pool.checkin(pool_key, active_sender);
+                            return Response::from_parts(resp_parts, Body::new(resp_body));
+                        }
+                        let wrapped = PooledIncomingBody {
+                            inner: resp_body,
+                            pool: Arc::clone(pool),
+                            key: pool_key,
+                            sender: Some(active_sender),
+                            eof: false,
+                        };
+                        return Response::from_parts(resp_parts, Body::new(wrapped));
                     }
-                    Err(e) => direct_err = Some(e),
+                    Err(err) => {
+                        drop(active_sender);
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("remote node `{node_id}` request failed: {err}"),
+                        )
+                            .into_response();
+                    }
                 }
             }
-            Ok(Err(err)) => {
-                direct_err = Some((
-                    StatusCode::BAD_GATEWAY,
-                    format!("cannot connect to node `{node_id}` ({addr}): {err}"),
-                ));
-            }
-            Err(_) => {
-                direct_err = Some((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    format!("timed out connecting to node `{node_id}` ({addr})"),
-                ));
-            }
+            Err(e) => direct_err = Some(e),
         }
     }
 
@@ -2016,63 +2432,15 @@ async fn api_node_http_proxy(
                     .into_response();
             }
         };
-        let fwd_headers: Vec<(String, String)> = parts
-            .headers
-            .iter()
-            .filter(|(name, _)| {
-                !is_hop_by_hop_hdr(name)
-                    && *name != header::HOST
-                    && *name != header::AUTHORIZATION
-                    && name.as_str() != "x-hive-token"
-            })
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|vs| (k.as_str().to_owned(), vs.to_owned()))
-            })
-            .collect();
-        let path_and_query = match query_str.as_deref() {
-            Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
-            _ => format!("/{clean_rest}"),
-        };
-        return match relay
-            .tunnel_http(
-                &node_id,
-                parts.method.as_str().to_owned(),
-                path_and_query,
-                fwd_headers,
-                body_bytes,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(resp) => {
-                let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut builder = Response::builder().status(status);
-                if let Some(hdrs) = builder.headers_mut() {
-                    for (k, v) in resp.headers {
-                        if let (Ok(hn), Ok(hv)) = (
-                            HeaderName::from_bytes(k.as_bytes()),
-                            HeaderValue::from_str(&v),
-                        ) && !is_hop_by_hop_hdr(&hn)
-                        {
-                            hdrs.append(hn, hv);
-                        }
-                    }
-                }
-                builder.body(Body::from(resp.body)).unwrap_or_else(|_| {
-                    (StatusCode::BAD_GATEWAY, "relay response build failed").into_response()
-                })
-            }
-            Err(err) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("relay tunnel to `{node_id}` failed: {err}")
-                })),
-            )
-                .into_response(),
-        };
+        return relay_http_fallback(
+            relay,
+            &node_id,
+            &parts,
+            clean_rest,
+            query_str.as_deref(),
+            body_bytes,
+        )
+        .await;
     }
 
     match direct_err {
@@ -2080,6 +2448,73 @@ async fn api_node_http_proxy(
         None => (
             StatusCode::NOT_FOUND,
             format!("remote node `{node_id}` not found in Hive mesh"),
+        )
+            .into_response(),
+    }
+}
+
+async fn relay_http_fallback(
+    relay: anix_hive::RelayClientHandle,
+    node_id: &str,
+    parts: &axum::http::request::Parts,
+    clean_rest: &str,
+    query_str: Option<&str>,
+    body_bytes: Vec<u8>,
+) -> Response {
+    let fwd_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !is_hop_by_hop_hdr(name)
+                && *name != header::HOST
+                && *name != header::AUTHORIZATION
+                && name.as_str() != "x-hive-token"
+        })
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|vs| (k.as_str().to_owned(), vs.to_owned()))
+        })
+        .collect();
+    let path_and_query = match query_str {
+        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
+        _ => format!("/{clean_rest}"),
+    };
+    match relay
+        .tunnel_http(
+            node_id,
+            parts.method.as_str().to_owned(),
+            path_and_query,
+            fwd_headers,
+            body_bytes,
+            Duration::from_secs(30),
+        )
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(status);
+            if let Some(hdrs) = builder.headers_mut() {
+                for (k, v) in resp.headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(&v),
+                    ) && !is_hop_by_hop_hdr(&hn)
+                    {
+                        hdrs.append(hn, hv);
+                    }
+                }
+            }
+            builder.body(Body::from(resp.body)).unwrap_or_else(|_| {
+                (StatusCode::BAD_GATEWAY, "relay response build failed").into_response()
+            })
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("relay tunnel to `{node_id}` failed: {err}")
+            })),
         )
             .into_response(),
     }
@@ -2124,6 +2559,9 @@ async fn ws_node_proxy_handler(
     }
     let hive_token = hive.mesh_shared.token();
     let pq_cfg = hive.mesh_shared.pq_config();
+    let client_gz = uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "gz=1" || pair == "gz=true"));
     let forward_query = uri
         .query()
         .map(|q| {
@@ -2139,6 +2577,7 @@ async fn ws_node_proxy_handler(
             node_id,
             direct_addr,
             forward_query,
+            client_gz,
             hive_token,
             pq_cfg,
             relay_fallback,
@@ -2146,11 +2585,13 @@ async fn ws_node_proxy_handler(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bridge_remote_node_ws(
     client_ws: WebSocket,
     node_id: String,
     direct_addr: Option<String>,
     forward_query: Option<String>,
+    client_gz: bool,
     hive_token: Option<String>,
     pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
     relay_fallback: Option<anix_hive::RelayClientHandle>,
@@ -2191,21 +2632,31 @@ async fn bridge_remote_node_ws(
                         && let Ok((upstream_ws, _)) =
                             tokio_tungstenite::client_async(req, pq_stream).await
                     {
-                        pump_remote_ws(client_ws, upstream_ws).await;
+                        pump_remote_ws(client_ws, upstream_ws, client_gz).await;
                         return;
                     }
                 }
             } else if let Ok(Ok((upstream_ws, _))) =
                 tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(req)).await
             {
-                pump_remote_ws(client_ws, upstream_ws).await;
+                pump_remote_ws(client_ws, upstream_ws, client_gz).await;
                 return;
             }
         }
     }
 
     if let Some(relay) = relay_fallback {
-        let query = forward_query.unwrap_or_default();
+        // Relay WS tunnel carries UTF-8 text frames; strip `gz=` upstream so remote emits text,
+        // and gzip large frames here before sending over public internet to the browser.
+        let query = forward_query
+            .as_deref()
+            .map(|q| {
+                q.split('&')
+                    .filter(|pair| !pair.starts_with("gz="))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            })
+            .unwrap_or_default();
         if let Ok(mut tunnel) = relay
             .open_ws_tunnel(&node_id, query, Duration::from_secs(12))
             .await
@@ -2227,7 +2678,7 @@ async fn bridge_remote_node_ws(
                     }
                     maybe_up = tunnel.recv_text() => {
                         let Some(text) = maybe_up else { break };
-                        if client_tx.send(Message::Text(text.into())).await.is_err() {
+                        if client_tx.send(encode_ws_outgoing(text, client_gz)).await.is_err() {
                             break;
                         }
                     }
@@ -2238,8 +2689,11 @@ async fn bridge_remote_node_ws(
     }
 }
 
-async fn pump_remote_ws<S>(client_ws: WebSocket, upstream_ws: tokio_tungstenite::WebSocketStream<S>)
-where
+async fn pump_remote_ws<S>(
+    client_ws: WebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+    client_gz: bool,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -2268,7 +2722,7 @@ where
     let u2c = async {
         while let Some(Ok(msg)) = up_rx.next().await {
             let mapped = match msg {
-                TungMsg::Text(t) => Message::Text(t.as_str().into()),
+                TungMsg::Text(t) => encode_ws_outgoing(t.to_string(), client_gz),
                 TungMsg::Binary(b) => Message::Binary(b),
                 TungMsg::Ping(p) => Message::Ping(p),
                 TungMsg::Pong(p) => Message::Pong(p),
@@ -2287,6 +2741,39 @@ where
     tokio::select! {
         _ = c2u => {}
         _ = u2c => {}
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageStatsQuery {
+    token: Option<String>,
+    range_days: Option<u32>,
+    include_external: Option<bool>,
+}
+
+async fn api_usage_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UsageStatsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let range_days = q.range_days.filter(|&d| d > 0);
+    let include_external = q.include_external.unwrap_or(true);
+    let node_id = state
+        .hive
+        .as_ref()
+        .map(|h| h.mesh_shared.node_id.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        engine.collect_usage_stats(&node_id, range_days, include_external)
+    })
+    .await
+    {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
@@ -2345,6 +2832,24 @@ struct SessionGetQuery {
     token: Option<String>,
     #[serde(default)]
     limit_turns: Option<usize>,
+    #[serde(default)]
+    limit_items: Option<usize>,
+    #[serde(default)]
+    slim: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionHistoryQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    before_id: Option<String>,
+    #[serde(default)]
+    limit_turns: Option<usize>,
+    #[serde(default)]
+    limit_items: Option<usize>,
+    #[serde(default)]
+    slim: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2380,11 +2885,68 @@ async fn api_get_session(
         return resp;
     }
     let engine = state.engine.clone();
-    let limit_turns = q.limit_turns;
-    match tokio::task::spawn_blocking(move || engine.open_or_get_session_limited(&id, limit_turns))
+    let opts = SnapshotOptions {
+        limit_turns: q.limit_turns,
+        limit_items: q.limit_items,
+        slim: parse_bool_param(q.slim.as_deref()),
+    };
+    match tokio::task::spawn_blocking(move || engine.open_or_get_session_with_options(&id, opts))
         .await
     {
         Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_session_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<SessionHistoryQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    let opts = SnapshotOptions {
+        limit_turns: q.limit_turns.or(Some(15)),
+        limit_items: q.limit_items.or(Some(120)),
+        slim: q.slim.as_deref().is_none_or(|v| parse_bool_param(Some(v))),
+    };
+    let before_id = q.before_id;
+    match tokio::task::spawn_blocking(move || {
+        engine.get_session_history(&id, before_id.as_deref(), opts)
+    })
+    .await
+    {
+        Ok(Ok(page)) => Json(page).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_session_timeline_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, item_id)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.get_session_timeline_item(&id, &item_id)).await
+    {
+        Ok(Ok(item)) => Json(item).into_response(),
         Ok(Err(msg)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": msg })),
@@ -2595,6 +3157,8 @@ struct DelegateSessionApiRequest {
     #[serde(default)]
     workspace: Option<String>,
     #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
@@ -2657,9 +3221,42 @@ fn create_managed_worktree(
     Ok((wt_dir, branch, repo_root))
 }
 
+fn parse_delegated_policy(
+    raw: Option<&str>,
+) -> Result<Option<workbench_proto::ApprovalPolicy>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => Ok(Some(workbench_proto::ApprovalPolicy::Auto)),
+        "ask" => Ok(Some(workbench_proto::ApprovalPolicy::Ask)),
+        "plan" | "readonly" | "read-only" => Ok(Some(workbench_proto::ApprovalPolicy::Plan)),
+        other => Err(format!(
+            "unknown permission policy `{other}` (expected `auto`, `ask`, or `plan`)"
+        )),
+    }
+}
+
+fn resolve_delegated_policy(
+    explicit_policy: Option<workbench_proto::ApprovalPolicy>,
+    workspace_mode: &str,
+    parent_policy: Option<workbench_proto::ApprovalPolicy>,
+    node_default_policy: workbench_proto::ApprovalPolicy,
+) -> workbench_proto::ApprovalPolicy {
+    if let Some(p) = explicit_policy {
+        return p;
+    }
+    if workspace_mode == "readonly" {
+        workbench_proto::ApprovalPolicy::Plan
+    } else {
+        parent_policy.unwrap_or(node_default_policy)
+    }
+}
+
 fn build_delegated_prompt(
     task: &str,
     workspace_mode: &str,
+    policy: workbench_proto::ApprovalPolicy,
     cwd: &std::path::Path,
     parent_session_id: Option<&str>,
     context_files: &[String],
@@ -2670,14 +3267,19 @@ fn build_delegated_prompt(
         out.push_str(&format!("- parent_session: {pid}\n"));
     }
     out.push_str(&format!("- workspace_mode: {workspace_mode}\n"));
+    out.push_str(&format!("- permission_policy: {}\n", policy.as_str()));
     out.push_str(&format!("- cwd: {}\n", cwd.display()));
     if workspace_mode == "worktree" {
         out.push_str(
             "- constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n",
         );
-    } else {
+    } else if policy == workbench_proto::ApprovalPolicy::Plan {
         out.push_str(
             "- constraint: READ-ONLY mode. Do NOT modify files or run mutating commands.\n",
+        );
+    } else {
+        out.push_str(
+            "- constraint: Shared workspace directory. Only make changes explicitly requested by the task.\n",
         );
     }
     if !context_files.is_empty() {
@@ -2780,6 +3382,17 @@ async fn api_delegate_session(
         }
     };
 
+    let explicit_policy = match parse_delegated_policy(req.policy.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
     let explicit_parent = req
         .parent_session_id
         .as_deref()
@@ -2839,13 +3452,13 @@ async fn api_delegate_session(
     };
 
     let is_native = profile.eq_ignore_ascii_case("anix");
-    let policy = if workspace_mode == "readonly" {
-        workbench_proto::ApprovalPolicy::Plan
-    } else {
-        parent_info
-            .map(|(_, p)| p)
-            .unwrap_or(workbench_proto::ApprovalPolicy::Ask)
-    };
+    let node_default_policy = state.engine.default_approval_policy();
+    let policy = resolve_delegated_policy(
+        explicit_policy,
+        &workspace_mode,
+        parent_info.map(|(_, p)| p),
+        node_default_policy,
+    );
     let short_title = req
         .title
         .as_deref()
@@ -2903,6 +3516,7 @@ async fn api_delegate_session(
     let prompt_text = build_delegated_prompt(
         &task,
         &workspace_mode,
+        policy,
         &exec_cwd,
         parent_sid.as_deref(),
         &req.context_files,
@@ -3158,6 +3772,333 @@ async fn api_files(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ReadFileQuery {
+    path: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    raw: Option<bool>,
+    #[serde(default)]
+    download: Option<bool>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DirEntryDto {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: u64,
+}
+
+fn infer_code_lang(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("rs") => "rust",
+        Some("ts" | "mts" | "cts") => "typescript",
+        Some("tsx") => "tsx",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("jsx") => "jsx",
+        Some("py") => "python",
+        Some("sh" | "bash" | "zsh") => "bash",
+        Some("json" | "jsonl") => "json",
+        Some("toml" | "ini" | "cfg" | "conf") => "ini",
+        Some("yml" | "yaml") => "yaml",
+        Some("md" | "markdown") => "markdown",
+        Some("html" | "htm" | "xml" | "vue" | "svg") => "xml",
+        Some("css" | "scss") => "css",
+        Some("sql") => "sql",
+        Some("go") => "go",
+        Some("java") => "java",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp") => "cpp",
+        Some("diff" | "patch") => "diff",
+        _ => "text",
+    }
+}
+
+fn is_safe_inline_image_ext(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("bmp") => Some("image/bmp"),
+        Some("ico") => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn resolve_preview_path(
+    raw: &str,
+    base_cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("invalid file path".to_owned());
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("file://") {
+        // Handle `file:///C:/...` on Windows vs `file:///Users/...` on Unix.
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            &rest[1..]
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    let expanded = if let Some(rest) = stripped.strip_prefix("~/")
+        && let Some(home) = workbench_core::platform::discover_home_dir()
+    {
+        home.join(rest)
+    } else {
+        let p = std::path::PathBuf::from(stripped);
+        if p.is_absolute() { p } else { base_cwd.join(p) }
+    };
+    Ok(expanded)
+}
+
+async fn api_read_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ReadFileQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    const MAX_TEXT_PREVIEW_BYTES: u64 = 512 * 1024;
+    const MAX_RAW_DOWNLOAD_BYTES: u64 = 25 * 1024 * 1024;
+    const MAX_DIR_ENTRIES: usize = 500;
+
+    let engine = state.engine.clone();
+    let sid = q.session_id.clone();
+    let raw_path = q.path.clone();
+    let want_raw = q.raw.unwrap_or(false);
+    let want_download = q.download.unwrap_or(false);
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Response, (StatusCode, String)> {
+        let base_cwd = sid
+            .as_deref()
+            .and_then(|id| engine.open_or_get_session_limited(id, Some(1)).ok())
+            .map(|s| s.cwd)
+            .unwrap_or_else(|| engine.host_info().cwd.into());
+        let resolved =
+            resolve_preview_path(&raw_path, &base_cwd).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let meta = std::fs::metadata(&resolved).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::NOT_FOUND
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (code, format!("cannot access `{}`: {e}", resolved.display()))
+        })?;
+
+        let display_path = resolved.display().to_string();
+        let name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&display_path)
+            .to_owned();
+
+        if meta.is_dir() {
+            if want_raw || want_download {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cannot download a directory".into(),
+                ));
+            }
+            let rd = std::fs::read_dir(&resolved).map_err(|e| {
+                (
+                    StatusCode::FORBIDDEN,
+                    format!("cannot read directory `{display_path}`: {e}"),
+                )
+            })?;
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            for item in rd.flatten() {
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let p = item.path();
+                let em = item.metadata().ok();
+                let is_dir = em.as_ref().is_some_and(|m| m.is_dir());
+                let size = em.as_ref().map(|m| m.len()).unwrap_or(0);
+                entries.push(DirEntryDto {
+                    name: item.file_name().to_string_lossy().into_owned(),
+                    path: p.display().to_string(),
+                    is_dir,
+                    size,
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+            });
+            let parent = resolved.parent().map(|p| p.display().to_string());
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "kind": "dir",
+                "path": display_path,
+                "name": name,
+                "parent": parent,
+                "entries": entries,
+                "truncated": truncated,
+            }))
+            .into_response());
+        }
+
+        let size = meta.len();
+        if want_raw || want_download {
+            if size > MAX_RAW_DOWNLOAD_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("file exceeds 25 MiB transfer limit ({size} bytes)"),
+                ));
+            }
+            let bytes = std::fs::read(&resolved).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed reading `{display_path}`: {e}"),
+                )
+            })?;
+            let safe_name = name.replace(['"', '\r', '\n', '\\'], "_");
+            if want_raw && !want_download {
+                if let Some(img_mime) = is_safe_inline_image_ext(&resolved) {
+                    return Ok((
+                        [
+                            (header::CONTENT_TYPE, img_mime.to_owned()),
+                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+                            (header::CACHE_CONTROL, "private, max-age=60".to_owned()),
+                        ],
+                        bytes,
+                    )
+                        .into_response());
+                }
+            }
+            let mime = mime_guess::from_path(&resolved)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_owned();
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{safe_name}\""),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response());
+        }
+
+        if let Some(img_mime) = is_safe_inline_image_ext(&resolved) {
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "kind": "image",
+                "path": display_path,
+                "name": name,
+                "size": size,
+                "mime": img_mime,
+            }))
+            .into_response());
+        }
+
+        use std::io::Read;
+        let mut f = std::fs::File::open(&resolved).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("cannot open `{display_path}`: {e}"),
+            )
+        })?;
+        let to_read = size.min(MAX_TEXT_PREVIEW_BYTES) as usize;
+        let mut buf = vec![0u8; to_read];
+        let mut total_read = 0usize;
+        while total_read < to_read {
+            let n = f.read(&mut buf[total_read..]).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read failed: {e}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        buf.truncate(total_read);
+
+        let probe_len = buf.len().min(8192);
+        let is_binary = buf[..probe_len].contains(&0);
+        if is_binary {
+            let mime = mime_guess::from_path(&resolved)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_owned();
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "kind": "binary",
+                "path": display_path,
+                "name": name,
+                "size": size,
+                "mime": mime,
+            }))
+            .into_response());
+        }
+
+        let content = String::from_utf8_lossy(&buf).into_owned();
+        let total_lines = content.lines().count();
+        let truncated = size > MAX_TEXT_PREVIEW_BYTES;
+        let lang = infer_code_lang(&resolved);
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "kind": "text",
+            "path": display_path,
+            "name": name,
+            "size": size,
+            "content": content,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "lang": lang,
+        }))
+        .into_response())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err((code, msg))) => {
+            (code, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_upload_media(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3216,6 +4157,13 @@ async fn api_get_media(
     }
 }
 
+struct WsInitParams {
+    session_id: Option<String>,
+    since_seq: Option<u64>,
+    opts: SnapshotOptions,
+    compress: bool,
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -3226,8 +4174,27 @@ async fn ws_handler(
     if let Err(resp) = check_auth(&state, &headers, q_tok) {
         return resp;
     }
-    let initial_session = params.get("session_id").cloned();
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, initial_session))
+    let limit_turns = params
+        .get("limit_turns")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or(Some(30));
+    let limit_items = params
+        .get("limit_items")
+        .and_then(|s| s.parse::<usize>().ok());
+    let since_seq = params.get("since_seq").and_then(|s| s.parse::<u64>().ok());
+    let slim = parse_bool_param(params.get("slim").map(String::as_str));
+    let compress = parse_bool_param(params.get("gz").map(String::as_str));
+    let init = WsInitParams {
+        session_id: params.get("session_id").cloned(),
+        since_seq,
+        opts: SnapshotOptions {
+            limit_turns,
+            limit_items,
+            slim,
+        },
+        compress,
+    };
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, init))
 }
 
 fn serialize_ws_event(ev: &ServerEvent, seq: u64) -> Option<String> {
@@ -3238,31 +4205,37 @@ fn serialize_ws_event(ev: &ServerEvent, seq: u64) -> Option<String> {
     serde_json::to_string(&val).ok()
 }
 
-async fn handle_ws_client(
-    socket: WebSocket,
-    engine: WorkbenchEngine,
-    initial_session: Option<String>,
-) {
+async fn handle_ws_client(socket: WebSocket, engine: WorkbenchEngine, init: WsInitParams) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = engine.subscribe_events();
-    let mut subscribed_session: Option<String> = initial_session;
+    let mut subscribed_session: Option<String> = init.session_id;
+    let mut last_opts = init.opts;
+    let compress = init.compress;
 
-    // Immediately push snapshot for initial or active session (without blocking Tokio workers).
     let init_sid = subscribed_session
         .clone()
         .unwrap_or_else(|| engine.active_session_id());
+    let init_since = init.since_seq;
     let eng_init = engine.clone();
-    if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
-        eng_init.open_or_get_session_limited(&init_sid, Some(30))
+    if let Ok(Ok(frames)) = tokio::task::spawn_blocking(move || {
+        eng_init.subscribe_session_with_options(&init_sid, init_since, last_opts)
     })
     .await
     {
-        subscribed_session = Some(snap.session_id.clone());
-        let ev = ServerEvent::Snapshot {
-            snapshot: Box::new(snap),
-        };
-        if let Some(json) = serialize_ws_event(&ev, engine.current_seq()) {
-            let _ = ws_tx.send(Message::Text(json.into())).await;
+        if let Some((_, ServerEvent::Snapshot { snapshot })) = frames.first() {
+            subscribed_session = Some(snapshot.session_id.clone());
+        } else if subscribed_session.is_none() {
+            subscribed_session = Some(engine.active_session_id());
+        }
+        for (seq, ev) in frames {
+            if let Some(json) = serialize_ws_event(&ev, seq)
+                && ws_tx
+                    .send(encode_ws_outgoing(json, compress))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
         }
     }
 
@@ -3288,23 +4261,25 @@ async fn handle_ws_client(
                         };
                         if should_send
                             && let Some(json) = serialize_ws_event(&ev, seq)
-                            && ws_tx.send(Message::Text(json.into())).await.is_err()
+                            && ws_tx.send(encode_ws_outgoing(json, compress)).await.is_err()
                         {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync cleanly via full snapshot if this slow client lagged.
+                        // Resync cleanly respecting the client's window/slim options so a slow
+                        // link never gets hit with an unbounded multi-megabyte full dump.
                         if let Some(ref sid) = subscribed_session
-                            && let Ok(snap) = engine.open_or_get_session(sid)
+                            && let Ok((snap, snap_seq)) =
+                                engine.open_or_get_session_with_options_with_seq(sid, last_opts)
                             && let Some(json) = serialize_ws_event(
                                 &ServerEvent::Snapshot {
                                     snapshot: Box::new(snap),
                                 },
-                                engine.current_seq(),
+                                snap_seq,
                             )
                         {
-                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                            let _ = ws_tx.send(encode_ws_outgoing(json, compress)).await;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -3318,11 +4293,19 @@ async fn handle_ws_client(
                                 session_id,
                                 since_seq,
                                 limit_turns,
+                                limit_items,
+                                slim,
                             }) => {
                                 subscribed_session = Some(session_id.clone());
+                                let opts = SnapshotOptions {
+                                    limit_turns,
+                                    limit_items,
+                                    slim,
+                                };
+                                last_opts = opts;
                                 let eng_cmd = engine.clone();
                                 let res = tokio::task::spawn_blocking(move || {
-                                    eng_cmd.subscribe_session(&session_id, since_seq, limit_turns)
+                                    eng_cmd.subscribe_session_with_options(&session_id, since_seq, opts)
                                 })
                                 .await;
                                 match res {
@@ -3330,7 +4313,7 @@ async fn handle_ws_client(
                                         let mut failed = false;
                                         for (seq, ev) in frames {
                                             if let Some(json) = serialize_ws_event(&ev, seq)
-                                                && ws_tx.send(Message::Text(json.into())).await.is_err()
+                                                && ws_tx.send(encode_ws_outgoing(json, compress)).await.is_err()
                                             {
                                                 failed = true;
                                                 break;
@@ -3787,7 +4770,6 @@ async fn api_config_sync_providers(
         let defaults = if sync_defaults {
             let (defs, _) = read_anix_config_view(&cfg_path)?;
             Some(AnixDefaultsView {
-                provider: defs.provider,
                 model: defs.model,
                 ..Default::default()
             })
@@ -5008,6 +5990,16 @@ struct NodeDescribeSchema {
     supports_chat: bool,
     #[serde(default)]
     supports_tool_direct: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supports_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supports_set_model: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dialect: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<String>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
@@ -5090,6 +6082,11 @@ fn build_fallback_node_describe(
         arch,
         supports_chat: true,
         supports_tool_direct: Some(has_tool),
+        supports_history: None,
+        supports_set_model: None,
+        model: None,
+        dialect: None,
+        models: Vec::new(),
         labels,
         capabilities: user_caps,
         actions: Vec::new(),
@@ -6402,6 +7399,7 @@ mod light_node_tests {
             workbench_available: true,
             relay_url: None,
             relay_connected: true,
+            relays: Vec::new(),
             capabilities: vec!["spawn.agent".into()],
             labels: BTreeMap::new(),
             taints: Vec::new(),
@@ -6478,6 +7476,11 @@ mod light_node_tests {
             arch: "xtensa".into(),
             supports_chat: true,
             supports_tool_direct: Some(true),
+            supports_history: None,
+            supports_set_model: None,
+            model: None,
+            dialect: None,
+            models: Vec::new(),
             labels,
             capabilities: vec!["rgb_led".into()],
             actions: Vec::new(),
@@ -6499,5 +7502,124 @@ mod light_node_tests {
                 .and_then(|u| u.widget.as_deref()),
             Some("rgb_sliders")
         );
+    }
+
+    #[test]
+    fn resolve_delegated_policy_respects_explicit_parent_and_node_default() {
+        use workbench_proto::ApprovalPolicy;
+
+        // Explicit policy always wins (even on readonly).
+        assert_eq!(
+            resolve_delegated_policy(
+                Some(ApprovalPolicy::Auto),
+                "readonly",
+                Some(ApprovalPolicy::Plan),
+                ApprovalPolicy::Ask
+            ),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(
+                Some(ApprovalPolicy::Plan),
+                "worktree",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Auto
+            ),
+            ApprovalPolicy::Plan
+        );
+
+        // Omitted policy + readonly => Plan.
+        assert_eq!(
+            resolve_delegated_policy(
+                None,
+                "readonly",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Auto
+            ),
+            ApprovalPolicy::Plan
+        );
+
+        // Omitted policy + worktree => inherit parent first, else target node's default_mode (NOT hardcoded Ask).
+        assert_eq!(
+            resolve_delegated_policy(
+                None,
+                "worktree",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Ask
+            ),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Auto),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Ask),
+            ApprovalPolicy::Ask
+        );
+
+        // Parser checks.
+        assert_eq!(parse_delegated_policy(None).unwrap(), None);
+        assert_eq!(parse_delegated_policy(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_delegated_policy(Some("AUTO")).unwrap(),
+            Some(ApprovalPolicy::Auto)
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("ask")).unwrap(),
+            Some(ApprovalPolicy::Ask)
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("plan")).unwrap(),
+            Some(ApprovalPolicy::Plan)
+        );
+        assert!(parse_delegated_policy(Some("yolo")).is_err());
+    }
+
+    #[test]
+    fn gzip_and_ws_compression_roundtrip_and_thresholds() {
+        use std::io::Read as _;
+
+        // Small payloads remain uncompressed text frames.
+        let small = r#"{"type":"timeline_patches","patches":[]}"#.to_owned();
+        assert!(matches!(
+            encode_ws_outgoing(small.clone(), true),
+            Message::Text(_)
+        ));
+        // Large JSON payloads compress into gzip binary frames when `compress == true`.
+        let large = format!(
+            "{{\"type\":\"snapshot\",\"items\":[{}]}}",
+            (0..200)
+                .map(|i| format!(
+                    "{{\"id\":\"t-{i}\",\"kind\":\"tool_call\",\"cmd\":\"cargo test\"}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(large.len() > WS_GZIP_MIN_BYTES);
+        assert!(matches!(
+            encode_ws_outgoing(large.clone(), false),
+            Message::Text(_)
+        ));
+        match encode_ws_outgoing(large.clone(), true) {
+            Message::Binary(bytes) => {
+                assert!(bytes.len() < large.len() / 2);
+                assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+                let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+                let mut out = String::new();
+                dec.read_to_string(&mut out).expect("gunzip ws payload");
+                assert_eq!(out, large);
+            }
+            other => panic!("expected gzip Binary frame, got {other:?}"),
+        }
+
+        // SSE and binary images must never be gzipped; JSON/JS/CSS/HTML should.
+        assert!(!is_compressible_content_type("text/event-stream"));
+        assert!(!is_compressible_content_type("image/png"));
+        assert!(is_compressible_content_type(
+            "application/json; charset=utf-8"
+        ));
+        assert!(is_compressible_content_type("application/javascript"));
+        assert!(is_compressible_content_type("text/css"));
     }
 }

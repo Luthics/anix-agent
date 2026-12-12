@@ -145,24 +145,27 @@ fn run_update_inner(opts: &UpdateOptions) -> Result<(), String> {
 /// After replacing `anix-agent`, refresh any live proxy-mode WebUI gateway (stateless, zero impact
 /// on running workers) and notify the user if the host daemon is still running an older binary.
 fn post_update_service_check(prefix: &Path, target_tag: &str) {
-    let sock = workbench_core::hostclient::HostClient::default_socket_path();
+    let default_sock = workbench_core::hostclient::HostClient::default_socket_path();
+    let sock = anix_web::service::resolve_installed_web_socket(&default_sock);
     let new_exe = prefix.join("bin").join(if cfg!(windows) {
         "anix-agent.exe"
     } else {
         "anix-agent"
     });
-    if let Some(st) = anix_web::service::read_live_web_state(&sock)
-        && new_exe.is_file()
-    {
-        match Command::new(&new_exe)
-            .args(["web", "restart", "--bind", &st.bind])
-            .status()
-        {
+    let web_live = anix_web::service::read_live_web_state(&sock).is_some();
+    let web_installed = anix_web::service::web_service_info().installed;
+    if (web_live || web_installed) && new_exe.is_file() {
+        // Invoke `<new_exe> web restart` preserving the installed launcher's `--socket` and
+        // existing bind/auth config without overriding `--bind`.
+        let mut cmd = Command::new(&new_exe);
+        cmd.args(["web", "restart"]);
+        if sock != default_sock {
+            cmd.arg("--socket").arg(&sock);
+        }
+        match cmd.status() {
             Ok(s) if s.success() => {}
             _ => {
-                println!(
-                    "  note: run `anix-agent web restart` (or `anix-agent web install`) to apply {target_tag} to WebUI"
-                );
+                println!("  note: run `anix-agent web restart` to apply {target_tag} to WebUI");
             }
         }
     }

@@ -24,6 +24,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     "elicitation",
     "hive_reload",
     "ttl_register",
+    "slim_timeline",
 ];
 
 /// Serializable snapshot of a running tool call for WebUI / Desktop clients.
@@ -149,6 +150,10 @@ pub struct SessionListItem {
     /// Bounded (~140-char) plain-text snippet of the most recent assistant reply for Priority Triage cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_preview: Option<String>,
+    /// Live running activity summary while busy or waiting for approval/input (e.g.
+    /// `"Running run_command: cargo test"`, `"Thinking…"`, `"Approval: bash"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_activity: Option<String>,
 }
 
 /// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.
@@ -330,6 +335,10 @@ pub enum ClientCommand {
         since_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit_turns: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_items: Option<usize>,
+        #[serde(default)]
+        slim: bool,
     },
     /// Send a user prompt (or steering prompt if busy) to the focused or target worker.
     SendPrompt {

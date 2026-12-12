@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::session::{AcpTurnMeta, now_rfc3339};
 use crate::wal_view::ReplayEntry;
 pub use workbench_proto::timeline::{
-    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,
-    TimelineSnapshot,
+    DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
+    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot,
 };
 
 /// Crash-safe append-only journal persisting a bounded recent tail of live timeline state
@@ -243,27 +243,64 @@ impl TimelineProjection {
     /// (plus all trailing items after the Nth-from-last `UserMessage`), keeping large session
     /// reconnects sub-millisecond.
     pub fn snapshot_limited(&self, limit_turns: Option<usize>) -> TimelineSnapshot {
-        let Some(limit) = limit_turns.filter(|&n| n > 0) else {
-            return self.snapshot();
-        };
-        let mut user_positions: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| {
-                matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i)
-            })
-            .collect();
-        if user_positions.len() <= limit {
-            return self.snapshot();
-        }
-        let cut_idx = user_positions.remove(user_positions.len() - limit);
+        self.snapshot_with_options(SnapshotOptions {
+            limit_turns,
+            limit_items: None,
+            slim: false,
+        })
+    }
+
+    /// Return a tail-windowed and optionally slimmed snapshot of the timeline.
+    pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> TimelineSnapshot {
+        let total_items = self.items.len();
+        let start_idx =
+            compute_window_start(&self.items, total_items, opts.limit_turns, opts.limit_items);
+        let items = project_items(&self.items[start_idx..], opts.slim);
         TimelineSnapshot {
             seq: self.seq,
-            total_items: self.items.len(),
-            truncated: cut_idx > 0,
-            items: self.items[cut_idx..].to_vec(),
+            total_items,
+            truncated: start_idx > 0,
+            items,
         }
+    }
+
+    /// Return one backward-paginated slice of items strictly before `before_id` (or the tail if
+    /// `before_id` is `None`).
+    pub fn history_before(
+        &self,
+        session_id: &str,
+        before_id: Option<&str>,
+        opts: SnapshotOptions,
+    ) -> TimelineHistoryPage {
+        let total_items = self.items.len();
+        let end_idx = match before_id {
+            Some(id) => match self.items.iter().position(|it| it.id == id) {
+                Some(idx) => idx,
+                None => {
+                    return TimelineHistoryPage {
+                        session_id: session_id.to_owned(),
+                        items: Vec::new(),
+                        total_items,
+                        has_more: false,
+                    };
+                }
+            },
+            None => total_items,
+        };
+        let start_idx =
+            compute_window_start(&self.items, end_idx, opts.limit_turns, opts.limit_items);
+        let items = project_items(&self.items[start_idx..end_idx], opts.slim);
+        TimelineHistoryPage {
+            session_id: session_id.to_owned(),
+            items,
+            total_items,
+            has_more: start_idx > 0,
+        }
+    }
+
+    /// Fetch the full, un-slimmed [`TimelineItem`] by its stable `id` (used for lazy hydration).
+    pub fn get_item(&self, item_id: &str) -> Option<TimelineItem> {
+        self.items.iter().find(|it| it.id == item_id).cloned()
     }
 
     fn bump_seq(&mut self) -> u64 {
@@ -351,6 +388,7 @@ impl TimelineProjection {
                             worker_id: worker_id.to_owned(),
                             text: text.clone(),
                             streaming: false,
+                            omitted_bytes: None,
                         },
                     );
                 }
@@ -387,12 +425,14 @@ impl TimelineProjection {
                             worker_id: worker_id.to_owned(),
                             name: name.clone(),
                             cmd: cmd.clone(),
+                            input: None,
                             output: output.clone(),
                             exit_code: *exit_code,
                             turn_id: None,
                             duration_ms: None,
                             running: false,
                             waiting: false,
+                            omitted_bytes: None,
                         },
                     );
                 }
@@ -485,6 +525,7 @@ impl TimelineProjection {
                         worker_id: worker_id.to_owned(),
                         text: text.clone(),
                         streaming: false,
+                        omitted_bytes: None,
                     },
                 ),
                 _ => (
@@ -613,6 +654,7 @@ impl TimelineProjection {
                         worker_id: worker_id.to_owned(),
                         text: text.clone(),
                         streaming: false,
+                        omitted_bytes: None,
                     },
                 ),
                 _ => (
@@ -697,6 +739,9 @@ impl TimelineProjection {
                 let in_t = *input_tokens;
                 let out_t = *output_tokens;
                 let seq = self.bump_seq();
+                if let Some(it) = self.items.get_mut(idx) {
+                    it.seq = seq;
+                }
                 let patch = TimelinePatch::UpdateAssistantMeta {
                     seq,
                     id,
@@ -750,6 +795,9 @@ impl TimelineProjection {
             let cur_len = text.len();
             let id = item.id.clone();
             let seq = self.bump_seq();
+            if let Some(it) = self.items.get_mut(idx) {
+                it.seq = seq;
+            }
             self.maybe_checkpoint_stream(&id, idx, cur_len);
             return TimelinePatch::AppendDelta {
                 seq,
@@ -765,6 +813,7 @@ impl TimelineProjection {
                 worker_id: worker_id.to_owned(),
                 text: delta.to_owned(),
                 streaming: true,
+                omitted_bytes: None,
             },
         );
         self.stream_checkpoints
@@ -797,6 +846,9 @@ impl TimelineProjection {
             let cur_len = text.len();
             let id = item.id.clone();
             let seq = self.bump_seq();
+            if let Some(it) = self.items.get_mut(idx) {
+                it.seq = seq;
+            }
             self.maybe_checkpoint_stream(&id, idx, cur_len);
             patches.push(TimelinePatch::AppendDelta {
                 seq,
@@ -887,6 +939,9 @@ impl TimelineProjection {
         let in_t = *item_in;
         let out_t = *item_out;
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(target_idx) {
+            it.seq = seq;
+        }
         let patch = TimelinePatch::UpdateAssistantMeta {
             seq,
             id,
@@ -906,8 +961,12 @@ impl TimelineProjection {
             *streaming = false;
         }
         let id = item.id.clone();
-        let snapshot_item = item.clone();
+        let mut snapshot_item = item.clone();
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
+        snapshot_item.seq = seq;
         self.stream_checkpoints.remove(&id);
         // Persist complete finalized text in one compact upsert record.
         self.persist_patch(&TimelinePatch::Append {
@@ -923,8 +982,12 @@ impl TimelineProjection {
             *streaming = false;
         }
         let id = item.id.clone();
-        let snapshot_item = item.clone();
+        let mut snapshot_item = item.clone();
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
+        snapshot_item.seq = seq;
         self.stream_checkpoints.remove(&id);
         // Persist complete finalized text in one compact upsert record.
         self.persist_patch(&TimelinePatch::Append {
@@ -950,6 +1013,7 @@ impl TimelineProjection {
         tool_call_id: &str,
         name: &str,
         cmd: &str,
+        input: Option<&str>,
     ) -> Vec<TimelinePatch> {
         let mut patches = self.finalize_streams(worker_id);
         let id = self.next_id("tool");
@@ -960,18 +1024,59 @@ impl TimelineProjection {
                 worker_id: worker_id.to_owned(),
                 name: name.to_owned(),
                 cmd: cmd.to_owned(),
+                input: input.filter(|s| !s.is_empty()).map(str::to_owned),
                 output: None,
                 exit_code: None,
                 turn_id: None,
                 duration_ms: None,
                 running: true,
                 waiting: false,
+                omitted_bytes: None,
             },
         );
         self.active_tools
             .insert((worker_id.to_owned(), tool_call_id.to_owned()), idx);
         patches.push(patch);
         patches
+    }
+
+    pub fn on_tool_input(
+        &mut self,
+        worker_id: &str,
+        tool_call_id: &str,
+        new_cmd: Option<&str>,
+        new_input: Option<&str>,
+    ) -> Option<TimelinePatch> {
+        let &idx = self
+            .active_tools
+            .get(&(worker_id.to_owned(), tool_call_id.to_owned()))?;
+        let item = self.items.get_mut(idx)?;
+        let cmd_opt = new_cmd.filter(|s| !s.is_empty()).map(str::to_owned);
+        let input_opt = new_input.filter(|s| !s.is_empty()).map(str::to_owned);
+        if cmd_opt.is_none() && input_opt.is_none() {
+            return None;
+        }
+        if let TimelineItemKind::ToolCall { cmd, input, .. } = &mut item.kind {
+            if let Some(ref c) = cmd_opt {
+                *cmd = c.clone();
+            }
+            if let Some(ref inp) = input_opt {
+                *input = Some(inp.clone());
+            }
+        }
+        let id = item.id.clone();
+        let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
+        let patch = TimelinePatch::UpdateToolInput {
+            seq,
+            id,
+            cmd: cmd_opt,
+            input: input_opt,
+        };
+        self.persist_patch(&patch);
+        Some(patch)
     }
 
     pub fn on_tool_output(
@@ -989,6 +1094,9 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
         let patch = TimelinePatch::UpdateToolOutput {
             seq,
             id,
@@ -1021,6 +1129,9 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
         let patch = TimelinePatch::SetToolWaiting { seq, id, waiting };
         self.persist_patch(&patch);
         Some(patch)
@@ -1055,6 +1166,9 @@ impl TimelineProjection {
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.seq = seq;
+        }
         let patch = TimelinePatch::FinishTool {
             seq,
             id,
@@ -1156,12 +1270,21 @@ fn truncate_utf8_head_tail(s: &str, max_bytes: usize) -> String {
 fn sanitize_item_for_journal(item: &TimelineItem) -> TimelineItem {
     let mut out = item.clone();
     if let TimelineItemKind::ToolCall {
-        output: Some(ref mut raw),
+        ref mut input,
+        ref mut output,
         ..
     } = out.kind
-        && raw.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES
     {
-        *raw = truncate_utf8_head_tail(raw, MAX_JOURNAL_TOOL_OUTPUT_BYTES);
+        if let Some(raw_in) = input.as_mut()
+            && raw_in.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES
+        {
+            *raw_in = truncate_utf8_head_tail(raw_in, MAX_JOURNAL_TOOL_OUTPUT_BYTES);
+        }
+        if let Some(raw_out) = output.as_mut()
+            && raw_out.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES
+        {
+            *raw_out = truncate_utf8_head_tail(raw_out, MAX_JOURNAL_TOOL_OUTPUT_BYTES);
+        }
     }
     out
 }
@@ -1170,6 +1293,20 @@ fn sanitize_patch_for_journal(patch: &TimelinePatch) -> TimelinePatch {
     match patch {
         TimelinePatch::Append { item } => TimelinePatch::Append {
             item: sanitize_item_for_journal(item),
+        },
+        TimelinePatch::UpdateToolInput {
+            seq,
+            id,
+            cmd,
+            input: Some(raw_in),
+        } if raw_in.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES => TimelinePatch::UpdateToolInput {
+            seq: *seq,
+            id: id.clone(),
+            cmd: cmd.clone(),
+            input: Some(truncate_utf8_head_tail(
+                raw_in,
+                MAX_JOURNAL_TOOL_OUTPUT_BYTES,
+            )),
         },
         TimelinePatch::UpdateToolOutput {
             seq,
@@ -1308,6 +1445,26 @@ fn apply_patch_to_vec(
                 }
             }
         }
+        TimelinePatch::UpdateToolInput {
+            seq,
+            id,
+            cmd: new_cmd,
+            input: new_input,
+        } => {
+            *max_seq = (*max_seq).max(seq);
+            if let Some(&idx) = idx_by_id.get(&id)
+                && let Some(item) = items.get_mut(idx)
+                && let TimelineItemKind::ToolCall { cmd, input, .. } = &mut item.kind
+            {
+                item.seq = seq;
+                if let Some(c) = new_cmd {
+                    *cmd = c;
+                }
+                if let Some(inp) = new_input {
+                    *input = Some(inp);
+                }
+            }
+        }
         TimelinePatch::UpdateToolOutput {
             seq,
             id,
@@ -1369,6 +1526,122 @@ fn apply_patch_to_vec(
     }
 }
 
+/// Thresholds for slim wire projection (strips collapsed heavy payloads; hydrated lazily on expand).
+const SLIM_REASONING_THRESHOLD_BYTES: usize = 320;
+const SLIM_REASONING_PREVIEW_BYTES: usize = 240;
+const SLIM_TOOL_INPUT_THRESHOLD_BYTES: usize = 512;
+const SLIM_TOOL_OUTPUT_THRESHOLD_BYTES: usize = 256;
+
+fn compute_window_start(
+    items: &[TimelineItem],
+    end_idx: usize,
+    limit_turns: Option<usize>,
+    limit_items: Option<usize>,
+) -> usize {
+    if end_idx == 0 {
+        return 0;
+    }
+    let turn_cut = match limit_turns.filter(|&n| n > 0) {
+        Some(limit) => {
+            let user_positions: Vec<usize> = items[..end_idx]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| {
+                    matches!(it.kind, TimelineItemKind::UserMessage { .. }).then_some(i)
+                })
+                .collect();
+            if user_positions.len() > limit {
+                user_positions[user_positions.len() - limit]
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    let item_cut = match limit_items.filter(|&n| n > 0) {
+        Some(max_items) if end_idx > max_items => {
+            let raw = end_idx - max_items;
+            // Prefer starting cleanly on a `UserMessage` boundary near `raw`, unless that would
+            // collapse the slice below 1/3 of `max_items` (e.g., a single mega-turn with 200 tools).
+            if let Some(rel) = items[raw..end_idx]
+                .iter()
+                .position(|it| matches!(it.kind, TimelineItemKind::UserMessage { .. }))
+            {
+                let snapped = raw + rel;
+                if end_idx - snapped >= (max_items / 3).max(1) {
+                    snapped
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            }
+        }
+        _ => 0,
+    };
+    turn_cut.max(item_cut)
+}
+
+fn project_items(slice: &[TimelineItem], slim: bool) -> Vec<TimelineItem> {
+    if !slim {
+        return slice.to_vec();
+    }
+    slice.iter().map(slim_timeline_item).collect()
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+pub fn slim_timeline_item(item: &TimelineItem) -> TimelineItem {
+    let mut out = item.clone();
+    match &mut out.kind {
+        TimelineItemKind::Reasoning {
+            text,
+            streaming,
+            omitted_bytes,
+            ..
+        } if !*streaming && text.len() > SLIM_REASONING_THRESHOLD_BYTES => {
+            *omitted_bytes = Some(text.len());
+            *text = truncate_utf8_prefix(text, SLIM_REASONING_PREVIEW_BYTES);
+        }
+        TimelineItemKind::ToolCall {
+            input,
+            output,
+            running,
+            omitted_bytes,
+            ..
+        } if !*running => {
+            let input_heavy = input
+                .as_ref()
+                .is_some_and(|s| s.len() > SLIM_TOOL_INPUT_THRESHOLD_BYTES);
+            let output_heavy = output
+                .as_ref()
+                .is_some_and(|s| s.len() > SLIM_TOOL_OUTPUT_THRESHOLD_BYTES);
+            if input_heavy || output_heavy {
+                let total =
+                    input.as_ref().map_or(0, String::len) + output.as_ref().map_or(0, String::len);
+                *omitted_bytes = Some(total);
+                if input_heavy {
+                    *input = None;
+                }
+                if output_heavy {
+                    *output = None;
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,7 +1667,7 @@ mod tests {
             }]
         ));
 
-        let p_tool = tl.on_tool_start("main", "tc-1", "shell", "git status");
+        let p_tool = tl.on_tool_start("main", "tc-1", "shell", "git status", None);
         assert!(matches!(p_tool[0], TimelinePatch::Finalize { .. }));
         assert!(matches!(p_tool[1], TimelinePatch::Append { .. }));
 
@@ -1508,7 +1781,7 @@ mod tests {
         // Turn 1: user -> reasoning -> tool (completed) -> assistant
         tl.push_user_message("main", "fix bug", false);
         tl.push_reasoning_delta("main", "inspecting files");
-        tl.on_tool_start("main", "tc-1", "edit", "src/lib.rs");
+        tl.on_tool_start("main", "tc-1", "edit", "src/lib.rs", None);
         tl.on_tool_output("main", "tc-1", "Applied 2 edits");
         tl.on_tool_end("main", "tc-1", 0, 1, 42);
         tl.push_text_delta("main", "Done!");
@@ -1516,7 +1789,7 @@ mod tests {
 
         // Turn 2: interrupted mid-flight (tool still running, NO final assistant text!)
         tl.push_user_message("main", "refactor ui", false);
-        tl.on_tool_start("main", "tc-2", "write_file", "web/App.tsx");
+        tl.on_tool_start("main", "tc-2", "write_file", "web/App.tsx", None);
         tl.on_tool_output("main", "tc-2", "Created file.");
         // Simulate SIGKILL mid-write by appending a corrupt truncated JSON line.
         {
@@ -1621,7 +1894,7 @@ mod tests {
             tl.push_user_message("main", format!("turn {i}"), false);
             if i == 5 {
                 let big = "x".repeat(60 * 1024);
-                tl.on_tool_start("main", "tc-big", "msh", "cargo build");
+                tl.on_tool_start("main", "tc-big", "msh", "cargo build", None);
                 tl.on_tool_output("main", "tc-big", &big);
                 tl.on_tool_end("main", "tc-big", 0, 1, 100);
             }
@@ -1692,5 +1965,133 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_input_deferred_update_persists_through_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-tl-tool-input-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join(TIMELINE_JOURNAL_FILE);
+
+        let mut tl = TimelineProjection::new();
+        tl.attach_journal(journal.clone());
+        tl.push_user_message("main", "edit config", false);
+        tl.on_tool_start("main", "call_1", "edit", "Editing files", None);
+        let patch = tl
+            .on_tool_input(
+                "main",
+                "call_1",
+                Some("src/main.rs:42"),
+                Some("{\n  \"path\": \"src/main.rs\",\n  \"line\": 42\n}"),
+            )
+            .expect("UpdateToolInput emitted");
+        assert!(matches!(patch, TimelinePatch::UpdateToolInput { .. }));
+        tl.on_tool_end("main", "call_1", 0, 1, 15);
+
+        let mut restored = TimelineProjection::new();
+        assert!(restored.hydrate_from_journal(&journal));
+        let found = restored
+            .items()
+            .iter()
+            .find_map(|it| match &it.kind {
+                TimelineItemKind::ToolCall { cmd, input, .. } => {
+                    Some((cmd.as_str(), input.as_deref()))
+                }
+                _ => None,
+            })
+            .expect("tool call restored");
+        assert_eq!(found.0, "src/main.rs:42");
+        assert!(
+            found
+                .1
+                .unwrap_or_default()
+                .contains("\"path\": \"src/main.rs\"")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slim_snapshot_cursor_pagination_and_item_hydration_work() {
+        let mut tl = TimelineProjection::new();
+        for turn in 0..4 {
+            tl.push_user_message("main", format!("turn {turn}"), false);
+            tl.push_reasoning_delta("main", &"r".repeat(600));
+            tl.finalize_reasoning("main");
+            let tc = format!("tc-{turn}");
+            tl.on_tool_start("main", &tc, "msh", "cat big.log", Some(&"a".repeat(800)));
+            tl.on_tool_output("main", &tc, &"o".repeat(4000));
+            tl.on_tool_end("main", &tc, 0, turn as u64 + 1, 12);
+            tl.push_text_delta("main", &format!("answer {turn}"));
+            tl.finalize_assistant("main");
+        }
+        // 4 turns * 4 items = 16 items total.
+        let opts = SnapshotOptions {
+            limit_turns: Some(2),
+            limit_items: Some(120),
+            slim: true,
+        };
+        let snap = tl.snapshot_with_options(opts);
+        assert_eq!(snap.total_items, 16);
+        assert!(snap.truncated);
+        assert_eq!(snap.items.len(), 8);
+
+        // Reasoning & ToolCall payloads should be slimmed with `omitted_bytes`.
+        let reason_item = &snap.items[1];
+        match &reason_item.kind {
+            TimelineItemKind::Reasoning {
+                text,
+                omitted_bytes,
+                ..
+            } => {
+                assert!(text.len() <= SLIM_REASONING_PREVIEW_BYTES);
+                assert_eq!(*omitted_bytes, Some(600));
+            }
+            other => panic!("expected Reasoning, got {other:?}"),
+        }
+        let tool_item = &snap.items[2];
+        match &tool_item.kind {
+            TimelineItemKind::ToolCall {
+                input,
+                output,
+                omitted_bytes,
+                ..
+            } => {
+                assert!(input.is_none());
+                assert!(output.is_none());
+                assert_eq!(*omitted_bytes, Some(4800));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        // Lazy hydration returns the full original item untouched.
+        let full_tool = tl.get_item(&tool_item.id).expect("full tool item");
+        match &full_tool.kind {
+            TimelineItemKind::ToolCall {
+                input,
+                output,
+                omitted_bytes,
+                ..
+            } => {
+                assert_eq!(input.as_deref().map(str::len), Some(800));
+                assert_eq!(output.as_deref().map(str::len), Some(4000));
+                assert_eq!(*omitted_bytes, None);
+            }
+            other => panic!("expected full ToolCall, got {other:?}"),
+        }
+
+        // Backward cursor pagination fetches the remaining 2 earlier turns cleanly.
+        let first_id = snap.items[0].id.clone();
+        let page1 = tl.history_before("s-1", Some(&first_id), opts);
+        assert_eq!(page1.items.len(), 8);
+        assert!(!page1.has_more);
+        assert_eq!(page1.total_items, 16);
+        assert_ne!(page1.items.last().unwrap().id, first_id);
     }
 }

@@ -41,7 +41,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::maildir;
 use crate::notifications::NotificationStore;
-use crate::relay::RelayClientHandle;
+use crate::relay::{RelayClientHandle, RelayEndpointStatus};
 
 /// Transport security classification attached to every HTTP request by the listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +136,7 @@ pub struct NetworkReloadConfig {
     pub token: Option<String>,
     pub seeds: Vec<String>,
     pub relay_url: Option<String>,
+    pub extra_relays: Vec<String>,
     pub direct_reachable: bool,
     pub labels: BTreeMap<String, String>,
     pub taints: Vec<String>,
@@ -195,6 +196,10 @@ pub struct PeerAnnouncement {
     /// P2P peers without an explicit `relay` setting automatically join the cluster Relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Full Tailscale-style cluster RelayMap (all non-loopback Relay Hub URLs known to this node)
+    /// propagated via authenticated gossip for zero-config multi-Relay discovery & failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_relays: Vec<String>,
 }
 
 impl PeerAnnouncement {
@@ -231,7 +236,10 @@ impl PeerAnnouncement {
             capabilities: caps,
             labels,
             taints: self.taints,
-            is_relay: true,
+            // Ordinary discovered mesh peers are NOT transit relays; multi-hop transit is
+            // opt-in only for explicitly configured gateway relays because Blind-E2E `anixr://`
+            // Relay handles NAT traversal without breaking per-peer PQ ACL attribution.
+            is_relay: false,
             cost_tier: 1,
             max_concurrency: 16,
             timeout_ms: 60_000,
@@ -288,6 +296,8 @@ pub struct TopologySnapshot {
     pub seeds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEndpointStatus>,
     #[serde(default)]
     pub relay_connected: bool,
     #[serde(default)]
@@ -373,6 +383,7 @@ impl MeshSharedState {
             arch: std::env::consts::ARCH.to_string(),
             known_peers: Vec::new(),
             relay_url: None,
+            known_relays: Vec::new(),
         };
 
         let initial_topology = TopologySnapshot {
@@ -382,6 +393,7 @@ impl MeshSharedState {
             listen: None,
             seeds: Vec::new(),
             relay_url: None,
+            relays: Vec::new(),
             relay_connected: false,
             workbench_available: false,
             dlq_count: 0,
@@ -667,6 +679,7 @@ impl MeshSharedState {
         taints: Vec<String>,
         known_peers: Vec<KnownPeerHint>,
         relay_url: Option<String>,
+        known_relays: Vec<String>,
     ) {
         if let Ok(mut ann) = self.self_announcement.write() {
             ann.revision = revision;
@@ -676,6 +689,7 @@ impl MeshSharedState {
             ann.taints = taints;
             ann.known_peers = known_peers;
             ann.relay_url = relay_url;
+            ann.known_relays = known_relays;
         }
     }
 
@@ -709,6 +723,7 @@ impl MeshSharedState {
                     listen: None,
                     seeds: Vec::new(),
                     relay_url: None,
+                    relays: Vec::new(),
                     relay_connected: false,
                     workbench_available: self.has_workbench_web_sock(),
                     dlq_count: 0,
@@ -1976,6 +1991,7 @@ impl MeshHttpServer {
             taints,
             known_peers,
             None,
+            Vec::new(),
         );
     }
 

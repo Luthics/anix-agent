@@ -21,8 +21,8 @@ pub use protocol::{
     SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
 };
 pub use timeline::{
-    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelineMedia, TimelinePatch,
-    TimelineSnapshot,
+    DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
+    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot,
 };
 
 /// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.

@@ -189,6 +189,7 @@ pub(super) enum ImportTab {
     Claude,
     Codex,
     Antigravity,
+    Dsh,
 }
 
 impl ImportTab {
@@ -197,7 +198,8 @@ impl ImportTab {
             Self::All => Self::Claude,
             Self::Claude => Self::Codex,
             Self::Codex => Self::Antigravity,
-            Self::Antigravity => Self::All,
+            Self::Antigravity => Self::Dsh,
+            Self::Dsh => Self::All,
         }
     }
 
@@ -207,6 +209,7 @@ impl ImportTab {
             Self::Claude => Some(ImportSource::Claude),
             Self::Codex => Some(ImportSource::Codex),
             Self::Antigravity => Some(ImportSource::Antigravity),
+            Self::Dsh => Some(ImportSource::Dsh),
         }
     }
 }

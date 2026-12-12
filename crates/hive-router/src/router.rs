@@ -2,7 +2,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -232,36 +232,97 @@ impl HiveRouter {
         meta: &RoutingMeta,
         extra_exclude: &[String],
     ) -> Vec<RankedCandidate> {
-        let mut blocked: BTreeSet<&str> = BTreeSet::new();
-        blocked.insert(&self.node_id);
-        for p in &meta.route_path {
-            blocked.insert(p.as_str());
-        }
-        for p in &meta.exclude {
-            blocked.insert(p.as_str());
-        }
-        for p in extra_exclude {
-            blocked.insert(p.as_str());
-        }
+        let is_blocked = |candidate_id: &str| -> bool {
+            candidate_id.eq_ignore_ascii_case(&self.node_id)
+                || meta
+                    .route_path
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(candidate_id))
+                || meta
+                    .exclude
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(candidate_id))
+                || extra_exclude
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(candidate_id))
+        };
 
         let ph_key = target.pheromone_key();
         let (base_cap, selectors, tolerations) = target.parse_selectors();
         let mut ranked = Vec::new();
 
-        for (id, st) in &self.peers {
-            if !st.card.enabled || blocked.contains(id.as_str()) {
-                continue;
-            }
-            let match_kind = match target {
-                LogicalTarget::Peer(wanted_id) => {
-                    if id == wanted_id {
+        // Deterministic addressing for node-pinned targets (`peer://<id>`, `cap://exec.<id>`,
+        // `cap://ping.<id>`, `cap://notify.<id>`, `cap://describe.<id>`, `cap://tool.<id>`,
+        // `cap://spawn.<id>`): when the target node is known locally, NEVER detour to any
+        // other peer or relay regardless of pheromone or exclusion state.
+        if let Some(wanted_node) = target.pinned_node() {
+            let targets_local_node = wanted_node.eq_ignore_ascii_case(&self.node_id);
+            let known_direct = targets_local_node
+                || self
+                    .peers
+                    .keys()
+                    .any(|id| id.eq_ignore_ascii_case(wanted_node));
+
+            for (id, st) in &self.peers {
+                if !st.card.enabled || is_blocked(id) {
+                    continue;
+                }
+                let exact_match = id.eq_ignore_ascii_case(wanted_node)
+                    || (targets_local_node
+                        && st.card.match_capability(base_cap) == MatchKind::Exact);
+                let match_kind = if exact_match {
+                    if (selectors.is_empty() && tolerations.is_empty())
+                        || st.card.matches_scheduling(&selectors, &tolerations)
+                    {
                         MatchKind::Exact
-                    } else if st.card.is_relay {
-                        MatchKind::Relay
                     } else {
                         MatchKind::None
                     }
+                } else if !known_direct && st.card.is_relay {
+                    MatchKind::Relay
+                } else {
+                    MatchKind::None
+                };
+                if match_kind == MatchKind::None {
+                    continue;
                 }
+
+                let ph = self.pheromone(id, ph_key);
+                let max_c = st.card.max_concurrency.max(1) as f64;
+                let inflight_penalty = (st.inflight as f64 / max_c) * 20.0;
+                let latency_penalty = (st.ewma_latency_ms / 1000.0).min(20.0);
+                let cost_penalty = (st.card.cost_tier as f64) * 5.0;
+                let score = match_kind.bonus() + ph * 40.0
+                    - inflight_penalty
+                    - latency_penalty
+                    - cost_penalty;
+
+                ranked.push(RankedCandidate {
+                    peer_id: id.clone(),
+                    endpoint: st.card.endpoint.clone(),
+                    match_kind,
+                    pheromone: ph,
+                    inflight: st.inflight,
+                    ewma_latency_ms: st.ewma_latency_ms,
+                    cost_tier: st.card.cost_tier,
+                    score,
+                });
+            }
+
+            ranked.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+            });
+            return ranked;
+        }
+
+        for (id, st) in &self.peers {
+            if !st.card.enabled || is_blocked(id) {
+                continue;
+            }
+            let match_kind = match target {
+                LogicalTarget::Peer(_) => MatchKind::None,
                 LogicalTarget::Capability(_) | LogicalTarget::Swarm(_) => {
                     let kind = st.card.match_capability(base_cap);
                     if kind == MatchKind::None {
@@ -334,7 +395,7 @@ impl HiveRouter {
 
         let self_ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
         let targets_self = match &meta.target {
-            LogicalTarget::Peer(id) => id == &self.node_id,
+            LogicalTarget::Peer(id) => id.eq_ignore_ascii_case(&self.node_id),
             LogicalTarget::Capability(cap) => cap == &self_ping_cap,
             LogicalTarget::Swarm(_) => false,
         };
@@ -347,7 +408,11 @@ impl HiveRouter {
             };
         }
 
-        if meta.route_path.iter().any(|n| n == &self.node_id) {
+        if meta
+            .route_path
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&self.node_id))
+        {
             return RouteAction::Reject {
                 reason: format!(
                     "routing loop detected: node `{}` already in Anix-X-Route-Path",
@@ -484,7 +549,38 @@ impl HiveRouter {
             };
         }
 
-        self.record_failure(&peer_id, &ph_key, now_ms);
+        // Separate transport/routing/timeout failures (69=EX_UNAVAILABLE, 124=timeout) from
+        // application-level command exit codes and ACL rejections (77=EX_NOPERM).
+        // When a node-pinned target (`peer://<id>`, `cap://exec.<id>`, etc.) actually answered,
+        // never poison its pheromone or reroute to another peer!
+        let is_transport_failure_code = matches!(exit_code, 69 | 124);
+        let pinned_target_reached = route.meta.target.pinned_node().is_some_and(|wanted| {
+            peer_id.eq_ignore_ascii_case(wanted) || wanted.eq_ignore_ascii_case(&self.node_id)
+        });
+
+        if pinned_target_reached {
+            if is_transport_failure_code {
+                self.record_failure(&peer_id, &ph_key, now_ms);
+            } else {
+                self.record_latency_only(&peer_id, elapsed_ms);
+            }
+            return ReplyAction::Complete {
+                peer_id,
+                reply_to: route.original_reply_to,
+                in_reply_to: route.original_message_id,
+                trace_id: route.meta.trace_id,
+                exit_code,
+                body: reply.body,
+                failed_envelope: is_transport_failure_code
+                    .then(|| Box::new(route.original_envelope)),
+            };
+        }
+
+        if exit_code != 77 {
+            self.record_failure(&peer_id, &ph_key, now_ms);
+        } else {
+            self.record_latency_only(&peer_id, elapsed_ms);
+        }
         let reason = format!("peer `{peer_id}` exited with code {exit_code}");
         self.failover_or_complete(
             route,
@@ -722,10 +818,33 @@ impl HiveRouter {
         *entry = (*entry + REINFORCE_ALPHA * (MAX_PHEROMONE - *entry))
             .clamp(MIN_PHEROMONE, MAX_PHEROMONE);
         if let Some(st) = self.peers.get_mut(peer_id) {
+            let was_unmeasured = st.successes == 0 && (st.ewma_latency_ms - 500.0).abs() < 0.01;
             st.successes = st.successes.saturating_add(1);
-            st.ewma_latency_ms = (1.0 - LATENCY_EWMA_ALPHA) * st.ewma_latency_ms
-                + LATENCY_EWMA_ALPHA * (elapsed_ms as f64);
+            let sample = (elapsed_ms.max(1)) as f64;
+            st.ewma_latency_ms = if was_unmeasured {
+                sample
+            } else {
+                (1.0 - LATENCY_EWMA_ALPHA) * st.ewma_latency_ms + LATENCY_EWMA_ALPHA * sample
+            };
         }
+    }
+
+    fn record_latency_only(&mut self, peer_id: &str, elapsed_ms: u64) {
+        if let Some(st) = self.peers.get_mut(peer_id) {
+            let was_unmeasured = st.successes == 0 && (st.ewma_latency_ms - 500.0).abs() < 0.01;
+            let sample = (elapsed_ms.max(1)) as f64;
+            st.ewma_latency_ms = if was_unmeasured {
+                sample
+            } else {
+                (1.0 - LATENCY_EWMA_ALPHA) * st.ewma_latency_ms + LATENCY_EWMA_ALPHA * sample
+            };
+        }
+    }
+
+    /// Update a peer's observed network RTT from an out-of-band gossip or health probe without
+    /// altering pheromone scores or RPC success counters.
+    pub fn record_probe_latency(&mut self, peer_id: &str, elapsed_ms: u64) {
+        self.record_latency_only(peer_id, elapsed_ms);
     }
 
     fn record_failure(&mut self, peer_id: &str, key: &str, now_ms: u64) {

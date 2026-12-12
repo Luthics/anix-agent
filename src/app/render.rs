@@ -1213,6 +1213,11 @@ impl Workbench {
             .iter()
             .filter(|i| i.source == ImportSource::Antigravity)
             .count();
+        let dsh_n = picker
+            .all_items
+            .iter()
+            .filter(|i| i.source == ImportSource::Dsh)
+            .count();
 
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
         lines.push(Line::from(vec![
@@ -1235,6 +1240,11 @@ impl Workbench {
             Span::styled(
                 format!("Antigravity ({agy_n})"),
                 tab_style(picker.tab == ImportTab::Antigravity),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                format!("DSH ({dsh_n})"),
+                tab_style(picker.tab == ImportTab::Dsh),
             ),
             Span::styled("   (tab to switch)", Style::default().fg(Color::DarkGray)),
         ]));
@@ -1282,6 +1292,7 @@ impl Workbench {
                     ImportSource::Claude => ("[claude]", Color::Magenta),
                     ImportSource::Codex => ("[codex] ", Color::Green),
                     ImportSource::Antigravity => ("[agy]   ", Color::Cyan),
+                    ImportSource::Dsh => ("[dsh]   ", Color::Blue),
                 };
                 let cwd_tag = if item.matches_cwd { "[cwd] " } else { "" };
                 let right = format!(

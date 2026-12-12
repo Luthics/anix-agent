@@ -283,7 +283,8 @@ export function computeSlashCandidates(
       ['claude', 'Start Claude Code ACP agent session'],
       ['codex', 'Start Codex CLI ACP agent session'],
       ['gemini', 'Start Gemini CLI ACP agent session'],
-      ['load', 'Browse & load an external session via ACP session/load'],
+      ['dsh', 'Start DeepSeek Harness ACP agent session'],
+      ['load', 'Browse & load an external session via ACP session/load or session/resume'],
     ];
     return sub
       .filter(([k]) => !argLower || k.startsWith(argLower))

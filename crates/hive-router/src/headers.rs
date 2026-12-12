@@ -118,6 +118,32 @@ impl LogicalTarget {
         }
     }
 
+    /// If this target addresses a specific node (rather than a multi-node capability pool),
+    /// return that target node ID.
+    ///
+    /// Node-pinned targets (`peer://<node>` and builtin per-node capabilities `ping.<node>`,
+    /// `exec.<node>`, `notify.<node>`, `describe.<node>`, `tool.<node>`, and `spawn.<node>`
+    /// excluding the generic pool `spawn.agent`) route deterministically to that exact node
+    /// and never detour through unrelated peers or failover on application exit codes.
+    pub fn pinned_node(&self) -> Option<&str> {
+        match self {
+            Self::Peer(id) => Some(id.as_str()),
+            Self::Capability(raw) => {
+                let base = raw.split_once('?').map(|(b, _)| b).unwrap_or(raw.as_str());
+                let (prefix, suffix) = base.split_once('.')?;
+                if suffix.is_empty() {
+                    return None;
+                }
+                match prefix {
+                    "ping" | "exec" | "notify" | "describe" | "tool" => Some(suffix),
+                    "spawn" if !suffix.eq_ignore_ascii_case("agent") => Some(suffix),
+                    _ => None,
+                }
+            }
+            Self::Swarm(_) => None,
+        }
+    }
+
     /// Split a capability/swarm target such as `rust.build?os=linux&tolerate=prod:NoSchedule`
     /// into `(base_capability, label_selectors, tolerations)`.
     pub fn parse_selectors(&self) -> (&str, BTreeMap<String, String>, Vec<String>) {

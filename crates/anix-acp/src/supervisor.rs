@@ -73,6 +73,8 @@ pub struct DelegateRequest {
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
+    pub policy: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -142,7 +144,7 @@ pub struct ChildSnapshot {
 pub fn discover_agents() -> Vec<AgentEntry> {
     let mut entries = Vec::new();
 
-    for name in ["agy", "codex", "claude", "gemini"] {
+    for name in ["agy", "codex", "claude", "gemini", "dsh"] {
         if let Ok(p) = load_profile(name) {
             let resolved = resolve_command_on_path(&p.command);
             entries.push(AgentEntry {
@@ -247,6 +249,7 @@ struct ManagedChild {
     snapshot: ChildSnapshot,
     profile: String,
     workspace: WorkspaceMode,
+    policy: Option<String>,
     exec_cwd: PathBuf,
     run_dir: PathBuf,
     log_path: PathBuf,
@@ -680,6 +683,7 @@ impl Supervisor {
                     snapshot: initial_snap,
                     profile: profile.clone(),
                     workspace,
+                    policy: req.policy.clone(),
                     exec_cwd: exec_cwd.clone(),
                     run_dir: run_dir.clone(),
                     log_path: log_path.clone(),
@@ -700,6 +704,7 @@ impl Supervisor {
             req.task,
             req.context_files,
             workspace,
+            req.policy,
             exec_cwd,
             run_dir,
             log_path,
@@ -741,6 +746,7 @@ impl Supervisor {
         let (
             profile,
             workspace,
+            policy,
             exec_cwd,
             run_dir,
             log_path,
@@ -785,6 +791,7 @@ impl Supervisor {
             (
                 entry.profile.clone(),
                 entry.workspace,
+                entry.policy.clone(),
                 entry.exec_cwd.clone(),
                 entry.run_dir.clone(),
                 entry.log_path.clone(),
@@ -804,6 +811,7 @@ impl Supervisor {
             req.message,
             Vec::new(),
             workspace,
+            policy,
             exec_cwd,
             run_dir,
             log_path,
@@ -833,6 +841,7 @@ impl Supervisor {
         task: String,
         context_files: Vec<String>,
         workspace: WorkspaceMode,
+        policy: Option<String>,
         exec_cwd: PathBuf,
         run_dir: PathBuf,
         log_path: PathBuf,
@@ -866,6 +875,7 @@ impl Supervisor {
                 task: &task,
                 context_files: &context_files,
                 workspace,
+                policy: policy.as_deref(),
                 cwd: &exec_cwd,
                 run_dir: &run_dir,
                 model: model.as_deref(),
@@ -1120,6 +1130,7 @@ pub fn run_once(
         task: &req.task,
         context_files: &req.context_files,
         workspace,
+        policy: req.policy.as_deref(),
         cwd: &exec_cwd,
         run_dir: &run_dir,
         model: req.model.as_deref(),
@@ -1166,6 +1177,7 @@ struct ChildExecParams<'a> {
     task: &'a str,
     context_files: &'a [String],
     workspace: WorkspaceMode,
+    policy: Option<&'a str>,
     cwd: &'a Path,
     run_dir: &'a Path,
     model: Option<&'a str>,
@@ -1230,9 +1242,18 @@ fn execute_child_task(params: ChildExecParams<'_>) -> Result<ChildExecOutput, St
 
 fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, String> {
     let prof = load_profile(params.profile)?;
-    let perm = match params.workspace {
-        WorkspaceMode::ReadOnly => PermissionPolicy::ReadOnly,
-        WorkspaceMode::Worktree => PermissionPolicy::ReadOnly,
+    let explicit_auto = params
+        .policy
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("auto") || p.eq_ignore_ascii_case("allow"));
+    let explicit_plan = params
+        .policy
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("plan") || p.eq_ignore_ascii_case("readonly"));
+    let perm = if explicit_auto {
+        PermissionPolicy::AllowAll
+    } else {
+        PermissionPolicy::ReadOnly
     };
 
     let mut proc = AcpProcess::spawn(
@@ -1246,9 +1267,16 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
     )?;
     *params.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = proc.pid();
 
-    // In `worktree` mode, forward permissions to the human via `approve.sock` (tagged with child_id).
-    // In `readonly` mode, enforce ReadOnly directly without nagging the user.
-    if params.workspace == WorkspaceMode::Worktree
+    // When `policy=auto`, auto-allow directly without blocking on `approve.sock`.
+    // When `policy=plan` or `readonly` (default), enforce ReadOnly directly without nagging the user.
+    // Otherwise in `worktree` (or explicit `ask`), forward permissions to the human via `approve.sock`.
+    let explicit_ask = params
+        .policy
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ask"));
+    if !explicit_auto
+        && !explicit_plan
+        && (params.workspace == WorkspaceMode::Worktree || explicit_ask)
         && let Some(ipc) = params.approve_ipc
     {
         proc.set_approval_broker(Some(ApprovalBroker {
@@ -1273,17 +1301,26 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
         .or_else(|| init.agent_capabilities.get("load_session"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let supports_resume = init
+        .agent_capabilities
+        .get("sessionCapabilities")
+        .or_else(|| init.agent_capabilities.get("session_capabilities"))
+        .and_then(|sc| sc.get("resume"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
 
     // Explicitly pass empty `mcpServers` (depth >= max_depth) to prevent recursive delegation.
     let session = if let Some(resume_sid) = params.resume_session_id {
-        if !supports_load {
+        if supports_load {
+            proc.load_session(resume_sid, &[], boot_timeout)?
+        } else if supports_resume {
+            proc.resume_session(resume_sid, &[], boot_timeout)?
+        } else {
             proc.shutdown();
             return Err(format!(
-                "ACP server `{}` does not advertise `loadSession`; cannot resume `{resume_sid}`",
+                "ACP server `{}` advertises neither `loadSession` nor `sessionCapabilities.resume`; cannot resume `{resume_sid}`",
                 prof.name
             ));
         }
-        proc.load_session(resume_sid, &[], boot_timeout)?
     } else {
         proc.new_session(&[], boot_timeout)?
     };
@@ -1351,7 +1388,7 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
     Ok(ChildExecOutput {
         model: opts.active_model,
         session_id: Some(session.session_id),
-        resumable: supports_load,
+        resumable: supports_load || supports_resume,
         full_text: turn.text,
         usage: turn.usage,
     })

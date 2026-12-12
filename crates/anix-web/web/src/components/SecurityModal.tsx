@@ -251,7 +251,7 @@ export function SecurityModal({
 
   return (
     <div
-      className="dsh-modal-backdrop"
+      className="anix-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Cluster Security & Access"
@@ -259,8 +259,8 @@ export function SecurityModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dsh-modal" style={{ maxWidth: 740, width: '94vw' }}>
-        <div className="dsh-modal-header" style={{ justifyContent: 'space-between' }}>
+      <div className="anix-modal" style={{ maxWidth: 740, width: '94vw' }}>
+        <div className="anix-modal-header" style={{ justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} />
             <span style={{ fontWeight: 600, fontSize: 14.5 }}>Cluster Security &amp; ACL</span>
@@ -282,14 +282,14 @@ export function SecurityModal({
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
-              className="dsh-icon-btn"
+              className="anix-icon-btn"
               onClick={() => void loadAll()}
               title="Refresh"
               aria-label="Refresh"
             >
               <RefreshCw size={14} className={loading ? 'spin' : undefined} />
             </button>
-            <button type="button" className="dsh-icon-btn" onClick={onClose} aria-label="Close">
+            <button type="button" className="anix-icon-btn" onClick={onClose} aria-label="Close">
               <X size={15} />
             </button>
           </div>
@@ -306,7 +306,7 @@ export function SecurityModal({
         >
           <button
             type="button"
-            className={`dsh-btn${tab === 'nodes' ? ' primary' : ''}`}
+            className={`anix-btn${tab === 'nodes' ? ' primary' : ''}`}
             onClick={() => setTab('nodes')}
             style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
@@ -315,7 +315,7 @@ export function SecurityModal({
           </button>
           <button
             type="button"
-            className={`dsh-btn${tab === 'policy' ? ' primary' : ''}`}
+            className={`anix-btn${tab === 'policy' ? ' primary' : ''}`}
             onClick={() => setTab('policy')}
             style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
@@ -324,7 +324,7 @@ export function SecurityModal({
           </button>
           <button
             type="button"
-            className={`dsh-btn${tab === 'sessions' ? ' primary' : ''}`}
+            className={`anix-btn${tab === 'sessions' ? ' primary' : ''}`}
             onClick={() => setTab('sessions')}
             style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
@@ -334,7 +334,7 @@ export function SecurityModal({
         </div>
 
         <div
-          className="dsh-modal-body"
+          className="anix-modal-body"
           style={{
             display: 'flex',
             flexDirection: 'column',
@@ -364,7 +364,7 @@ export function SecurityModal({
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      className={`dsh-btn${inviteRole === 'admin' && inviteTags === 'dev' ? ' primary' : ''}`}
+                      className={`anix-btn${inviteRole === 'admin' && inviteTags === 'dev' ? ' primary' : ''}`}
                       style={{ fontSize: 11.5 }}
                       onClick={() => handlePresetInvite('admin', 'dev')}
                     >
@@ -372,7 +372,7 @@ export function SecurityModal({
                     </button>
                     <button
                       type="button"
-                      className={`dsh-btn${inviteRole === 'worker' && inviteTags === 'builder' ? ' primary' : ''}`}
+                      className={`anix-btn${inviteRole === 'worker' && inviteTags === 'builder' ? ' primary' : ''}`}
                       style={{ fontSize: 11.5 }}
                       onClick={() => handlePresetInvite('worker', 'builder')}
                     >
@@ -380,7 +380,7 @@ export function SecurityModal({
                     </button>
                     <button
                       type="button"
-                      className={`dsh-btn${inviteRole === 'worker' && inviteTags === 'debug' ? ' primary' : ''}`}
+                      className={`anix-btn${inviteRole === 'worker' && inviteTags === 'debug' ? ' primary' : ''}`}
                       style={{ fontSize: 11.5 }}
                       onClick={() => handlePresetInvite('worker', 'debug')}
                     >
@@ -388,7 +388,7 @@ export function SecurityModal({
                     </button>
                     <button
                       type="button"
-                      className={`dsh-btn${inviteRole === 'readonly' ? ' primary' : ''}`}
+                      className={`anix-btn${inviteRole === 'readonly' ? ' primary' : ''}`}
                       style={{ fontSize: 11.5 }}
                       onClick={() => handlePresetInvite('readonly', '')}
                     >
@@ -398,7 +398,7 @@ export function SecurityModal({
 
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                     <select
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ width: 120, height: 32, fontSize: 12.5 }}
                       value={inviteRole}
                       onChange={(e) =>
@@ -411,7 +411,7 @@ export function SecurityModal({
                     </select>
                     <input
                       type="text"
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ flex: 1, minWidth: 160, height: 32, fontSize: 12.5 }}
                       placeholder="Tags (comma-separated, e.g. builder, gpu)"
                       value={inviteTags}
@@ -421,7 +421,7 @@ export function SecurityModal({
                       type="number"
                       min={1}
                       max={100}
-                      className="dsh-modal-input"
+                      className="anix-modal-input"
                       style={{ width: 72, height: 32, fontSize: 12.5 }}
                       title="Max uses"
                       value={inviteUses}
@@ -429,7 +429,7 @@ export function SecurityModal({
                     />
                     <button
                       type="button"
-                      className="dsh-btn primary"
+                      className="anix-btn primary"
                       disabled={minting}
                       onClick={() => void handleMintTicket()}
                       style={{ height: 32, fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
@@ -465,7 +465,7 @@ export function SecurityModal({
                       </code>
                       <button
                         type="button"
-                        className="dsh-btn"
+                        className="anix-btn"
                         onClick={handleCopyTicket}
                         style={{ padding: '4px 8px', fontSize: 12, flexShrink: 0 }}
                       >
@@ -635,7 +635,7 @@ export function SecurityModal({
                       {isCa && !rec.revoked && !isSelf && (
                         <button
                           type="button"
-                          className="dsh-btn"
+                          className="anix-btn"
                           disabled={revokingNode === rec.node_id}
                           onClick={() => void handleRevokeNode(rec.node_id)}
                           style={{
@@ -668,7 +668,7 @@ export function SecurityModal({
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button
                       type="button"
-                      className="dsh-btn"
+                      className="anix-btn"
                       style={{ fontSize: 12 }}
                       onClick={() => setRules(THREE_TIER_PRESET.map((r) => ({ ...r })))}
                     >
@@ -676,7 +676,7 @@ export function SecurityModal({
                     </button>
                     <button
                       type="button"
-                      className="dsh-btn"
+                      className="anix-btn"
                       style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       onClick={() =>
                         setRules((prev) => [...prev, { src: '', dst: '', allow: '', deny: '' }])
@@ -721,7 +721,7 @@ export function SecurityModal({
                       <span>src (role:/tag:/node:/*)</span>
                       <input
                         type="text"
-                        className="dsh-modal-input"
+                        className="anix-modal-input"
                         style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="tag:dev"
@@ -737,7 +737,7 @@ export function SecurityModal({
                       <span>dst (empty = any target)</span>
                       <input
                         type="text"
-                        className="dsh-modal-input"
+                        className="anix-modal-input"
                         style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="tag:dev, tag:builder"
@@ -752,7 +752,7 @@ export function SecurityModal({
                     {isCa ? (
                       <button
                         type="button"
-                        className="dsh-icon-btn"
+                        className="anix-icon-btn"
                         style={{ alignSelf: 'end', marginBottom: 2 }}
                         onClick={() => setRules((prev) => prev.filter((_, i) => i !== idx))}
                         title="Remove rule"
@@ -766,7 +766,7 @@ export function SecurityModal({
                       <span>allow (cap:exec*, cap:notify*, workbench:*)</span>
                       <input
                         type="text"
-                        className="dsh-modal-input"
+                        className="anix-modal-input"
                         style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="cap:*, workbench:read, workbench:write"
@@ -782,7 +782,7 @@ export function SecurityModal({
                       <span>deny (always overrides allow)</span>
                       <input
                         type="text"
-                        className="dsh-modal-input"
+                        className="anix-modal-input"
                         style={{ height: 30, fontSize: 12, fontFamily: 'var(--ds-font-family-code)' }}
                         disabled={!isCa}
                         placeholder="cap:spawn.*"
@@ -802,7 +802,7 @@ export function SecurityModal({
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
                     type="button"
-                    className="dsh-btn primary"
+                    className="anix-btn primary"
                     disabled={applyingPolicy}
                     onClick={() => void handleApplyPolicy()}
                     style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
@@ -825,7 +825,7 @@ export function SecurityModal({
                 {sessions.length > 0 && (
                   <button
                     type="button"
-                    className="dsh-btn"
+                    className="anix-btn"
                     style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
                     disabled={revokingSess === 'all'}
                     onClick={() => void handleRevokeSession('all')}
@@ -875,7 +875,7 @@ export function SecurityModal({
                     </div>
                     <button
                       type="button"
-                      className="dsh-btn"
+                      className="anix-btn"
                       disabled={revokingSess === s.session_id}
                       onClick={() => void handleRevokeSession(s.session_id)}
                       style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' }}
