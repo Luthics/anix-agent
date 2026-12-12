@@ -32,13 +32,7 @@ impl HitlApprovalChallenge {
     /// fixed-width nonce and digest, one decision byte, then u64 expiry. All integers
     /// are big-endian. No Unicode normalization, JSON formatting or delimiters.
     pub fn signing_transcript(&self, decision: HitlDecision) -> Vec<u8> {
-        let mut bytes = b"anix-hitl-v1\0".to_vec();
-        for id in [&self.cluster_fp, &self.host_node_id, &self.approval_id] {
-            bytes.extend_from_slice(&(id.len() as u64).to_be_bytes());
-            bytes.extend_from_slice(id.as_bytes());
-        }
-        bytes.extend_from_slice(&self.challenge_nonce);
-        bytes.extend_from_slice(&self.raw_payload_sha256);
+        let mut bytes = self.transcript(b"anix-hitl-v1\0".to_vec());
         bytes.push(match decision {
             HitlDecision::AllowOnce => 1,
             HitlDecision::Deny => 0,
@@ -46,6 +40,37 @@ impl HitlApprovalChallenge {
         bytes.extend_from_slice(&self.expires_at.to_be_bytes());
         bytes
     }
+
+    /// Host ML-DSA-65 signs DOMAIN || 0x00 || this transcript. Verify the
+    /// digest of raw_payload independently before displaying the prompt.
+    pub fn host_transcript(&self, device_node_id: &str) -> Vec<u8> {
+        let mut bytes = self.transcript(Vec::new());
+        bytes.extend_from_slice(&self.expires_at.to_be_bytes());
+        bytes.extend_from_slice(device_node_id.as_bytes());
+        bytes
+    }
+
+    fn transcript(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        for id in [&self.cluster_fp, &self.host_node_id, &self.approval_id] {
+            bytes.extend_from_slice(&(id.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+        }
+        bytes.extend_from_slice(&self.challenge_nonce);
+        bytes.extend_from_slice(&self.raw_payload_sha256);
+        bytes
+    }
+}
+
+/// Body of a sealed Maildir request addressed to cap://hitl.<device_node_id>.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HitlSignedChallenge {
+    pub challenge: HitlApprovalChallenge,
+    pub signature_b64: String,
+}
+
+impl HitlSignedChallenge {
+    pub const DOMAIN: &'static [u8] = b"anix-hitl-host-v1";
 }
 
 /// Host reconstructs the transcript using its stored challenge, including expiry.

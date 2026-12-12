@@ -3,11 +3,23 @@
 //! command returned by `verify_and_consume` straight to that engine's
 //! `execute_command`. The engine's one-shot queue arbitrates races with local UIs.
 //!
-//! Pairings, revocations and outstanding challenges are process-local. On restart
-//! nothing is trusted until explicitly paired again. Never register an incoming
+//! Only explicitly registered keys and revocations survive restart with `open`.
+//! Outstanding challenges are always process-local. Never register an incoming
 //! key merely because the peer has authenticated to the transport.
+//!
+//! For the embedded daemon set `ANIX_HITL_DEVICE` to the exact node ID and
+//! `ANIX_HITL_STORE` to a local file provisioned with [HitlApprovalBridge::open]
+//! and [HitlApprovalBridge::register_owner]. Use a separate store per device.
+//! The daemon loads it once at startup. Only the owning process should update
+//! it. The device also needs the Hive `hitl:resolve` ACL and a PQ relay.
+//! Challenges expire after 120 seconds in the daemon. Failures leave local
+//! approval available and never grant a persistent exception.
+
+mod delivery;
+mod store;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +39,8 @@ pub type OwnerKeyId = [u8; 32];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HitlError {
+    #[error("owner approval store: {0}")]
+    Store(String),
     #[error("expected nonempty cluster and host IDs and a positive, representable TTL")]
     InvalidConfiguration,
     #[error("invalid uncompressed P-256 approval public key")]
@@ -87,6 +101,7 @@ pub struct HitlApprovalBridge {
     host_node_id: String,
     ttl_secs: u64,
     state: Mutex<State>,
+    store: Option<PathBuf>,
 }
 
 // Avoid printing pending commands when an enclosing service is logged.
@@ -122,6 +137,7 @@ impl HitlApprovalBridge {
             host_node_id,
             ttl_secs,
             state: Mutex::default(),
+            store: None,
         })
     }
 
@@ -141,16 +157,24 @@ impl HitlApprovalBridge {
         let key = VerifyingKey::from_sec1_bytes(bytes).map_err(|_| HitlError::InvalidKey)?;
         let id = Sha256::digest(bytes).into();
         let mut state = self.lock()?;
-        if matches!(state.keys.get(&id), Some(None)) {
-            return Err(HitlError::RevokedKey);
+        match state.keys.get(&id) {
+            Some(None) => return Err(HitlError::RevokedKey),
+            Some(Some(_)) => return Ok(id),
+            None => {}
         }
         state.keys.insert(id, Some(key));
+        if let Err(error) = self.save(&state) {
+            state.keys.remove(&id);
+            return Err(error);
+        }
         Ok(id)
     }
 
     pub fn revoke_owner(&self, id: OwnerKeyId) -> Result<(), HitlError> {
-        self.lock()?.keys.insert(id, None);
-        Ok(())
+        // Even on I/O failure the live process must stop trusting this key.
+        let mut state = self.lock()?;
+        state.keys.insert(id, None);
+        self.save(&state)
     }
 
     pub fn subscribe(&self, engine: &WorkbenchEngine) -> HitlSubscription<'_> {
@@ -464,6 +488,42 @@ mod tests {
             reject(&forged, HitlError::InvalidSignature);
         }
         bridge.verify_and_consume(&valid).expect("still pending");
+    }
+
+    #[test]
+    fn store_is_scope_bound_and_revocations_survive_restart() {
+        let path = std::env::temp_dir().join(format!("hitl-{}.json", uuid::Uuid::new_v4()));
+        let open = || HitlApprovalBridge::open("cluster".into(), "host".into(), 60, path.clone());
+        let owner = key(1);
+        let bridge = open().unwrap();
+        let old = bridge.issue(request()).unwrap().unwrap();
+        let stale = sign(&owner, &old, HitlDecision::AllowOnce);
+        assert_eq!(
+            bridge.verify_and_consume(&stale).unwrap_err(),
+            HitlError::UntrustedSigner
+        );
+        let id = bridge.register_owner(&registration(&owner)).unwrap();
+        bridge.verify_and_consume(&stale).unwrap();
+        drop(bridge);
+        let fresh = open().unwrap();
+        let current = fresh.issue(request()).unwrap().unwrap();
+        assert_eq!(
+            fresh.verify_and_consume(&stale).unwrap_err(),
+            HitlError::NonceMismatch
+        );
+        fresh
+            .verify_and_consume(&sign(&owner, &current, HitlDecision::Deny))
+            .unwrap();
+        fresh.revoke_owner(id).unwrap();
+        drop(fresh);
+        assert_eq!(
+            open().unwrap().register_owner(&registration(&owner)),
+            Err(HitlError::RevokedKey)
+        );
+        assert!(HitlApprovalBridge::open("other".into(), "host".into(), 60, path.clone()).is_err());
+        std::fs::write(&path, "{").unwrap();
+        assert!(matches!(open(), Err(HitlError::Store(_))));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

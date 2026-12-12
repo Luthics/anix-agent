@@ -17,10 +17,14 @@ sha2 = "0.10"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 workbench-core = { path = "../workbench-core" }
 workbench-proto = { path = "../workbench-proto" }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

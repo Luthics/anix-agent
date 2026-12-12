@@ -39,6 +39,8 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use uuid::Uuid;
 
+mod hitl;
+
 use crate::maildir;
 use crate::mesh_http::{
     MeshSharedState, WakeSignal, append_internal_token_query, connect_local_workbench,
@@ -833,10 +835,11 @@ impl RelaySlot {
     }
 
     fn peer_cert(&self, node_id: &str) -> Option<NodeCert> {
-        self.peer_certs
-            .read()
-            .ok()
-            .and_then(|g| g.get(node_id).cloned())
+        self.peer_certs.read().ok().and_then(|g| {
+            g.get(node_id)
+                .filter(|cert| cert.payload.node_id == node_id)
+                .cloned()
+        })
     }
 }
 
@@ -875,6 +878,7 @@ pub struct RelayClientHandle {
     /// Pins each peer to its active connected Relay slot (`peer_id -> slot.relay_url`) so
     /// monotonic PQ E2E sequence numbers stay strictly ordered on a single WebSocket.
     pinned_peer_slots: Arc<Mutex<HashMap<String, String>>>,
+    pending_hitl: Arc<hitl::Pending>,
     pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
     client_ws_streams: Arc<Mutex<ClientWsStreamMap>>,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
@@ -1507,6 +1511,15 @@ impl RelayClientHandle {
     }
 
     pub fn deliver(&self, to_node: &str, envelope: MaildirEnvelope) -> Result<(), String> {
+        self.deliver_checked(to_node, envelope, None)
+    }
+
+    fn deliver_checked(
+        &self,
+        to_node: &str,
+        envelope: MaildirEnvelope,
+        expected: Option<&NodeCert>,
+    ) -> Result<(), String> {
         let Some(ref pq) = self.pq_config else {
             return Err(
                 "anixr:// relay delivery requires an enrolled Post-Quantum identity".into(),
@@ -1517,6 +1530,9 @@ impl RelayClientHandle {
         let lock = self.peer_send_lock(to_node);
         let _send_guard = lock.lock();
         let (slot, peer_cert) = self.pick_slot_for_peer(to_node)?;
+        if expected.is_some_and(|cert| cert != &peer_cert) {
+            return Err("relay peer changed during authorization".into());
+        }
         let sealed = self
             .e2e_cache
             .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
@@ -1673,6 +1689,7 @@ pub fn start_relay_pool_pq(
         e2e_cache: Arc::new(RelaySessionCache::new()),
         peer_send_locks: Arc::new(Mutex::new(HashMap::new())),
         pinned_peer_slots: Arc::new(Mutex::new(HashMap::new())),
+        pending_hitl: Arc::default(),
         pending_http: Arc::new(Mutex::new(HashMap::new())),
         client_ws_streams: Arc::new(Mutex::new(HashMap::new())),
         server_ws_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -1877,7 +1894,7 @@ fn spawn_relay_slot_worker(
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
                                                 let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, _caller) = match handle.e2e_cache.open_from(
+                                                let (plain, caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -1899,6 +1916,9 @@ fn spawn_relay_slot_worker(
                                                     }
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
+                                                    if handle.pending_hitl.dispatch(&caller, &envelope) {
+                                                        continue;
+                                                    }
                                                     let _ = maildir::deliver_maildir(&handle.ctx.reply_inbox_dir, &envelope);
                                                     handle.ctx.wakeup.notify();
                                                 }
