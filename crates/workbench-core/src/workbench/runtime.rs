@@ -608,6 +608,8 @@ pub struct SessionRuntime {
     pub seeded_acp_usage: Option<TokenUsage>,
     pub seeded_acp_turns: u64,
     pub seeded_acp_context: Option<ContextWatermark>,
+    pub last_accessed_at: Instant,
+    meta_dirty: bool,
     last_activity_touch: Option<Instant>,
     last_activity_persist: Option<Instant>,
 }
@@ -664,9 +666,30 @@ impl SessionRuntime {
             seeded_acp_usage: None,
             seeded_acp_turns: 0,
             seeded_acp_context: None,
+            last_accessed_at: Instant::now(),
+            meta_dirty: false,
             last_activity_touch: None,
             last_activity_persist: None,
         }
+    }
+
+    pub fn touch_access(&mut self, now: Instant) {
+        self.last_accessed_at = now;
+    }
+
+    pub fn take_meta_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.meta_dirty)
+    }
+
+    pub fn effective_turn_count(&self) -> usize {
+        let live_turns = self
+            .workers
+            .get("main")
+            .map(|w| w.total_turns as usize)
+            .unwrap_or(0);
+        live_turns
+            .max(self.seeded_acp_turns as usize)
+            .max(self.meta.reply_seq as usize)
     }
 
     /// Seed (or monotonically raise) cached historical ACP telemetry on this session and propagate
@@ -746,6 +769,7 @@ impl SessionRuntime {
     ///   when `allow_persist` is true so long-running sessions survive restarts with accurate
     ///   last-active timestamps without disk I/O storms.
     pub fn touch_activity(&mut self, now: Instant, force: bool, allow_persist: bool) -> bool {
+        self.last_accessed_at = now;
         let should_touch = force
             || self
                 .last_activity_touch
@@ -761,7 +785,7 @@ impl SessionRuntime {
                 .last_activity_persist
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= ACTIVITY_PERSIST_THROTTLE)
         {
-            let _ = save_session_meta(&self.session_dir, &self.meta);
+            self.meta_dirty = true;
             self.last_activity_persist = Some(now);
         }
         true
@@ -1031,6 +1055,9 @@ impl SessionRuntime {
         };
         if let Some((force, allow_persist)) = activity_kind {
             out.activity_touched = self.touch_activity(now, force, allow_persist);
+            if self.take_meta_dirty() {
+                out.effects.push(RuntimeEffect::PersistMeta);
+            }
         }
 
         match msg.event {
@@ -1615,7 +1642,7 @@ impl SessionRuntime {
                 });
                 if worker_id == "main" && resolved_leaf.is_some() {
                     self.meta.active_leaf = resolved_leaf;
-                    let _ = save_session_meta(&self.session_dir, &self.meta);
+                    out.effects.push(RuntimeEffect::PersistMeta);
                 }
                 out.effects.push(RuntimeEffect::Notice {
                     severity: NoticeSeverity::Info,
@@ -1772,13 +1799,11 @@ impl SessionRuntime {
                         self.meta.last_preview = fresh_preview;
                     }
                     self.meta.updated_at = now_rfc3339();
+                    self.last_accessed_at = now;
                     self.last_activity_touch = Some(now);
                     self.last_activity_persist = Some(now);
-                    let _ = save_session_meta(&self.session_dir, &self.meta);
                     self.timeline.compact_journal_if_needed();
-                    if produced_reply && cycle_elapsed.is_none() {
-                        out.effects.push(RuntimeEffect::PersistMeta);
-                    }
+                    out.effects.push(RuntimeEffect::PersistMeta);
                 }
 
                 if is_focused {

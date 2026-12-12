@@ -1,10 +1,13 @@
 //! XDG session storage, `meta.json` persistence, built-in default `*.agent` materialization,
 //! agent discovery (`~/.config/anix/agents/`), and Layer 1 `anix` binary lookup.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -801,17 +804,26 @@ impl SessionStore {
 
     /// List all sessions for the current working directory, newest first.
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let mut list = read_sessions_in_dir(&self.project_sessions_dir(), true, false);
+        let mut list = read_sessions_in_dir(&self.project_sessions_dir(), true, false, None);
         list.sort_by(|a, b| b.meta.updated_at.cmp(&a.meta.updated_at));
         list
     }
 
     /// List all sessions across every project under `${XDG_DATA_HOME}/anix/sessions/`, newest first.
     pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
-        self.list_all_sessions_inner(false)
+        self.list_all_sessions_inner(false, None)
     }
 
-    fn list_all_sessions_inner(&self, include_empty: bool) -> Vec<SessionSummary> {
+    /// List all sessions across every project, skipping session directories already held live in memory.
+    pub fn list_all_sessions_skip_dirs(&self, skip_dirs: &HashSet<PathBuf>) -> Vec<SessionSummary> {
+        self.list_all_sessions_inner(false, Some(skip_dirs))
+    }
+
+    fn list_all_sessions_inner(
+        &self,
+        include_empty: bool,
+        skip_dirs: Option<&HashSet<PathBuf>>,
+    ) -> Vec<SessionSummary> {
         let Ok(project_dirs) = fs::read_dir(&self.sessions_dir) else {
             return Vec::new();
         };
@@ -825,7 +837,12 @@ impl SessionStore {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n == self.project_slug);
-            list.extend(read_sessions_in_dir(&pdir, is_cur, include_empty));
+            list.extend(read_sessions_in_dir(
+                &pdir,
+                is_cur,
+                include_empty,
+                skip_dirs,
+            ));
         }
         list.sort_by(|a, b| b.meta.updated_at.cmp(&a.meta.updated_at));
         list
@@ -840,6 +857,10 @@ impl SessionStore {
                 io::ErrorKind::PermissionDenied,
                 "refusing to delete path outside sessions directory",
             ));
+        }
+        if let Ok(mut cache) = session_summary_cache().lock() {
+            cache.remove(session_dir);
+            cache.remove(&target);
         }
         fs::remove_dir_all(&target)
     }
@@ -912,8 +933,8 @@ impl SessionStore {
         query: &str,
         acp_profile: Option<&str>,
     ) -> Option<(PathBuf, SessionMeta)> {
-        let sessions = self.list_sessions();
         if query == "latest" {
+            let sessions = self.list_sessions();
             if let Some(prof) = acp_profile.map(str::trim).filter(|s| !s.is_empty()) {
                 return sessions
                     .into_iter()
@@ -939,47 +960,62 @@ impl SessionStore {
                     .is_some_and(|sid| sid == query || sid.starts_with(query))
         };
 
-        if let Some(hit) = sessions.into_iter().find(|s| matches_query(&s.meta)) {
-            return Some((hit.session_dir, hit.meta));
-        }
-        if let Some(hit) = self
-            .list_all_sessions_inner(false)
-            .into_iter()
-            .find(|s| matches_query(&s.meta))
+        // Fast O(1) direct path lookup in current project, then O(projects) across all projects
+        // (avoids scanning WALs / `acp-bridge.jsonl` just to open or subscribe to a session by ID).
+        if !query.is_empty()
+            && !query.contains('/')
+            && !query.contains('\\')
+            && query != "."
+            && query != ".."
         {
-            return Some((hit.session_dir, hit.meta));
+            let direct_dir = self.project_sessions_dir().join(query);
+            if let Some(meta) = read_session_meta_only(&direct_dir)
+                && matches_query(&meta)
+            {
+                return Some((direct_dir, meta));
+            }
+            if let Ok(project_dirs) = fs::read_dir(&self.sessions_dir) {
+                for entry in project_dirs.flatten() {
+                    let candidate = entry.path().join(query);
+                    if let Some(meta) = read_session_meta_only(&candidate)
+                        && matches_query(&meta)
+                    {
+                        return Some((candidate, meta));
+                    }
+                }
+            }
         }
-        // Fallback for explicit IDs (not `"latest"`): also locate newly materialized sessions
-        // whose WAL has 0 turns yet (e.g. a brand-new TUI draft session right before its first
-        // `Subscribe` / `SendPrompt` reaches the running host daemon).
-        let direct_dir = self.project_sessions_dir().join(query);
-        if let Ok(raw) = fs::read_to_string(direct_dir.join("meta.json"))
-            && let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw)
-            && matches_query(&meta)
-        {
-            return Some((direct_dir, meta));
+
+        // Prefix / external-UUID fallback: scan only `meta.json` (preferring current project and
+        // newest `updated_at`) without parsing multi-megabyte ACP bridge logs or WALs.
+        if let Some(hit) = find_meta_in_project_dir(&self.project_sessions_dir(), matches_query) {
+            return Some(hit);
         }
-        if let Some(hit) = read_sessions_in_dir(&self.project_sessions_dir(), true, true)
-            .into_iter()
-            .find(|s| matches_query(&s.meta))
-        {
-            return Some((hit.session_dir, hit.meta));
+        let mut best: Option<(PathBuf, SessionMeta)> = None;
+        if let Ok(project_dirs) = fs::read_dir(&self.sessions_dir) {
+            for entry in project_dirs.flatten() {
+                let pdir = entry.path();
+                if !pdir.is_dir() {
+                    continue;
+                }
+                if let Some((dir, meta)) = find_meta_in_project_dir(&pdir, matches_query) {
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(_, cur)| meta.updated_at > cur.updated_at);
+                    if replace {
+                        best = Some((dir, meta));
+                    }
+                }
+            }
         }
-        self.list_all_sessions_inner(true)
-            .into_iter()
-            .find(|s| matches_query(&s.meta))
-            .map(|s| (s.session_dir, s.meta))
+        best
     }
 
     /// Find an existing imported static session in this project for `external_id` (deduplication).
     pub fn find_imported_session(&self, external_id: &str) -> Option<(PathBuf, SessionMeta)> {
-        self.list_sessions()
-            .into_iter()
-            .find(|s| {
-                s.meta.acp_profile.is_none()
-                    && s.meta.external_session_id.as_deref() == Some(external_id)
-            })
-            .map(|s| (s.session_dir, s.meta))
+        find_meta_in_project_dir(&self.project_sessions_dir(), |m| {
+            m.acp_profile.is_none() && m.external_session_id.as_deref() == Some(external_id)
+        })
     }
 
     /// Find an existing native ACP session in this project matching `(profile, acp_session_id)`.
@@ -988,16 +1024,12 @@ impl SessionStore {
         profile: &str,
         acp_session_id: &str,
     ) -> Option<(PathBuf, SessionMeta)> {
-        self.list_sessions()
-            .into_iter()
-            .find(|s| {
-                s.meta
-                    .acp_profile
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(profile))
-                    && s.meta.acp_session_id.as_deref() == Some(acp_session_id)
-            })
-            .map(|s| (s.session_dir, s.meta))
+        find_meta_in_project_dir(&self.project_sessions_dir(), |m| {
+            m.acp_profile
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(profile))
+                && m.acp_session_id.as_deref() == Some(acp_session_id)
+        })
     }
 
     /// Allocate a unique branch WAL path under `<session_dir>/branches/`.
@@ -1028,7 +1060,7 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
     opts.write(true).create_new(true);
     let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
     f.write_all(json.as_bytes())?;
-    f.sync_data()?;
+    f.flush()?;
     drop(f);
     fs::rename(&tmp, &dest).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -1105,10 +1137,73 @@ fn parse_rfc3339_utc_secs(s: &str) -> Option<i64> {
     Some(date.with_time(t).assume_utc().unix_timestamp())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSessionEntry {
+    meta_stamp: FileStamp,
+    wal_stamp: Option<FileStamp>,
+    bridge_stamp: Option<FileStamp>,
+    journal_stamp: Option<FileStamp>,
+    branches_stamp: Option<FileStamp>,
+    is_empty: bool,
+    summary: SessionSummary,
+}
+
+fn session_summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedSessionEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSessionEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: md.modified().ok(),
+        len: md.len(),
+    })
+}
+
+fn read_session_meta_only(session_dir: &Path) -> Option<SessionMeta> {
+    let raw = fs::read_to_string(session_dir.join("meta.json")).ok()?;
+    serde_json::from_str::<SessionMeta>(&raw).ok()
+}
+
+fn find_meta_in_project_dir<F>(project_dir: &Path, predicate: F) -> Option<(PathBuf, SessionMeta)>
+where
+    F: Fn(&SessionMeta) -> bool,
+{
+    let entries = fs::read_dir(project_dir).ok()?;
+    let mut best: Option<(PathBuf, SessionMeta)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(meta) = read_session_meta_only(&dir) else {
+            continue;
+        };
+        if !predicate(&meta) {
+            continue;
+        }
+        let replace = best
+            .as_ref()
+            .is_none_or(|(_, cur)| meta.updated_at > cur.updated_at);
+        if replace {
+            best = Some((dir, meta));
+        }
+    }
+    best
+}
+
 fn read_sessions_in_dir(
     project_dir: &Path,
     is_current_project: bool,
     include_empty: bool,
+    skip_dirs: Option<&HashSet<PathBuf>>,
 ) -> Vec<SessionSummary> {
     let Ok(entries) = fs::read_dir(project_dir) else {
         return Vec::new();
@@ -1119,19 +1214,73 @@ fn read_sessions_in_dir(
         if !dir.is_dir() {
             continue;
         }
+        if skip_dirs.is_some_and(|s| s.contains(&dir)) {
+            continue;
+        }
         let meta_path = dir.join("meta.json");
+        let Some(meta_stamp) = file_stamp(&meta_path) else {
+            if let Ok(mut cache) = session_summary_cache().lock() {
+                cache.remove(&dir);
+            }
+            continue;
+        };
+
+        // Fast stat-only cache validation: untouched session directories never re-read or
+        // JSON-parse `meta.json`, WALs, `timeline.jsonl`, or multi-megabyte `acp-bridge.jsonl`.
+        let cached_hit = session_summary_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&dir).cloned())
+            .filter(|c| c.meta_stamp == meta_stamp);
+        if let Some(cached) = cached_hit {
+            let wal_ok = file_stamp(&cached.summary.meta.active_wal) == cached.wal_stamp;
+            let bridge_ok = cached.summary.meta.acp_profile.is_none()
+                || file_stamp(&dir.join("acp-bridge.jsonl")) == cached.bridge_stamp;
+            let journal_ok = cached.summary.meta.last_preview.is_some()
+                || file_stamp(&dir.join(crate::workbench::timeline::TIMELINE_JOURNAL_FILE))
+                    == cached.journal_stamp;
+            let branches_ok =
+                !cached.is_empty || file_stamp(&dir.join("branches")) == cached.branches_stamp;
+            if wal_ok && bridge_ok && journal_ok && branches_ok {
+                if include_empty || !cached.is_empty {
+                    let mut summary = cached.summary;
+                    summary.is_current_project = is_current_project;
+                    list.push(summary);
+                }
+                continue;
+            }
+        }
+
         let Ok(raw) = fs::read_to_string(&meta_path) else {
             continue;
         };
         let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) else {
             continue;
         };
-        if !include_empty && is_session_empty(&dir, &meta) {
-            continue;
-        }
-        let wal_bytes = fs::metadata(&meta.active_wal).map(|m| m.len()).unwrap_or(0);
-        let mut turn_count = count_wal_steps(&meta.active_wal);
-        if meta.acp_profile.is_some() {
+        let wal_stamp = file_stamp(&meta.active_wal);
+        let bridge_stamp = if meta.acp_profile.is_some() {
+            file_stamp(&dir.join("acp-bridge.jsonl"))
+        } else {
+            None
+        };
+        let journal_stamp = if meta.last_preview.is_none() {
+            file_stamp(&dir.join(crate::workbench::timeline::TIMELINE_JOURNAL_FILE))
+        } else {
+            None
+        };
+        let empty = is_session_empty(&dir, &meta);
+        let branches_stamp = if empty {
+            file_stamp(&dir.join("branches"))
+        } else {
+            None
+        };
+        let wal_bytes = wal_stamp.map_or(0, |s| s.len);
+        let mut turn_count = if empty {
+            0
+        } else {
+            count_wal_steps(&meta.active_wal)
+        };
+        if !empty && meta.acp_profile.is_some() {
             let bridge = inspect_acp_bridge_log(&dir.join("acp-bridge.jsonl"));
             if turn_count == 0 && bridge.turn_count > 0 {
                 turn_count = bridge.turn_count;
@@ -1153,7 +1302,7 @@ fn read_sessions_in_dir(
                     meta.last_preview = cleaned;
                 }
             }
-        } else {
+        } else if !empty {
             let backfilled = extract_last_preview_from_timeline_journal(
                 &dir.join(crate::workbench::timeline::TIMELINE_JOURNAL_FILE),
             )
@@ -1175,14 +1324,31 @@ fn read_sessions_in_dir(
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| meta.cwd.display().to_string());
-        list.push(SessionSummary {
+        let summary = SessionSummary {
             meta,
-            session_dir: dir,
+            session_dir: dir.clone(),
             wal_bytes,
             turn_count,
             project_label,
             is_current_project,
-        });
+        };
+        if let Ok(mut cache) = session_summary_cache().lock() {
+            cache.insert(
+                dir,
+                CachedSessionEntry {
+                    meta_stamp,
+                    wal_stamp,
+                    bridge_stamp,
+                    journal_stamp,
+                    branches_stamp,
+                    is_empty: empty,
+                    summary: summary.clone(),
+                },
+            );
+        }
+        if include_empty || !empty {
+            list.push(summary);
+        }
     }
     list
 }
@@ -2239,6 +2405,45 @@ mod tests {
             .expect("daemon must find newly materialized TUI session");
         assert_eq!(found_dir, dir);
         assert_eq!(found_meta.id, meta.id);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_summary_cache_invalidates_on_meta_change_and_skips_open_dirs() {
+        let tmp = env::temp_dir().join(format!("anix-cache-test-{}", Uuid::new_v4().simple()));
+        let store = SessionStore {
+            home_dir: tmp.clone(),
+            sessions_dir: tmp.join("sessions"),
+            data_dir: tmp.join("data"),
+            runtime_dir: tmp.join("run"),
+            config_agents_dir: tmp.join("agents"),
+            cwd: tmp.join("proj"),
+            project_slug: "proj-cache".into(),
+        };
+        fs::create_dir_all(&store.data_dir).unwrap();
+        let agent = store.ensure_default_agent().unwrap();
+        let (dir, mut meta) = store.draft_session(agent, None, None, ApprovalPolicy::Ask);
+        meta.title = "Initial Title".into();
+        meta.acp_profile = Some("codex".into());
+        meta.acp_session_id = Some("sess-cache-1".into());
+        store.materialize_session(&dir, &meta).unwrap();
+
+        let first = store.list_all_sessions();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].meta.title, "Initial Title");
+
+        // Skipping open dirs omits `dir` without reading disk.
+        let mut skip = HashSet::new();
+        skip.insert(dir.clone());
+        assert!(store.list_all_sessions_skip_dirs(&skip).is_empty());
+
+        // Updating `meta.json` invalidates the stat-based cache entry immediately.
+        meta.title = "Updated Title Longer".into();
+        save_session_meta(&dir, &meta).unwrap();
+        let second = store.list_all_sessions();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].meta.title, "Updated Title Longer");
 
         let _ = fs::remove_dir_all(&tmp);
     }

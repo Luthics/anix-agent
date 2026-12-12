@@ -279,6 +279,9 @@ export function useWorkbench(
   const rafRef = useRef<number | null>(null);
   const toastSeqRef = useRef(1);
   const refreshTimerRef = useRef<number | null>(null);
+  const sessionsRefreshInflightEpochRef = useRef<number | null>(null);
+  const sessionsRefreshPendingRef = useRef<{ includeHost: boolean } | null>(null);
+  const lastSessionsRefreshAtRef = useRef<number>(0);
   const sendingPromptRef = useRef(false);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
@@ -358,41 +361,88 @@ export function useWorkbench(
     primedTargetRef.current = { nodeId, sessionId };
   }, []);
 
-  const refreshSessions = useCallback(async () => {
-    const epoch = nodeEpochRef.current;
-    const targetNode = activeNodeId;
-    try {
-      const [list, info] = await Promise.all([
-        fetchSessions(targetNode),
-        fetchHost(targetNode),
-      ]);
-      // Discard stale responses if user already switched to another node or retried.
-      if (nodeEpochRef.current !== epoch) return;
-      const cacheKey = targetNode ?? '__local__';
-      sessionsCacheRef.current.set(cacheKey, list);
-      hostCacheRef.current.set(cacheKey, info);
-      setSessions(list);
-      setSessionsLoadedNodeId(targetNode);
-      setHost(info);
-      setAuthRequired(false);
-      setNodeError(null);
-    } catch (err) {
-      if (nodeEpochRef.current !== epoch) return;
-      if (err instanceof ApiError && err.status === 401 && targetNode === null) {
-        setAuthRequired(true);
-      } else if (err instanceof ApiError && err.status !== 0 && err.status !== 408) {
-        setNodeError({ status: err.status, message: err.message });
+  const runRefreshSessions = useCallback(
+    async (includeHost: boolean) => {
+      const SESSIONS_REFRESH_COOLDOWN_MS = 800;
+      const epoch = nodeEpochRef.current;
+      const targetNode = activeNodeId;
+      if (sessionsRefreshInflightEpochRef.current === epoch) {
+        const prev = sessionsRefreshPendingRef.current;
+        sessionsRefreshPendingRef.current = {
+          includeHost: includeHost || Boolean(prev?.includeHost),
+        };
+        return;
       }
-    }
-  }, [activeNodeId]);
+      sessionsRefreshInflightEpochRef.current = epoch;
+      try {
+        if (includeHost) {
+          const [list, info] = await Promise.all([
+            fetchSessions(targetNode),
+            fetchHost(targetNode),
+          ]);
+          // Discard stale responses if user already switched to another node or retried.
+          if (nodeEpochRef.current !== epoch) return;
+          const cacheKey = targetNode ?? '__local__';
+          sessionsCacheRef.current.set(cacheKey, list);
+          hostCacheRef.current.set(cacheKey, info);
+          setSessions(list);
+          setSessionsLoadedNodeId(targetNode);
+          setHost(info);
+          setAuthRequired(false);
+          setNodeError(null);
+        } else {
+          const list = await fetchSessions(targetNode);
+          if (nodeEpochRef.current !== epoch) return;
+          const cacheKey = targetNode ?? '__local__';
+          sessionsCacheRef.current.set(cacheKey, list);
+          setSessions(list);
+          setSessionsLoadedNodeId(targetNode);
+          setAuthRequired(false);
+          setNodeError(null);
+        }
+      } catch (err) {
+        if (nodeEpochRef.current !== epoch) return;
+        if (err instanceof ApiError && err.status === 401 && targetNode === null) {
+          setAuthRequired(true);
+        } else if (err instanceof ApiError && err.status !== 0 && err.status !== 408) {
+          setNodeError({ status: err.status, message: err.message });
+        }
+      } finally {
+        if (sessionsRefreshInflightEpochRef.current === epoch) {
+          sessionsRefreshInflightEpochRef.current = null;
+          lastSessionsRefreshAtRef.current = Date.now();
+          const pending = sessionsRefreshPendingRef.current;
+          sessionsRefreshPendingRef.current = null;
+          if (pending && nodeEpochRef.current === epoch && refreshTimerRef.current === null) {
+            refreshTimerRef.current = window.setTimeout(() => {
+              refreshTimerRef.current = null;
+              void runRefreshSessions(pending.includeHost);
+            }, SESSIONS_REFRESH_COOLDOWN_MS);
+          }
+        }
+      }
+    },
+    [activeNodeId],
+  );
+
+  const refreshSessions = useCallback(() => runRefreshSessions(true), [runRefreshSessions]);
 
   const scheduleRefreshSessions = useCallback(() => {
+    const SESSIONS_REFRESH_COOLDOWN_MS = 800;
+    const epoch = nodeEpochRef.current;
+    if (sessionsRefreshInflightEpochRef.current === epoch) {
+      const prev = sessionsRefreshPendingRef.current;
+      sessionsRefreshPendingRef.current = { includeHost: Boolean(prev?.includeHost) };
+      return;
+    }
     if (refreshTimerRef.current !== null) return;
+    const elapsed = Date.now() - lastSessionsRefreshAtRef.current;
+    const delay = Math.max(200, SESSIONS_REFRESH_COOLDOWN_MS - elapsed);
     refreshTimerRef.current = window.setTimeout(() => {
       refreshTimerRef.current = null;
-      void refreshSessions();
-    }, 180);
-  }, [refreshSessions]);
+      void runRefreshSessions(false);
+    }, delay);
+  }, [runRefreshSessions]);
 
   const flushPendingPatches = useCallback(() => {
     rafRef.current = null;

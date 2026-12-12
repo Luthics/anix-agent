@@ -2801,6 +2801,8 @@ struct UsageStatsQuery {
     range_days: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     include_external: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
+    force: Option<bool>,
 }
 
 async fn api_usage_stats(
@@ -2813,6 +2815,7 @@ async fn api_usage_stats(
     }
     let range_days = q.range_days.filter(|&d| d > 0);
     let include_external = q.include_external.unwrap_or(true);
+    let force_refresh = q.force.unwrap_or(false);
     let node_id = state
         .hive
         .as_ref()
@@ -2820,7 +2823,12 @@ async fn api_usage_stats(
         .unwrap_or_else(|| "local".to_owned());
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || {
-        engine.collect_usage_stats(&node_id, range_days, include_external)
+        engine.collect_usage_stats_with_options(
+            &node_id,
+            range_days,
+            include_external,
+            force_refresh,
+        )
     })
     .await
     {
@@ -4291,6 +4299,9 @@ async fn handle_ws_client(socket: WebSocket, engine: WorkbenchEngine, init: WsIn
         }
     }
 
+    const LAG_RESYNC_COOLDOWN: Duration = Duration::from_millis(1500);
+    let mut last_lag_resync: Option<Instant> = None;
+
     loop {
         tokio::select! {
             broadcast_res = rx.recv() => {
@@ -4319,19 +4330,31 @@ async fn handle_ws_client(socket: WebSocket, engine: WorkbenchEngine, init: WsIn
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync cleanly respecting the client's window/slim options so a slow
-                        // link never gets hit with an unbounded multi-megabyte full dump.
-                        if let Some(ref sid) = subscribed_session
-                            && let Ok((snap, snap_seq)) =
-                                engine.open_or_get_session_with_options_with_seq(sid, last_opts)
-                            && let Some(json) = serialize_ws_event(
-                                &ServerEvent::Snapshot {
-                                    snapshot: Box::new(snap),
-                                },
-                                snap_seq,
-                            )
+                        // Rate-limit full snapshot resyncs and run snapshot assembly on the
+                        // blocking pool so a slow link never stalls Tokio workers or loops.
+                        if last_lag_resync
+                            .is_some_and(|prev| prev.elapsed() < LAG_RESYNC_COOLDOWN)
                         {
-                            let _ = ws_tx.send(encode_ws_outgoing(json, compress)).await;
+                            continue;
+                        }
+                        if let Some(sid) = subscribed_session.clone() {
+                            last_lag_resync = Some(Instant::now());
+                            let eng_lag = engine.clone();
+                            let opts_lag = last_opts;
+                            if let Ok(Ok((snap, snap_seq))) = tokio::task::spawn_blocking(move || {
+                                eng_lag.open_or_get_session_with_options_with_seq(&sid, opts_lag)
+                            })
+                            .await
+                                && let Some(json) = serialize_ws_event(
+                                    &ServerEvent::Snapshot {
+                                        snapshot: Box::new(snap),
+                                    },
+                                    snap_seq,
+                                )
+                                && ws_tx.send(encode_ws_outgoing(json, compress)).await.is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

@@ -31,8 +31,8 @@ pub use runtime::{
     apply_live_llm_response_stats, reconcile_cycle_end_turns,
 };
 pub use timeline::{
-    DeltaField, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch, TimelineProjection,
-    TimelineSnapshot,
+    DeltaField, JournalWriteOp, NoticeSeverity, TimelineItem, TimelineItemKind, TimelinePatch,
+    TimelineProjection, TimelineSnapshot,
 };
 pub use workbench_proto::capabilities::{BackendCapabilities, BackendKind, EffortControlSpec};
 

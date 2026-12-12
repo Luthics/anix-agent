@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::session::{AcpTurnMeta, now_rfc3339};
@@ -32,6 +33,25 @@ const JOURNAL_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1500);
 const STREAM_CHECKPOINT_BYTES: usize = 512;
 
+/// Asynchronous disk write command emitted by [`TimelineProjection`] when backed by a
+/// non-blocking host disk-writer thread (zero filesystem syscalls under engine mutexes).
+#[derive(Debug, Clone)]
+pub enum JournalWriteOp {
+    Append {
+        path: PathBuf,
+        line: String,
+    },
+    Reset {
+        path: PathBuf,
+        line: String,
+    },
+    CompactIfOversized {
+        path: PathBuf,
+        line: String,
+        threshold_bytes: u64,
+    },
+}
+
 /// In-memory canonical timeline projection for one session.
 #[derive(Debug, Default, Clone)]
 pub struct TimelineProjection {
@@ -46,6 +66,8 @@ pub struct TimelineProjection {
     active_tools: BTreeMap<(String, String), usize>,
     /// Optional crash-safe local journal path (`<session_dir>/timeline.jsonl`).
     journal_path: Option<PathBuf>,
+    /// Optional async writer channel offloading journal appends/compactions off the hot pump lock.
+    journal_sink: Option<mpsc::Sender<JournalWriteOp>>,
     /// Periodic checkpoint watermarks for streaming items `(last_flush_at, flushed_bytes)`.
     stream_checkpoints: BTreeMap<String, (Instant, usize)>,
 }
@@ -66,6 +88,11 @@ impl TimelineProjection {
     /// Attach a local append-only `timeline.jsonl` journal without modifying current items.
     pub fn attach_journal(&mut self, path: PathBuf) {
         self.journal_path = Some(path);
+    }
+
+    /// Offload all subsequent `timeline.jsonl` appends/resets to an asynchronous disk writer.
+    pub fn set_journal_sink(&mut self, sink: mpsc::Sender<JournalWriteOp>) {
+        self.journal_sink = Some(sink);
     }
 
     /// Hydrate this projection from an existing `timeline.jsonl` journal (if present) and
@@ -146,6 +173,22 @@ impl TimelineProjection {
         let Some(ref path) = self.journal_path else {
             return;
         };
+        if let Some(ref sink) = self.journal_sink {
+            let bounded = bound_items_for_journal(&self.items, MAX_JOURNAL_TURNS);
+            let reset = TimelinePatch::Reset {
+                seq: self.seq,
+                items: bounded,
+            };
+            if let Ok(mut line) = serde_json::to_string(&reset) {
+                line.push('\n');
+                let _ = sink.send(JournalWriteOp::CompactIfOversized {
+                    path: path.clone(),
+                    line,
+                    threshold_bytes: JOURNAL_COMPACT_BYTES,
+                });
+            }
+            return;
+        }
         let file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if file_bytes > JOURNAL_COMPACT_BYTES {
             self.compact_journal(MAX_JOURNAL_TURNS);
@@ -174,6 +217,13 @@ impl TimelineProjection {
             return;
         };
         line.push('\n');
+        if let Some(ref sink) = self.journal_sink {
+            let _ = sink.send(JournalWriteOp::Reset {
+                path: path.clone(),
+                line,
+            });
+            return;
+        }
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -203,7 +253,16 @@ impl TimelineProjection {
             return;
         };
         line.push('\n');
-        if let Some(parent) = path.parent() {
+        if let Some(ref sink) = self.journal_sink {
+            let _ = sink.send(JournalWriteOp::Append {
+                path: path.clone(),
+                line,
+            });
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
