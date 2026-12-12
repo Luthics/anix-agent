@@ -1322,6 +1322,12 @@ impl RelayClientHandle {
         }
     }
 
+    pub(crate) fn evict_revoked(&self, crl: &SignedCrl) {
+        for peer in self.e2e_cache.evict_revoked(crl) {
+            self.close_ws_tunnels_for_peer(&peer);
+        }
+    }
+
     fn close_ws_tunnels_for_peer(&self, peer: &str) {
         if let Ok(mut map) = self.client_ws_streams.lock() {
             let ids: Vec<String> = map
@@ -2179,17 +2185,8 @@ fn spawn_relay_slot_worker(
                                                                 cb(&chain);
                                                             }
                                                         }
-                                                        if let Some(c) = crl
-                                                            && let Ok(true) = pq.verifier.update_crl(c.clone())
-                                                        {
-                                                            if let Some(ref shared) = handle.ctx.mesh_shared
-                                                                && let Some(store) = shared.identity_store()
-                                                            {
-                                                                let _ = store.save_crl(&c);
-                                                            }
-                                                            if let Some(ref cb) = pq.on_crl_updated {
-                                                                cb(&c);
-                                                            }
+                                                        if let Some(c) = crl {
+                                                            let _ = pq.verifier.update_crl(c);
                                                         }
                                                         if let Some(p) = policy
                                                             && let Ok(true) = pq.verifier.update_policy(p.clone())
@@ -2340,6 +2337,9 @@ async fn handle_incoming_tunnel_http(
     headers: Vec<(String, String)>,
     body_b64: String,
 ) {
+    if state.caller_revoked(&caller) {
+        return;
+    }
     let send_err = |status: u16, msg: String| {
         let body = serde_json::json!({ "ok": false, "error": msg }).to_string();
         let _ = relay.send_tunnel_payload(
@@ -2507,6 +2507,9 @@ async fn handle_incoming_tunnel_ws(
     query: String,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
 ) {
+    if state.caller_revoked(&caller) {
+        return;
+    }
     let send_open_err = |msg: String| {
         let _ = relay.send_tunnel_payload(
             &from_node,
@@ -2579,6 +2582,7 @@ async fn handle_incoming_tunnel_ws(
         tokio::select! {
             maybe_client = client_rx.recv() => {
                 let Some(text) = maybe_client else { break };
+                if state.caller_revoked(&caller) { break; }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
                     && let Some(cmd_type) = v.get("type").and_then(|t| t.as_str())
                 {

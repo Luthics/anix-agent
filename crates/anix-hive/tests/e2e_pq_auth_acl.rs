@@ -299,15 +299,13 @@ fn e2e_pq_enroll_apqt_acl_lockouts_and_revocation() {
         "Worker must be denied remote Workbench write"
     );
 
-    // 9. Per-node Revocation: Admin revokes `win-worker`, clears idle pool -> worker IMMEDIATELY rejected!
+    // 9. Per-node Revocation: Live Admin revocation must reject the worker on its existing pool.
     {
         let auth_arc = admin_gw.mesh_shared().unwrap().admin_authority().unwrap();
         let mut auth_live = auth_arc.lock().unwrap();
-        let rev = auth_live.revoke_node("win-worker").unwrap();
+        auth_live.revoke_node("win-worker").unwrap();
         admin_store.save_admin_authority(&auth_live).unwrap();
-        let _ = admin_pq.verifier.update_crl(rev.crl);
     }
-    pool.clear(); // force new handshake to verify revoked cert fails at TLS/APQT layer
 
     let revoked_res = mesh_http::post_json_with_pq(
         &admin_addr,

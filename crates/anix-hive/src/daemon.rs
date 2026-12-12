@@ -746,6 +746,13 @@ impl HiveGateway {
             remote_batch.push(item);
         }
         for (caller, envelope) in remote_batch {
+            if self
+                .mesh_shared
+                .as_ref()
+                .is_some_and(|state| state.caller_revoked(&caller))
+            {
+                continue;
+            }
             processed += 1;
             self.process_inbound_envelope(caller, envelope, &reply_ep, &mut topology_changed);
         }
@@ -2455,12 +2462,40 @@ fn load_pq_auth_for_node(
     };
     let identity_arc = Arc::new(identity);
     let cert_arc = Arc::new(cert);
-    let verifier_arc = Arc::new(verifier);
 
     let persist_ring_store = store.clone();
     let persist_crl_store = store.clone();
     let persist_policy_store = store.clone();
-    let shared_for_policy = mesh_shared;
+    // Keep the verifier held by established APQT streams and relay slots live
+    // across a CLI hot reload. Never roll back to an older on-disk revision.
+    let current = mesh_shared.as_ref().and_then(|shared| shared.pq_config());
+    let verifier_arc = if let Some(pq) = current
+        && pq.cert.payload.cluster_fp == cert_arc.payload.cluster_fp
+        && mesh_shared
+            .as_ref()
+            .and_then(|s| s.identity_store())
+            .is_some_and(|old| old.dir() == store.dir())
+    {
+        let live = &pq.verifier;
+        let _ = live.update_trust_ring(&verifier.ring_updates_since(live.ring_epoch()));
+        let _ = live.update_crl(verifier.current_crl());
+        if let Some(policy) = verifier.current_policy() {
+            let _ = live.update_policy(policy);
+        }
+        Arc::clone(live)
+    } else {
+        let shared = mesh_shared.as_ref().map(Arc::downgrade);
+        Arc::new(verifier.with_crl_callback(move |crl| {
+            if let Some(state) = shared.as_ref().and_then(|s| s.upgrade()) {
+                state.pq_pool().evict_revoked(crl);
+                if let Some(relay) = state.relay_client() {
+                    relay.evict_revoked(crl);
+                }
+            }
+            let _ = persist_crl_store.save_crl(crl);
+        }))
+    };
+    let shared_for_policy = mesh_shared.as_ref().map(Arc::downgrade);
     let pq_cfg = Arc::new(
         PqServerConfig::new(
             Arc::clone(&identity_arc),
@@ -2470,12 +2505,9 @@ fn load_pq_auth_for_node(
         .with_ring_callback(move |chain| {
             let _ = persist_ring_store.save_trust_chain(chain);
         })
-        .with_crl_callback(move |crl| {
-            let _ = persist_crl_store.save_crl(crl);
-        })
         .with_policy_callback(move |pol| {
             let _ = persist_policy_store.save_policy(pol);
-            if let Some(ref shared) = shared_for_policy {
+            if let Some(shared) = shared_for_policy.as_ref().and_then(|s| s.upgrade()) {
                 shared.refresh_effective_acl();
             }
         }),
