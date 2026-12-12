@@ -3024,6 +3024,20 @@ button.anix-stat-pill[aria-expanded='true'] {
   gap: 4px;
 }
 
+.anix-dock-strip.with-tools {
+  height: auto;
+}
+
+.with-tools .anix-dock-tabs {
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.with-tools .anix-dock-tab {
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
 .anix-dock-tab {
   height: 28px;
   padding: 0 10px;
@@ -5442,6 +5456,7 @@ body[data-ds-dark-theme] {
 }
 
 .anix-light-card-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5461,6 +5476,7 @@ body[data-ds-dark-theme] {
 }
 
 .anix-light-card-name {
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
   font-family: var(--ds-font-family-code);

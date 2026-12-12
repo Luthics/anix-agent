@@ -13,11 +13,12 @@ import {
   Settings,
   ShieldCheck,
   WifiOff,
+  Wrench,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
 import type { SessionSnapshot } from '../types';
 
-export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive';
+export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive' | 'device';
 
 interface HeaderProps {
   isHero: boolean;
@@ -25,6 +26,7 @@ interface HeaderProps {
   onOpenMobileMenu: () => void;
   snapshot: SessionSnapshot | null;
   wsStatus: WsStatus;
+  hasDeviceTools: boolean;
   inspectorTab: InspectorTab | null;
   onToggleInspector: (tab: InspectorTab) => void;
   onFocusWorker: (workerId: string) => void;
@@ -49,6 +51,7 @@ export function Header({
   snapshot,
   wsStatus,
   inspectorTab,
+  hasDeviceTools,
   onToggleInspector,
   onFocusWorker,
   onRenameSession,
@@ -233,6 +236,18 @@ export function Header({
 
         {!isMobile && (
           <div className="anix-inspector-rail" role="tablist" aria-label="Inspector views">
+            {hasDeviceTools && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'device'}
+                className={`anix-inspector-rail-btn${inspectorTab === 'device' ? ' active' : ''}`}
+                onClick={() => onToggleInspector('device')}
+                title="Device Tools"
+              >
+                <Wrench size={14} />
+              </button>
+            )}
             {snapshot?.capabilities.supports_wal_tree && (
               <button
                 type="button"

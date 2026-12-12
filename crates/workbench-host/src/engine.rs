@@ -4202,3 +4202,6 @@ fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
         None
     }
 }
+
+#[cfg(all(unix, test))]
+mod hitl_e2e;

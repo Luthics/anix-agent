@@ -954,7 +954,18 @@ export interface NodeActionUiHintDto {
   icon?: string;
 }
 
-export interface NodeCapabilityActionDto {
+export interface NodeActionSafetyDto {
+  sensitivity?: string;
+  side_effect?: boolean;
+  requires_presence?: boolean;
+  auto_query?: boolean;
+  background_allowed?: boolean;
+  approval?: string;
+  backend?: string;
+}
+
+export interface NodeCapabilityActionDto extends NodeActionSafetyDto {
+  safety?: NodeActionSafetyDto;
   name: string;
   kind: 'query' | 'action' | 'control' | string;
   description: string;
@@ -987,6 +998,7 @@ export interface HiveNodeDescribeResponseDto {
   latency_ms: number;
   describe_error?: string;
   schema: NodeDescribeSchemaDto;
+  chat_scope?: { cluster_fp: string; caller: string } | null;
   error?: string;
 }
 

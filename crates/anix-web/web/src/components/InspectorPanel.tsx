@@ -13,6 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Wrench,
   X,
 } from 'lucide-react';
 import { fetchContext, fetchDiff, fetchHiveStatus, fetchWalTree, sendHiveMessage } from '../api';
@@ -20,15 +21,20 @@ import { fmtTokens } from '../lib/format';
 import type {
   ContextBreakdownDto,
   DiffResponse,
+  GlobalMeshNode,
   HiveStatusResponse,
   SessionListItem,
   SessionSnapshot,
   WalTreeNodeDto,
   WalTreeResponse,
 } from '../types';
+import { useNodeDescribe } from '../hooks/useNodeDescribe';
+import { DeviceToolCards } from './DeviceToolCards';
 import type { InspectorTab } from './Header';
 
 interface InspectorPanelProps {
+  toolsNode?: GlobalMeshNode;
+  onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
   tab: InspectorTab | null;
   width: number;
   isMobile: boolean;
@@ -53,7 +59,35 @@ const LANE_COLORS = [
   'var(--dsw-static-blue-450)',
 ];
 
+function DeviceTools({ node, onToast }: {
+  node: GlobalMeshNode;
+  onToast: InspectorPanelProps['onToast'];
+}) {
+  const { response, error, loading } = useNodeDescribe(node.id, node.online, true);
+  const actions = response?.schema.actions ?? [];
+  return (
+    <div className="anix-light-insp-body">
+      <div className="anix-light-insp-meta">
+        {[node.id, response?.schema.os || node.os, response?.schema.runtime].filter(Boolean).join(' · ')}
+      </div>
+      {!node.online ? (
+        <div className="anix-hive-muted">Device offline</div>
+      ) : loading ? (
+        <Loader2 size={16} className="anix-spin" />
+      ) : actions.length ? (
+        <DeviceToolCards nodeId={node.id} actions={actions} device online onToast={onToast} />
+      ) : (
+        <div className="anix-hive-muted">
+          {error || response?.describe_error || 'No tools advertised. Refresh to retry.'}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function InspectorPanel({
+  toolsNode,
+  onToast,
   tab,
   width,
   isMobile,
@@ -68,6 +102,7 @@ export function InspectorPanel({
   onSpawnWorker,
   onOpenFullHive,
 }: InspectorPanelProps) {
+  const [toolsRevision, setToolsRevision] = useState(0);
   const [dragging, setDragging] = useState(false);
 
   const [tree, setTree] = useState<WalTreeResponse | null>(null);
@@ -184,6 +219,7 @@ export function InspectorPanel({
     if (tab === 'tree') loadTree();
     else if (tab === 'diff') loadDiff();
     else if (tab === 'hive') loadHive();
+    else if (tab === 'device') setToolsRevision(n => n + 1);
     else loadContext();
   };
 
@@ -206,8 +242,18 @@ export function InspectorPanel({
             <span className="anix-sheet-handle" />
           </div>
         )}
-        <div className="anix-dock-strip">
+        <div className={`anix-dock-strip${toolsNode ? ' with-tools' : ''}`}>
           <div className="anix-dock-tabs">
+            {toolsNode && (
+              <button
+                type="button"
+                className={`anix-dock-tab${tab === 'device' ? ' active' : ''}`}
+                onClick={() => onChangeTab('device')}
+              >
+                <Wrench size={13} />
+                <span>Device Tools</span>
+              </button>
+            )}
             {snapshot?.capabilities.supports_wal_tree && (
               <button
                 type="button"
@@ -254,6 +300,9 @@ export function InspectorPanel({
         </div>
 
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          {tab === 'device' && toolsNode && (
+            <DeviceTools key={`${toolsNode.id}:${toolsRevision}`} node={toolsNode} onToast={onToast} />
+          )}
           {tab === 'tree' && (
             <>
               {treeLoading ? (

@@ -463,6 +463,13 @@ impl MeshSharedState {
         self.pq_config.read().ok().and_then(|g| g.clone())
     }
 
+    pub(crate) fn caller_revoked(&self, caller: &VerifiedCaller) -> bool {
+        !caller.is_local()
+            && self
+                .pq_config()
+                .is_none_or(|pq| pq.verifier.caller_revoked(caller))
+    }
+
     pub fn admin_authority(&self) -> Option<Arc<Mutex<AdminAuthority>>> {
         self.admin_authority.read().ok().and_then(|g| g.clone())
     }
@@ -806,6 +813,11 @@ fn authenticate_and_authorize(
         ));
     };
 
+    // Hyper may have already buffered the next request on a keep-alive stream.
+    if state.caller_revoked(&caller) {
+        return Err(json_err(StatusCode::FORBIDDEN, "peer revoked"));
+    }
+
     // 2. Evaluate P1 #4b ACL engine (includes hard lockouts for `MeshRegisterLocal` & `InternalAdmin`).
     let target = state.local_node_target();
     let decision = state
@@ -997,16 +1009,8 @@ async fn handle_post_crl(
         Ok(c) => c,
         Err(err) => return json_err(StatusCode::BAD_REQUEST, &format!("bad CRL JSON: {err}")),
     };
-    match pq_cfg.verifier.update_crl(crl.clone()) {
+    match pq_cfg.verifier.update_crl(crl) {
         Ok(advanced) => {
-            if advanced {
-                if let Some(store) = state.identity_store() {
-                    let _ = store.save_crl(&crl);
-                }
-                if let Some(ref cb) = pq_cfg.on_crl_updated {
-                    cb(&crl);
-                }
-            }
             let payload = serde_json::json!({
                 "ok": true,
                 "advanced": advanced,
@@ -1459,6 +1463,9 @@ async fn handle_envelope(
 /// Derive the P1 #4b [`Action`] required for a routed `MaildirEnvelope`.
 pub fn action_for_envelope(env: &MaildirEnvelope, local_node_id: &str) -> Option<Action> {
     let meta = hive_router::RoutingMeta::from_headers(&env.headers).ok()?;
+    if crate::egress::is_target(&meta.target, local_node_id, &env.body) {
+        return Some(Action::Capability(crate::egress::CAPABILITY.into()));
+    }
     match meta.target {
         hive_router::LogicalTarget::Capability(cap) => Some(Action::Capability(cap)),
         hive_router::LogicalTarget::Peer(peer) => {
@@ -1744,7 +1751,6 @@ async fn handle_workbench_ws(
     };
     let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
-    let acl = state.acl_engine();
     let target = state.local_node_target();
     ws.on_upgrade(move |client_ws| {
         bridge_workbench_ws(
@@ -1753,7 +1759,7 @@ async fn handle_workbench_ws(
             target_uri,
             verified_caller,
             target,
-            acl,
+            state,
         )
     })
 }
@@ -1764,7 +1770,7 @@ async fn bridge_workbench_ws(
     target_uri: String,
     caller: VerifiedCaller,
     target: Option<NodeTarget>,
-    acl: AclEngine,
+    state: Arc<MeshSharedState>,
 ) {
     use tokio_tungstenite::tungstenite::Message as TungMsg;
 
@@ -1787,6 +1793,10 @@ async fn bridge_workbench_ws(
     let err_tx = to_client_tx.clone();
     let c2u = async {
         while let Some(Ok(msg)) = client_rx.next().await {
+            // An already decoded frame can outlive a transport-level CRL check.
+            if state.caller_revoked(&caller) {
+                break;
+            }
             let mapped = match msg {
                 AxumWsMsg::Text(t) => {
                     // Enforce per-command P1 #4b ACL on remote Workbench WS frames!
@@ -1795,7 +1805,10 @@ async fn bridge_workbench_ws(
                         && let Some(cmd_type) = val.get("type").and_then(|v| v.as_str())
                     {
                         let act = Action::for_workbench_ws_command(cmd_type);
-                        let dec = acl.check_for_target(&caller, target.as_ref(), &act);
+                        let dec =
+                            state
+                                .acl_engine()
+                                .check_for_target(&caller, target.as_ref(), &act);
                         if !dec.allowed {
                             let notice = serde_json::json!({
                                 "type": "error",

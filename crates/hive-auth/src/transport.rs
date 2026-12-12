@@ -47,8 +47,6 @@ const INFO_APP_KEYS: &[u8] = b"anix-apqt-v1-app-keys";
 
 /// Callback invoked when a peer handshake delivers a newer valid [`TrustChain`].
 pub type RingUpdateCallback = Arc<dyn Fn(&TrustChain) + Send + Sync>;
-/// Callback invoked when a peer handshake delivers a newer valid [`SignedCrl`].
-pub type CrlUpdateCallback = Arc<dyn Fn(&SignedCrl) + Send + Sync>;
 /// Callback invoked when a peer handshake delivers a newer valid [`SignedPolicy`].
 pub type PolicyUpdateCallback = Arc<dyn Fn(&SignedPolicy) + Send + Sync>;
 
@@ -60,8 +58,6 @@ pub struct PqServerConfig {
     pub verifier: Arc<CertVerifier>,
     /// Optional callback invoked when a peer handshake delivers a newer valid `TrustChain`.
     pub on_ring_updated: Option<RingUpdateCallback>,
-    /// Optional callback invoked when a peer handshake delivers a newer valid `SignedCrl`.
-    pub on_crl_updated: Option<CrlUpdateCallback>,
     /// Optional callback invoked when a peer handshake delivers a newer valid `SignedPolicy`.
     pub on_policy_updated: Option<PolicyUpdateCallback>,
 }
@@ -89,7 +85,6 @@ impl PqServerConfig {
             cert,
             verifier,
             on_ring_updated: None,
-            on_crl_updated: None,
             on_policy_updated: None,
         }
     }
@@ -99,14 +94,6 @@ impl PqServerConfig {
         F: Fn(&TrustChain) + Send + Sync + 'static,
     {
         self.on_ring_updated = Some(Arc::new(f));
-        self
-    }
-
-    pub fn with_crl_callback<F>(mut self, f: F) -> Self
-    where
-        F: Fn(&SignedCrl) + Send + Sync + 'static,
-    {
-        self.on_crl_updated = Some(Arc::new(f));
         self
     }
 
@@ -129,11 +116,8 @@ impl PqServerConfig {
     }
 
     fn apply_crl_update(&self, candidate: Option<SignedCrl>) -> Result<(), AuthError> {
-        if let Some(crl) = candidate
-            && self.verifier.update_crl(crl.clone())?
-            && let Some(ref cb) = self.on_crl_updated
-        {
-            cb(&crl);
+        if let Some(crl) = candidate {
+            self.verifier.update_crl(crl)?;
         }
         Ok(())
     }
@@ -154,6 +138,22 @@ impl PqServerConfig {
 pub struct PqHandshakeResult {
     pub caller: VerifiedCaller,
     pub peer_cert: NodeCert,
+    verifier: Arc<CertVerifier>,
+}
+
+impl PqHandshakeResult {
+    fn check_revocation(&self) -> io::Result<()> {
+        if self
+            .verifier
+            .session_revoked(&self.caller, &self.peer_cert.payload.issuer_key_fp)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "APQT/1 peer revoked",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -416,6 +416,7 @@ impl<S: Read> Read for PqSyncStream<S> {
         if buf.is_empty() {
             return Ok(0);
         }
+        self.peer.check_revocation()?;
         if self.read_pos < self.read_buf.len() {
             let n = (self.read_buf.len() - self.read_pos).min(buf.len());
             buf[..n].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
@@ -441,6 +442,7 @@ impl<S: Read> Read for PqSyncStream<S> {
         }
         let mut ct = vec![0u8; ct_len];
         self.inner.read_exact(&mut ct)?;
+        self.peer.check_revocation()?;
         let pt = self.cipher.open_ciphertext(&ct)?;
         let n = pt.len().min(buf.len());
         buf[..n].copy_from_slice(&pt[..n]);
@@ -458,6 +460,7 @@ impl<S: Write> Write for PqSyncStream<S> {
             return Ok(0);
         }
         let chunk = &buf[..buf.len().min(MAX_RECORD_PLAINTEXT)];
+        self.peer.check_revocation()?;
         let framed = self.cipher.seal_frame(chunk)?;
         self.inner.write_all(&framed)?;
         Ok(chunk.len())
@@ -598,6 +601,7 @@ pub fn connect_pq_sync<S: Read + Write>(
         read_buf: Vec::new(),
         read_pos: 0,
         peer: PqHandshakeResult {
+            verifier: Arc::clone(&cfg.verifier),
             caller: verified_server.caller,
             peer_cert: server_auth.cert,
         },
@@ -729,6 +733,7 @@ pub fn accept_pq_sync<S: Read + Write>(
         read_buf: Vec::new(),
         read_pos: 0,
         peer: PqHandshakeResult {
+            verifier: Arc::clone(&cfg.verifier),
             caller: verified_client.caller,
             peer_cert: client_auth.cert,
         },
@@ -802,6 +807,7 @@ mod async_pq {
             out: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let this = self.get_mut();
+            this.peer.check_revocation()?;
             loop {
                 if this.plain_pos < this.plain_buf.len() {
                     let n = (this.plain_buf.len() - this.plain_pos).min(out.remaining());
@@ -890,6 +896,7 @@ mod async_pq {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let this = self.get_mut();
+            this.peer.check_revocation()?;
             // Drain any previously sealed ciphertext first for backpressure correctness.
             while this.write_pos < this.write_buf.len() {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
@@ -941,6 +948,7 @@ mod async_pq {
 
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             let this = self.get_mut();
+            this.peer.check_revocation()?;
             while this.write_pos < this.write_buf.len() {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                     Poll::Pending => return Poll::Pending,
@@ -1102,6 +1110,7 @@ mod async_pq {
             write_buf: Vec::new(),
             write_pos: 0,
             peer: PqHandshakeResult {
+                verifier: Arc::clone(&cfg.verifier),
                 caller: verified_server.caller,
                 peer_cert: server_auth.cert,
             },
@@ -1237,6 +1246,7 @@ mod async_pq {
             write_buf: Vec::new(),
             write_pos: 0,
             peer: PqHandshakeResult {
+                verifier: Arc::clone(&cfg.verifier),
                 caller: verified_client.caller,
                 peer_cert: client_auth.cert,
             },
@@ -1278,6 +1288,19 @@ impl PqClientPool {
         }
     }
 
+    pub fn evict_revoked(&self, crl: &SignedCrl) {
+        if let Ok(mut guard) = self.idle.lock() {
+            guard.retain(|_, queue| {
+                queue.retain(|conn| {
+                    let peer = conn.stream.peer();
+                    !crl.revokes_caller(&peer.caller)
+                        && !crl.is_key_revoked(&peer.peer_cert.payload.issuer_key_fp)
+                });
+                !queue.is_empty()
+            });
+        }
+    }
+
     fn take(&self, host_port: &str) -> Option<PqSyncStream<TcpStream>> {
         let mut guard = self.idle.lock().ok()?;
         let queue = guard.get_mut(host_port)?;
@@ -1293,6 +1316,10 @@ impl PqClientPool {
         let Ok(mut guard) = self.idle.lock() else {
             return;
         };
+        // An in-flight request may have been checked out during eviction.
+        if stream.peer.check_revocation().is_err() {
+            return;
+        }
         let queue = guard.entry(host_port.to_owned()).or_default();
         queue.retain(|c| c.last_used.elapsed() < POOL_IDLE_TTL);
         if queue.len() < MAX_IDLE_PER_HOST {
@@ -1537,6 +1564,25 @@ mod tests {
         let cfg_a = PqServerConfig::new(id_a, Arc::new(cert_a), ver_a);
         let cfg_b = PqServerConfig::new(id_b, Arc::new(cert_b), ver_b);
         (auth, cfg_a, cfg_b)
+    }
+
+    #[test]
+    fn idle_pool_evicts_only_revoked_peers() {
+        let (mut ca, a, b) = make_cluster_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            accept_pq_sync(socket, &a, false).unwrap()
+        });
+        let client = connect_pq_sync(TcpStream::connect(addr).unwrap(), &b).unwrap();
+        let pool = PqClientPool::new();
+        pool.put("a", client);
+        pool.put("b", server.join().unwrap());
+        let revoked = ca.revoke_node("node-b").unwrap();
+        pool.evict_revoked(&revoked.crl);
+        assert!(pool.take("b").is_none());
+        assert!(pool.take("a").is_some());
     }
 
     #[test]

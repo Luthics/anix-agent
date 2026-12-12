@@ -7,6 +7,7 @@ description = "Layer 4 pluggable Hive / Auto-Pathfinding Agent Mesh Router for A
 license = "Apache-2.0"
 
 [dependencies]
+hive-wire = { path = "../hive-wire" }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

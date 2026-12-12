@@ -9,7 +9,7 @@
 //!    every subsequent packet reuses the cached symmetric session key (**0 ML-KEM / 0 ML-DSA ops,
 //!    < 0.01 ms, 28 B overhead**)!
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::acl::VerifiedCaller;
-use crate::cert::{CertVerifier, NodeCert, NodeIdentity, now_unix_secs};
+use crate::cert::{CertVerifier, NodeCert, NodeIdentity, SignedCrl, now_unix_secs};
 use crate::crypto::{
     AuthError, aead_open, aead_seal, b64_decode, b64_encode, hkdf_sha256, random_bytes, sha256,
 };
@@ -109,6 +109,10 @@ pub struct RelaySealedEnvelope {
 #[derive(Zeroize)]
 struct OutboundSession {
     #[zeroize(skip)]
+    caller: VerifiedCaller,
+    #[zeroize(skip)]
+    issuer: String,
+    #[zeroize(skip)]
     key_id: String,
     sym_key: [u8; 32],
     next_seq: u64,
@@ -129,6 +133,8 @@ impl Drop for OutboundSession {
 
 #[derive(Zeroize)]
 struct InboundSession {
+    #[zeroize(skip)]
+    issuer: String,
     sym_key: [u8; 32],
     highest_seq: u64,
     #[zeroize(skip)]
@@ -179,6 +185,29 @@ impl RelaySessionCache {
         }
     }
 
+    /// Drop both directions by authenticated identity, even when the relay's
+    /// directory has already changed. Return peers whose tunnels must close.
+    pub fn evict_revoked(&self, crl: &SignedCrl) -> BTreeSet<String> {
+        let mut peers = BTreeSet::new();
+        let mut keep = |caller: &VerifiedCaller, issuer: &str| {
+            if crl.revokes_caller(caller) || crl.is_key_revoked(issuer) {
+                peers.insert(caller.display_id().to_owned());
+                false
+            } else {
+                true
+            }
+        };
+        self.outbound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, s| keep(&s.caller, &s.issuer));
+        self.inbound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, s| keep(&s.caller, &s.issuer));
+        peers
+    }
+
     /// Invalidate the cached outbound E2E session for a single peer (e.g. after that peer
     /// restarts/reconnects to the Relay with a new connection epoch, or sends a rekey request).
     pub fn invalidate_peer(&self, peer_node: &str) {
@@ -196,11 +225,15 @@ impl RelaySessionCache {
         verifier: &CertVerifier,
         plaintext: &[u8],
     ) -> Result<RelaySealedEnvelope, AuthError> {
+        // Serialize verification and insertion with CRL eviction.
+        let mut guard = self
+            .outbound
+            .lock()
+            .map_err(|_| AuthError::Crypto("relay cache poisoned".into()))?;
         let verified_recipient = verifier.verify_cert(recipient_cert, now_unix_secs())?;
         let peer_node = recipient_cert.payload.node_id.clone();
         let peer_cert_hash = recipient_cert.cert_hash()?;
 
-        let mut guard = self.outbound.lock().expect("relay out lock");
         let needs_new = match guard.get(&peer_node) {
             Some(sess) => {
                 sess.created_at.elapsed() >= SESSION_TTL
@@ -237,6 +270,8 @@ impl RelaySessionCache {
             guard.insert(
                 peer_node.clone(),
                 OutboundSession {
+                    caller: verified_recipient.caller,
+                    issuer: recipient_cert.payload.issuer_key_fp.clone(),
                     key_id,
                     sym_key,
                     next_seq: 1,
@@ -281,7 +316,10 @@ impl RelaySessionCache {
             )));
         }
 
-        let mut guard = self.inbound.lock().expect("relay in lock");
+        let mut guard = self
+            .inbound
+            .lock()
+            .map_err(|_| AuthError::Crypto("relay cache poisoned".into()))?;
         if let Some(ref init) = sealed.init {
             if guard.contains_key(&sealed.key_id) {
                 return Err(AuthError::Crypto(format!(
@@ -317,6 +355,7 @@ impl RelaySessionCache {
             guard.insert(
                 sealed.key_id.clone(),
                 InboundSession {
+                    issuer: init.sender_cert.payload.issuer_key_fp.clone(),
                     sym_key,
                     highest_seq: 0,
                     caller: verified_sender.caller,
@@ -331,6 +370,11 @@ impl RelaySessionCache {
                 sealed.key_id
             ))
         })?;
+        // Also guard standalone caches and the window between publication and eviction.
+        if verifier.session_revoked(&sess.caller, &sess.issuer) {
+            guard.remove(&sealed.key_id);
+            return Err(AuthError::CertRevoked(from_node.to_owned()));
+        }
         if sess.created_at.elapsed() >= SESSION_TTL {
             let key_id = sealed.key_id.clone();
             guard.remove(&key_id);
@@ -370,6 +414,22 @@ fn sealed_aad(from_node: &str, to_node: &str, key_id: &str, seq: u64) -> Vec<u8>
 mod tests {
     use super::*;
     use crate::cert::{DEFAULT_CERT_TTL_SECS, IdentityStore, NodeRole};
+
+    #[test]
+    fn eviction_recovers_poisoned_relay_locks() {
+        let root = std::env::temp_dir().join(crate::crypto::hex_encode(&random_bytes::<16>()));
+        let (admin, _, _) = IdentityStore::new(&root)
+            .bootstrap_or_load_admin("host", None)
+            .unwrap();
+        let cache = RelaySessionCache::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _out = cache.outbound.lock().unwrap();
+            let _in = cache.inbound.lock().unwrap();
+            panic!("interrupted cleanup");
+        }));
+        assert!(cache.evict_revoked(&admin.crl()).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn relay_challenge_and_blind_e2e_session_cache() {
@@ -435,5 +495,21 @@ mod tests {
             .unwrap();
         assert_eq!(pt2, b"second fast message");
         assert_eq!(caller2.display_id(), "mac-a");
+
+        // Establish the reverse direction too. Eviction must remove both
+        // the outbound node-indexed key and inbound key-ID-indexed session.
+        let reply = cache_b
+            .seal_for(&id_b, &cert_b, &cert_a, &verifier, b"reply")
+            .unwrap();
+        cache_a
+            .open_from(&id_a, "mac-a", "win-b", &reply, &verifier)
+            .unwrap();
+        let revoked = auth.revoke_node("win-b").unwrap();
+        assert!(cache_a.evict_revoked(&revoked.crl).contains("win-b"));
+        assert!(cache_a.outbound.lock().unwrap().is_empty());
+        assert!(cache_a.inbound.lock().unwrap().is_empty());
+        assert!(cache_b.evict_revoked(&revoked.crl).is_empty());
+        assert_eq!(cache_b.outbound.lock().unwrap().len(), 1);
+        assert_eq!(cache_b.inbound.lock().unwrap().len(), 1);
     }
 }

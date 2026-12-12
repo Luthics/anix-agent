@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anix_hive::{
     AgentSpawner, DaemonConfig, Endpoint, HiveGateway, MaildirEnvelope, MaildirHeaders, PeerCard,
-    SpawnerConfig, maildir,
+    SpawnerConfig, maildir, relay::RelayPeerInfoExt,
 };
 use hive_auth::{IdentityStore, NodeRole, cert::EnrolledBundle};
 use uuid::Uuid;

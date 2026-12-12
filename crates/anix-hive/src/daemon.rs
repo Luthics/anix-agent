@@ -20,6 +20,7 @@ use hive_router::{
 };
 use uuid::Uuid;
 
+use crate::egress::{self, EgressProvider, LlmEgressService};
 use crate::maildir::MultiDirWatcher;
 use crate::mesh_http::{
     KnownPeerHint, LocalPeerCmd, MeshHttpServer, MeshSharedState, NetworkReloadConfig,
@@ -27,8 +28,8 @@ use crate::mesh_http::{
 };
 use crate::notifications::{NotificationRecord, NotifyPayload};
 use crate::relay::{
-    RelayClientHandle, RelayPeerInfo, RelaySelfInfo, is_public_relay_url, normalize_relay_url,
-    start_relay_pool_pq,
+    RelayClientHandle, RelayPeerInfo, RelayPeerInfoExt, RelaySelfInfo, is_public_relay_url,
+    normalize_relay_url, start_relay_pool_pq,
 };
 use crate::spawner::{AgentSpawner, SpawnerConfig};
 use crate::transport::{DeliveryOutcome, TransportDispatcher};
@@ -174,6 +175,7 @@ pub struct HiveGateway {
     inflight_idempotency: BTreeMap<String, String>,
     /// Optional builtin Agent Spawner capability (`cap://spawn.<node_id>` / `cap://spawn.agent`).
     spawner: Option<AgentSpawner>,
+    egress: Option<mpsc::SyncSender<(VerifiedCaller, MaildirEnvelope)>>,
     self_revision: u64,
     recent_events: VecDeque<RouteEventRecord>,
     event_seq: u64,
@@ -415,6 +417,7 @@ impl HiveGateway {
             idempotency_cache: BTreeMap::new(),
             inflight_idempotency: BTreeMap::new(),
             spawner: None,
+            egress: None,
             self_revision: 1,
             recent_events: VecDeque::new(),
             event_seq: 0,
@@ -442,6 +445,45 @@ impl HiveGateway {
             .ok_or_else(|| "cannot attach builtin spawner without mesh_shared".to_string())?;
         let sp = AgentSpawner::open_embedded(cfg, Arc::clone(shared))?;
         self.spawner = Some(sp);
+        self.self_revision = self.self_revision.saturating_add(1);
+        self.refresh_self_announcement();
+        self.publish_topology();
+        Ok(())
+    }
+
+    /// Advertise a local provider and serialize incremental turns off the gateway loop.
+    pub fn attach_llm_egress(&mut self, provider: impl EgressProvider) -> Result<(), String> {
+        let mesh = self.mesh_shared().ok_or("egress requires mesh state")?;
+        let (tx, rx) = mpsc::sync_channel::<(VerifiedCaller, MaildirEnvelope)>(32);
+        let verbose = self.cfg.verbose;
+        thread::Builder::new()
+            .name("hive-egress".into())
+            .spawn(move || {
+                let mut service = LlmEgressService::new(mesh.clone(), provider);
+                for (caller, request) in rx {
+                    let Some(reply_to) = request.headers.reply_to.as_deref() else {
+                        continue;
+                    };
+                    let (code, body) = service.handle_json(&caller, &request.body);
+                    let remote = (!caller.is_local()).then(|| caller.display_id());
+                    deliver_reply_envelope(
+                        reply_to,
+                        request.message_id(),
+                        &mesh.node_id,
+                        code,
+                        &body,
+                        request.headers.extra.get(KEY_TRACE_ID).map(String::as_str),
+                        MessageKind::Reply,
+                        mesh.pq_config().as_deref(),
+                        Some(&mesh.pq_pool()),
+                        mesh.relay_client().as_ref(),
+                        remote,
+                        verbose,
+                    );
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.egress = Some(tx);
         self.self_revision = self.self_revision.saturating_add(1);
         self.refresh_self_announcement();
         self.publish_topology();
@@ -746,6 +788,13 @@ impl HiveGateway {
             remote_batch.push(item);
         }
         for (caller, envelope) in remote_batch {
+            if self
+                .mesh_shared
+                .as_ref()
+                .is_some_and(|state| state.caller_revoked(&caller))
+            {
+                continue;
+            }
             processed += 1;
             self.process_inbound_envelope(caller, envelope, &reply_ep, &mut topology_changed);
         }
@@ -873,6 +922,44 @@ impl HiveGateway {
             .entry(KEY_TRACE_ID.into())
             .or_insert_with(|| format!("tr-{}", &Uuid::new_v4().simple().to_string()[..12]))
             .clone();
+
+        // Egress replies contain caller-private history. Never consult the shared
+        // idempotency cache or allow remote requests to select a local Maildir.
+        if let Some(queue) = &self.egress
+            && let Ok(meta) = RoutingMeta::from_headers(&envelope.headers)
+            && egress::is_target(&meta.target, &self.cfg.node_id, &envelope.body)
+            && !meta
+                .exclude
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&self.cfg.node_id))
+        {
+            if !caller.is_local()
+                && !envelope.headers.reply_to.as_deref().is_some_and(|rt| {
+                    rt.strip_prefix("anixr-reply://") == Some(caller.display_id())
+                        || rt.starts_with("anixh://")
+                        || rt.starts_with("http://")
+                })
+            {
+                return;
+            }
+            if let Err(
+                mpsc::TrySendError::Full((_, request))
+                | mpsc::TrySendError::Disconnected((_, request)),
+            ) = queue.try_send((caller, envelope))
+                && let Some(ref rt) = request.headers.reply_to
+            {
+                self.deliver_reply_to(
+                    rt,
+                    request.message_id(),
+                    &self.cfg.node_id,
+                    75,
+                    "egress unavailable",
+                    Some(&trace_id),
+                    MessageKind::Reply,
+                );
+            }
+            return;
+        }
 
         // Deduplicate non-idempotent requests by `Anix-X-Idempotency-Key`.
         if let Some(idem_key) = envelope
@@ -1364,6 +1451,9 @@ impl HiveGateway {
         caps.insert(format!("ping.{node_lower}"));
         caps.insert(format!("exec.{node_lower}"));
         caps.insert(format!("notify.{node_lower}"));
+        if self.egress.is_some() {
+            caps.insert(egress::CAPABILITY.into());
+        }
         if self.spawner.is_some() {
             caps.insert("spawn.agent".into());
             caps.insert(format!("spawn.{node_lower}"));
@@ -2455,12 +2545,40 @@ fn load_pq_auth_for_node(
     };
     let identity_arc = Arc::new(identity);
     let cert_arc = Arc::new(cert);
-    let verifier_arc = Arc::new(verifier);
 
     let persist_ring_store = store.clone();
     let persist_crl_store = store.clone();
     let persist_policy_store = store.clone();
-    let shared_for_policy = mesh_shared;
+    // Keep the verifier held by established APQT streams and relay slots live
+    // across a CLI hot reload. Never roll back to an older on-disk revision.
+    let current = mesh_shared.as_ref().and_then(|shared| shared.pq_config());
+    let verifier_arc = if let Some(pq) = current
+        && pq.cert.payload.cluster_fp == cert_arc.payload.cluster_fp
+        && mesh_shared
+            .as_ref()
+            .and_then(|s| s.identity_store())
+            .is_some_and(|old| old.dir() == store.dir())
+    {
+        let live = &pq.verifier;
+        let _ = live.update_trust_ring(&verifier.ring_updates_since(live.ring_epoch()));
+        let _ = live.update_crl(verifier.current_crl());
+        if let Some(policy) = verifier.current_policy() {
+            let _ = live.update_policy(policy);
+        }
+        Arc::clone(live)
+    } else {
+        let shared = mesh_shared.as_ref().map(Arc::downgrade);
+        Arc::new(verifier.with_crl_callback(move |crl| {
+            if let Some(state) = shared.as_ref().and_then(|s| s.upgrade()) {
+                state.pq_pool().evict_revoked(crl);
+                if let Some(relay) = state.relay_client() {
+                    relay.evict_revoked(crl);
+                }
+            }
+            let _ = persist_crl_store.save_crl(crl);
+        }))
+    };
+    let shared_for_policy = mesh_shared.as_ref().map(Arc::downgrade);
     let pq_cfg = Arc::new(
         PqServerConfig::new(
             Arc::clone(&identity_arc),
@@ -2470,12 +2588,9 @@ fn load_pq_auth_for_node(
         .with_ring_callback(move |chain| {
             let _ = persist_ring_store.save_trust_chain(chain);
         })
-        .with_crl_callback(move |crl| {
-            let _ = persist_crl_store.save_crl(crl);
-        })
         .with_policy_callback(move |pol| {
             let _ = persist_policy_store.save_policy(pol);
-            if let Some(ref shared) = shared_for_policy {
+            if let Some(shared) = shared_for_policy.as_ref().and_then(|s| s.upgrade()) {
                 shared.refresh_effective_acl();
             }
         }),

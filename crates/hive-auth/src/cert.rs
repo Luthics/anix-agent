@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -528,13 +528,29 @@ impl SignedCrl {
     }
 
     pub fn is_revoked(&self, cert: &NodeCert, key_fp: &str) -> bool {
-        self.payload.revoked_serials.contains(&cert.payload.serial)
+        self.matches(&cert.payload.node_id, cert.payload.serial, key_fp)
+    }
+
+    fn matches(&self, node_id: &str, serial: u64, key_fp: &str) -> bool {
+        self.payload.revoked_serials.contains(&serial)
             || self
                 .payload
                 .revoked_nodes
                 .iter()
-                .any(|n| n.eq_ignore_ascii_case(&cert.payload.node_id))
+                .any(|n| n.eq_ignore_ascii_case(node_id))
             || self.is_key_revoked(key_fp)
+    }
+
+    pub fn revokes_caller(&self, caller: &VerifiedCaller) -> bool {
+        match caller {
+            VerifiedCaller::LocalAdmin => false,
+            VerifiedCaller::RemoteNode {
+                node_id,
+                key_fp,
+                cert_serial,
+                ..
+            } => self.matches(node_id, *cert_serial, key_fp),
+        }
     }
 
     fn sign(payload: CrlPayload, signer: &SigningKeypair) -> Result<Self, AuthError> {
@@ -1380,21 +1396,57 @@ pub struct VerifiedCert {
 
 type CertCacheKey = ([u8; 32], u64, u64);
 
+type CrlCallback = Box<dyn Fn(&SignedCrl) + Send + Sync>;
+
 /// Thread-safe Leaderless Multi-Admin certificate verifier with `(cert_hash, crl_rev, ring_epoch)` cache.
-#[derive(Debug)]
 pub struct CertVerifier {
+    crl_callback: Mutex<Option<CrlCallback>>,
     chain: RwLock<TrustChain>,
     crl: RwLock<SignedCrl>,
     policy: RwLock<Option<SignedPolicy>>,
     cache: RwLock<HashMap<CertCacheKey, CachedCertEntry>>,
 }
 
+impl std::fmt::Debug for CertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertVerifier")
+            .field("cluster_fp", &self.cluster_fp())
+            .field("crl_rev", &self.crl_rev())
+            .finish_non_exhaustive()
+    }
+}
+
 impl CertVerifier {
+    /// Observe every accepted revision, including locally signed revocations.
+    /// The callback may read the verifier but must not recursively update it.
+    pub fn with_crl_callback(
+        mut self,
+        callback: impl Fn(&SignedCrl) + Send + Sync + 'static,
+    ) -> Self {
+        self.crl_callback = Mutex::new(Some(Box::new(callback)));
+        self
+    }
+
+    pub fn caller_revoked(&self, caller: &VerifiedCaller) -> bool {
+        self.crl
+            .read()
+            .map_or(true, |crl| crl.revokes_caller(caller))
+    }
+
+    /// Check an authenticated session without cloning the CRL or redoing the handshake.
+    pub fn session_revoked(&self, caller: &VerifiedCaller, issuer: &str) -> bool {
+        let Ok(crl) = self.crl.read() else {
+            return true;
+        };
+        crl.revokes_caller(caller) || crl.is_key_revoked(issuer)
+    }
+
     pub fn new(chain: TrustChain, crl: SignedCrl) -> Result<Self, AuthError> {
         chain.verify()?;
         crl.verify(chain.latest())?;
         Ok(Self {
             chain: RwLock::new(chain),
+            crl_callback: Mutex::new(None),
             crl: RwLock::new(crl),
             policy: RwLock::new(None),
             cache: RwLock::new(HashMap::new()),
@@ -1479,24 +1531,50 @@ impl CertVerifier {
     }
 
     pub fn current_crl(&self) -> SignedCrl {
-        self.crl.read().expect("crl lock").clone()
+        self.crl
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn crl_rev(&self) -> u64 {
-        self.crl.read().expect("crl lock").payload.rev
+        self.crl
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .payload
+            .rev
     }
 
     /// Merge a newer admin-signed `SignedCrl` received from a peer handshake or gossip.
     pub fn update_crl(&self, candidate: SignedCrl) -> Result<bool, AuthError> {
         let ring = self.current_ring();
         candidate.verify(&ring)?;
-        let mut guard = self.crl.write().expect("crl lock");
+        // Serialize publication and cleanup. Never hold the CRL write lock while
+        // acquiring a session or connection pool lock (their read paths consult us).
+        let callback = self
+            .crl_callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .crl
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if candidate.payload.rev <= guard.payload.rev {
             return Ok(false);
         }
-        *guard = candidate;
+        *guard = candidate.clone();
+        self.crl.clear_poison();
+        drop(guard);
         if let Ok(mut cache) = self.cache.write() {
             cache.clear();
+        }
+        if let Some(cb) = callback.as_ref()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&candidate))).is_err()
+        {
+            eprintln!(
+                "Hive CRL cleanup panicked after publishing revision {}",
+                candidate.payload.rev
+            );
         }
         Ok(true)
     }
@@ -1506,7 +1584,11 @@ impl CertVerifier {
         let cert_hash = cert.cert_hash()?;
         let ring = self.current_ring();
         let ring_epoch = ring.payload.epoch;
-        let crl = self.crl.read().expect("crl lock").clone();
+        let crl = self
+            .crl
+            .read()
+            .map_err(|_| AuthError::CertRejected("revocation state unavailable".into()))?
+            .clone();
         let crl_rev = crl.payload.rev;
 
         // Fast path: cache hit on `(cert_hash, crl_rev, ring_epoch)` (zero ML-DSA verify!).
@@ -2000,6 +2082,45 @@ mod tests {
         ));
         let store = IdentityStore::new(&dir);
         (dir, store)
+    }
+
+    #[test]
+    fn cleanup_panic_and_poison_cannot_disable_crl_updates() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, store) = temp_store("cleanup");
+        let (mut admin, _, cert) = store.bootstrap_or_load_admin("host", None).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let verifier = store.load_verifier().unwrap().with_crl_callback(move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("cleanup");
+            }
+        });
+        let caller = verifier.verify_cert(&cert, now_unix_secs()).unwrap().caller;
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _lock = verifier.crl_callback.lock().unwrap();
+            let _write = verifier.crl.write().unwrap();
+            panic!("poison");
+        }));
+        assert!(verifier.caller_revoked(&caller));
+        assert!(verifier.session_revoked(&caller, ""));
+        assert!(verifier.verify_cert(&cert, now_unix_secs()).is_err());
+        for name in ["phone", "tablet"] {
+            let crl = admin.revoke_node(name).unwrap().crl;
+            assert!(verifier.update_crl(crl.clone()).unwrap());
+            assert_eq!(verifier.crl_rev(), crl.payload.rev);
+            assert!(
+                verifier
+                    .current_crl()
+                    .payload
+                    .revoked_nodes
+                    .contains(&name.to_owned())
+            );
+        }
+        assert!(!verifier.caller_revoked(&caller));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

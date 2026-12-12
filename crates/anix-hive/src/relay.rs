@@ -39,46 +39,32 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use uuid::Uuid;
 
+mod hitl;
+
 use crate::maildir;
 use crate::mesh_http::{
     MeshSharedState, WakeSignal, append_internal_token_query, connect_local_workbench,
     is_hop_by_hop_header,
 };
 
-/// Directory record describing one node connected to the Relay hub.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayPeerInfo {
-    pub node_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advertise_addr: Option<String>,
-    #[serde(default)]
-    pub direct_reachable: bool,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default)]
-    pub taints: Vec<String>,
-    #[serde(default)]
-    pub os: String,
-    #[serde(default)]
-    pub arch: String,
-    #[serde(default)]
-    pub last_seen_sec: u64,
-    /// Monotonic Relay connection epoch assigned by `RelayHub` (`conn_id`) so peers detect
-    /// daemon restarts/reconnects and automatically rekey their outbound E2E sessions.
-    #[serde(default)]
-    pub session_epoch: u64,
-    /// Optional CA-signed Post-Quantum `NodeCert` (advertises ML-KEM-768 pubkey for blind E2E Relay).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert: Option<NodeCert>,
+pub type RelayPeerInfo = hive_wire::relay::RelayPeerInfo<NodeCert>;
+pub type RelayFrame =
+    hive_wire::relay::RelayFrame<NodeCert, RelayRegisterProof, RelaySealedEnvelope, EnrollRequest>;
+type RelayTunnelPayload =
+    hive_wire::relay::RelayTunnelPayload<SignedTrustRing, SignedCrl, SignedPolicy>;
+
+/// Host routing operations on the shared relay directory record.
+pub trait RelayPeerInfoExt {
+    fn to_relay_card(&self) -> PeerCard;
+    fn direct_candidate_endpoint(&self) -> Option<String>;
+    fn metadata_eq(&self, other: &Self) -> bool;
 }
 
-impl RelayPeerInfo {
+impl RelayPeerInfoExt for RelayPeerInfo {
     /// Convert this relay-learned peer into a guaranteed-reachable `anixr://<node_id>` fallback
     /// `PeerCard`. Direct P2P upgrade (`anixh://<advertise_addr>`) is performed independently per
     /// peer pair only after an actual `APQT/1` direct gossip probe succeeds.
-    pub fn to_relay_card(&self) -> PeerCard {
+    fn to_relay_card(&self) -> PeerCard {
         let mut caps = self.capabilities.clone();
         let ping_cap = format!("ping.{}", self.node_id.to_ascii_lowercase());
         if !caps.iter().any(|c| c.eq_ignore_ascii_case(&ping_cap)) {
@@ -110,7 +96,7 @@ impl RelayPeerInfo {
     }
 
     /// Extract normalized `anixh://host:port` candidate direct endpoint if advertised.
-    pub fn direct_candidate_endpoint(&self) -> Option<String> {
+    fn direct_candidate_endpoint(&self) -> Option<String> {
         let addr = self.advertise_addr.as_deref()?.trim();
         if addr.is_empty() || addr.starts_with("local://") || addr.starts_with("anixr://") {
             return None;
@@ -135,128 +121,6 @@ impl RelayPeerInfo {
             && self.session_epoch == other.session_epoch
             && self.cert == other.cert
     }
-}
-
-/// Wire protocol exchanged over `/v1/relay/ws` (strict Post-Quantum & Blind-E2E only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RelayFrame {
-    /// Sent immediately by Relay server on WebSocket connect to prevent `node_id` spoofing.
-    /// Carries the hub's public `advertise_url` so local daemons connecting via `127.0.0.1`
-    /// automatically learn and gossip the cluster-routable Relay URL.
-    Challenge {
-        nonce_b64: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        advertise_url: Option<String>,
-    },
-    /// Authenticated post-quantum node registration proving ML-DSA-65 ownership of `cert.node_id`.
-    RegisterAuth {
-        proof: Box<RelayRegisterProof>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        advertise_addr: Option<String>,
-        #[serde(default)]
-        direct_reachable: bool,
-        #[serde(default)]
-        capabilities: Vec<String>,
-        #[serde(default)]
-        labels: BTreeMap<String, String>,
-        #[serde(default)]
-        taints: Vec<String>,
-        #[serde(default)]
-        os: String,
-        #[serde(default)]
-        arch: String,
-    },
-    Directory {
-        peers: Vec<RelayPeerInfo>,
-    },
-    /// Blind E2E-encrypted envelope forwarded opaquely by the Relay VPS (cannot read plaintext!).
-    SealedDeliver {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Blind E2E-encrypted reply forwarded opaquely by the Relay VPS.
-    SealedReply {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Blind E2E-encrypted Workbench HTTP/WS tunnel frame forwarded opaquely by the Relay VPS.
-    SealedTunnel {
-        from_node: String,
-        to_node: String,
-        sealed: Box<RelaySealedEnvelope>,
-    },
-    /// Lightweight hint instructing a peer to drop its cached outbound E2E session and rekey
-    /// (e.g. after the recipient restarted and cleared its in-memory inbound key cache).
-    RekeyRequest {
-        from_node: String,
-        to_node: String,
-    },
-    /// Blind-E2E enrollment request forwarded by Relay to an online NAT-behind inviting admin.
-    EnrollForward {
-        req_id: String,
-        request: Box<EnrollRequest>,
-    },
-    /// Blind-E2E enrollment response returned by inviting admin to Relay HTTP caller.
-    EnrollReply {
-        req_id: String,
-        status: u16,
-        body: String,
-    },
-    Error {
-        message: String,
-    },
-}
-
-/// Decrypted payload carried inside [`RelayFrame::SealedTunnel`] (never visible to Relay VPS).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum RelayTunnelPayload {
-    HttpRequest {
-        req_id: String,
-        method: String,
-        path_and_query: String,
-        headers: Vec<(String, String)>,
-        body_b64: String,
-    },
-    HttpResponse {
-        req_id: String,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body_b64: String,
-    },
-    WsOpen {
-        stream_id: String,
-        query: String,
-    },
-    WsOpened {
-        stream_id: String,
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    WsClientText {
-        stream_id: String,
-        text: String,
-    },
-    WsServerText {
-        stream_id: String,
-        text: String,
-    },
-    WsClose {
-        stream_id: String,
-    },
-    /// Blind-E2E cluster governance update (`TrustRing`, `SignedCrl`, `SignedPolicy`).
-    TrustSync {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        ring_updates: Vec<SignedTrustRing>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        crl: Option<SignedCrl>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy: Option<SignedPolicy>,
-    },
 }
 
 /// Decrypted HTTP response returned by [`RelayClientHandle::tunnel_http`].
@@ -971,10 +835,11 @@ impl RelaySlot {
     }
 
     fn peer_cert(&self, node_id: &str) -> Option<NodeCert> {
-        self.peer_certs
-            .read()
-            .ok()
-            .and_then(|g| g.get(node_id).cloned())
+        self.peer_certs.read().ok().and_then(|g| {
+            g.get(node_id)
+                .filter(|cert| cert.payload.node_id == node_id)
+                .cloned()
+        })
     }
 }
 
@@ -1013,6 +878,7 @@ pub struct RelayClientHandle {
     /// Pins each peer to its active connected Relay slot (`peer_id -> slot.relay_url`) so
     /// monotonic PQ E2E sequence numbers stay strictly ordered on a single WebSocket.
     pinned_peer_slots: Arc<Mutex<HashMap<String, String>>>,
+    pending_hitl: Arc<hitl::Pending>,
     pending_http: Arc<Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>>,
     client_ws_streams: Arc<Mutex<ClientWsStreamMap>>,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
@@ -1319,6 +1185,12 @@ impl RelayClientHandle {
                 self.e2e_cache.invalidate_peer(peer);
                 self.close_ws_tunnels_for_peer(peer);
             }
+        }
+    }
+
+    pub(crate) fn evict_revoked(&self, crl: &SignedCrl) {
+        for peer in self.e2e_cache.evict_revoked(crl) {
+            self.close_ws_tunnels_for_peer(&peer);
         }
     }
 
@@ -1639,6 +1511,15 @@ impl RelayClientHandle {
     }
 
     pub fn deliver(&self, to_node: &str, envelope: MaildirEnvelope) -> Result<(), String> {
+        self.deliver_checked(to_node, envelope, None)
+    }
+
+    fn deliver_checked(
+        &self,
+        to_node: &str,
+        envelope: MaildirEnvelope,
+        expected: Option<&NodeCert>,
+    ) -> Result<(), String> {
         let Some(ref pq) = self.pq_config else {
             return Err(
                 "anixr:// relay delivery requires an enrolled Post-Quantum identity".into(),
@@ -1649,6 +1530,9 @@ impl RelayClientHandle {
         let lock = self.peer_send_lock(to_node);
         let _send_guard = lock.lock();
         let (slot, peer_cert) = self.pick_slot_for_peer(to_node)?;
+        if expected.is_some_and(|cert| cert != &peer_cert) {
+            return Err("relay peer changed during authorization".into());
+        }
         let sealed = self
             .e2e_cache
             .seal_for(&pq.identity, &pq.cert, &peer_cert, &pq.verifier, &plain)
@@ -1805,6 +1689,7 @@ pub fn start_relay_pool_pq(
         e2e_cache: Arc::new(RelaySessionCache::new()),
         peer_send_locks: Arc::new(Mutex::new(HashMap::new())),
         pinned_peer_slots: Arc::new(Mutex::new(HashMap::new())),
+        pending_hitl: Arc::default(),
         pending_http: Arc::new(Mutex::new(HashMap::new())),
         client_ws_streams: Arc::new(Mutex::new(HashMap::new())),
         server_ws_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -2009,7 +1894,7 @@ fn spawn_relay_slot_worker(
                                             }
                                             RelayFrame::SealedReply { from_node, sealed, .. } => {
                                                 let Some(ref pq) = handle.pq_config else { continue };
-                                                let (plain, _caller) = match handle.e2e_cache.open_from(
+                                                let (plain, caller) = match handle.e2e_cache.open_from(
                                                     &pq.identity,
                                                     &node_id,
                                                     &from_node,
@@ -2031,6 +1916,9 @@ fn spawn_relay_slot_worker(
                                                     }
                                                 };
                                                 if let Ok(envelope) = serde_json::from_slice::<MaildirEnvelope>(&plain) {
+                                                    if handle.pending_hitl.dispatch(&caller, &envelope) {
+                                                        continue;
+                                                    }
                                                     let _ = maildir::deliver_maildir(&handle.ctx.reply_inbox_dir, &envelope);
                                                     handle.ctx.wakeup.notify();
                                                 }
@@ -2179,17 +2067,8 @@ fn spawn_relay_slot_worker(
                                                                 cb(&chain);
                                                             }
                                                         }
-                                                        if let Some(c) = crl
-                                                            && let Ok(true) = pq.verifier.update_crl(c.clone())
-                                                        {
-                                                            if let Some(ref shared) = handle.ctx.mesh_shared
-                                                                && let Some(store) = shared.identity_store()
-                                                            {
-                                                                let _ = store.save_crl(&c);
-                                                            }
-                                                            if let Some(ref cb) = pq.on_crl_updated {
-                                                                cb(&c);
-                                                            }
+                                                        if let Some(c) = crl {
+                                                            let _ = pq.verifier.update_crl(c);
                                                         }
                                                         if let Some(p) = policy
                                                             && let Ok(true) = pq.verifier.update_policy(p.clone())
@@ -2340,6 +2219,9 @@ async fn handle_incoming_tunnel_http(
     headers: Vec<(String, String)>,
     body_b64: String,
 ) {
+    if state.caller_revoked(&caller) {
+        return;
+    }
     let send_err = |status: u16, msg: String| {
         let body = serde_json::json!({ "ok": false, "error": msg }).to_string();
         let _ = relay.send_tunnel_payload(
@@ -2507,6 +2389,9 @@ async fn handle_incoming_tunnel_ws(
     query: String,
     server_ws_streams: Arc<Mutex<ServerWsStreamMap>>,
 ) {
+    if state.caller_revoked(&caller) {
+        return;
+    }
     let send_open_err = |msg: String| {
         let _ = relay.send_tunnel_payload(
             &from_node,
@@ -2579,6 +2464,7 @@ async fn handle_incoming_tunnel_ws(
         tokio::select! {
             maybe_client = client_rx.recv() => {
                 let Some(text) = maybe_client else { break };
+                if state.caller_revoked(&caller) { break; }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
                     && let Some(cmd_type) = v.get("type").and_then(|t| t.as_str())
                 {

@@ -1700,6 +1700,25 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             eprintln!("  web:    {}", web_sock_run.display());
         }
         if let Some(ref hs) = daemon_hive_for_web {
+            if let (Ok(device), Some(path)) = (
+                std::env::var("ANIX_HITL_DEVICE"),
+                std::env::var_os("ANIX_HITL_STORE"),
+            ) {
+                let mesh = Arc::clone(&hs.mesh_shared);
+                if let Some(pq) = mesh.pq_config() {
+                    match workbench_host::HitlApprovalBridge::open(
+                        Arc::clone(&pq.verifier),
+                        mesh.node_id.clone(),
+                        120,
+                        path.into(),
+                    ) {
+                        Ok(bridge) => {
+                            Arc::new(bridge).start_delivery(web_engine.clone(), mesh, device);
+                        }
+                        Err(err) => eprintln!("  warn: remote approvals disabled ({err})"),
+                    }
+                }
+            }
             let topo = hs.mesh_shared.topology_snapshot();
             eprintln!(
                 "  hive:   node={} inbox={}{}",
