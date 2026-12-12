@@ -1,0 +1,11 @@
+{"type":"challenge","nonce_b64":"bg"}
+{"type":"challenge","nonce_b64":"bg","advertise_url":"wss://hub"}
+{"type":"register_auth","proof":{"cert":{"payload":{"version":1,"serial":5,"cluster_fp":"fp","node_id":"phone","role":"worker","tags":["mobile"],"sign_alg":"ml-dsa65","sign_pk_b64":"cw","kem_alg":"ml-kem768","kem_pk_b64":"aw","issued_at":1,"expires_at":2,"issuer_key_fp":"ca"},"ca_sig_b64":"eA"},"sig_b64":"cw"},"advertise_addr":"phone:1","direct_reachable":true,"capabilities":["tool.phone","describe.phone"],"labels":{"kind":"device"},"taints":["battery"],"os":"android","arch":"aarch64"}
+{"type":"directory","peers":[{"node_id":"phone","advertise_addr":"phone:1","direct_reachable":true,"capabilities":["tool.phone","describe.phone"],"labels":{"kind":"device"},"taints":["battery"],"os":"android","arch":"aarch64","last_seen_sec":22,"session_epoch":4,"cert":{"payload":{"version":1,"serial":5,"cluster_fp":"fp","node_id":"phone","role":"worker","tags":["mobile"],"sign_alg":"ml-dsa65","sign_pk_b64":"cw","kem_alg":"ml-kem768","kem_pk_b64":"aw","issued_at":1,"expires_at":2,"issuer_key_fp":"ca"},"ca_sig_b64":"eA"}},{"node_id":"esp","direct_reachable":false,"capabilities":[],"labels":{},"taints":[],"os":"espidf","arch":"xtensa","last_seen_sec":0,"session_epoch":0}]}
+{"type":"sealed_deliver","from_node":"phone","to_node":"host","sealed":{"version":1,"key_id":"key","seq":7,"nonce_b64":"bg","ciphertext_b64":"Yw","init":{"sender_cert":{"payload":{"version":1,"serial":5,"cluster_fp":"fp","node_id":"phone","role":"worker","tags":["mobile"],"sign_alg":"ml-dsa65","sign_pk_b64":"cw","kem_alg":"ml-kem768","kem_pk_b64":"aw","issued_at":1,"expires_at":2,"issuer_key_fp":"ca"},"ca_sig_b64":"eA"},"kem_ct_b64":"aw","kex_sig_b64":"cw"}}}
+{"type":"sealed_reply","from_node":"host","to_node":"phone","sealed":{"version":1,"key_id":"key","seq":7,"nonce_b64":"bg","ciphertext_b64":"Yw"}}
+{"type":"sealed_tunnel","from_node":"host","to_node":"phone","sealed":{"version":1,"key_id":"key","seq":7,"nonce_b64":"bg","ciphertext_b64":"Yw"}}
+{"type":"rekey_request","from_node":"phone","to_node":"host"}
+{"type":"enroll_forward","req_id":"j","request":{"version":1,"ticket_id":"t","nonce_b64":"bg","ciphertext_b64":"Yw","client_kem_pk_b64":"aw"}}
+{"type":"enroll_reply","req_id":"j","status":200,"body":"{}"}
+{"type":"error","message":"denied"}
