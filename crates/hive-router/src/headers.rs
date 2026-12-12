@@ -122,7 +122,7 @@ impl LogicalTarget {
     /// return that target node ID.
     ///
     /// Node-pinned targets (`peer://<node>` and builtin per-node capabilities `ping.<node>`,
-    /// `exec.<node>`, `notify.<node>`, `describe.<node>`, `tool.<node>`, and `spawn.<node>`
+    /// `exec.<node>`, `notify.<node>`, `hitl.<node>`, `describe.<node>`, `tool.<node>`, and `spawn.<node>`
     /// excluding the generic pool `spawn.agent`) route deterministically to that exact node
     /// and never detour through unrelated peers or failover on application exit codes.
     pub fn pinned_node(&self) -> Option<&str> {
@@ -135,7 +135,7 @@ impl LogicalTarget {
                     return None;
                 }
                 match prefix {
-                    "ping" | "exec" | "notify" | "describe" | "tool" => Some(suffix),
+                    "ping" | "exec" | "notify" | "hitl" | "describe" | "tool" => Some(suffix),
                     "spawn" if !suffix.eq_ignore_ascii_case("agent") => Some(suffix),
                     _ => None,
                 }

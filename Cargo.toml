@@ -9,6 +9,7 @@ members = [
     "crates/acp-codec",
     "crates/anix-acp",
     "crates/hive-router",
+    "crates/hive-wire",
     "crates/hive-auth",
     "crates/anix-hive",
     "crates/anix-web",

@@ -330,6 +330,71 @@ mod tests {
     }
 
     #[test]
+    fn hitl_is_node_pinned_with_an_independent_capability_and_no_failover() {
+        let target = LogicalTarget::parse("CAP://HITL.Phone-1?os=android").expect("valid target");
+        assert_eq!(target.pinned_node(), Some("phone-1"));
+        assert_eq!(target.pheromone_key(), "hitl.phone-1");
+        for prefix in ["notify", "tool", "exec", "describe", "ping", "spawn"] {
+            let other =
+                LogicalTarget::parse(&alloc::format!("cap://{prefix}.phone-1")).expect("target");
+            assert_eq!(target.pinned_node(), other.pinned_node());
+            assert_ne!(target.pheromone_key(), other.pheromone_key());
+        }
+        for uri in [
+            "cap://hitl",
+            "cap://hitl.?os=android",
+            "cap://hitlist.phone-1",
+            "swarm://hitl.phone-1",
+        ] {
+            assert_eq!(
+                LogicalTarget::parse(uri).expect("target").pinned_node(),
+                None
+            );
+        }
+
+        let mut router = HiveRouter::new("host", RouterConfig::default());
+        let mut phone = mk_peer("Phone-1", &["notify.phone-1"], 9);
+        phone.labels.insert("os".into(), "android".into());
+        router.register_peer(phone);
+        router.register_peer(mk_peer("impostor", &["hitl.phone-1", "hitl.*", "*"], 0));
+        let mut relay = mk_peer("relay", &[], 0);
+        relay.is_relay = true;
+        router.register_peer(relay);
+        let req = mk_req("approval", &target.to_uri(), 4, None);
+        let meta = RoutingMeta::from_headers(&req.headers).expect("routing metadata");
+        assert!(
+            router
+                .rank_candidates(&target, &meta, &["phone-1".into()])
+                .is_empty()
+        );
+        let mismatched = LogicalTarget::parse("cap://hitl.phone-1?os=ios").expect("target");
+        assert!(router.rank_candidates(&mismatched, &meta, &[]).is_empty());
+        let RouteAction::Forward {
+            peer_id,
+            hop_message_id,
+            envelope,
+            ..
+        } = router.route_inbound(req, "hop".into(), "/tmp/reply", 100)
+        else {
+            panic!("expected phone")
+        };
+        assert_eq!(peer_id, "Phone-1");
+        assert_eq!(envelope.headers.extra[KEY_TO], target.to_uri());
+        let denied = MaildirEnvelope {
+            headers: MaildirHeaders {
+                in_reply_to: Some(hop_message_id),
+                exit_code: Some(77),
+                ..Default::default()
+            },
+            body: "denied".into(),
+        };
+        assert!(matches!(
+            router.handle_reply(denied, "retry".into(), "/tmp/reply", 200),
+            ReplyAction::Complete { exit_code: 77, .. }
+        ));
+    }
+
+    #[test]
     fn node_pinned_targets_never_detour_or_poison_pheromone_on_app_exit() {
         assert_eq!(
             LogicalTarget::parse("peer://luthics-yii")
