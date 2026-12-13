@@ -670,7 +670,7 @@ export function App() {
         }
         case '/compact': {
           if (!snapshot.capabilities.supports_compact) {
-            pushToast('/compact is only supported on native Anix sessions', 'error');
+            pushToast('/compact is not supported by this backend', 'error');
             return true;
           }
           sendCommand({

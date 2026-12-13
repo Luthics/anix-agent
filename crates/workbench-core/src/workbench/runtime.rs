@@ -378,6 +378,7 @@ pub struct WorkerRuntime {
     pub plan_steps: Vec<PlanStep>,
     pub isolation: WorkerIsolation,
     pub awaiting_user_cycle: bool,
+    pub awaiting_compact: bool,
     pub active_cycle_running: bool,
     pub busy_since: Option<Instant>,
     /// Timestamp of the last observed worker activity (used for idle ACP worker sleep).
@@ -434,6 +435,7 @@ impl WorkerRuntime {
             plan_steps: Vec::new(),
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
+            awaiting_compact: false,
             active_cycle_running: false,
             busy_since: is_acp_boot.then(Instant::now),
             last_activity_at: Instant::now(),
@@ -1085,6 +1087,7 @@ impl SessionRuntime {
             WorkerEvent::ToolStart { .. }
             | WorkerEvent::ToolOutput { .. }
             | WorkerEvent::ToolEnd { .. }
+            | WorkerEvent::CompactStart { .. }
             | WorkerEvent::Compact { .. }
             | WorkerEvent::SubagentUpdate { .. }
             | WorkerEvent::PlanUpdate { .. } => Some((false, true)),
@@ -1225,10 +1228,14 @@ impl SessionRuntime {
                 cycle_id,
                 source,
             } => {
+                let is_compact_cycle = source.eq_ignore_ascii_case("compact");
                 let mut woke_async = false;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = true;
-                    st.compacting = false;
+                    st.compacting = is_compact_cycle;
+                    if is_compact_cycle {
+                        st.awaiting_compact = false;
+                    }
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
@@ -1249,17 +1256,22 @@ impl SessionRuntime {
                     }
                     st.cycle_turns_seen = 0;
                     st.tps.on_cycle_start(now);
-                    if !st.awaiting_user_cycle {
-                        woke_async = true;
+                    if !is_compact_cycle {
+                        if !st.awaiting_user_cycle {
+                            woke_async = true;
+                        }
+                        st.awaiting_user_cycle = false;
                     }
-                    st.awaiting_user_cycle = false;
                     st.active_cycle_running = true;
                 }
-                let committed_queued: Vec<QueuedPrompt> = self
-                    .workers
-                    .get_mut(&worker_id)
-                    .map(|st| std::mem::take(&mut st.queued_prompts))
-                    .unwrap_or_default();
+                let committed_queued: Vec<QueuedPrompt> = if is_compact_cycle {
+                    Vec::new()
+                } else {
+                    self.workers
+                        .get_mut(&worker_id)
+                        .map(|st| std::mem::take(&mut st.queued_prompts))
+                        .unwrap_or_default()
+                };
                 if !committed_queued.is_empty() {
                     woke_async = false;
                     out.patches
@@ -1671,6 +1683,16 @@ impl SessionRuntime {
                     text,
                 });
             }
+            WorkerEvent::CompactStart { worker_id, .. } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    st.awaiting_compact = false;
+                    st.compacting = true;
+                    st.handle.busy = true;
+                    if st.busy_since.is_none() {
+                        st.busy_since = Some(now);
+                    }
+                }
+            }
             WorkerEvent::Compact {
                 worker_id,
                 ts,
@@ -1690,7 +1712,11 @@ impl SessionRuntime {
                     st.receiving_reasoning = false;
                     st.turn_reply_buf.clear();
                     st.compacting = false;
-                    if reason.eq_ignore_ascii_case("Anix-Control: compact") {
+                    st.awaiting_compact = false;
+                    if reason.eq_ignore_ascii_case("Anix-Control: compact")
+                        && !st.awaiting_user_cycle
+                        && st.queued_prompts.is_empty()
+                    {
                         st.handle.busy = false;
                         st.busy_since = None;
                         st.tps.on_abort_or_idle();
@@ -1831,6 +1857,7 @@ impl SessionRuntime {
                     st.active_cycle_running = false;
                     st.busy_since = None;
                     st.compacting = false;
+                    st.awaiting_compact = false;
                     st.receiving_reasoning = false;
                     st.active_tools.clear();
                     if !st.turn_reply_buf.trim().is_empty() {
@@ -1935,17 +1962,34 @@ impl SessionRuntime {
                         .push(RuntimeEffect::NotifyCycleDone { worker_id, elapsed });
                 }
             }
-            WorkerEvent::Idle { worker_id, .. } => {
+            WorkerEvent::Idle {
+                worker_id, reason, ..
+            } => {
                 if worker_id == "main" {
                     self.acp_replay_pending = false;
                 }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.handle.busy = false;
-                    st.active_cycle_running = false;
-                    st.busy_since = None;
-                    st.cycle_turns_seen = 0;
-                    st.compacting = false;
-                    st.tps.on_abort_or_idle();
+                    let compact_rejected = reason
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("compact_unsupported"));
+                    if compact_rejected {
+                        st.awaiting_compact = false;
+                        st.compacting = false;
+                        if !st.awaiting_user_cycle && st.queued_prompts.is_empty() {
+                            st.handle.busy = false;
+                            st.active_cycle_running = false;
+                            st.busy_since = None;
+                            st.cycle_turns_seen = 0;
+                            st.tps.on_abort_or_idle();
+                        }
+                    } else if !st.awaiting_compact && !st.awaiting_user_cycle {
+                        st.handle.busy = false;
+                        st.active_cycle_running = false;
+                        st.busy_since = None;
+                        st.cycle_turns_seen = 0;
+                        st.compacting = false;
+                        st.tps.on_abort_or_idle();
+                    }
                 }
             }
             WorkerEvent::ProviderError {
@@ -1959,6 +2003,8 @@ impl SessionRuntime {
                     st.busy_since = None;
                     st.cycle_turns_seen = 0;
                     st.compacting = false;
+                    st.awaiting_compact = false;
+                    st.awaiting_user_cycle = false;
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
@@ -2057,6 +2103,8 @@ impl SessionRuntime {
                     st.busy_since = None;
                     st.cycle_turns_seen = 0;
                     st.compacting = false;
+                    st.awaiting_compact = false;
+                    st.awaiting_user_cycle = false;
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
@@ -2350,6 +2398,7 @@ mod tests {
                 event: WorkerEvent::Idle {
                     worker_id: "main".into(),
                     active_holds: 0,
+                    reason: None,
                 },
             },
             Instant::now(),
@@ -2477,5 +2526,129 @@ mod tests {
         sess.workers.get_mut("main").unwrap().active_tools.clear();
         sess.workers.get_mut("main").unwrap().receiving_reasoning = true;
         assert_eq!(sess.live_activity_summary().as_deref(), Some("Thinking…"));
+    }
+
+    #[test]
+    fn compact_start_and_acp_compact_cycle_preserve_compacting_and_survive_startup_idle() {
+        let mut sess = make_test_session(Some("acp-compact-uuid"));
+
+        // 1. User initiates `/compact` right as a lazily spawned worker boots:
+        //    startup `Idle` MUST NOT wipe `compacting` or `busy` while `awaiting_compact` is set.
+        {
+            let st = sess.workers.get_mut("main").unwrap();
+            st.handle.busy = true;
+            st.compacting = true;
+            st.awaiting_compact = true;
+        }
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::Idle {
+                    worker_id: "main".into(),
+                    active_holds: 0,
+                    reason: Some("startup".into()),
+                },
+            },
+            Instant::now(),
+        );
+        let st = sess.workers.get("main").unwrap();
+        assert!(st.handle.busy);
+        assert!(st.compacting);
+        assert!(st.awaiting_compact);
+        assert_eq!(
+            sess.live_activity_summary().as_deref(),
+            Some("Compacting context…")
+        );
+
+        // 2. If the user queues a prompt while compacting, ACP `CycleStart(source="compact")`
+        //    + `CompactStart` MUST keep `compacting = true` and leave the queued prompt intact.
+        {
+            let st = sess.workers.get_mut("main").unwrap();
+            st.awaiting_user_cycle = true;
+            st.queued_prompts.push(QueuedPrompt {
+                id: "ui_after_compact".into(),
+                preview: "hi".into(),
+                display: "hi".into(),
+                media: Vec::new(),
+                custom_notice: None,
+            });
+        }
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleStart {
+                    worker_id: "main".into(),
+                    cycle_id: 1,
+                    source: "compact".into(),
+                },
+            },
+            Instant::now(),
+        );
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CompactStart {
+                    worker_id: "main".into(),
+                    reason: "Anix-Control: compact".into(),
+                },
+            },
+            Instant::now(),
+        );
+        let st = sess.workers.get("main").unwrap();
+        assert!(st.compacting);
+        assert!(!st.awaiting_compact);
+        assert_eq!(st.queued_prompts.len(), 1);
+        assert_eq!(
+            sess.live_activity_summary().as_deref(),
+            Some("Compacting context…")
+        );
+
+        // 3. Native `Compact` completion clears `compacting`, but keeps `busy = true` because
+        //    the queued prompt is still waiting for the immediately following cycle.
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::Compact {
+                    worker_id: "main".into(),
+                    ts: "2026-12-13T12:37:37Z".into(),
+                    reason: "Anix-Control: compact".into(),
+                    checkpoint_turn: 10,
+                    leaf_id: None,
+                    compact_usage: None,
+                    cumulative_usage: None,
+                    cumulative_cost_usd: None,
+                    context: None,
+                },
+            },
+            Instant::now(),
+        );
+        let st = sess.workers.get("main").unwrap();
+        assert!(!st.compacting);
+        assert!(st.handle.busy);
+
+        // 4. `Idle(reason="compact_unsupported")` MUST clear `compacting` and `busy`.
+        {
+            let st = sess.workers.get_mut("main").unwrap();
+            st.queued_prompts.clear();
+            st.awaiting_user_cycle = false;
+            st.compacting = true;
+            st.awaiting_compact = true;
+            st.handle.busy = true;
+        }
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::Idle {
+                    worker_id: "main".into(),
+                    active_holds: 0,
+                    reason: Some("compact_unsupported".into()),
+                },
+            },
+            Instant::now(),
+        );
+        let st = sess.workers.get("main").unwrap();
+        assert!(!st.compacting);
+        assert!(!st.awaiting_compact);
+        assert!(!st.handle.busy);
     }
 }

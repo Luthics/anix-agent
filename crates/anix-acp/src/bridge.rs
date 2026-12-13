@@ -635,7 +635,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             .collect();
         trace.emit("session_replay", json!({ "messages": msgs_json }));
     }
-    trace.emit("idle", json!({ "active_holds": 0 }));
+    trace.emit("idle", json!({ "active_holds": 0, "reason": "startup" }));
 
     append_log(
         opts.log_path.as_deref(),
@@ -705,6 +705,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let mut envelope_count = 0usize;
         let mut prompt_chars = 0usize;
         let mut image_count = 0usize;
+        let mut is_compact_cycle = false;
 
         if let Some(deferred) = pending_deferred_blocks.pop_front() {
             prompt_blocks = deferred;
@@ -849,6 +850,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     .iter()
                     .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"));
                 if has_compact_cmd {
+                    is_compact_cycle = true;
                     "/compact".to_owned()
                 } else {
                     append_log(
@@ -864,7 +866,10 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "warning",
                         json!({ "message": "ACP server does not advertise `/compact`; ignored." }),
                     );
-                    trace.emit("idle", json!({ "active_holds": 0 }));
+                    trace.emit(
+                        "idle",
+                        json!({ "active_holds": 0, "reason": "compact_unsupported" }),
+                    );
                     deliver_replies(
                         &opts.name,
                         &reply_targets,
@@ -906,9 +911,17 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "cycle_start",
             json!({
                 "cycle_id": cycle_id,
-                "source": "inbox",
+                "source": if is_compact_cycle { "compact" } else { "inbox" },
             }),
         );
+        if is_compact_cycle {
+            trace.emit(
+                "compact_start",
+                json!({
+                    "reason": "Anix-Control: compact",
+                }),
+            );
+        }
         trace.emit(
             "llm_request_start",
             json!({

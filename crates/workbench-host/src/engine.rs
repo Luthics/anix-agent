@@ -794,6 +794,7 @@ impl WorkbenchEngine {
                 | workbench_core::worker::WorkerEvent::ToolInput { .. }
                 | workbench_core::worker::WorkerEvent::ToolWaiting { .. }
                 | workbench_core::worker::WorkerEvent::ToolEnd { .. }
+                | workbench_core::worker::WorkerEvent::CompactStart { .. }
                 | workbench_core::worker::WorkerEvent::Compact { .. }
                 | workbench_core::worker::WorkerEvent::SubagentUpdate { .. }
                 | workbench_core::worker::WorkerEvent::CycleStart { .. }
@@ -3089,7 +3090,8 @@ impl WorkbenchEngine {
                     let Some(st) = sess.workers.get_mut(&wid) else {
                         return Err(format!("worker `{wid}` is not running"));
                     };
-                    let defer_into_queue = st.active_cycle_running || st.awaiting_user_cycle;
+                    let defer_into_queue =
+                        st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
                     st.awaiting_user_cycle = true;
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
@@ -3278,6 +3280,8 @@ impl WorkbenchEngine {
                         let returned_count = st.queued_prompts.len();
                         let discarded = st.handle.discard_queued_inbox_prompts();
                         st.queued_prompts.clear();
+                        st.awaiting_user_cycle = false;
+                        st.awaiting_compact = false;
                         let msg = if returned_count > 0 {
                             format!(
                                 "⏹ interrupted [{wid}] (SIGINT; {returned_count} queued prompt(s) returned to input)"
@@ -3681,11 +3685,15 @@ impl WorkbenchEngine {
                         return Err(format!("session `{session_id}` not open"));
                     };
                     if !sess.capabilities.supports_compact {
-                        return Err("compact is only supported on native `anix` sessions".into());
+                        return Err(
+                            "compact is not supported by this backend (requires native `anix` or an ACP backend advertising `/compact`)"
+                                .into(),
+                        );
                     }
+                    let is_acp = sess.capabilities.is_acp();
                     let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
                     if wid == "main" {
-                        if !sess.persisted || !sess.meta.active_wal.is_file() {
+                        if !sess.persisted || (!is_acp && !sess.meta.active_wal.is_file()) {
                             return Err("nothing to compact yet — send a prompt first".into());
                         }
                         ensure_main_worker_ready_locked(&mut guard, &session_id)
@@ -3697,6 +3705,7 @@ impl WorkbenchEngine {
                     };
                     st.handle.send_compact().map_err(|e| e.to_string())?;
                     st.compacting = true;
+                    st.awaiting_compact = true;
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
                     }
@@ -3706,9 +3715,18 @@ impl WorkbenchEngine {
                         format!("🗜 sent `Anix-Control: compact` to `{wid}`"),
                     );
                     to_emit.push(ServerEvent::TimelinePatches {
-                        session_id,
+                        session_id: session_id.clone(),
                         patches: vec![patch],
                     });
+                    to_emit.push(ServerEvent::WorkersUpdated {
+                        session_id,
+                        focused_worker: sess.focused_worker.clone(),
+                        policy: sess.approvals.policy,
+                        capabilities: sess.capabilities.clone(),
+                        acp_replay_pending: sess.acp_replay_pending,
+                        workers: sess.workers_snapshot(Instant::now()),
+                    });
+                    to_emit.push(ServerEvent::SessionsChanged);
                 }
                 for ev in to_emit {
                     self.emit(ev);

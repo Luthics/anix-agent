@@ -1391,9 +1391,19 @@ impl Workbench {
                 self.fork_focused_wal(terminal, name.as_deref(), leaf)
             }
             BuiltinSlashCommand::Compact => {
+                if !self.session().capabilities.supports_compact {
+                    return self.push_notice(
+                        terminal,
+                        Color::Yellow,
+                        "compact is not supported by this backend",
+                    );
+                }
+                let is_acp = self.session().capabilities.is_acp();
                 let wid = self.session().focused_worker.clone();
                 if wid == "main" {
-                    if !self.session().persisted || !self.session().meta.active_wal.is_file() {
+                    if !self.session().persisted
+                        || (!is_acp && !self.session().meta.active_wal.is_file())
+                    {
                         return self.push_notice(
                             terminal,
                             Color::DarkGray,
@@ -1413,6 +1423,7 @@ impl Workbench {
                     match st.handle.send_compact() {
                         Ok(()) => {
                             st.compacting = true;
+                            st.awaiting_compact = true;
                             if st.busy_since.is_none() {
                                 st.busy_since = Some(Instant::now());
                             }

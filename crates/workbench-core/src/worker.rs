@@ -164,6 +164,10 @@ pub enum WorkerEvent {
         id: String,
         label: Option<String>,
     },
+    CompactStart {
+        worker_id: String,
+        reason: String,
+    },
     Compact {
         worker_id: String,
         ts: String,
@@ -212,6 +216,7 @@ pub enum WorkerEvent {
     Idle {
         worker_id: String,
         active_holds: u64,
+        reason: Option<String>,
     },
     ProviderError {
         worker_id: String,
@@ -258,6 +263,7 @@ impl WorkerEvent {
             | Self::HoldStarted { worker_id, .. }
             | Self::HoldReleased { worker_id, .. }
             | Self::HoldExpired { worker_id, .. }
+            | Self::CompactStart { worker_id, .. }
             | Self::Compact { worker_id, .. }
             | Self::Fold { worker_id, .. }
             | Self::PlanUpdate { worker_id, .. }
@@ -1348,6 +1354,10 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         }),
+        "compact_start" => Some(WorkerEvent::CompactStart {
+            worker_id: wid,
+            reason: str_field(f.get("reason")),
+        }),
         "compact" => Some(WorkerEvent::Compact {
             worker_id: wid,
             ts: env.ts,
@@ -1433,6 +1443,12 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
         "idle" => Some(WorkerEvent::Idle {
             worker_id: wid,
             active_holds: f.get("active_holds").and_then(Value::as_u64).unwrap_or(0),
+            reason: f
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         }),
         "provider_error" => Some(WorkerEvent::ProviderError {
             worker_id: wid,
@@ -1600,6 +1616,32 @@ mod tests {
                         ("assistant".to_owned(), "world".to_owned()),
                     ]
                 );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_compact_start_and_idle_reason_trace_events() {
+        let start_raw = r#"{"v":1,"ts":"2026-12-13T12:36:32Z","pid":123,"ppid":100,"agent":"anix","type":"compact_start","reason":"Anix-Control: compact","model":"qwen4-oa"}"#;
+        match parse_trace_line("main", start_raw).expect("parse compact_start") {
+            WorkerEvent::CompactStart { worker_id, reason } => {
+                assert_eq!(worker_id, "main");
+                assert_eq!(reason, "Anix-Control: compact");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let idle_raw = r#"{"v":1,"ts":"2026-12-13T12:36:33Z","pid":123,"ppid":100,"agent":"acp:agy","type":"idle","active_holds":0,"reason":"compact_unsupported"}"#;
+        match parse_trace_line("main", idle_raw).expect("parse idle") {
+            WorkerEvent::Idle {
+                worker_id,
+                active_holds,
+                reason,
+            } => {
+                assert_eq!(worker_id, "main");
+                assert_eq!(active_holds, 0);
+                assert_eq!(reason.as_deref(), Some("compact_unsupported"));
             }
             other => panic!("unexpected event: {other:?}"),
         }
