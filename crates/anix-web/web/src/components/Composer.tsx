@@ -266,13 +266,11 @@ export function Composer({
     (snapshot?.capabilities.available_models.length ?? 0) === 0 &&
     !focusedWorker?.model;
   const supportsNativeSteer = Boolean(snapshot?.capabilities.supports_native_steer);
-  const realQueuedItems = useMemo<QueuedPromptSnapshot[]>(
+  const queuedItems = useMemo<QueuedPromptSnapshot[]>(
     () => (focusedWorker?.queued_prompts ?? []).filter((q) => q.text.trim().length > 0),
     [focusedWorker?.queued_prompts],
   );
-  const legacyQueuedCount =
-    realQueuedItems.length === 0 ? (focusedWorker?.queued_steering_count ?? 0) : 0;
-  const hasQueuedMessages = realQueuedItems.length > 0 || legacyQueuedCount > 0;
+  const hasQueuedMessages = queuedItems.length > 0;
 
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
   const selectableModels = useMemo(() => {
@@ -582,8 +580,8 @@ export function Composer({
   };
 
   const handleInterrupt = () => {
-    if (realQueuedItems.length > 0) {
-      restoreTextToDraft(realQueuedItems.map((q) => q.text).join('\n\n'));
+    if (queuedItems.length > 0) {
+      restoreTextToDraft(queuedItems.map((q) => q.text).join('\n\n'));
     }
     onInterrupt();
   };
@@ -703,130 +701,121 @@ export function Composer({
       <div className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}`}>
         {hasQueuedMessages && (
           <div
-            className={`anix-queue-drawer${realQueuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}
+            className={`anix-queue-drawer${queuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}
             role="status"
             aria-live="polite"
           >
-            {realQueuedItems.length > 0 ? (
-              realQueuedItems.map((item) => {
-                const rowBusy = Boolean(busyQueueIds[item.id] || busyQueueIds['__all__']);
-                const menuOpen = openQueueMenuId === item.id;
-                return (
-                  <div key={item.id} className="anix-queue-row">
-                    <QueueItemIcon />
-                    <span className="anix-queue-text" title={item.text}>
-                      {item.text}
-                    </span>
-                    <div className="anix-queue-actions">
-                      {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
-                        <button
-                          type="button"
-                          className="anix-queue-steer-btn"
-                          disabled={rowBusy}
-                          onClick={() => void handleSteerQueued(item.id)}
-                          title="立即引导到当前轮次（不中断 · ⌥M）"
-                        >
-                          {rowBusy ? (
-                            <Loader2 size={12.5} className="anix-spin" />
-                          ) : (
-                            <CornerDownRight size={13} />
-                          )}
-                          <span>引导</span>
-                        </button>
-                      ) : (
-                        <span className="anix-queue-hint">
-                          {isAcp ? '下轮执行' : '下步执行'}
-                        </span>
-                      )}
-                      {onCancelQueued && (
-                        <button
-                          type="button"
-                          className="anix-queue-icon-btn danger"
-                          disabled={rowBusy}
-                          onClick={() => void handleDeleteQueued(item.id)}
-                          title="删除"
-                          aria-label="Delete queued message"
-                        >
-                          <Trash2 size={13.5} />
-                        </button>
-                      )}
-                      <div className="anix-popover-anchor">
-                        <button
-                          type="button"
-                          className="anix-queue-icon-btn"
-                          aria-expanded={menuOpen}
-                          onClick={() => {
-                            setOpenMenu(null);
-                            setOpenQueueMenuId((v) => (v === item.id ? null : item.id));
-                          }}
-                          title="更多操作"
-                          aria-label="Queued message actions"
-                        >
-                          <MoreHorizontal size={14} />
-                        </button>
-                        {menuOpen && (
-                          <div className="anix-menu-surface" style={{ minWidth: 168 }}>
+            {queuedItems.map((item) => {
+              const rowBusy = Boolean(busyQueueIds[item.id] || busyQueueIds['__all__']);
+              const menuOpen = openQueueMenuId === item.id;
+              return (
+                <div key={item.id} className="anix-queue-row">
+                  <QueueItemIcon />
+                  <span className="anix-queue-text" title={item.text}>
+                    {item.text}
+                  </span>
+                  <div className="anix-queue-actions">
+                    {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
+                      <button
+                        type="button"
+                        className="anix-queue-steer-btn"
+                        disabled={rowBusy}
+                        onClick={() => void handleSteerQueued(item.id)}
+                        title="立即引导到当前轮次（不中断 · ⌥M）"
+                      >
+                        {rowBusy ? (
+                          <Loader2 size={12.5} className="anix-spin" />
+                        ) : (
+                          <CornerDownRight size={13} />
+                        )}
+                        <span>引导</span>
+                      </button>
+                    ) : (
+                      <span className="anix-queue-hint">
+                        {isAcp ? '下轮执行' : '下步执行'}
+                      </span>
+                    )}
+                    {onCancelQueued && (
+                      <button
+                        type="button"
+                        className="anix-queue-icon-btn danger"
+                        disabled={rowBusy}
+                        onClick={() => void handleDeleteQueued(item.id)}
+                        title="删除"
+                        aria-label="Delete queued message"
+                      >
+                        <Trash2 size={13.5} />
+                      </button>
+                    )}
+                    <div className="anix-popover-anchor">
+                      <button
+                        type="button"
+                        className="anix-queue-icon-btn"
+                        aria-expanded={menuOpen}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          setOpenQueueMenuId((v) => (v === item.id ? null : item.id));
+                        }}
+                        title="更多操作"
+                        aria-label="Queued message actions"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                      {menuOpen && (
+                        <div className="anix-menu-surface" style={{ minWidth: 168 }}>
+                          <button
+                            type="button"
+                            className="anix-menu-item"
+                            onClick={() => {
+                              setOpenQueueMenuId(null);
+                              void handleEditQueued(item);
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                              <Pencil size={13} />
+                              <span>编辑（退回输入框）</span>
+                            </span>
+                          </button>
+                          {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued && (
                             <button
                               type="button"
                               className="anix-menu-item"
                               onClick={() => {
                                 setOpenQueueMenuId(null);
-                                void handleEditQueued(item);
+                                void handleSteerQueued(item.id);
                               }}
                             >
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                <Pencil size={13} />
-                                <span>编辑（退回输入框）</span>
+                                <CornerDownRight size={13} />
+                                <span>立即引导</span>
+                              </span>
+                              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                                ⌥M
                               </span>
                             </button>
-                            {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued && (
-                              <button
-                                type="button"
-                                className="anix-menu-item"
-                                onClick={() => {
-                                  setOpenQueueMenuId(null);
-                                  void handleSteerQueued(item.id);
-                                }}
-                              >
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                  <CornerDownRight size={13} />
-                                  <span>立即引导</span>
-                                </span>
-                                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
-                                  ⌥M
-                                </span>
-                              </button>
-                            )}
-                            {onCancelQueued && (
-                              <button
-                                type="button"
-                                className="anix-menu-item danger"
-                                onClick={() => {
-                                  setOpenQueueMenuId(null);
-                                  void handleDeleteQueued(item.id);
-                                }}
-                              >
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                  <Trash2 size={13} />
-                                  <span>删除</span>
-                                </span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                          )}
+                          {onCancelQueued && (
+                            <button
+                              type="button"
+                              className="anix-menu-item danger"
+                              onClick={() => {
+                                setOpenQueueMenuId(null);
+                                void handleDeleteQueued(item.id);
+                              }}
+                            >
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                <Trash2 size={13} />
+                                <span>删除</span>
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
-                );
-              })
-            ) : (
-              <div className="anix-queue-row">
-                <QueueItemIcon />
-                <span className="anix-queue-text muted">
-                  {legacyQueuedCount} 条消息排队等待中…
-                </span>
-              </div>
-            )}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -1509,7 +1498,7 @@ export function Composer({
                 className="anix-circle-stop"
                 onClick={handleInterrupt}
                 title={
-                  realQueuedItems.length > 0
+                  queuedItems.length > 0
                     ? 'Stop current turn & return queued message to input (SIGINT)'
                     : 'Stop generation (SIGINT)'
                 }

@@ -82,7 +82,6 @@ pub struct WorkerSnapshot {
     pub last_ttft_ms: Option<u64>,
     pub active_tools: Vec<ActiveToolSnapshot>,
     pub plan_steps: Vec<PlanStep>,
-    pub queued_steering_count: usize,
     /// Full text + message ID of messages currently queued (in FIFO order), displayed in the
     /// unified Queue Drawer and restored back into the composer draft if the user clicks Stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

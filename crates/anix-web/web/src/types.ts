@@ -90,7 +90,6 @@ export interface WorkerSnapshot {
   last_ttft_ms?: number | null;
   active_tools: ActiveToolSnapshot[];
   plan_steps: PlanStep[];
-  queued_steering_count: number;
   queued_prompts?: QueuedPromptSnapshot[];
   active_holds_count: number;
   active_subagents_count: number;

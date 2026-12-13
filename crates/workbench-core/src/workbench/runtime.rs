@@ -506,7 +506,6 @@ impl WorkerRuntime {
                 })
                 .collect(),
             plan_steps: self.plan_steps.clone(),
-            queued_steering_count: self.queued_prompts.len(),
             queued_prompts: self
                 .queued_prompts
                 .iter()
