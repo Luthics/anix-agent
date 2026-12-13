@@ -57,7 +57,7 @@ impl Workbench {
             if !st.plan_steps.is_empty() {
                 status_count += 1 + st.plan_steps.len().min(5) as u16;
             }
-            if !st.queued_steering.is_empty() {
+            if !st.queued_prompts.is_empty() {
                 status_count += 1;
             }
             if st.handle.busy {
@@ -1939,22 +1939,32 @@ impl Workbench {
                     )));
                 }
             }
-            if !st.queued_steering.is_empty() {
-                let n = st.queued_steering.len();
-                let preview = st.queued_steering.last().map(String::as_str).unwrap_or("");
+            if !st.queued_prompts.is_empty() {
+                let n = st.queued_prompts.len();
+                let preview = st
+                    .queued_prompts
+                    .last()
+                    .map(|q| q.preview.as_str())
+                    .unwrap_or("");
+                let hint = if self.session().capabilities.supports_native_steer {
+                    " (alt+m to send immediately)"
+                } else {
+                    " (queued for next turn)"
+                };
                 status_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  ↳ queued steering ({n}): "),
+                        if n > 1 {
+                            format!("  ▸ ({n}) ")
+                        } else {
+                            "  ▸ ".to_owned()
+                        },
                         Style::default().fg(Color::Magenta),
                     ),
                     Span::styled(
                         truncate_single_line(preview, width.saturating_sub(42)),
                         Style::default().fg(Color::White),
                     ),
-                    Span::styled(
-                        " (injects at next turn)",
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(hint, Style::default().fg(Color::DarkGray)),
                 ]));
             }
             if st.handle.busy {

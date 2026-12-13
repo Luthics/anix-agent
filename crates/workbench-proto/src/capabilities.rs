@@ -45,6 +45,9 @@ pub struct AcpRunStartMeta {
     /// Whether the ACP backend advertised `loadSession` (safe to idle-sleep and respawn).
     #[serde(default)]
     pub supports_load_session: bool,
+    /// Whether the ACP backend supports native lossless mid-turn steering (never via `session/cancel`).
+    #[serde(default)]
+    pub supports_native_steer: bool,
     /// Native slash commands advertised by the ACP backend (e.g. `goal`, `plan`, `compact`, `boost`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<String>,
@@ -72,6 +75,9 @@ pub struct BackendCapabilities {
     /// Whether an ACP backend advertised `loadSession` (safe to idle-sleep and later resume).
     #[serde(default)]
     pub supports_load_session: bool,
+    /// Whether the active backend supports lossless mid-turn steering (`Send now` / `Alt+M`).
+    #[serde(default)]
+    pub supports_native_steer: bool,
     /// Native slash commands advertised by the ACP backend (e.g. `goal`, `plan`, `compact`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<String>,
@@ -103,16 +109,22 @@ impl BackendCapabilities {
             }),
             external_session_id: None,
             supports_load_session: true,
+            // Native `anix` automatically injects Maildir messages at the next lossless tool-step
+            // boundary; it does not require an explicit mid-turn `Send now` / `_session/steering` RPC.
+            supports_native_steer: false,
             available_commands: Vec::new(),
         }
     }
 
     /// Construct capabilities for an ACP-bridged session.
     pub fn for_acp(profile: impl Into<String>, external_session_id: Option<String>) -> Self {
+        let profile = profile.into();
+        let default_steer = matches!(
+            profile.trim().to_ascii_lowercase().as_str(),
+            "agy" | "codex" | "claude"
+        );
         Self {
-            kind: BackendKind::Acp {
-                profile: profile.into(),
-            },
+            kind: BackendKind::Acp { profile },
             supports_wal_tree: false,
             supports_rewind: false,
             supports_fork: false,
@@ -122,6 +134,7 @@ impl BackendCapabilities {
             effort: None,
             external_session_id,
             supports_load_session: false,
+            supports_native_steer: default_steer,
             available_commands: Vec::new(),
         }
     }
@@ -168,6 +181,7 @@ impl BackendCapabilities {
         if meta.supports_load_session {
             self.supports_load_session = true;
         }
+        self.supports_native_steer = meta.supports_native_steer;
         if !meta.available_commands.is_empty() {
             self.available_commands = meta.available_commands.clone();
             if self
@@ -228,6 +242,7 @@ mod tests {
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
             supports_load_session: true,
+            supports_native_steer: true,
             available_commands: vec!["goal".into(), "compact".into()],
         });
 

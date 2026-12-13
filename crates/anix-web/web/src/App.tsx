@@ -138,6 +138,7 @@ export function App() {
     primeTargetSession,
     sendCommand,
     sendPrompt,
+    steerQueued,
     selectSession,
     markRead,
     loadEarlierHistory,
@@ -609,12 +610,21 @@ export function App() {
   ]);
 
   const handleSend = useCallback(
-    async (text: string, mediaIds: string[] = []): Promise<boolean> => {
+    async (
+      text: string,
+      mediaIds: string[] = [],
+      delivery: 'queue' | 'steer' = 'queue',
+    ): Promise<boolean> => {
       if (!snapshot) return false;
-      return sendPrompt(snapshot.session_id, snapshot.focused_worker, text, mediaIds);
+      return sendPrompt(snapshot.session_id, snapshot.focused_worker, text, mediaIds, delivery);
     },
     [sendPrompt, snapshot],
   );
+
+  const handleSteerQueued = useCallback(async (): Promise<boolean> => {
+    if (!snapshot) return false;
+    return steerQueued(snapshot.session_id, snapshot.focused_worker);
+  }, [steerQueued, snapshot]);
 
   const isHero = Boolean(
     snapshot && snapshot.timeline.items.length === 0 && !snapshot.acp_replay_pending,
@@ -911,6 +921,7 @@ export function App() {
       compactMetrics={displayPrefs.compactMetrics}
       sending={sendingPrompt}
       onSend={handleSend}
+      onSteerQueued={handleSteerQueued}
       onSlashCommand={handleSlashCommand}
       onInterrupt={() => {
         if (!snapshot) return;

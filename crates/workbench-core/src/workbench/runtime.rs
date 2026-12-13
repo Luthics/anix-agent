@@ -353,6 +353,16 @@ pub fn reconcile_cycle_end_turns(
     *cycle_turns_seen = 0;
 }
 
+/// A user prompt queued while a worker is busy, awaiting either lossless mid-turn native steering
+/// (`InboxSteered`) or natural next-turn pickup (`CycleStart`).
+#[derive(Debug, Clone)]
+pub struct QueuedPrompt {
+    pub preview: String,
+    pub display: String,
+    pub media: Vec<workbench_proto::TimelineMedia>,
+    pub custom_notice: Option<String>,
+}
+
 /// Pure, UI-agnostic runtime state of one supervised worker (`anix` or `anix-acp bridge`).
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -367,6 +377,7 @@ pub struct WorkerRuntime {
     pub plan_steps: Vec<PlanStep>,
     pub isolation: WorkerIsolation,
     pub awaiting_user_cycle: bool,
+    pub active_cycle_running: bool,
     pub busy_since: Option<Instant>,
     /// Timestamp of the last observed worker activity (used for idle ACP worker sleep).
     pub last_activity_at: Instant,
@@ -377,7 +388,7 @@ pub struct WorkerRuntime {
     pub cycle_turns_seen: u64,
     pub total_tools: u64,
     pub last_exit_code: Option<i32>,
-    pub queued_steering: Vec<String>,
+    pub queued_prompts: Vec<QueuedPrompt>,
     pub detail_log: Vec<DetailEntry>,
     /// Per-turn LLM usage records (with timestamps & model identity) for accurate tiered /
     /// time-scheduled / expression billing across turns.
@@ -422,6 +433,7 @@ impl WorkerRuntime {
             plan_steps: Vec::new(),
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
+            active_cycle_running: false,
             busy_since: is_acp_boot.then(Instant::now),
             last_activity_at: Instant::now(),
             interrupt_sent_at: None,
@@ -430,7 +442,7 @@ impl WorkerRuntime {
             cycle_turns_seen: 0,
             total_tools: 0,
             last_exit_code: None,
-            queued_steering: Vec::new(),
+            queued_prompts: Vec::new(),
             detail_log: Vec::new(),
             turn_usage_log,
         }
@@ -493,7 +505,12 @@ impl WorkerRuntime {
                 })
                 .collect(),
             plan_steps: self.plan_steps.clone(),
-            queued_steering_count: self.queued_steering.len(),
+            queued_steering_count: self.queued_prompts.len(),
+            queued_messages: self
+                .queued_prompts
+                .iter()
+                .map(|q| q.preview.clone())
+                .collect(),
             active_holds_count: self.handle.holds.len(),
             active_subagents_count: self.active_subagents.len(),
             active_subagents: self
@@ -1211,6 +1228,31 @@ impl SessionRuntime {
                         woke_async = true;
                     }
                     st.awaiting_user_cycle = false;
+                    st.active_cycle_running = true;
+                }
+                let committed_queued: Vec<QueuedPrompt> = self
+                    .workers
+                    .get_mut(&worker_id)
+                    .map(|st| std::mem::take(&mut st.queued_prompts))
+                    .unwrap_or_default();
+                if !committed_queued.is_empty() {
+                    woke_async = false;
+                    out.patches
+                        .extend(self.timeline.finalize_streams(&worker_id));
+                    for q in committed_queued {
+                        if let Some(notice) = q.custom_notice {
+                            out.patches.push(self.timeline.push_notice(
+                                NoticeSeverity::Info,
+                                Some(&worker_id),
+                                notice,
+                            ));
+                        }
+                        out.patches.push(
+                            self.timeline.push_user_message_with_media(
+                                &worker_id, q.display, false, q.media,
+                            ),
+                        );
+                    }
                 }
                 out.effects.push(RuntimeEffect::ResetTextStream {
                     worker_id: worker_id.clone(),
@@ -1230,14 +1272,31 @@ impl SessionRuntime {
                 }
             }
             WorkerEvent::InboxSteered { worker_id, count } => {
-                if let Some(st) = self.workers.get_mut(&worker_id) {
-                    let drop_n = (count as usize).min(st.queued_steering.len());
-                    st.queued_steering.drain(0..drop_n);
-                }
-                // Finalize any open reasoning/assistant stream before the steered response starts
-                // so post-steer tokens always appear below the steering user message.
+                let steered_items: Vec<QueuedPrompt> = self
+                    .workers
+                    .get_mut(&worker_id)
+                    .map(|st| {
+                        let drop_n = (count as usize).min(st.queued_prompts.len());
+                        st.queued_prompts.drain(0..drop_n).collect()
+                    })
+                    .unwrap_or_default();
+                // Finalize any open reasoning/assistant stream before the steered user message and
+                // post-steer reply start so tokens always appear cleanly below the steered prompt.
                 out.patches
                     .extend(self.timeline.finalize_streams(&worker_id));
+                for q in steered_items {
+                    if let Some(notice) = q.custom_notice {
+                        out.patches.push(self.timeline.push_notice(
+                            NoticeSeverity::Info,
+                            Some(&worker_id),
+                            notice,
+                        ));
+                    }
+                    out.patches.push(
+                        self.timeline
+                            .push_user_message_with_media(&worker_id, q.display, true, q.media),
+                    );
+                }
                 let text =
                     format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle");
                 out.patches.push(self.timeline.push_notice(
@@ -1722,11 +1781,11 @@ impl SessionRuntime {
                     reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
                     st.last_exit_code = Some(exit_code);
                     st.handle.busy = false;
+                    st.active_cycle_running = false;
                     st.busy_since = None;
                     st.compacting = false;
                     st.receiving_reasoning = false;
                     st.active_tools.clear();
-                    st.queued_steering.clear();
                     if !st.turn_reply_buf.trim().is_empty() {
                         reply_preview = st
                             .turn_reply_buf
@@ -1835,11 +1894,11 @@ impl SessionRuntime {
                 }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
+                    st.active_cycle_running = false;
                     st.busy_since = None;
                     st.cycle_turns_seen = 0;
                     st.compacting = false;
                     st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
                 }
             }
             WorkerEvent::ProviderError {
@@ -1849,6 +1908,7 @@ impl SessionRuntime {
             } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.busy = false;
+                    st.active_cycle_running = false;
                     st.busy_since = None;
                     st.cycle_turns_seen = 0;
                     st.compacting = false;
@@ -1856,7 +1916,6 @@ impl SessionRuntime {
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
                     st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
                 }
                 out.patches
                     .extend(self.timeline.finalize_streams(&worker_id));
@@ -1947,6 +2006,7 @@ impl SessionRuntime {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.handle.alive = false;
                     st.handle.busy = false;
+                    st.active_cycle_running = false;
                     st.busy_since = None;
                     st.cycle_turns_seen = 0;
                     st.compacting = false;
@@ -1955,7 +2015,7 @@ impl SessionRuntime {
                     st.turn_reply_buf.clear();
                     st.active_tools.clear();
                     st.tps.on_abort_or_idle();
-                    st.queued_steering.clear();
+                    st.queued_prompts.clear();
                     iso = std::mem::take(&mut st.isolation);
                 }
                 out.patches
@@ -2093,6 +2153,7 @@ mod tests {
                         thought_config_id: None,
                         available_thought_levels: Vec::new(),
                         supports_load_session: true,
+                        supports_native_steer: true,
                         available_commands: Vec::new(),
                     })),
                 },
@@ -2136,6 +2197,131 @@ mod tests {
         assert!(matches!(
             &sess.timeline.items()[3].kind,
             TimelineItemKind::AssistantMessage { text, .. } if text == "second reply"
+        ));
+    }
+
+    #[test]
+    fn queued_prompt_commits_on_inbox_steered_in_order() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        sess.timeline.push_text_delta("main", "working on step 1");
+        sess.workers
+            .get_mut("main")
+            .unwrap()
+            .queued_prompts
+            .push(QueuedPrompt {
+                preview: "steer now".into(),
+                display: "steer now".into(),
+                media: Vec::new(),
+                custom_notice: None,
+            });
+        assert_eq!(
+            sess.workers_snapshot(Instant::now())[0].queued_messages,
+            vec!["steer now".to_owned()]
+        );
+
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::InboxSteered {
+                    worker_id: "main".into(),
+                    count: 1,
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        assert!(sess.workers.get("main").unwrap().queued_prompts.is_empty());
+        sess.timeline.push_text_delta("main", "steered reply");
+
+        assert_eq!(sess.timeline.items().len(), 4);
+        assert!(matches!(
+            &sess.timeline.items()[0].kind,
+            TimelineItemKind::AssistantMessage { text, streaming: false, .. } if text == "working on step 1"
+        ));
+        assert!(matches!(
+            &sess.timeline.items()[1].kind,
+            TimelineItemKind::UserMessage { text, steering: true, .. } if text == "steer now"
+        ));
+        assert!(matches!(
+            &sess.timeline.items()[3].kind,
+            TimelineItemKind::AssistantMessage { text, .. } if text == "steered reply"
+        ));
+    }
+
+    #[test]
+    fn queued_prompt_commits_on_next_cycle_start_without_splitting_active_stream() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        sess.timeline.push_text_delta("main", "turn 1 answer");
+        sess.workers
+            .get_mut("main")
+            .unwrap()
+            .queued_prompts
+            .push(QueuedPrompt {
+                preview: "hi2".into(),
+                display: "hi2".into(),
+                media: Vec::new(),
+                custom_notice: None,
+            });
+
+        // Turn 1 finishes and briefly emits Idle before Turn 2 starts: queued prompt MUST survive!
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 1,
+                    source: "inbox".into(),
+                    reason: "end_turn".into(),
+                    exit_code: 0,
+                    turns: 1,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::Idle {
+                    worker_id: "main".into(),
+                    active_holds: 0,
+                },
+            },
+            Instant::now(),
+        );
+        assert_eq!(sess.workers.get("main").unwrap().queued_prompts.len(), 1);
+
+        // Turn 2 picks up the queued prompt cleanly via CycleStart.
+        let _ = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleStart {
+                    worker_id: "main".into(),
+                    cycle_id: 2,
+                    source: "inbox".into(),
+                },
+            },
+            Instant::now(),
+        );
+        assert!(sess.workers.get("main").unwrap().queued_prompts.is_empty());
+        sess.timeline.push_text_delta("main", "turn 2 answer");
+
+        assert_eq!(sess.timeline.items().len(), 3);
+        assert!(matches!(
+            &sess.timeline.items()[0].kind,
+            TimelineItemKind::AssistantMessage { text, streaming: false, .. } if text == "turn 1 answer"
+        ));
+        assert!(matches!(
+            &sess.timeline.items()[1].kind,
+            TimelineItemKind::UserMessage { text, steering: false, .. } if text == "hi2"
+        ));
+        assert!(matches!(
+            &sess.timeline.items()[2].kind,
+            TimelineItemKind::AssistantMessage { text, .. } if text == "turn 2 answer"
         ));
     }
 

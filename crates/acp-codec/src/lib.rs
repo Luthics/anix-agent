@@ -291,6 +291,12 @@ pub enum AcpEvent {
         usage: Option<Value>,
         raw: Value,
     },
+    SteeringDone {
+        id: RpcId,
+        outcome: String,
+        reason: Option<String>,
+        raw: Value,
+    },
     ResponseError {
         id: RpcId,
         method: Option<String>,
@@ -377,6 +383,7 @@ enum PendingMethod {
     SessionSetModel,
     SessionSetConfigOption,
     SessionPrompt,
+    SessionSteering,
     Custom,
 }
 
@@ -390,6 +397,7 @@ impl PendingMethod {
             Self::SessionSetModel => "session/set_model",
             Self::SessionSetConfigOption => "session/set_config_option",
             Self::SessionPrompt => "session/prompt",
+            Self::SessionSteering => "_session/steering",
             Self::Custom => "custom",
         }
     }
@@ -585,6 +593,27 @@ impl AcpClient {
             "value": value,
         });
         let line = encode_request_line(&id, "session/set_config_option", params)?;
+        Ok((id, line))
+    }
+
+    /// Encode a `_session/steering` mid-turn lossless injection request (advertised via
+    /// `initialize._meta.steering.supported`, e.g. `codex-acp` and `claude-agent-acp`).
+    pub fn encode_session_steering(
+        &mut self,
+        session_id: &str,
+        prompt: &[ContentBlock],
+    ) -> Result<(RpcId, String), CodecError> {
+        let id = self.alloc_id(PendingMethod::SessionSteering);
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+            "_meta": {
+                "steering": {
+                    "idleBehavior": "promptRequired"
+                }
+            }
+        });
+        let line = encode_request_line(&id, "_session/steering", params)?;
         Ok((id, line))
     }
 
@@ -802,6 +831,23 @@ fn dispatch_line(
                         id,
                         stop_reason,
                         usage,
+                        raw: result,
+                    });
+                }
+                Some(PendingMethod::SessionSteering) => {
+                    let outcome = result
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("injected")
+                        .to_owned();
+                    let reason = result
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    out.push(AcpEvent::SteeringDone {
+                        id,
+                        outcome,
+                        reason,
                         raw: result,
                     });
                 }

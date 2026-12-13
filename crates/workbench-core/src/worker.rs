@@ -734,7 +734,12 @@ impl WorkerHandle {
 
     /// Deliver a user prompt atomically to this worker's Maildir inbox (`tmp -> fsync -> new`).
     pub fn send_prompt(&mut self, text: &str, from: &str) -> io::Result<String> {
-        self.send_prompt_with_media(text, from, &[])
+        self.send_prompt_with_delivery_and_media(
+            text,
+            from,
+            &[],
+            workbench_proto::PromptDelivery::Queue,
+        )
     }
 
     /// Deliver a user prompt with optional local image attachments (`Anix-Media: <mime> <path>`).
@@ -744,7 +749,47 @@ impl WorkerHandle {
         from: &str,
         media: &[(String, PathBuf)],
     ) -> io::Result<String> {
-        self.send_prompt_with_reply_and_media(text, from, None, media)
+        self.send_prompt_with_delivery_and_media(
+            text,
+            from,
+            media,
+            workbench_proto::PromptDelivery::Queue,
+        )
+    }
+
+    /// Deliver a user prompt with explicit Queue vs Steer delivery semantics and optional local media.
+    pub fn send_prompt_with_delivery_and_media(
+        &mut self,
+        text: &str,
+        from: &str,
+        media: &[(String, PathBuf)],
+        delivery: workbench_proto::PromptDelivery,
+    ) -> io::Result<String> {
+        self.send_prompt_with_reply_and_media(text, from, None, media, delivery)
+    }
+
+    /// Promote pending queued prompts in this worker's inbox to immediate native steering.
+    pub fn send_steer_queued(&mut self) -> io::Result<()> {
+        if let Some(remote) = &self.remote {
+            remote
+                .client
+                .send(&ClientCommand::SteerQueued {
+                    session_id: remote.session_id.clone(),
+                    worker_id: Some(self.spec.id.clone()),
+                })
+                .map_err(|e| io::Error::other(format!("host daemon steer_queued failed: {e}")))?;
+            return Ok(());
+        }
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some(format!("steer_{}", Uuid::new_v4().simple())),
+                from: Some("anix-agent".into()),
+                control: Some("steer_queued".into()),
+                ..Default::default()
+            },
+            body: String::new(),
+        };
+        deliver_maildir_raw(&self.spec.inbox_dir, &env.format()).map(|_| ())
     }
 
     /// Deliver a prompt with an optional `Anix-Reply-To` Maildir path.
@@ -754,7 +799,13 @@ impl WorkerHandle {
         from: &str,
         reply_to: Option<&Path>,
     ) -> io::Result<String> {
-        self.send_prompt_with_reply_and_media(text, from, reply_to, &[])
+        self.send_prompt_with_reply_and_media(
+            text,
+            from,
+            reply_to,
+            &[],
+            workbench_proto::PromptDelivery::Queue,
+        )
     }
 
     fn send_prompt_with_reply_and_media(
@@ -763,6 +814,7 @@ impl WorkerHandle {
         from: &str,
         reply_to: Option<&Path>,
         media: &[(String, PathBuf)],
+        delivery: workbench_proto::PromptDelivery,
     ) -> io::Result<String> {
         let msg_id = format!("ui_{}", Uuid::new_v4().simple());
         if let Some(remote) = &self.remote {
@@ -774,16 +826,26 @@ impl WorkerHandle {
                     text: text.to_owned(),
                     media_ids: Vec::new(),
                     local_media: media.to_vec(),
+                    delivery,
                 })
                 .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
             self.busy = true;
             return Ok(msg_id);
         }
+        let mut extra_headers = std::collections::BTreeMap::new();
+        extra_headers.insert(
+            "delivery".to_owned(),
+            match delivery {
+                workbench_proto::PromptDelivery::Queue => "queue".to_owned(),
+                workbench_proto::PromptDelivery::Steer => "steer".to_owned(),
+            },
+        );
         let env = MaildirEnvelope {
             headers: MaildirHeaders {
                 message_id: Some(msg_id.clone()),
                 reply_to: reply_to.map(|p| p.display().to_string()),
                 from: Some(from.to_owned()),
+                extra: extra_headers,
                 ..Default::default()
             },
             body: text.to_owned(),
@@ -1074,6 +1136,10 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     .get("supports_load_session")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let supports_native_steer = f
+                    .get("supports_native_steer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let available_commands: Vec<String> = f
                     .get("available_commands")
                     .and_then(Value::as_array)
@@ -1089,6 +1155,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     || thought_config_id.is_some()
                     || !available_thought_levels.is_empty()
                     || supports_load_session
+                    || supports_native_steer
                     || !available_commands.is_empty()
                 {
                     Some(Box::new(AcpRunStartMeta {
@@ -1098,6 +1165,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                         thought_config_id,
                         available_thought_levels,
                         supports_load_session,
+                        supports_native_steer,
                         available_commands,
                     }))
                 } else {

@@ -252,12 +252,14 @@ fn discard_queued_inbox_prompts(inbox_dir: &Path) -> usize {
         if !path.is_file() {
             continue;
         }
-        let is_control = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
-            raw.lines()
-                .take_while(|l| !l.trim().is_empty())
-                .any(|l| l.to_ascii_lowercase().starts_with("anix-control:"))
+        let keep_control = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
+            raw.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower.starts_with("anix-control:")
+                    && lower["anix-control:".len()..].trim() == "set_config"
+            })
         });
-        if !is_control && std::fs::remove_file(&path).is_ok() {
+        if !keep_control && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -1188,7 +1190,7 @@ impl WorkbenchEngine {
                         && st.handle.alive
                         && !st.handle.busy
                         && st.active_tools.is_empty()
-                        && st.queued_steering.is_empty()
+                        && st.queued_prompts.is_empty()
                         && now.duration_since(st.last_activity_at) >= max_idle
                     {
                         if let Some(mut idle_worker) = sess.workers.remove("main") {
@@ -2943,6 +2945,7 @@ impl WorkbenchEngine {
                 text,
                 media_ids,
                 local_media,
+                delivery,
             } => {
                 let mut to_emit = Vec::new();
                 {
@@ -3105,38 +3108,55 @@ impl WorkbenchEngine {
                         payload_text
                     };
 
+                    let effective_delivery = if sess.capabilities.supports_native_steer {
+                        delivery
+                    } else {
+                        workbench_proto::PromptDelivery::Queue
+                    };
                     let Some(st) = sess.workers.get_mut(&wid) else {
                         return Err(format!("worker `{wid}` is not running"));
                     };
-                    let was_busy = st.handle.busy;
+                    let defer_into_queue = st.active_cycle_running || st.awaiting_user_cycle;
                     st.awaiting_user_cycle = true;
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
                     }
                     st.handle
-                        .send_prompt_with_media(&payload, "user", &media)
+                        .send_prompt_with_delivery_and_media(
+                            &payload,
+                            "user",
+                            &media,
+                            effective_delivery,
+                        )
                         .map_err(|e| e.to_string())?;
-                    if was_busy {
-                        st.queued_steering.push(truncate_line(&display, 64));
-                    }
-                    let mut send_patches = sess.timeline.finalize_streams(&wid);
-                    if let Some(notice) = custom_notice {
-                        send_patches.push(sess.timeline.push_notice(
-                            NoticeSeverity::Info,
-                            Some(&wid),
-                            notice,
+                    if defer_into_queue {
+                        st.queued_prompts
+                            .push(workbench_core::workbench::QueuedPrompt {
+                                preview: truncate_line(&display, 80),
+                                display,
+                                media: timeline_media,
+                                custom_notice,
+                            });
+                    } else {
+                        let mut send_patches = sess.timeline.finalize_streams(&wid);
+                        if let Some(notice) = custom_notice {
+                            send_patches.push(sess.timeline.push_notice(
+                                NoticeSeverity::Info,
+                                Some(&wid),
+                                notice,
+                            ));
+                        }
+                        send_patches.push(sess.timeline.push_user_message_with_media(
+                            &wid,
+                            display,
+                            false,
+                            timeline_media,
                         ));
+                        to_emit.push(ServerEvent::TimelinePatches {
+                            session_id: session_id.clone(),
+                            patches: send_patches,
+                        });
                     }
-                    send_patches.push(sess.timeline.push_user_message_with_media(
-                        &wid,
-                        display,
-                        was_busy,
-                        timeline_media,
-                    ));
-                    to_emit.push(ServerEvent::TimelinePatches {
-                        session_id: session_id.clone(),
-                        patches: send_patches,
-                    });
                     to_emit.push(ServerEvent::WorkersUpdated {
                         session_id: session_id.clone(),
                         focused_worker: sess.focused_worker.clone(),
@@ -3147,6 +3167,44 @@ impl WorkbenchEngine {
                     });
                     if title_updated {
                         to_emit.push(ServerEvent::SessionsChanged);
+                    }
+                }
+                for ev in to_emit {
+                    self.emit(ev);
+                }
+                Ok(None)
+            }
+            ClientCommand::SteerQueued {
+                session_id,
+                worker_id,
+            } => {
+                let mut to_emit = Vec::new();
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    let Some(sess) = guard.host.session_mut(&session_id) else {
+                        return Err(format!("session `{session_id}` not open"));
+                    };
+                    let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
+                    let supports_native_steer = sess.capabilities.supports_native_steer;
+                    if !supports_native_steer {
+                        return Err(
+                            "this backend does not support mid-turn immediate steering; queued messages will run automatically after the current turn"
+                                .to_owned(),
+                        );
+                    }
+                    let Some(st) = sess.workers.get_mut(&wid) else {
+                        return Err(format!("worker `{wid}` is not running"));
+                    };
+                    if st.handle.alive && st.handle.busy && !st.queued_prompts.is_empty() {
+                        st.handle.send_steer_queued().map_err(|e| e.to_string())?;
+                        to_emit.push(ServerEvent::WorkersUpdated {
+                            session_id: session_id.clone(),
+                            focused_worker: sess.focused_worker.clone(),
+                            policy: sess.approvals.policy,
+                            capabilities: sess.capabilities.clone(),
+                            acp_replay_pending: sess.acp_replay_pending,
+                            workers: sess.workers_snapshot(Instant::now()),
+                        });
                     }
                 }
                 for ev in to_emit {
@@ -3204,7 +3262,7 @@ impl WorkbenchEngine {
                         // Also discard unread queued prompt files in Maildir `new/` so Stop does
                         // not immediately launch previously queued steering prompts.
                         let discarded = discard_queued_inbox_prompts(&st.handle.spec.inbox_dir);
-                        st.queued_steering.clear();
+                        st.queued_prompts.clear();
                         let msg = if discarded > 0 {
                             format!(
                                 "⏹ interrupted [{wid}] (SIGINT; discarded {discarded} queued prompt(s))"

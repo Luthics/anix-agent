@@ -10,6 +10,7 @@ import {
   fetchTimelineItem,
   markSessionRead,
   sendSessionPrompt,
+  steerSessionQueued,
   setActiveApiNode,
 } from '../api';
 import type {
@@ -610,6 +611,7 @@ export function useWorkbench(
       workerId: string | undefined,
       text: string,
       mediaIds: string[] = [],
+      delivery: 'queue' | 'steer' = 'queue',
     ): Promise<boolean> => {
       if (sendingPromptRef.current) return false;
       sendingPromptRef.current = true;
@@ -627,7 +629,7 @@ export function useWorkbench(
       const attemptHttp = () =>
         sendSessionPrompt(
           sessionId,
-          { text, worker_id: workerId ?? null, media_ids: mediaIds },
+          { text, worker_id: workerId ?? null, media_ids: mediaIds, delivery },
           targetNode,
         );
 
@@ -653,6 +655,7 @@ export function useWorkbench(
                 worker_id: workerId,
                 text,
                 media_ids: mediaIds,
+                delivery,
               }),
             );
             return true;
@@ -678,6 +681,25 @@ export function useWorkbench(
       } finally {
         sendingPromptRef.current = false;
         setSendingPrompt(false);
+      }
+    },
+    [pushToast],
+  );
+
+  const steerQueued = useCallback(
+    async (sessionId: string, workerId?: string): Promise<boolean> => {
+      const targetNode = activeNodeIdRef.current;
+      try {
+        await steerSessionQueued(sessionId, workerId ?? null, targetNode);
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && targetNode === null) {
+          setAuthRequired(true);
+          return false;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to steer queued message';
+        pushToast(msg, 'error');
+        return false;
       }
     },
     [pushToast],
@@ -1334,6 +1356,7 @@ export function useWorkbench(
     primeTargetSession,
     sendCommand,
     sendPrompt,
+    steerQueued,
     selectSession,
     markRead,
     loadEarlierHistory,

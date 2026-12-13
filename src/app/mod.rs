@@ -1024,12 +1024,21 @@ impl Workbench {
                         })
                         .collect();
                 }
+                st.queued_prompts = ws
+                    .queued_messages
+                    .iter()
+                    .map(|preview| crate::workbench::QueuedPrompt {
+                        preview: preview.clone(),
+                        display: preview.clone(),
+                        media: Vec::new(),
+                        custom_notice: None,
+                    })
+                    .collect();
                 if ws.busy && st.busy_since.is_none() {
                     st.busy_since = Some(Instant::now());
                 } else if !ws.busy {
                     st.busy_since = None;
                     st.interrupt_sent_at = None;
-                    st.queued_steering.clear();
                 }
             }
         }
@@ -1255,7 +1264,7 @@ impl Workbench {
                         st.busy_since = None;
                         st.interrupt_sent_at = None;
                         st.receiving_reasoning = false;
-                        st.queued_steering.clear();
+                        st.queued_prompts.clear();
                         self.reset_streamer(&focused);
                     }
                     self.push_notice(terminal, Color::Red, format!("host error: {message}"))?;
@@ -2628,6 +2637,33 @@ impl Workbench {
             return self.handle_overlay_key(terminal, key);
         }
 
+        // `Alt+M`: promote queued messages to immediate lossless mid-turn steering (when supported).
+        if matches!(key.code, KeyCode::Char('m' | 'M'))
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && !ctrl
+        {
+            if self.session().capabilities.supports_native_steer {
+                let wid = self.session().focused_worker.clone();
+                if let Some(st) = self.session_mut().workers.get_mut(&wid)
+                    && st.handle.busy
+                    && !st.queued_prompts.is_empty()
+                {
+                    if let Err(err) = st.handle.send_steer_queued() {
+                        self.push_notice(
+                            terminal,
+                            Color::Red,
+                            format!("failed steering queued prompt on `{wid}`: {err}"),
+                        )?;
+                    } else {
+                        self.hint_line =
+                            Some("steering queued prompt into active turn…".to_owned());
+                    }
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+
         // Pressing `?` on an empty prompt opens Claude-Code-style shortcuts panel right below prompt.
         if key.code == KeyCode::Char('?') && !ctrl && self.input.is_empty() {
             self.overlay = Overlay::Shortcuts;
@@ -2810,7 +2846,7 @@ impl Workbench {
                 st.interrupt_sent_at = None;
                 st.receiving_reasoning = false;
                 st.active_tools.clear();
-                st.queued_steering.clear();
+                st.queued_prompts.clear();
             }
             self.reset_streamer(&wid);
             if !send_failed {
@@ -2824,7 +2860,7 @@ impl Workbench {
         }
         if let Some(st) = self.session_mut().workers.get_mut(&wid) {
             st.interrupt_sent_at = Some(Instant::now());
-            st.queued_steering.clear();
+            st.queued_prompts.clear();
         }
         self.push_notice(
             terminal,

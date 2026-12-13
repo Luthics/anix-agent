@@ -14,6 +14,7 @@ import {
   Shield,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
@@ -29,6 +30,7 @@ import type {
   ContextBreakdownDto,
   GlobalMeshNode,
   HostInfo,
+  PromptDelivery,
   SessionSnapshot,
   UploadedMediaDto,
 } from '../types';
@@ -47,7 +49,12 @@ interface ComposerProps {
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
   sending?: boolean;
-  onSend: (text: string, mediaIds: string[]) => Promise<boolean> | boolean;
+  onSend: (
+    text: string,
+    mediaIds: string[],
+    delivery?: PromptDelivery,
+  ) => Promise<boolean> | boolean;
+  onSteerQueued?: () => Promise<boolean> | boolean;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
@@ -114,6 +121,7 @@ export function Composer({
   compactMetrics = false,
   sending = false,
   onSend,
+  onSteerQueued,
   onSlashCommand,
   onInterrupt,
   onSetModel,
@@ -125,6 +133,7 @@ export function Composer({
   const [cursor, setCursor] = useState(0);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [steeringNow, setSteeringNow] = useState(false);
   const [openMenu, setOpenMenu] = useState<
     'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
   >(null);
@@ -226,6 +235,17 @@ export function Composer({
     isBusy &&
     (snapshot?.capabilities.available_models.length ?? 0) === 0 &&
     !focusedWorker?.model;
+  const supportsNativeSteer = Boolean(snapshot?.capabilities.supports_native_steer);
+  const queuedMessages = useMemo(() => {
+    const raw = focusedWorker?.queued_messages;
+    if (raw && raw.length > 0) return raw;
+    const count = focusedWorker?.queued_steering_count ?? 0;
+    if (count > 0) {
+      return Array.from({ length: count }, (_, i) => `Queued prompt #${i + 1}`);
+    }
+    return [];
+  }, [focusedWorker?.queued_messages, focusedWorker?.queued_steering_count]);
+  const hasQueuedMessages = queuedMessages.length > 0;
 
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
   const selectableModels = useMemo(() => {
@@ -429,7 +449,7 @@ export function Composer({
     }
   };
 
-  const handleSend = async () => {
+  const handleSend = async (delivery: PromptDelivery = 'queue') => {
     if (!snapshot || sending || uploading) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
@@ -446,7 +466,9 @@ export function Composer({
     }
 
     const mediaIds = attachments.map((a) => a.id);
-    const sent = await onSend(trimmed, mediaIds);
+    const effectiveDelivery: PromptDelivery =
+      delivery === 'steer' && isBusy && !isBootingAcp && supportsNativeSteer ? 'steer' : 'queue';
+    const sent = await onSend(trimmed, mediaIds, effectiveDelivery);
     if (!sent) return;
     setText('');
     setCursor(0);
@@ -454,6 +476,66 @@ export function Composer({
     setPaletteDismissed(false);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
+
+  const handleSteerQueued = async () => {
+    if (!onSteerQueued || steeringNow || !isBusy || isBootingAcp || !supportsNativeSteer || !hasQueuedMessages) {
+      return;
+    }
+    setSteeringNow(true);
+    try {
+      await onSteerQueued();
+    } finally {
+      setSteeringNow(false);
+    }
+  };
+
+  // Global Alt+M (⌥M) shortcut matching native CLI UX:
+  // - When busy with text in composer (and backend supports native steer): steer immediately.
+  // - When busy with queued message(s) waiting: promote queued prompt(s) immediately.
+  const altMStateRef = useRef({
+    canSteerTyped: false,
+    canSteerQueued: false,
+    sendSteer: () => {},
+    promoteQueued: () => {},
+  });
+  altMStateRef.current = {
+    canSteerTyped: Boolean(
+      isBusy &&
+        !isBootingAcp &&
+        supportsNativeSteer &&
+        snapshot &&
+        !sending &&
+        !uploading &&
+        (text.trim().length > 0 || attachments.length > 0),
+    ),
+    canSteerQueued: Boolean(
+      isBusy && !isBootingAcp && supportsNativeSteer && hasQueuedMessages && onSteerQueued && !steeringNow,
+    ),
+    sendSteer: () => {
+      void handleSend('steer');
+    },
+    promoteQueued: () => {
+      void handleSteerQueued();
+    },
+  };
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.code !== 'KeyM' && e.key.toLowerCase() !== 'm') return;
+      const s = altMStateRef.current;
+      if (s.canSteerTyped) {
+        e.preventDefault();
+        s.sendSteer();
+      } else if (s.canSteerQueued) {
+        e.preventDefault();
+        s.promoteQueued();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
 
   // Unified DSH bottom dock readings (prefers live worker stats, falls back to persisted/recovered context)
   const liveCtxMax = focusedWorker?.context?.max_tokens ?? 0;
@@ -510,6 +592,45 @@ export function Composer({
             Plan {doneSteps}/{planSteps.length}
           </strong>
           {activeStep && <span>· {activeStep.title}</span>}
+        </div>
+      )}
+
+      {hasQueuedMessages && (
+        <div className="anix-queued-tray" role="status" aria-live="polite">
+          <div className="anix-queued-list">
+            {queuedMessages.map((msg, idx) => (
+              <div key={`${idx}-${msg}`} className="anix-queued-row">
+                <span className="anix-queued-caret" aria-hidden="true">
+                  ▸
+                </span>
+                <span className="anix-queued-text" title={msg}>
+                  {msg}
+                </span>
+                {idx === 0 &&
+                  (supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
+                    <button
+                      type="button"
+                      className="anix-queued-steer-btn"
+                      disabled={steeringNow}
+                      onClick={() => void handleSteerQueued()}
+                      title="Send immediately into active turn without cancelling (Alt+M / ⌥M)"
+                    >
+                      {steeringNow ? (
+                        <Loader2 size={11} className="anix-spin" />
+                      ) : (
+                        <Zap size={11} />
+                      )}
+                      <span>Send now</span>
+                      <kbd className="anix-queued-kbd">⌥M</kbd>
+                    </button>
+                  ) : (
+                    <span className="anix-queued-badge">
+                      {isAcp ? 'Queued · next turn' : 'Queued · next step'}
+                    </span>
+                  ))}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -867,7 +988,9 @@ export function Composer({
             isBootingAcp
               ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
               : isBusy
-                ? 'Type to steer or queue next message… (/ commands, @ files)'
+                ? supportsNativeSteer
+                  ? 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
+                  : 'Type to queue next message for after this turn…'
                 : 'Ask anything, type / for commands or @ for files…'
           }
           onChange={(e) => {
@@ -1201,12 +1324,14 @@ export function Composer({
               type="button"
               className="anix-circle-send"
               disabled={!canSend}
-              onClick={() => void handleSend()}
+              onClick={() => void handleSend('queue')}
               title={
                 sending
                   ? 'Sending message…'
                   : isBusy
-                    ? 'Queue / Steer prompt (Ctrl/⌘+Enter)'
+                    ? supportsNativeSteer
+                      ? 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
+                      : 'Queue next message for after this turn (Ctrl/⌘+Enter)'
                     : 'Send message (Ctrl/⌘+Enter)'
               }
             >

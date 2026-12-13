@@ -342,6 +342,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/read", post(api_mark_session_read))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
+        .route("/api/sessions/{id}/steer", post(api_steer_session_queued))
         .route("/api/sessions/{id}/status", get(api_session_status))
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
@@ -2931,6 +2932,15 @@ struct SendSessionMessageRequest {
     /// Optional hybrid-wait seconds after delivering prompt (used by MCP `send`).
     #[serde(default)]
     wait_s: Option<u64>,
+    /// Delivery mode when the worker is currently busy (`queue` default, `steer` for immediate native steer).
+    #[serde(default)]
+    delivery: workbench_proto::PromptDelivery,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SteerSessionRequest {
+    #[serde(default)]
+    worker_id: Option<String>,
 }
 
 const MAX_CROSS_SESSION_HOPS: u8 = 2;
@@ -3156,6 +3166,7 @@ async fn api_send_session_message(
         text: formatted,
         media_ids: req.media_ids,
         local_media: Vec::new(),
+        delivery: req.delivery,
     };
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
         Ok(Ok(_)) => {
@@ -3195,6 +3206,38 @@ async fn api_send_session_message(
             }))
             .into_response()
         }
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_steer_session_queued(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<SteerSessionRequest>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let worker_id = body.and_then(|Json(req)| req.worker_id);
+    let engine = state.engine.clone();
+    let sid = id.clone();
+    let cmd = ClientCommand::SteerQueued {
+        session_id: id,
+        worker_id,
+    };
+    match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
+        Ok(Ok(_)) => Json(serde_json::json!({
+            "ok": true,
+            "session_id": sid,
+        }))
+        .into_response(),
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": msg })),
@@ -3662,6 +3705,7 @@ async fn api_delegate_session(
             text: prompt_text,
             media_ids: Vec::new(),
             local_media: Vec::new(),
+            delivery: workbench_proto::PromptDelivery::Queue,
         })
     })
     .await;

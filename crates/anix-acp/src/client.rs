@@ -85,13 +85,14 @@ const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum NextEventError {
     Timeout,
+    PollTick,
     Other(String),
 }
 
 impl NextEventError {
     fn into_string(self) -> String {
         match self {
-            Self::Timeout => TIMEOUT_ERROR.to_owned(),
+            Self::Timeout | Self::PollTick => TIMEOUT_ERROR.to_owned(),
             Self::Other(msg) => msg,
         }
     }
@@ -479,6 +480,51 @@ pub struct SessionInitReport {
     pub raw: Value,
 }
 
+/// Native mid-turn steering capability of an ACP server (never uses destructive `session/cancel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NativeSteeringMode {
+    /// Backend advertised `_meta.steering.supported == true` in `initialize` (`codex-acp`, `claude-agent-acp`).
+    /// Injects prompts via `_session/steering` directly into the active turn.
+    ExtSteeringRpc,
+    /// Backend supports concurrent `session/prompt` handoff (`agy acp v1.5+`): sending a second
+    /// `session/prompt` yields `end_turn` on the superseded request without cancelling in-flight tools
+    /// or `schedule` timers.
+    ConcurrentPrompt,
+    /// Backend only permits one active prompt at a time (e.g. `dsh` single-slot ACP). Messages
+    /// wait cleanly in the inbox queue until the active turn completes.
+    #[default]
+    QueueOnly,
+}
+
+impl NativeSteeringMode {
+    pub fn detect(init: &InitializeReport, profile_name: &str) -> Self {
+        if init
+            .raw
+            .get("_meta")
+            .and_then(|m| m.get("steering"))
+            .and_then(|s| s.get("supported"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Self::ExtSteeringRpc;
+        }
+        let agent_name = init
+            .raw
+            .get("agentInfo")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if agent_name.contains("Antigravity") || profile_name.eq_ignore_ascii_case("agy") {
+            return Self::ConcurrentPrompt;
+        }
+        Self::QueueOnly
+    }
+
+    pub fn supports_native_steer(self) -> bool {
+        !matches!(self, Self::QueueOnly)
+    }
+}
+
 /// Aggregated result of one `session/prompt` turn.
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptTurnResult {
@@ -486,11 +532,16 @@ pub struct PromptTurnResult {
     pub text: String,
     pub thought: String,
     pub usage: Option<Value>,
+    /// Intermediate usage objects reported by superseded `session/prompt` handoffs (e.g. `agy` concurrent steer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_usages: Vec<Value>,
     pub raw_result: Value,
-    /// True when the turn was cooperatively paused at a safe boundary because a mid-cycle
-    /// steering message arrived in the worker's Maildir inbox.
+    /// Number of mid-turn prompt envelopes injected natively into this turn without cancelling.
     #[serde(default)]
-    pub steered: bool,
+    pub steered_count: usize,
+    /// Steer prompts that raced with turn completion or permission wait and must be dispatched next turn.
+    #[serde(skip)]
+    pub deferred_steers: Vec<Vec<ContentBlock>>,
 }
 
 enum StdoutMsg {
@@ -876,55 +927,46 @@ impl AcpProcess {
         cancel_session_id: Option<&str>,
         cancel_sent: &mut bool,
     ) -> Result<Option<AcpEvent>, String> {
-        let mut steered = false;
-        self.next_event_inner(
-            deadline,
-            cancel_flag,
-            None,
-            cancel_session_id,
-            cancel_sent,
-            &mut steered,
-        )
-        .map_err(NextEventError::into_string)
+        loop {
+            match self.next_event_inner(
+                deadline,
+                cancel_flag,
+                false,
+                cancel_session_id,
+                cancel_sent,
+            ) {
+                Ok(ev) => return Ok(ev),
+                Err(NextEventError::PollTick) => continue,
+                Err(err) => return Err(err.into_string()),
+            }
+        }
     }
 
     fn next_event_inner(
         &mut self,
         mut deadline: Option<Instant>,
         cancel_flag: Option<&AtomicBool>,
-        mut steer_check: Option<&mut dyn FnMut() -> bool>,
+        poll_steer_ticks: bool,
         cancel_session_id: Option<&str>,
         cancel_sent: &mut bool,
-        steered: &mut bool,
     ) -> Result<Option<AcpEvent>, NextEventError> {
-        let has_polling = cancel_flag.is_some() || steer_check.is_some();
+        let has_polling = cancel_flag.is_some() || poll_steer_ticks;
         loop {
             if !self.pending_events.is_empty() {
                 return Ok(Some(self.pending_events.remove(0)));
             }
-            if !*cancel_sent && let Some(sid) = cancel_session_id {
-                if let Some(flag) = cancel_flag
-                    && flag.swap(false, Ordering::AcqRel)
-                {
-                    *cancel_sent = true;
-                    let _ = self.cancel(sid);
-                    let cancel_cap = Instant::now() + Duration::from_secs(12);
-                    deadline = Some(match deadline {
-                        Some(existing) => existing.min(cancel_cap),
-                        None => cancel_cap,
-                    });
-                } else if let Some(ref mut check) = steer_check
-                    && check()
-                {
-                    *cancel_sent = true;
-                    *steered = true;
-                    let _ = self.cancel(sid);
-                    let cancel_cap = Instant::now() + Duration::from_secs(12);
-                    deadline = Some(match deadline {
-                        Some(existing) => existing.min(cancel_cap),
-                        None => cancel_cap,
-                    });
-                }
+            if !*cancel_sent
+                && let Some(sid) = cancel_session_id
+                && let Some(flag) = cancel_flag
+                && flag.swap(false, Ordering::AcqRel)
+            {
+                *cancel_sent = true;
+                let _ = self.cancel(sid);
+                let cancel_cap = Instant::now() + Duration::from_secs(12);
+                deadline = Some(match deadline {
+                    Some(existing) => existing.min(cancel_cap),
+                    None => cancel_cap,
+                });
             }
             let recv_res = match deadline {
                 Some(dl) => {
@@ -977,9 +1019,15 @@ impl AcpProcess {
                     )));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if deadline.is_none()
-                        || (has_polling && deadline.is_some_and(|dl| Instant::now() < dl))
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
                     {
+                        return Err(NextEventError::Timeout);
+                    }
+                    if poll_steer_ticks {
+                        return Err(NextEventError::PollTick);
+                    }
+                    if deadline.is_none() || has_polling {
                         continue;
                     }
                     return Err(NextEventError::Timeout);
@@ -1254,30 +1302,44 @@ impl AcpProcess {
     where
         F: FnMut(&AcpEvent),
     {
-        self.run_prompt_with_steering(session_id, prompt, timeout, cancel_flag, on_event, || false)
+        self.run_prompt_with_steering(
+            session_id,
+            prompt,
+            timeout,
+            cancel_flag,
+            NativeSteeringMode::QueueOnly,
+            on_event,
+            || None,
+            |_| {},
+        )
     }
 
-    /// Run one `session/prompt` turn with both explicit human cancellation (`cancel_flag`) and
-    /// cooperative mid-cycle steering (`should_steer`).
+    /// Run one `session/prompt` turn with explicit human cancellation (`cancel_flag`) and
+    /// lossless native mid-turn steering (`steering_mode` + `poll_steer`).
     ///
-    /// Whenever `should_steer()` returns `true` (e.g., a new inbox message arrived and all
-    /// currently executing tool calls in this step have finished), `session/cancel` is sent
-    /// immediately so the caller can inject the steering prompt at the next turn boundary
-    /// instead of waiting for the entire assistant cycle to conclude.
-    pub fn run_prompt_with_steering<F, S>(
+    /// Steering NEVER sends `session/cancel`:
+    /// - [`NativeSteeringMode::ExtSteeringRpc`] dispatches `_session/steering` (`codex-acp`, `claude-agent-acp`).
+    /// - [`NativeSteeringMode::ConcurrentPrompt`] dispatches a concurrent `session/prompt` (`agy acp`),
+    ///   seamlessly handing off turn ownership while preserving in-flight tools and `schedule` timers.
+    /// - [`NativeSteeringMode::QueueOnly`] leaves queued messages untouched until the turn finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prompt_with_steering<F, S, O>(
         &mut self,
         session_id: &str,
         prompt: &[ContentBlock],
         timeout: Duration,
         cancel_flag: Option<&AtomicBool>,
+        steering_mode: NativeSteeringMode,
         mut on_event: F,
-        mut should_steer: S,
+        mut poll_steer: S,
+        mut on_steered: O,
     ) -> Result<PromptTurnResult, String>
     where
         F: FnMut(&AcpEvent),
-        S: FnMut() -> bool,
+        S: FnMut() -> Option<(Vec<ContentBlock>, usize)>,
+        O: FnMut(usize),
     {
-        let (req_id, line) = self
+        let (mut active_req_id, line) = self
             .codec
             .encode_session_prompt(session_id, prompt)
             .map_err(|e| e.to_string())?;
@@ -1287,12 +1349,51 @@ impl AcpProcess {
         let mut thought = String::new();
         let mut deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
         let mut cancel_sent = false;
-        let mut steered = false;
+        let mut steered_count = 0usize;
         let mut post_cancel_deadline_applied = false;
+        let mut superseded_req_ids: std::collections::BTreeSet<RpcId> =
+            std::collections::BTreeSet::new();
+        let mut superseded_usages: Vec<Value> = Vec::new();
+        let mut pending_ext_steers: BTreeMap<RpcId, (Vec<ContentBlock>, usize)> = BTreeMap::new();
+        let mut concurrent_steer_meta: BTreeMap<RpcId, (RpcId, Vec<ContentBlock>, usize)> =
+            BTreeMap::new();
+        let mut pending_concurrent_confirm: BTreeMap<RpcId, (RpcId, usize)> = BTreeMap::new();
+        let mut deferred_steers: Vec<Vec<ContentBlock>> = Vec::new();
+        let poll_steer_ticks = steering_mode.supports_native_steer();
 
         loop {
+            if !cancel_sent
+                && poll_steer_ticks
+                && let Some((steer_blocks, env_count)) = poll_steer()
+                && !steer_blocks.is_empty()
+            {
+                match steering_mode {
+                    NativeSteeringMode::ExtSteeringRpc => {
+                        let (steer_id, steer_line) = self
+                            .codec
+                            .encode_session_steering(session_id, &steer_blocks)
+                            .map_err(|e| e.to_string())?;
+                        self.write_line(&steer_line)?;
+                        pending_ext_steers.insert(steer_id, (steer_blocks, env_count));
+                    }
+                    NativeSteeringMode::ConcurrentPrompt => {
+                        let (next_id, steer_line) = self
+                            .codec
+                            .encode_session_prompt(session_id, &steer_blocks)
+                            .map_err(|e| e.to_string())?;
+                        self.write_line(&steer_line)?;
+                        let prev_id = std::mem::replace(&mut active_req_id, next_id.clone());
+                        superseded_req_ids.insert(prev_id.clone());
+                        pending_concurrent_confirm
+                            .insert(prev_id.clone(), (next_id.clone(), env_count));
+                        concurrent_steer_meta.insert(next_id, (prev_id, steer_blocks, env_count));
+                    }
+                    NativeSteeringMode::QueueOnly => {}
+                }
+            }
+
             if cancel_sent && !post_cancel_deadline_applied {
-                // Bound waiting for a backend that ignores `session/cancel` so Stop/steering
+                // Bound waiting for a backend that ignores `session/cancel` so Stop
                 // can never wedge the bridge forever.
                 let cancel_cap = Instant::now() + Duration::from_secs(12);
                 deadline = Some(match deadline {
@@ -1305,13 +1406,13 @@ impl AcpProcess {
             let ev = match self.next_event_inner(
                 deadline,
                 cancel_flag,
-                Some(&mut should_steer),
+                poll_steer_ticks,
                 Some(session_id),
                 &mut cancel_sent,
-                &mut steered,
             ) {
                 Ok(Some(ev)) => ev,
                 Ok(None) => break,
+                Err(NextEventError::PollTick) => continue,
                 Err(NextEventError::Timeout) => {
                     if cancel_sent {
                         return Ok(PromptTurnResult {
@@ -1319,12 +1420,18 @@ impl AcpProcess {
                             text,
                             thought,
                             usage: None,
+                            superseded_usages,
                             raw_result: Value::Null,
-                            steered,
+                            steered_count,
+                            deferred_steers,
                         });
                     }
                     let _ = self.cancel(session_id);
-                    self.drain_cancelled_prompt(&req_id, CANCEL_DRAIN_TIMEOUT, &mut on_event);
+                    self.drain_cancelled_prompt(
+                        &active_req_id,
+                        CANCEL_DRAIN_TIMEOUT,
+                        &mut on_event,
+                    );
                     return Err(TIMEOUT_ERROR.to_owned());
                 }
                 Err(NextEventError::Other(err)) => return Err(err),
@@ -1339,23 +1446,111 @@ impl AcpProcess {
             }
             on_event(&ev);
             match ev {
+                AcpEvent::SteeringDone { id, outcome, .. } => {
+                    if let Some((blocks, env_count)) = pending_ext_steers.remove(&id) {
+                        if outcome == "injected" || outcome == "startedNewTurn" {
+                            steered_count = steered_count.saturating_add(env_count);
+                            on_steered(env_count);
+                        } else {
+                            // `promptRequired` (turn already ending) or `failed`: queue for next turn.
+                            deferred_steers.push(blocks);
+                        }
+                    }
+                }
                 AcpEvent::PromptDone {
                     id,
                     stop_reason,
                     usage,
                     raw,
-                } if id == req_id => {
+                } if superseded_req_ids.remove(&id) => {
+                    let _ = (stop_reason, raw);
+                    if let Some((next_id, env_count)) = pending_concurrent_confirm.remove(&id) {
+                        concurrent_steer_meta.remove(&next_id);
+                        steered_count = steered_count.saturating_add(env_count);
+                        on_steered(env_count);
+                    }
+                    if let Some(u) = usage {
+                        superseded_usages.push(u);
+                    }
+                    continue;
+                }
+                AcpEvent::PromptDone {
+                    id,
+                    stop_reason,
+                    usage,
+                    raw,
+                } if id == active_req_id => {
+                    // If an async `_session/steering` ack is still in flight, briefly await it (<=500ms)
+                    // so we know accurately whether it injected or returned `promptRequired`.
+                    let ack_dl = Instant::now() + Duration::from_millis(500);
+                    while !pending_ext_steers.is_empty() && Instant::now() < ack_dl {
+                        match self.next_event_inner(
+                            Some(ack_dl),
+                            None,
+                            false,
+                            None,
+                            &mut cancel_sent,
+                        ) {
+                            Ok(Some(AcpEvent::SteeringDone {
+                                id: sid, outcome, ..
+                            })) => {
+                                if let Some((blocks, env_count)) = pending_ext_steers.remove(&sid) {
+                                    if outcome == "injected" || outcome == "startedNewTurn" {
+                                        steered_count = steered_count.saturating_add(env_count);
+                                        on_steered(env_count);
+                                    } else {
+                                        deferred_steers.push(blocks);
+                                    }
+                                }
+                            }
+                            Ok(Some(AcpEvent::ResponseError { id: sid, .. })) => {
+                                if let Some((blocks, _)) = pending_ext_steers.remove(&sid) {
+                                    deferred_steers.push(blocks);
+                                }
+                            }
+                            Ok(Some(other)) => {
+                                on_event(&other);
+                            }
+                            _ => break,
+                        }
+                    }
+                    for (_, (blocks, _)) in std::mem::take(&mut pending_ext_steers) {
+                        deferred_steers.push(blocks);
+                    }
+                    for (_, (_, env_count)) in std::mem::take(&mut pending_concurrent_confirm) {
+                        steered_count = steered_count.saturating_add(env_count);
+                        on_steered(env_count);
+                    }
                     return Ok(PromptTurnResult {
                         stop_reason,
                         text,
                         thought,
                         usage,
+                        superseded_usages,
                         raw_result: raw,
-                        steered,
+                        steered_count,
+                        deferred_steers,
                     });
                 }
-                AcpEvent::ResponseError { id, error, .. } if id == req_id => {
-                    return Err(format_rpc_error("session/prompt", &error));
+                AcpEvent::ResponseError { id, error, .. } => {
+                    if let Some((blocks, _)) = pending_ext_steers.remove(&id) {
+                        deferred_steers.push(blocks);
+                        continue;
+                    }
+                    if let Some((prev_id, blocks, _)) = concurrent_steer_meta.remove(&id) {
+                        // Concurrent steer rejected (e.g. race with permission/question prompt):
+                        // restore ownership of the running prompt and defer the message cleanly.
+                        pending_concurrent_confirm.remove(&prev_id);
+                        if id == active_req_id {
+                            superseded_req_ids.remove(&prev_id);
+                            active_req_id = prev_id;
+                        }
+                        deferred_steers.push(blocks);
+                        continue;
+                    }
+                    if id == active_req_id {
+                        return Err(format_rpc_error("session/prompt", &error));
+                    }
                 }
                 AcpEvent::SessionUpdate { ref update, .. } => {
                     match update {
@@ -1384,9 +1579,8 @@ impl AcpProcess {
     {
         let deadline = Some(Instant::now() + timeout);
         let mut cancel_sent = true;
-        let mut steered = false;
         while let Ok(Some(ev)) =
-            self.next_event_inner(deadline, None, None, None, &mut cancel_sent, &mut steered)
+            self.next_event_inner(deadline, None, false, None, &mut cancel_sent)
         {
             on_event(&ev);
             match ev {
@@ -1814,42 +2008,52 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn run_prompt_with_steering_cancels_at_next_tool_completion_boundary() {
+    fn ext_steering_rpc_injects_mid_turn_without_cancel() {
         let dir = std::env::temp_dir().join(format!(
-            "anix-acp-steer-test-{}",
+            "anix-acp-ext-steer-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("mock-acp.sh");
-        // Minimal JSON-RPC mock ACP server:
-        // 1. initialize -> ok
-        // 2. session/new -> ok (sid-1)
-        // 3. session/prompt -> emits tool_call (in_progress), waits 120ms, emits tool_call_update
-        //    (completed), then waits for session/cancel and replies PromptDone { stopReason: "cancelled" }.
-        let body = r#"#!/bin/sh
+        let script = dir.join("mock-codex-acp.sh");
+        let cancel_log = dir.join("cancel.log");
+        // Simulates codex-acp / claude-agent-acp:
+        // - initialize advertises `_meta.steering.supported = true`
+        // - session/prompt (id=3) emits tool_call (in_progress) and waits for `_session/steering` (id=4)
+        // - `_session/steering` returns `{ outcome: "injected" }`, then finishes tool + message + PromptDone (end_turn)
+        // - Any `session/cancel` writes to cancel.log (must NEVER be invoked!).
+        let body = format!(
+            r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n'
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}},"_meta":{{"steering":{{"supported":true}}}}}}}}\n'
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-1"}}\n'
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-codex"}}}}\n'
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"run","status":"in_progress"}}}\n'
-      sleep 0.15
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-codex","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"run","status":"in_progress"}}}}}}\n'
+      ;;
+    *'"method":"_session/steering"'*)
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{"outcome":"injected"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-codex","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-codex","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"DONE_STEERED"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}\n'
+      exit 0
       ;;
     *'"method":"session/cancel"'*)
-      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
+      echo "CANCEL_CALLED" >> "{}"
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}\n'
       exit 0
       ;;
   esac
 done
-"#;
+"#,
+            cancel_log.display()
+        );
         fs::write(&script, body).unwrap();
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
@@ -1864,19 +2068,21 @@ done
             false,
             false,
         )
-        .expect("spawn mock acp");
-        let _ = proc
+        .expect("spawn mock codex-acp");
+        let init = proc
             .initialize(ClientCapabilities::default(), Duration::from_secs(5))
             .expect("initialize");
+        let mode = NativeSteeringMode::detect(&init, "codex");
+        assert_eq!(mode, NativeSteeringMode::ExtSteeringRpc);
+
         let sess = proc
             .new_session(&[], Duration::from_secs(5))
             .expect("new_session");
 
-        let in_flight = AtomicUsize::new(0);
-        let saw_tool_completed = AtomicBool::new(false);
-        let steer_arrived = AtomicBool::new(false);
+        let steer_ready = AtomicBool::new(false);
+        let steer_sent = AtomicBool::new(false);
+        let notified = AtomicUsize::new(0);
 
-        let started = Instant::now();
         let res = proc
             .run_prompt_with_steering(
                 &sess.session_id,
@@ -1885,37 +2091,174 @@ done
                 }],
                 Duration::from_secs(5),
                 None,
+                mode,
                 |ev| {
-                    if let AcpEvent::SessionUpdate { update, .. } = ev {
-                        match update {
-                            SessionUpdate::ToolCall { .. } => {
-                                in_flight.store(1, Ordering::Release);
-                                // Simulate a user steering message arriving mid-tool.
-                                steer_arrived.store(true, Ordering::Release);
-                            }
-                            SessionUpdate::ToolCallUpdate {
-                                status: Some(st), ..
-                            } if st == "completed" => {
-                                saw_tool_completed.store(true, Ordering::Release);
-                                in_flight.store(0, Ordering::Release);
-                            }
-                            _ => {}
-                        }
+                    if let AcpEvent::SessionUpdate {
+                        update: SessionUpdate::ToolCall { .. },
+                        ..
+                    } = ev
+                    {
+                        steer_ready.store(true, Ordering::Release);
                     }
                 },
-                || steer_arrived.load(Ordering::Acquire) && in_flight.load(Ordering::Acquire) == 0,
+                || {
+                    if steer_ready.load(Ordering::Acquire)
+                        && !steer_sent.swap(true, Ordering::AcqRel)
+                    {
+                        Some((
+                            vec![ContentBlock::Text {
+                                text: "adjust mid-turn".into(),
+                            }],
+                            1,
+                        ))
+                    } else {
+                        None
+                    }
+                },
+                |n| {
+                    notified.fetch_add(n, Ordering::AcqRel);
+                },
             )
-            .expect("steered prompt result");
+            .expect("ext steered turn result");
 
-        assert!(res.steered, "expected steered=true");
-        assert_eq!(res.stop_reason, "cancelled");
+        assert_eq!(res.stop_reason, "end_turn");
+        assert_eq!(res.text, "DONE_STEERED");
+        assert_eq!(res.steered_count, 1);
+        assert_eq!(notified.load(Ordering::Acquire), 1);
+        assert!(res.deferred_steers.is_empty());
         assert!(
-            saw_tool_completed.load(Ordering::Acquire),
-            "must wait for in-flight tool batch to complete before sending session/cancel"
+            !cancel_log.exists(),
+            "native _session/steering must NEVER send session/cancel"
         );
+
+        proc.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_prompt_steering_hands_off_ownership_without_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-acp-agy-steer-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-agy-acp.sh");
+        let cancel_log = dir.join("cancel.log");
+        // Mirrors live agy acp v1.5.30 wire trace:
+        // - prompt id=3 starts tool_call (in_progress)
+        // - concurrent prompt id=4 immediately completes id=3 with end_turn + usage1,
+        //   then tool completes, streams text, and completes id=4 with end_turn + usage2.
+        let body = format!(
+            r#"#!/bin/sh
+seen_prompt=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Antigravity ACP Server","version":"1.5.30"}},"agentCapabilities":{{"loadSession":true}}}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-agy"}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      seen_prompt=$((seen_prompt + 1))
+      if [ "$seen_prompt" -eq 1 ]; then
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-agy","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"sleep","status":"in_progress"}}}}}}\n'
+      else
+        printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":100,"outputTokens":20}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-agy","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-agy","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_STEERED_OK"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":50,"outputTokens":10}}}}}}\n'
+        exit 0
+      fi
+      ;;
+    *'"method":"session/cancel"'*)
+      echo "CANCEL_CALLED" >> "{}"
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            cancel_log.display()
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let mut proc = AcpProcess::spawn(
+            script.to_str().unwrap(),
+            &[],
+            &dir,
+            PermissionPolicy::AllowAll,
+            false,
+            false,
+            false,
+        )
+        .expect("spawn mock agy-acp");
+        let init = proc
+            .initialize(ClientCapabilities::default(), Duration::from_secs(5))
+            .expect("initialize");
+        let mode = NativeSteeringMode::detect(&init, "agy");
+        assert_eq!(mode, NativeSteeringMode::ConcurrentPrompt);
+
+        let sess = proc
+            .new_session(&[], Duration::from_secs(5))
+            .expect("new_session");
+
+        let steer_ready = AtomicBool::new(false);
+        let steer_sent = AtomicBool::new(false);
+        let notified = AtomicUsize::new(0);
+
+        let res = proc
+            .run_prompt_with_steering(
+                &sess.session_id,
+                &[ContentBlock::Text {
+                    text: "run sleep".into(),
+                }],
+                Duration::from_secs(5),
+                None,
+                mode,
+                |ev| {
+                    if let AcpEvent::SessionUpdate {
+                        update: SessionUpdate::ToolCall { .. },
+                        ..
+                    } = ev
+                    {
+                        steer_ready.store(true, Ordering::Release);
+                    }
+                },
+                || {
+                    if steer_ready.load(Ordering::Acquire)
+                        && !steer_sent.swap(true, Ordering::AcqRel)
+                    {
+                        Some((
+                            vec![ContentBlock::Text {
+                                text: "also say AGY_STEERED_OK".into(),
+                            }],
+                            1,
+                        ))
+                    } else {
+                        None
+                    }
+                },
+                |n| {
+                    notified.fetch_add(n, Ordering::AcqRel);
+                },
+            )
+            .expect("concurrent prompt steered result");
+
+        assert_eq!(res.stop_reason, "end_turn");
+        assert_eq!(res.text, "AGY_STEERED_OK");
+        assert_eq!(res.steered_count, 1);
+        assert_eq!(res.superseded_usages.len(), 1);
+        assert_eq!(notified.load(Ordering::Acquire), 1);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "steering must trigger immediately at tool completion boundary"
+            !cancel_log.exists(),
+            "agy concurrent session/prompt steering must NEVER send session/cancel"
         );
 
         proc.shutdown();

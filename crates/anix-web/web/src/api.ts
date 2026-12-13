@@ -326,6 +326,7 @@ export function sendSessionPrompt(
     text: string;
     worker_id?: string | null;
     media_ids?: string[];
+    delivery?: 'queue' | 'steer';
   },
   nodeId: string | null = activeApiNodeId,
 ): Promise<{ ok: boolean }> {
@@ -336,6 +337,22 @@ export function sendSessionPrompt(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       timeoutMs: 20_000,
+    },
+  );
+}
+
+export function steerSessionQueued(
+  sessionId: string,
+  workerId?: string | null,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/steer`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(workerId ? { worker_id: workerId } : {}),
+      timeoutMs: 10_000,
     },
   );
 }

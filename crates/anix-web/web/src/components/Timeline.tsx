@@ -563,7 +563,7 @@ const TimelineRow = memo(function TimelineRow({
       return (
         <div className="anix-user-row">
           <div className="anix-user-bubble">
-            {item.steering && <div className="anix-user-steer-tag">Steered / Queued</div>}
+            {item.steering && <div className="anix-user-steer-tag">Steered</div>}
             {item.media && item.media.length > 0 && (
               <div className="anix-user-media-grid">
                 {item.media.map((m) => {

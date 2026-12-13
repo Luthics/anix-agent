@@ -730,12 +730,17 @@ impl Workbench {
                 )?;
             } else {
                 if was_busy {
-                    st.queued_steering
-                        .push(truncate_single_line(&effective_display, 64));
+                    st.queued_prompts.push(crate::workbench::QueuedPrompt {
+                        preview: truncate_single_line(&effective_display, 64),
+                        display: effective_display.clone(),
+                        media: Vec::new(),
+                        custom_notice: None,
+                    });
+                } else {
+                    self.session_mut()
+                        .timeline
+                        .push_user_message(&wid, effective_display, false);
                 }
-                self.session_mut()
-                    .timeline
-                    .push_user_message(&wid, effective_display, was_busy);
             }
         }
         Ok(())
@@ -931,8 +936,13 @@ impl Workbench {
                             format!("failed delivering `!` result to `{wid}`: {err}"),
                         )?;
                     } else if was_busy {
-                        st.queued_steering
-                            .push(truncate_single_line(&format!("! {}", res.cmd), 64));
+                        let preview = truncate_single_line(&format!("! {}", res.cmd), 64);
+                        st.queued_prompts.push(crate::workbench::QueuedPrompt {
+                            preview: preview.clone(),
+                            display: preview,
+                            media: Vec::new(),
+                            custom_notice: None,
+                        });
                     }
                 }
             }

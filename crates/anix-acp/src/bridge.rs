@@ -11,7 +11,7 @@
 //!   and `Anix-Exit-Code`) and optional `--notify` Maildir.
 //! - Appends structured JSONL observation logs (never mutating or forging an `anix` Tree WAL).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::client::{AcpProcess, ApprovalBroker, PermissionPolicy, ensure_parent};
+use crate::client::{
+    AcpProcess, ApprovalBroker, NativeSteeringMode, PermissionPolicy, ensure_parent,
+};
 use crate::maildir;
 use crate::supervisor::{Supervisor, SupervisorConfig};
 
@@ -409,6 +411,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         .and_then(|sc| sc.get("resume"))
         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
     let supports_restore = supports_load || supports_resume;
+    let steering_mode = NativeSteeringMode::detect(&init, &opts.name);
+    let supports_native_steer = steering_mode.supports_native_steer();
     let supports_image = init
         .agent_capabilities
         .get("promptCapabilities")
@@ -603,6 +607,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
             "supports_load_session": supports_restore,
+            "supports_native_steer": supports_native_steer,
             "available_commands": last_announced_commands,
             "context": latest_context,
         }),
@@ -647,9 +652,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     };
     let mut cycles_completed = 0usize;
     let mut cycle_id = 0u64;
-    let mut cycle_turns = 0u64;
-    let mut continuing_steered_cycle = false;
-    let mut carried_reply_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut pending_deferred_blocks: VecDeque<Vec<ContentBlock>> = VecDeque::new();
     let mut session_usage = TokenUsage::default();
     // Session-scoped tool card tracking prevents duplicate ghost cards across multi-turn
     // interactive tools (e.g. `ask_question` pausing in `pending` across turns).
@@ -678,212 +681,195 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             break;
         }
 
-        let batch = maildir::drain_new(&opts.inbox)
-            .map_err(|e| format!("failed polling inbox `{}`: {e}", opts.inbox.display()))?;
-        if batch.is_empty() {
-            if proc.is_exited() {
-                let msg = format!(
-                    "upstream ACP process `{}` exited unexpectedly while idle",
-                    opts.name
-                );
-                trace.emit("warning", json!({ "message": msg }));
-                if let Some(ref sup) = supervisor {
-                    sup.shutdown();
-                }
-                trace.emit("run_end", json!({ "exit_code": 1 }));
-                proc.shutdown();
-                return Ok(());
-            }
-            if continuing_steered_cycle {
-                continuing_steered_cycle = false;
-                if proc.metrics.available_commands != last_announced_commands {
-                    last_announced_commands = proc.metrics.available_commands.clone();
-                    trace.emit(
-                        "run_start",
-                        json!({
-                            "model": session_opts.active_model,
-                            "provider": provider_label,
-                            "shell": "acp",
-                            "acp_session_id": session.session_id,
-                            "available_models": session_opts.available_models,
-                            "thought_level": session_opts.active_thought_level,
-                            "thought_config_id": session_opts.thought_config_id,
-                            "available_thought_levels": session_opts.available_thought_levels,
-                            "supports_load_session": supports_restore,
-                            "available_commands": last_announced_commands,
-                            "context": latest_context,
-                        }),
-                    );
-                }
+        let prompt_blocks: Vec<ContentBlock>;
+        let mut reply_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut envelope_count = 0usize;
+        let mut prompt_chars = 0usize;
+        let mut image_count = 0usize;
 
+        if let Some(deferred) = pending_deferred_blocks.pop_front() {
+            prompt_blocks = deferred;
+            envelope_count = 1;
+        } else {
+            let batch = maildir::drain_new(&opts.inbox)
+                .map_err(|e| format!("failed polling inbox `{}`: {e}", opts.inbox.display()))?;
+            if batch.is_empty() {
+                if proc.is_exited() {
+                    let msg = format!(
+                        "upstream ACP process `{}` exited unexpectedly while idle",
+                        opts.name
+                    );
+                    trace.emit("warning", json!({ "message": msg }));
+                    if let Some(ref sup) = supervisor {
+                        sup.shutdown();
+                    }
+                    trace.emit("run_end", json!({ "exit_code": 1 }));
+                    proc.shutdown();
+                    return Ok(());
+                }
+                thread::sleep(poll);
+                continue;
+            }
+
+            let mut prompt_sections: Vec<String> = Vec::new();
+            let mut media_attachments: Vec<MediaAttachment> = Vec::new();
+            let mut saw_compact = false;
+            let mut applied_live_config = false;
+
+            for env in &batch {
+                if env
+                    .headers
+                    .control
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("set_config"))
+                {
+                    if let Ok(cfg) = serde_json::from_str::<Value>(env.body.trim()) {
+                        let req_model = cfg.get("model").and_then(Value::as_str);
+                        let req_effort = cfg.get("effort").and_then(Value::as_str);
+                        let req_mode = cfg.get("mode").and_then(Value::as_str);
+                        let _changed = apply_session_config(
+                            &mut proc,
+                            &session.session_id,
+                            &mut session_opts,
+                            req_model,
+                            req_effort,
+                            req_mode,
+                            boot_timeout,
+                            &trace,
+                            true,
+                        );
+                        // Always emit reconciled `run_start` after handling `set_config` (even on
+                        // rejection) so Host/UI immediately syncs back to the backend's actual model
+                        // and effort instead of displaying a rejected target as active.
+                        applied_live_config = true;
+                    }
+                    continue;
+                }
+                if env
+                    .headers
+                    .control
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("steer_queued"))
+                {
+                    // Stray `steer_queued` signal arriving after the previous turn already settled.
+                    continue;
+                }
+                if let Some(ref rt) = env.headers.reply_to
+                    && !rt.trim().is_empty()
+                {
+                    reply_targets.push((PathBuf::from(rt.trim()), env.headers.message_id.clone()));
+                }
+                if env
+                    .headers
+                    .control
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("compact"))
+                {
+                    saw_compact = true;
+                }
+                media_attachments.extend(env.headers.media.iter().cloned());
+                let body = env.body.trim();
+                if !body.is_empty() {
+                    let is_interactive_user = trace.is_attached()
+                        && env.headers.from.as_deref().is_some_and(|f| {
+                            f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-agent")
+                        });
+                    if let Some(ref from) = env.headers.from
+                        && !is_interactive_user
+                    {
+                        prompt_sections.push(format!("[from: {from}]\n{body}"));
+                    } else {
+                        prompt_sections.push(body.to_owned());
+                    }
+                    envelope_count += 1;
+                }
+            }
+
+            if applied_live_config || proc.metrics.available_commands != last_announced_commands {
+                last_announced_commands = proc.metrics.available_commands.clone();
                 trace.emit(
-                    "cycle_end",
+                    "run_start",
                     json!({
-                        "cycle_id": cycle_id,
-                        "source": "inbox",
-                        "reason": "steered",
-                        "exit_code": 0,
-                        "turns": cycle_turns.max(1),
-                        "session_usage": session_usage,
+                        "model": session_opts.active_model,
+                        "provider": provider_label,
+                        "shell": "acp",
+                        "acp_session_id": session.session_id,
+                        "available_models": session_opts.available_models,
+                        "thought_level": session_opts.active_thought_level,
+                        "thought_config_id": session_opts.thought_config_id,
+                        "available_thought_levels": session_opts.available_thought_levels,
+                        "supports_load_session": supports_restore,
+                        "supports_native_steer": supports_native_steer,
+                        "available_commands": last_announced_commands,
                         "context": latest_context,
                     }),
                 );
-                trace.emit("idle", json!({ "active_holds": 0 }));
-                let targets = std::mem::take(&mut carried_reply_targets);
-                deliver_replies(&opts.name, &targets, opts.notify.as_deref(), "", 0);
-                cycles_completed += 1;
-            }
-            thread::sleep(poll);
-            continue;
-        }
-
-        let mut prompt_sections: Vec<String> = Vec::new();
-        let mut media_attachments: Vec<MediaAttachment> = Vec::new();
-        let mut reply_targets: Vec<(PathBuf, Option<String>)> =
-            std::mem::take(&mut carried_reply_targets);
-        let mut saw_compact = false;
-        let mut applied_live_config = false;
-
-        for env in &batch {
-            if env
-                .headers
-                .control
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("set_config"))
-            {
-                if let Ok(cfg) = serde_json::from_str::<Value>(env.body.trim()) {
-                    let req_model = cfg.get("model").and_then(Value::as_str);
-                    let req_effort = cfg.get("effort").and_then(Value::as_str);
-                    let req_mode = cfg.get("mode").and_then(Value::as_str);
-                    let _changed = apply_session_config(
-                        &mut proc,
-                        &session.session_id,
-                        &mut session_opts,
-                        req_model,
-                        req_effort,
-                        req_mode,
-                        boot_timeout,
-                        &trace,
-                        true,
-                    );
-                    // Always emit reconciled `run_start` after handling `set_config` (even on
-                    // rejection) so Host/UI immediately syncs back to the backend's actual model
-                    // and effort instead of displaying a rejected target as active.
-                    applied_live_config = true;
-                }
-                continue;
-            }
-            if let Some(ref rt) = env.headers.reply_to
-                && !rt.trim().is_empty()
-            {
-                reply_targets.push((PathBuf::from(rt.trim()), env.headers.message_id.clone()));
-            }
-            if env
-                .headers
-                .control
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("compact"))
-            {
-                saw_compact = true;
-            }
-            media_attachments.extend(env.headers.media.iter().cloned());
-            let body = env.body.trim();
-            if !body.is_empty() {
-                let is_interactive_user = trace.is_attached()
-                    && env.headers.from.as_deref().is_some_and(|f| {
-                        f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-agent")
-                    });
-                if let Some(ref from) = env.headers.from
-                    && !is_interactive_user
-                {
-                    prompt_sections.push(format!("[from: {from}]\n{body}"));
-                } else {
-                    prompt_sections.push(body.to_owned());
-                }
-            }
-        }
-
-        if applied_live_config || proc.metrics.available_commands != last_announced_commands {
-            last_announced_commands = proc.metrics.available_commands.clone();
-            trace.emit(
-                "run_start",
-                json!({
-                    "model": session_opts.active_model,
-                    "provider": provider_label,
-                    "shell": "acp",
-                    "acp_session_id": session.session_id,
-                    "available_models": session_opts.available_models,
-                    "thought_level": session_opts.active_thought_level,
-                    "thought_config_id": session_opts.thought_config_id,
-                    "available_thought_levels": session_opts.available_thought_levels,
-                    "supports_load_session": supports_restore,
-                    "available_commands": last_announced_commands,
-                    "context": latest_context,
-                }),
-            );
-            append_log(
-                opts.log_path.as_deref(),
-                &json!({
-                    "ts": now_rfc3339(),
-                    "event": "config_updated",
-                    "peer": opts.name,
-                    "session_id": session.session_id,
-                    "model": session_opts.active_model,
-                    "thought_level": session_opts.active_thought_level,
-                    "mode": session_opts.active_mode,
-                }),
-            );
-        }
-
-        if !saw_compact && prompt_sections.is_empty() && media_attachments.is_empty() {
-            if !reply_targets.is_empty() {
-                carried_reply_targets = reply_targets;
-            }
-            continue;
-        }
-
-        let combined_prompt = if saw_compact && prompt_sections.is_empty() {
-            let has_compact_cmd = proc
-                .metrics
-                .available_commands
-                .iter()
-                .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"));
-            if has_compact_cmd {
-                "/compact".to_owned()
-            } else {
                 append_log(
                     opts.log_path.as_deref(),
                     &json!({
                         "ts": now_rfc3339(),
-                        "event": "compact_unsupported",
+                        "event": "config_updated",
                         "peer": opts.name,
                         "session_id": session.session_id,
+                        "model": session_opts.active_model,
+                        "thought_level": session_opts.active_thought_level,
+                        "mode": session_opts.active_mode,
                     }),
                 );
-                trace.emit(
-                    "warning",
-                    json!({ "message": "ACP server does not advertise `/compact`; ignored." }),
-                );
-                trace.emit("idle", json!({ "active_holds": 0 }));
-                deliver_replies(
-                    &opts.name,
-                    &reply_targets,
-                    opts.notify.as_deref(),
-                    "ACP server does not advertise a `/compact` command; ignored.",
-                    0,
-                );
-                cycles_completed += 1;
+            }
+
+            if !saw_compact && prompt_sections.is_empty() && media_attachments.is_empty() {
                 continue;
             }
-        } else {
-            prompt_sections.join("\n\n---\n\n")
-        };
 
-        let prompt_chars = combined_prompt.len();
-        let (prompt_blocks, media_warnings, image_count) =
-            build_prompt_blocks(combined_prompt, &media_attachments, supports_image);
-        for warn in media_warnings {
-            trace.emit("warning", json!({ "message": warn }));
+            let combined_prompt = if saw_compact && prompt_sections.is_empty() {
+                let has_compact_cmd = proc
+                    .metrics
+                    .available_commands
+                    .iter()
+                    .any(|c| c.trim_start_matches('/').eq_ignore_ascii_case("compact"));
+                if has_compact_cmd {
+                    "/compact".to_owned()
+                } else {
+                    append_log(
+                        opts.log_path.as_deref(),
+                        &json!({
+                            "ts": now_rfc3339(),
+                            "event": "compact_unsupported",
+                            "peer": opts.name,
+                            "session_id": session.session_id,
+                        }),
+                    );
+                    trace.emit(
+                        "warning",
+                        json!({ "message": "ACP server does not advertise `/compact`; ignored." }),
+                    );
+                    trace.emit("idle", json!({ "active_holds": 0 }));
+                    deliver_replies(
+                        &opts.name,
+                        &reply_targets,
+                        opts.notify.as_deref(),
+                        "ACP server does not advertise a `/compact` command; ignored.",
+                        0,
+                    );
+                    cycles_completed += 1;
+                    continue;
+                }
+            } else {
+                prompt_sections.join("\n\n---\n\n")
+            };
+
+            prompt_chars = combined_prompt.len();
+            let (blocks, media_warnings, img_cnt) =
+                build_prompt_blocks(combined_prompt, &media_attachments, supports_image);
+            for warn in media_warnings {
+                trace.emit("warning", json!({ "message": warn }));
+            }
+            image_count = img_cnt;
+            prompt_blocks = blocks;
+            if envelope_count == 0 {
+                envelope_count = 1;
+            }
         }
 
         if prompt_blocks.is_empty() {
@@ -895,26 +881,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         if let Some(ref sup) = supervisor {
             sup.reset_turn_budget();
         }
-        if continuing_steered_cycle {
-            continuing_steered_cycle = false;
-            cycle_turns = cycle_turns.saturating_add(1);
-            trace.emit(
-                "inbox_steered",
-                json!({
-                    "count": batch.len(),
-                }),
-            );
-        } else {
-            cycle_id = cycle_id.saturating_add(1);
-            cycle_turns = 1;
-            trace.emit(
-                "cycle_start",
-                json!({
-                    "cycle_id": cycle_id,
-                    "source": "inbox",
-                }),
-            );
-        }
+        cycle_id = cycle_id.saturating_add(1);
+        trace.emit(
+            "cycle_start",
+            json!({
+                "cycle_id": cycle_id,
+                "source": "inbox",
+            }),
+        );
         trace.emit(
             "llm_request_start",
             json!({
@@ -930,7 +904,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 "event": "prompt_submitted",
                 "peer": opts.name,
                 "session_id": session.session_id,
-                "envelope_count": batch.len(),
+                "envelope_count": envelope_count,
                 "prompt_chars": prompt_chars,
                 "image_count": image_count,
             }),
@@ -939,9 +913,12 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let log_path = opts.log_path.as_deref();
         let peer_name = &opts.name;
         let mut turn_started_tools: HashSet<String> = HashSet::new();
-        let mut in_flight_tools: HashSet<String> = HashSet::new();
-        let in_flight_count = AtomicUsize::new(0);
+        let pending_tool_count = AtomicUsize::new(pending_tools.len());
         let inbox_for_steer = opts.inbox.clone();
+        let trace_attached = trace.is_attached();
+        type ReplyTarget = (PathBuf, Option<String>);
+        let steered_reply_targets: Arc<Mutex<Vec<ReplyTarget>>> = Arc::new(Mutex::new(Vec::new()));
+        let steered_reply_targets_ref = Arc::clone(&steered_reply_targets);
 
         let mut last_usage_update_cost: Option<f64> = None;
         let turn_res = proc.run_prompt_with_steering(
@@ -949,23 +926,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             &prompt_blocks,
             turn_timeout,
             Some(&CANCEL_REQUESTED),
+            steering_mode,
             |ev| {
                 if let AcpEvent::SessionUpdate { update, .. } = ev {
                     match update {
                         SessionUpdate::AgentMessageChunk { text } => {
-                            if !in_flight_tools.is_empty() {
-                                in_flight_tools.clear();
-                                in_flight_count.store(0, Ordering::Release);
-                            }
                             if !text.is_empty() {
                                 trace.emit("text_delta", json!({ "text": text }));
                             }
                         }
                         SessionUpdate::AgentThoughtChunk { text } => {
-                            if !in_flight_tools.is_empty() {
-                                in_flight_tools.clear();
-                                in_flight_count.store(0, Ordering::Release);
-                            }
                             if !text.is_empty() {
                                 trace.emit("reasoning_delta", json!({ "text": text }));
                             }
@@ -1033,7 +1003,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            let tool_active = match status.as_deref() {
+                            match status.as_deref() {
                                 Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
@@ -1044,7 +1014,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                    false
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
@@ -1065,23 +1034,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                    false
                                 }
                                 Some(_) => {
                                     pending_tools.remove(tool_call_id);
-                                    true
                                 }
-                                None => {
-                                    !ended_tools.contains(tool_call_id)
-                                        && !pending_tools.contains(tool_call_id)
-                                }
-                            };
-                            if tool_active {
-                                in_flight_tools.insert(tool_call_id.clone());
-                            } else {
-                                in_flight_tools.remove(tool_call_id);
+                                None => {}
                             }
-                            in_flight_count.store(in_flight_tools.len(), Ordering::Release);
+                            pending_tool_count.store(pending_tools.len(), Ordering::Release);
                             append_log(
                                 log_path,
                                 &json!({
@@ -1162,7 +1121,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            let tool_active = match status.as_deref() {
+                            match status.as_deref() {
                                 Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
@@ -1173,7 +1132,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                    false
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
@@ -1194,23 +1152,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             }),
                                         );
                                     }
-                                    false
                                 }
                                 Some(_) => {
                                     pending_tools.remove(tool_call_id);
-                                    true
                                 }
-                                None => {
-                                    !ended_tools.contains(tool_call_id)
-                                        && !pending_tools.contains(tool_call_id)
-                                }
-                            };
-                            if tool_active {
-                                in_flight_tools.insert(tool_call_id.clone());
-                            } else {
-                                in_flight_tools.remove(tool_call_id);
+                                None => {}
                             }
-                            in_flight_count.store(in_flight_tools.len(), Ordering::Release);
+                            pending_tool_count.store(pending_tools.len(), Ordering::Release);
                         }
                         SessionUpdate::Plan { entries } => {
                             let steps: Vec<Value> = entries
@@ -1270,10 +1218,64 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 }
             },
             || {
-                in_flight_count.load(Ordering::Acquire) == 0
-                    && maildir::has_new_steering_prompt(&inbox_for_steer)
+                if pending_tool_count.load(Ordering::Acquire) > 0
+                    || !maildir::has_immediate_steer_signal(&inbox_for_steer)
+                {
+                    return None;
+                }
+                let Ok(envs) = maildir::drain_immediate_steers(&inbox_for_steer) else {
+                    return None;
+                };
+                if envs.is_empty() {
+                    return None;
+                }
+                let mut sections: Vec<String> = Vec::new();
+                let mut media: Vec<MediaAttachment> = Vec::new();
+                let mut count = 0usize;
+                for env in &envs {
+                    if let Some(ref rt) = env.headers.reply_to
+                        && !rt.trim().is_empty()
+                        && let Ok(mut guard) = steered_reply_targets_ref.lock()
+                    {
+                        guard.push((PathBuf::from(rt.trim()), env.headers.message_id.clone()));
+                    }
+                    media.extend(env.headers.media.iter().cloned());
+                    let body = env.body.trim();
+                    if !body.is_empty() {
+                        let is_interactive_user = trace_attached
+                            && env.headers.from.as_deref().is_some_and(|f| {
+                                f.eq_ignore_ascii_case("user")
+                                    || f.eq_ignore_ascii_case("anix-agent")
+                            });
+                        if let Some(ref from) = env.headers.from
+                            && !is_interactive_user
+                        {
+                            sections.push(format!("[from: {from}]\n{body}"));
+                        } else {
+                            sections.push(body.to_owned());
+                        }
+                        count += 1;
+                    }
+                }
+                let combined = sections.join("\n\n---\n\n");
+                let (blocks, warnings, _) = build_prompt_blocks(combined, &media, supports_image);
+                for warn in warnings {
+                    trace.emit("warning", json!({ "message": warn }));
+                }
+                if blocks.is_empty() {
+                    None
+                } else {
+                    Some((blocks, count.max(1)))
+                }
+            },
+            |steered_n| {
+                trace.emit("inbox_steered", json!({ "count": steered_n }));
             },
         );
+
+        if let Ok(mut extra_targets) = steered_reply_targets.lock() {
+            reply_targets.extend(extra_targets.drain(..));
+        }
 
         // Close non-pending tool cards started in this turn that didn't emit an explicit terminal update.
         // Tools explicitly paused in `pending` / `waiting_input` remain open until the user answers.
@@ -1297,6 +1299,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
         match turn_res {
             Ok(turn) => {
+                for raw_sup in &turn.superseded_usages {
+                    if let Some(u) = parse_acp_usage(raw_sup) {
+                        accumulate_usage(&mut session_usage, &u);
+                    }
+                }
                 let mut cycle_usage = turn.usage.as_ref().and_then(parse_acp_usage);
                 if let Some(cost_usd) = last_usage_update_cost {
                     if let Some(ref mut u) = cycle_usage {
@@ -1332,7 +1339,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "model": session_opts.active_model,
                         "session_id": session.session_id,
                         "stop_reason": turn.stop_reason,
-                        "steered": turn.steered,
+                        "steered_count": turn.steered_count,
                         "reply_chars": turn.text.len(),
                         "thought_chars": turn.thought.len(),
                         "usage": turn.usage,
@@ -1340,16 +1347,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     }),
                 );
 
-                if turn.steered
-                    && !CANCEL_REQUESTED.load(Ordering::Acquire)
-                    && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
-                {
-                    // Mid-cycle steering took effect at the turn boundary: stay busy, carry
-                    // pending `--wait` reply targets forward, and immediately dispatch the
-                    // steering message(s) on the next loop iteration.
-                    carried_reply_targets = reply_targets;
-                    continuing_steered_cycle = true;
-                    continue;
+                for deferred in turn.deferred_steers {
+                    pending_deferred_blocks.push_back(deferred);
                 }
 
                 if proc.metrics.available_commands != last_announced_commands {
@@ -1366,6 +1365,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
                             "supports_load_session": supports_restore,
+                            "supports_native_steer": supports_native_steer,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),
@@ -1379,7 +1379,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         "source": "inbox",
                         "reason": turn.stop_reason,
                         "exit_code": 0,
-                        "turns": cycle_turns.max(1),
+                        "turns": (1 + turn.steered_count) as u64,
                         "cycle_usage": cycle_usage,
                         "session_usage": session_usage,
                         "context": latest_context,
@@ -1419,6 +1419,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
                             "supports_load_session": supports_restore,
+                            "supports_native_steer": supports_native_steer,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),

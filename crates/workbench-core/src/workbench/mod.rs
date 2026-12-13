@@ -26,7 +26,7 @@ pub use elicitation::{
     ElicitationDecision, ElicitationMode, ElicitationQueue, ElicitationSummary, QueuedElicitation,
 };
 pub use runtime::{
-    ActiveToolSnapshot, RuntimeEffect, SessionRuntime, SessionSnapshot, ToolRunState,
+    ActiveToolSnapshot, QueuedPrompt, RuntimeEffect, SessionRuntime, SessionSnapshot, ToolRunState,
     TurnTpsTracker, WorkerEventOutcome, WorkerRuntime, WorkerSnapshot,
     apply_live_llm_response_stats, reconcile_cycle_end_turns,
 };

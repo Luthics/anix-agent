@@ -41,10 +41,33 @@ pub fn has_new(dir: &Path) -> bool {
     })
 }
 
-/// Non-consuming check for whether `<dir>/new/` holds a pending prompt/steering message
-/// (ignoring pure `Anix-Control: set_config` hot-switch envelopes so changing model/effort
-/// mid-turn does not unexpectedly cancel an in-flight turn).
-pub fn has_new_steering_prompt(dir: &Path) -> bool {
+fn is_config_control(env: &MaildirEnvelope) -> bool {
+    env.headers
+        .control
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("set_config"))
+}
+
+fn is_steer_queued_control(env: &MaildirEnvelope) -> bool {
+    env.headers
+        .control
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("steer_queued"))
+}
+
+fn is_explicit_steer_delivery(env: &MaildirEnvelope) -> bool {
+    env.headers
+        .extra
+        .get("delivery")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("steer"))
+}
+
+/// Non-consuming check for whether `<dir>/new/` requests immediate mid-turn native steering.
+///
+/// Normal queued prompts (no `Anix-X-Delivery: steer` and no `Anix-Control: steer_queued`)
+/// return `false` so they wait peacefully for the current turn to complete without disturbing
+/// in-flight work.
+pub fn has_immediate_steer_signal(dir: &Path) -> bool {
     let new_dir = dir.join("new");
     let Ok(entries) = fs::read_dir(&new_dir) else {
         return false;
@@ -60,20 +83,62 @@ pub fn has_new_steering_prompt(dir: &Path) -> bool {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&p) else {
-            return true;
+            continue;
         };
         let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
         let env = MaildirEnvelope::parse(&raw, fname);
-        let is_config_only = env
-            .headers
-            .control
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("set_config"));
-        if !is_config_only {
+        if is_steer_queued_control(&env)
+            || (!is_config_control(&env) && is_explicit_steer_delivery(&env))
+        {
             return true;
         }
     }
     false
+}
+
+/// Claim all pending non-config prompts (and consume any `Anix-Control: steer_queued` signal)
+/// from `<dir>/new/` into `<dir>/cur/` in FIFO order when immediate steering is requested.
+///
+/// Pure `set_config` envelopes remain untouched in `<dir>/new/` so live config updates apply
+/// cleanly at the next cycle boundary.
+pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
+    let new_dir = dir.join("new");
+    let cur_dir = dir.join("cur");
+    if !new_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&new_dir)?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    entries.sort();
+
+    let mut out = Vec::new();
+    for src in entries {
+        let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&src) else {
+            continue;
+        };
+        let parsed = MaildirEnvelope::parse(&raw, &fname);
+        if is_config_control(&parsed) {
+            continue;
+        }
+        let dst = cur_dir.join(&fname);
+        if fs::rename(&src, &dst).is_err() {
+            continue;
+        }
+        if !is_steer_queued_control(&parsed) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
 }
 
 /// Claim and parse all currently pending files in `<dir>/new/` (sorted lexicographically),
@@ -146,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn has_new_steering_prompt_ignores_set_config_envelopes() {
+    fn immediate_steer_ignores_queued_and_config_envelopes_until_explicit_steer() {
         let dir =
             std::env::temp_dir().join(format!("anix-maildir-cfg-{}", Uuid::new_v4().simple()));
         ensure_maildir(&dir).unwrap();
@@ -161,17 +226,55 @@ mod tests {
         };
         deliver(&dir, &cfg).unwrap();
         assert!(has_new(&dir));
-        assert!(!has_new_steering_prompt(&dir));
+        assert!(!has_immediate_steer_signal(&dir));
 
-        let prompt = MaildirEnvelope {
+        // Normal queued prompt must NOT trigger immediate steering.
+        let queued = MaildirEnvelope {
             headers: MaildirHeaders {
                 from: Some("user".into()),
+                extra: [("delivery".into(), "queue".into())].into_iter().collect(),
                 ..Default::default()
             },
-            body: "steer now".into(),
+            body: "wait for next turn".into(),
         };
-        deliver(&dir, &prompt).unwrap();
-        assert!(has_new_steering_prompt(&dir));
+        deliver(&dir, &queued).unwrap();
+        assert!(!has_immediate_steer_signal(&dir));
+
+        // Promoting via `Anix-Control: steer_queued` triggers drain and leaves `set_config` intact.
+        let promote = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("anix-agent".into()),
+                control: Some("steer_queued".into()),
+                ..Default::default()
+            },
+            body: String::new(),
+        };
+        deliver(&dir, &promote).unwrap();
+        assert!(has_immediate_steer_signal(&dir));
+
+        let drained = drain_immediate_steers(&dir).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].body.trim(), "wait for next turn");
+        assert!(!has_immediate_steer_signal(&dir));
+        // `set_config` envelope must still be waiting in `new/` for the next cycle boundary.
+        let remaining = drain_new(&dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].headers.control.as_deref(), Some("set_config"));
+
+        // Direct `Anix-X-Delivery: steer` prompt also triggers immediate steering.
+        let direct = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("user".into()),
+                extra: [("delivery".into(), "steer".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            body: "steer right now".into(),
+        };
+        deliver(&dir, &direct).unwrap();
+        assert!(has_immediate_steer_signal(&dir));
+        let drained2 = drain_immediate_steers(&dir).unwrap();
+        assert_eq!(drained2.len(), 1);
+        assert_eq!(drained2[0].body.trim(), "steer right now");
 
         let _ = fs::remove_dir_all(&dir);
     }

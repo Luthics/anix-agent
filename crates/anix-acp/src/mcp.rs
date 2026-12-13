@@ -142,7 +142,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "delegate",
-            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as a first-class Anix Workbench session visible in WebUI, CLI, and Hive topology. Supports local or remote Hive `node`. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
+            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Supports local or remote Hive `node`. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -203,7 +203,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), resuming its exact conversation history and workspace. Waits up to `wait_s` seconds (default 45s).",
+            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), resuming its exact conversation history and workspace. If the subagent is still running, messages safely queue for its next turn without cancelling it (or pass `steer: true` to use native non-cancelling mid-turn steering when supported). Waits up to `wait_s` seconds (default 45s).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,6 +214,10 @@ fn tool_definitions() -> Value {
                     "message": {
                         "type": "string",
                         "description": "Follow-up instruction or question for the subagent."
+                    },
+                    "steer": {
+                        "type": "boolean",
+                        "description": "Optional: when true and the subagent is busy, deliver immediately via native lossless mid-turn steering instead of queuing for the next turn (default false)."
                     },
                     "wait_s": {
                         "type": "integer",
@@ -575,12 +579,14 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .and_then(Value::as_u64)
                 .unwrap_or(45)
                 .clamp(1, 120);
+            let steer = args.get("steer").and_then(Value::as_bool).unwrap_or(false);
             let (node, sid) = parse_node_target(raw_id);
             let prefix = daemon_node_prefix(node);
             let path = format!("{prefix}/api/sessions/{sid}/send");
             let payload = json!({
                 "text": message,
                 "wait_s": wait_s,
+                "delivery": if steer { "steer" } else { "queue" },
             })
             .to_string();
             let (status, resp_body) =

@@ -77,6 +77,9 @@ pub struct WorkerSnapshot {
     pub active_tools: Vec<ActiveToolSnapshot>,
     pub plan_steps: Vec<PlanStep>,
     pub queued_steering_count: usize,
+    /// Preview lines of messages currently queued (awaiting next turn or `Send now` promotion).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_messages: Vec<String>,
     pub active_holds_count: usize,
     pub active_subagents_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -326,6 +329,17 @@ pub struct UploadedMediaDto {
     pub url: String,
 }
 
+/// Delivery semantics when submitting a user prompt while a worker is busy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// Queue safely until the current turn finishes naturally (default; never cancels in-flight work).
+    #[default]
+    Queue,
+    /// Inject immediately into the active turn via the backend's native non-cancelling steering channel.
+    Steer,
+}
+
 /// Typed commands sent by WebUI / Desktop clients over WebSocket (`/ws`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -343,7 +357,7 @@ pub enum ClientCommand {
         #[serde(default)]
         slim: bool,
     },
-    /// Send a user prompt (or steering prompt if busy) to the focused or target worker.
+    /// Send a user prompt (queued by default when busy, or steered via native channel when `delivery=Steer`).
     SendPrompt {
         session_id: String,
         #[serde(default)]
@@ -354,6 +368,14 @@ pub enum ClientCommand {
         /// Optional local `(mime, path)` attachments forwarded by same-machine attached TUIs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         local_media: Vec<(String, PathBuf)>,
+        #[serde(default)]
+        delivery: PromptDelivery,
+    },
+    /// Promote already-queued inbox messages on a busy worker to immediate native steering (`Send now` / `Alt+M`).
+    SteerQueued {
+        session_id: String,
+        #[serde(default)]
+        worker_id: Option<String>,
     },
     /// Interrupt the busy worker (`SIGINT`).
     Interrupt {

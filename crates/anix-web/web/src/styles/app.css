@@ -2548,6 +2548,99 @@ a:hover {
   gap: 8px;
 }
 
+.anix-queued-tray {
+  width: 100%;
+  max-width: calc(var(--anix-composer-card-max-width) - 24px);
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.anix-queued-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.anix-queued-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.anix-queued-caret {
+  flex: none;
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.anix-queued-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-queued-steer-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--ds-transition-duration-fast) var(--ds-ease-in-out),
+    border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.anix-queued-steer-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.anix-queued-steer-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.anix-queued-kbd {
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  padding: 0 3px;
+  border-radius: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.anix-queued-badge {
+  flex: none;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .anix-queued-kbd {
+    display: none;
+  }
+}
+
 .anix-composer-card {
   position: relative;
   width: 100%;

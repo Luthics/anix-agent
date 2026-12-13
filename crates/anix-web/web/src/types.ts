@@ -1,5 +1,7 @@
 export type ApprovalPolicy = 'ask' | 'auto' | 'plan';
 
+export type PromptDelivery = 'queue' | 'steer';
+
 export type NoticeSeverity = 'info' | 'success' | 'muted' | 'warning' | 'error' | 'accent';
 
 export type DeltaField = 'reasoning' | 'assistant_text';
@@ -38,6 +40,7 @@ export interface BackendCapabilities {
   effort?: EffortControlSpec | null;
   external_session_id?: string | null;
   supports_load_session?: boolean;
+  supports_native_steer?: boolean;
   available_commands?: string[];
 }
 
@@ -83,6 +86,7 @@ export interface WorkerSnapshot {
   active_tools: ActiveToolSnapshot[];
   plan_steps: PlanStep[];
   queued_steering_count: number;
+  queued_messages?: string[];
   active_holds_count: number;
   active_subagents_count: number;
   active_subagents?: ActiveSubagentSnapshot[];
@@ -398,7 +402,15 @@ export type ClientCommand =
       limit_items?: number;
       slim?: boolean;
     }
-  | { type: 'send_prompt'; session_id: string; worker_id?: string; text: string; media_ids?: string[] }
+  | {
+      type: 'send_prompt';
+      session_id: string;
+      worker_id?: string;
+      text: string;
+      media_ids?: string[];
+      delivery?: PromptDelivery;
+    }
+  | { type: 'steer_queued'; session_id: string; worker_id?: string }
   | { type: 'interrupt'; session_id: string; worker_id?: string }
   | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
   | {
