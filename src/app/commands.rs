@@ -719,27 +719,33 @@ impl Workbench {
             if st.busy_since.is_none() {
                 st.busy_since = Some(Instant::now());
             }
-            if let Err(err) = st.handle.send_prompt_with_media(&payload, "user", &media) {
-                if is_remote {
-                    self.local_submitted_prompts.pop_back();
+            match st.handle.send_prompt_with_media(&payload, "user", &media) {
+                Err(err) => {
+                    if is_remote {
+                        self.local_submitted_prompts.pop_back();
+                    }
+                    self.push_notice(
+                        terminal,
+                        Color::Red,
+                        format!("failed delivering prompt to `{wid}`: {err}"),
+                    )?;
                 }
-                self.push_notice(
-                    terminal,
-                    Color::Red,
-                    format!("failed delivering prompt to `{wid}`: {err}"),
-                )?;
-            } else {
-                if was_busy {
-                    st.queued_prompts.push(crate::workbench::QueuedPrompt {
-                        preview: truncate_single_line(&effective_display, 64),
-                        display: effective_display.clone(),
-                        media: Vec::new(),
-                        custom_notice: None,
-                    });
-                } else {
-                    self.session_mut()
-                        .timeline
-                        .push_user_message(&wid, effective_display, false);
+                Ok(msg_id) => {
+                    if was_busy {
+                        st.queued_prompts.push(crate::workbench::QueuedPrompt {
+                            id: msg_id,
+                            preview: truncate_single_line(&effective_display, 64),
+                            display: effective_display.clone(),
+                            media: Vec::new(),
+                            custom_notice: None,
+                        });
+                    } else {
+                        self.session_mut().timeline.push_user_message(
+                            &wid,
+                            effective_display,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -929,20 +935,25 @@ impl Workbench {
                         "I ran `{}` directly in the terminal:\n\n{}",
                         res.cmd, formatted_block
                     );
-                    if let Err(err) = st.handle.send_prompt(&prompt, "user_bang") {
-                        self.push_notice(
-                            terminal,
-                            Color::Red,
-                            format!("failed delivering `!` result to `{wid}`: {err}"),
-                        )?;
-                    } else if was_busy {
-                        let preview = truncate_single_line(&format!("! {}", res.cmd), 64);
-                        st.queued_prompts.push(crate::workbench::QueuedPrompt {
-                            preview: preview.clone(),
-                            display: preview,
-                            media: Vec::new(),
-                            custom_notice: None,
-                        });
+                    match st.handle.send_prompt(&prompt, "user_bang") {
+                        Err(err) => {
+                            self.push_notice(
+                                terminal,
+                                Color::Red,
+                                format!("failed delivering `!` result to `{wid}`: {err}"),
+                            )?;
+                        }
+                        Ok(msg_id) if was_busy => {
+                            let preview = truncate_single_line(&format!("! {}", res.cmd), 64);
+                            st.queued_prompts.push(crate::workbench::QueuedPrompt {
+                                id: msg_id,
+                                preview: preview.clone(),
+                                display: preview,
+                                media: Vec::new(),
+                                custom_notice: None,
+                            });
+                        }
+                        Ok(_) => {}
                     }
                 }
             }

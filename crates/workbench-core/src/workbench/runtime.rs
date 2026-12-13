@@ -357,6 +357,7 @@ pub fn reconcile_cycle_end_turns(
 /// (`InboxSteered`) or natural next-turn pickup (`CycleStart`).
 #[derive(Debug, Clone)]
 pub struct QueuedPrompt {
+    pub id: String,
     pub preview: String,
     pub display: String,
     pub media: Vec<workbench_proto::TimelineMedia>,
@@ -506,10 +507,13 @@ impl WorkerRuntime {
                 .collect(),
             plan_steps: self.plan_steps.clone(),
             queued_steering_count: self.queued_prompts.len(),
-            queued_messages: self
+            queued_prompts: self
                 .queued_prompts
                 .iter()
-                .map(|q| q.preview.clone())
+                .map(|q| workbench_proto::QueuedPromptSnapshot {
+                    id: q.id.clone(),
+                    text: q.display.clone(),
+                })
                 .collect(),
             active_holds_count: self.handle.holds.len(),
             active_subagents_count: self.active_subagents.len(),
@@ -1271,11 +1275,32 @@ impl SessionRuntime {
                     });
                 }
             }
-            WorkerEvent::InboxSteered { worker_id, count } => {
+            WorkerEvent::InboxSteered {
+                worker_id,
+                count,
+                message_ids,
+            } => {
                 let steered_items: Vec<QueuedPrompt> = self
                     .workers
                     .get_mut(&worker_id)
                     .map(|st| {
+                        if !message_ids.is_empty() {
+                            let id_set: std::collections::BTreeSet<&str> =
+                                message_ids.iter().map(String::as_str).collect();
+                            let mut taken = Vec::new();
+                            let mut kept = Vec::with_capacity(st.queued_prompts.len());
+                            for item in std::mem::take(&mut st.queued_prompts) {
+                                if id_set.contains(item.id.as_str()) {
+                                    taken.push(item);
+                                } else {
+                                    kept.push(item);
+                                }
+                            }
+                            st.queued_prompts = kept;
+                            if !taken.is_empty() {
+                                return taken;
+                            }
+                        }
                         let drop_n = (count as usize).min(st.queued_prompts.len());
                         st.queued_prompts.drain(0..drop_n).collect()
                     })
@@ -2181,6 +2206,7 @@ mod tests {
                 event: WorkerEvent::InboxSteered {
                     worker_id: "main".into(),
                     count: 1,
+                    message_ids: Vec::new(),
                 },
             },
             Instant::now(),
@@ -2204,33 +2230,44 @@ mod tests {
     fn queued_prompt_commits_on_inbox_steered_in_order() {
         let mut sess = make_test_session(Some("orig-uuid-1234"));
         sess.timeline.push_text_delta("main", "working on step 1");
-        sess.workers
-            .get_mut("main")
-            .unwrap()
-            .queued_prompts
-            .push(QueuedPrompt {
-                preview: "steer now".into(),
-                display: "steer now".into(),
-                media: Vec::new(),
-                custom_notice: None,
-            });
+        let w = sess.workers.get_mut("main").unwrap();
+        w.queued_prompts.push(QueuedPrompt {
+            id: "ui_1".into(),
+            preview: "first".into(),
+            display: "first".into(),
+            media: Vec::new(),
+            custom_notice: None,
+        });
+        w.queued_prompts.push(QueuedPrompt {
+            id: "ui_2".into(),
+            preview: "steer now".into(),
+            display: "steer now".into(),
+            media: Vec::new(),
+            custom_notice: None,
+        });
         assert_eq!(
-            sess.workers_snapshot(Instant::now())[0].queued_messages,
-            vec!["steer now".to_owned()]
+            sess.workers_snapshot(Instant::now())[0]
+                .queued_prompts
+                .len(),
+            2
         );
 
+        // Targeted steer of `ui_2` commits ONLY `ui_2` and preserves `ui_1` in the queue.
         let out = sess.apply_worker_event(
             WorkerMessage {
                 instance_id: 1,
                 event: WorkerEvent::InboxSteered {
                     worker_id: "main".into(),
                     count: 1,
+                    message_ids: vec!["ui_2".into()],
                 },
             },
             Instant::now(),
         );
         assert!(out.accepted);
-        assert!(sess.workers.get("main").unwrap().queued_prompts.is_empty());
+        let remaining = &sess.workers.get("main").unwrap().queued_prompts;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "ui_1");
         sess.timeline.push_text_delta("main", "steered reply");
 
         assert_eq!(sess.timeline.items().len(), 4);
@@ -2257,6 +2294,7 @@ mod tests {
             .unwrap()
             .queued_prompts
             .push(QueuedPrompt {
+                id: "ui_hi2".into(),
                 preview: "hi2".into(),
                 display: "hi2".into(),
                 media: Vec::new(),

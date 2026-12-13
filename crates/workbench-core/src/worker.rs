@@ -99,6 +99,7 @@ pub enum WorkerEvent {
     InboxSteered {
         worker_id: String,
         count: u64,
+        message_ids: Vec<String>,
     },
     LlmRequestStart {
         worker_id: String,
@@ -768,14 +769,20 @@ impl WorkerHandle {
         self.send_prompt_with_reply_and_media(text, from, None, media, delivery)
     }
 
-    /// Promote pending queued prompts in this worker's inbox to immediate native steering.
-    pub fn send_steer_queued(&mut self) -> io::Result<()> {
+    /// Promote pending queued prompt(s) in this worker's inbox to immediate native steering.
+    /// When `message_id` is `Some`, steers only that specific queued message; when `None`, steers all queued messages.
+    pub fn send_steer_queued(&mut self, message_id: Option<&str>) -> io::Result<()> {
+        let target_id = message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(remote) = &self.remote {
             remote
                 .client
                 .send(&ClientCommand::SteerQueued {
                     session_id: remote.session_id.clone(),
                     worker_id: Some(self.spec.id.clone()),
+                    message_id: target_id,
                 })
                 .map_err(|e| io::Error::other(format!("host daemon steer_queued failed: {e}")))?;
             return Ok(());
@@ -787,9 +794,68 @@ impl WorkerHandle {
                 control: Some("steer_queued".into()),
                 ..Default::default()
             },
-            body: String::new(),
+            body: target_id.unwrap_or_default(),
         };
         deliver_maildir_raw(&self.spec.inbox_dir, &env.format()).map(|_| ())
+    }
+
+    /// Remove ONE specific unread queued prompt from `<inbox>/new/` by its `Anix-Message-Id`.
+    pub fn remove_queued_inbox_prompt(&self, message_id: &str) -> bool {
+        let target = message_id.trim();
+        if self.remote.is_some() || target.is_empty() {
+            return false;
+        }
+        let new_dir = self.spec.inbox_dir.join("new");
+        let Ok(entries) = std::fs::read_dir(&new_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let matches = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
+                raw.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("anix-message-id:")
+                        && l["anix-message-id:".len()..].trim() == target
+                })
+            });
+            if matches && std::fs::remove_file(&path).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove unread prompt envelopes (and stray `steer_queued` controls) from `<inbox>/new/`
+    /// when stopping an active turn, while preserving `Anix-Control: set_config`.
+    pub fn discard_queued_inbox_prompts(&self) -> usize {
+        if self.remote.is_some() {
+            return 0;
+        }
+        let new_dir = self.spec.inbox_dir.join("new");
+        let Ok(entries) = std::fs::read_dir(&new_dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let keep_control = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
+                raw.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("anix-control:")
+                        && lower["anix-control:".len()..].trim() == "set_config"
+                })
+            });
+            if !keep_control && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Deliver a prompt with an optional `Anix-Reply-To` Maildir path.
@@ -1181,6 +1247,18 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
         "inbox_steered" => Some(WorkerEvent::InboxSteered {
             worker_id: wid,
             count: f.get("count").and_then(Value::as_u64).unwrap_or(1),
+            message_ids: f
+                .get("message_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }),
         "llm_request_start" => Some(WorkerEvent::LlmRequestStart { worker_id: wid }),
         "llm_response" => Some(WorkerEvent::LlmResponse {

@@ -18,9 +18,9 @@ pub use paths::{
 pub use protocol::{
     ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,
     CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto,
-    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, ServerEvent,
-    SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
-    WorkerSnapshot,
+    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, QueuedPromptSnapshot,
+    ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
+    WalTreeResponse, WorkerSnapshot,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,

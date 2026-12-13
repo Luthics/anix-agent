@@ -343,6 +343,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/read", post(api_mark_session_read))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
         .route("/api/sessions/{id}/steer", post(api_steer_session_queued))
+        .route(
+            "/api/sessions/{id}/queue/cancel",
+            post(api_cancel_session_queued),
+        )
         .route("/api/sessions/{id}/status", get(api_session_status))
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
@@ -2941,6 +2945,15 @@ struct SendSessionMessageRequest {
 struct SteerSessionRequest {
     #[serde(default)]
     worker_id: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelQueuedRequest {
+    #[serde(default)]
+    worker_id: Option<String>,
+    message_id: String,
 }
 
 const MAX_CROSS_SESSION_HOPS: u8 = 2;
@@ -3225,12 +3238,52 @@ async fn api_steer_session_queued(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let worker_id = body.and_then(|Json(req)| req.worker_id);
+    let req = body.map(|Json(r)| r).unwrap_or_default();
     let engine = state.engine.clone();
     let sid = id.clone();
     let cmd = ClientCommand::SteerQueued {
         session_id: id,
-        worker_id,
+        worker_id: req.worker_id,
+        message_id: req.message_id,
+    };
+    match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
+        Ok(Ok(_)) => Json(serde_json::json!({
+            "ok": true,
+            "session_id": sid,
+        }))
+        .into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_cancel_session_queued(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<CancelQueuedRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if req.message_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "message_id must not be empty" })),
+        )
+            .into_response();
+    }
+    let engine = state.engine.clone();
+    let sid = id.clone();
+    let cmd = ClientCommand::CancelQueued {
+        session_id: id,
+        worker_id: req.worker_id,
+        message_id: req.message_id,
     };
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
         Ok(Ok(_)) => Json(serde_json::json!({

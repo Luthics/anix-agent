@@ -38,6 +38,12 @@ pub struct ActiveToolSnapshot {
 
 /// Serializable snapshot of a running sub-agent (`asub` or legacy supervisor) for WebUI / Desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptSnapshot {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSubagentSnapshot {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,9 +83,10 @@ pub struct WorkerSnapshot {
     pub active_tools: Vec<ActiveToolSnapshot>,
     pub plan_steps: Vec<PlanStep>,
     pub queued_steering_count: usize,
-    /// Preview lines of messages currently queued (awaiting next turn or `Send now` promotion).
+    /// Full text + message ID of messages currently queued (in FIFO order), displayed in the
+    /// unified Queue Drawer and restored back into the composer draft if the user clicks Stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub queued_messages: Vec<String>,
+    pub queued_prompts: Vec<QueuedPromptSnapshot>,
     pub active_holds_count: usize,
     pub active_subagents_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -371,11 +378,21 @@ pub enum ClientCommand {
         #[serde(default)]
         delivery: PromptDelivery,
     },
-    /// Promote already-queued inbox messages on a busy worker to immediate native steering (`Send now` / `Alt+M`).
+    /// Promote queued inbox message(s) on a busy worker to immediate native steering (`Steer` / `Alt+M`).
+    /// When `message_id` is `Some`, steers only that specific queued message; when `None`, steers all queued messages in FIFO order.
     SteerQueued {
         session_id: String,
         #[serde(default)]
         worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// Remove a specific pending queued message from a busy worker's inbox (delete or edit back to input).
+    CancelQueued {
+        session_id: String,
+        #[serde(default)]
+        worker_id: Option<String>,
+        message_id: String,
     },
     /// Interrupt the busy worker (`SIGINT`).
     Interrupt {

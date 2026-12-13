@@ -9,6 +9,7 @@ import {
   fetchSessions,
   fetchTimelineItem,
   markSessionRead,
+  cancelSessionQueued,
   sendSessionPrompt,
   steerSessionQueued,
   setActiveApiNode,
@@ -687,10 +688,10 @@ export function useWorkbench(
   );
 
   const steerQueued = useCallback(
-    async (sessionId: string, workerId?: string): Promise<boolean> => {
+    async (sessionId: string, workerId?: string, messageId?: string): Promise<boolean> => {
       const targetNode = activeNodeIdRef.current;
       try {
-        await steerSessionQueued(sessionId, workerId ?? null, targetNode);
+        await steerSessionQueued(sessionId, workerId ?? null, messageId ?? null, targetNode);
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && targetNode === null) {
@@ -698,6 +699,25 @@ export function useWorkbench(
           return false;
         }
         const msg = err instanceof Error ? err.message : 'Failed to steer queued message';
+        pushToast(msg, 'error');
+        return false;
+      }
+    },
+    [pushToast],
+  );
+
+  const cancelQueued = useCallback(
+    async (sessionId: string, messageId: string, workerId?: string): Promise<boolean> => {
+      const targetNode = activeNodeIdRef.current;
+      try {
+        await cancelSessionQueued(sessionId, messageId, workerId ?? null, targetNode);
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && targetNode === null) {
+          setAuthRequired(true);
+          return false;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to remove queued message';
         pushToast(msg, 'error');
         return false;
       }
@@ -1357,6 +1377,7 @@ export function useWorkbench(
     sendCommand,
     sendPrompt,
     steerQueued,
+    cancelQueued,
     selectSession,
     markRead,
     loadEarlierHistory,

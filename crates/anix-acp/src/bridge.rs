@@ -1231,8 +1231,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 }
                 let mut sections: Vec<String> = Vec::new();
                 let mut media: Vec<MediaAttachment> = Vec::new();
+                let mut steered_ids: Vec<String> = Vec::new();
                 let mut count = 0usize;
                 for env in &envs {
+                    if let Some(ref mid) = env.headers.message_id
+                        && !mid.trim().is_empty()
+                    {
+                        steered_ids.push(mid.trim().to_owned());
+                    }
                     if let Some(ref rt) = env.headers.reply_to
                         && !rt.trim().is_empty()
                         && let Ok(mut guard) = steered_reply_targets_ref.lock()
@@ -1265,11 +1271,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 if blocks.is_empty() {
                     None
                 } else {
-                    Some((blocks, count.max(1)))
+                    Some((blocks, count.max(1), steered_ids))
                 }
             },
-            |steered_n| {
-                trace.emit("inbox_steered", json!({ "count": steered_n }));
+            |steered_n, steered_ids| {
+                trace.emit(
+                    "inbox_steered",
+                    json!({ "count": steered_n, "message_ids": steered_ids }),
+                );
             },
         );
 

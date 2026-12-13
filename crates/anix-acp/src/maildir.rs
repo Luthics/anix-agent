@@ -96,11 +96,14 @@ pub fn has_immediate_steer_signal(dir: &Path) -> bool {
     false
 }
 
-/// Claim all pending non-config prompts (and consume any `Anix-Control: steer_queued` signal)
-/// from `<dir>/new/` into `<dir>/cur/` in FIFO order when immediate steering is requested.
+/// Claim pending non-config prompts requested for immediate steering (and consume any
+/// `Anix-Control: steer_queued` signals) from `<dir>/new/` into `<dir>/cur/` in FIFO order.
 ///
-/// Pure `set_config` envelopes remain untouched in `<dir>/new/` so live config updates apply
-/// cleanly at the next cycle boundary.
+/// - If `Anix-Control: steer_queued` carries specific target message ID(s) in its body (and no
+///   wildcard empty `steer_queued` or direct `Anix-X-Delivery: steer` envelope is present), ONLY
+///   those matching queued prompt(s) are claimed — sibling queued prompts remain untouched in `new/`.
+/// - Otherwise all pending non-config prompts are claimed in FIFO order.
+/// - Pure `set_config` envelopes always remain untouched in `<dir>/new/`.
 pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
     let new_dir = dir.join("new");
     let cur_dir = dir.join("cur");
@@ -118,7 +121,11 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
         .collect();
     entries.sort();
 
-    let mut out = Vec::new();
+    let mut parsed_entries: Vec<(PathBuf, String, MaildirEnvelope)> =
+        Vec::with_capacity(entries.len());
+    let mut target_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut wildcard_steer = false;
+
     for src in entries {
         let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
@@ -130,11 +137,48 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
         if is_config_control(&parsed) {
             continue;
         }
+        if is_steer_queued_control(&parsed) {
+            let ids: Vec<String> = parsed
+                .body
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if ids.is_empty() {
+                wildcard_steer = true;
+            } else {
+                target_ids.extend(ids);
+            }
+        } else if is_explicit_steer_delivery(&parsed) {
+            wildcard_steer = true;
+        }
+        parsed_entries.push((src, fname, parsed));
+    }
+
+    let targeted_only = !wildcard_steer && !target_ids.is_empty();
+    let mut out = Vec::new();
+    for (src, fname, parsed) in parsed_entries {
+        let is_ctrl = is_steer_queued_control(&parsed);
+        let should_claim = if is_ctrl {
+            true
+        } else if targeted_only {
+            parsed
+                .headers
+                .message_id
+                .as_deref()
+                .is_some_and(|id| target_ids.contains(id.trim()))
+        } else {
+            true
+        };
+        if !should_claim {
+            continue;
+        }
         let dst = cur_dir.join(&fname);
         if fs::rename(&src, &dst).is_err() {
             continue;
         }
-        if !is_steer_queued_control(&parsed) {
+        if !is_ctrl {
             out.push(parsed);
         }
     }
@@ -275,6 +319,44 @@ mod tests {
         let drained2 = drain_immediate_steers(&dir).unwrap();
         assert_eq!(drained2.len(), 1);
         assert_eq!(drained2[0].body.trim(), "steer right now");
+
+        // Targeted `steer_queued` with a specific `message_id` claims ONLY that prompt and leaves siblings queued.
+        let q1 = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("ui_q1".into()),
+                extra: [("delivery".into(), "queue".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            body: "first queued".into(),
+        };
+        let q2 = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("ui_q2".into()),
+                extra: [("delivery".into(), "queue".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            body: "second queued".into(),
+        };
+        let target_ctl = MaildirEnvelope {
+            headers: MaildirHeaders {
+                control: Some("steer_queued".into()),
+                ..Default::default()
+            },
+            body: "ui_q2".into(),
+        };
+        deliver(&dir, &q1).unwrap();
+        deliver(&dir, &q2).unwrap();
+        deliver(&dir, &target_ctl).unwrap();
+
+        assert!(has_immediate_steer_signal(&dir));
+        let targeted = drain_immediate_steers(&dir).unwrap();
+        assert_eq!(targeted.len(), 1);
+        assert_eq!(targeted[0].headers.message_id.as_deref(), Some("ui_q2"));
+        assert!(!has_immediate_steer_signal(&dir));
+        // Sibling `ui_q1` must still be waiting safely in `new/`.
+        let remaining = drain_new(&dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].headers.message_id.as_deref(), Some("ui_q1"));
 
         let _ = fs::remove_dir_all(&dir);
     }

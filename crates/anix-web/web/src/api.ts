@@ -344,14 +344,37 @@ export function sendSessionPrompt(
 export function steerSessionQueued(
   sessionId: string,
   workerId?: string | null,
+  messageId?: string | null,
   nodeId: string | null = activeApiNodeId,
 ): Promise<{ ok: boolean }> {
+  const payload: { worker_id?: string; message_id?: string } = {};
+  if (workerId) payload.worker_id = workerId;
+  if (messageId) payload.message_id = messageId;
   return requestJson<{ ok: boolean }>(
     `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/steer`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(workerId ? { worker_id: workerId } : {}),
+      body: JSON.stringify(payload),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function cancelSessionQueued(
+  sessionId: string,
+  messageId: string,
+  workerId?: string | null,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean }> {
+  const payload: { message_id: string; worker_id?: string } = { message_id: messageId };
+  if (workerId) payload.worker_id = workerId;
+  return requestJson<{ ok: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/queue/cancel`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       timeoutMs: 10_000,
     },
   );

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  CornerDownRight,
   Database,
   FileText,
   Folder,
@@ -10,11 +11,12 @@ import {
   Loader2,
   MoreHorizontal,
   Network,
+  Pencil,
   Plus,
   Shield,
   Terminal,
+  Trash2,
   X,
-  Zap,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
@@ -31,6 +33,7 @@ import type {
   GlobalMeshNode,
   HostInfo,
   PromptDelivery,
+  QueuedPromptSnapshot,
   SessionSnapshot,
   UploadedMediaDto,
 } from '../types';
@@ -54,7 +57,8 @@ interface ComposerProps {
     mediaIds: string[],
     delivery?: PromptDelivery,
   ) => Promise<boolean> | boolean;
-  onSteerQueued?: () => Promise<boolean> | boolean;
+  onSteerQueued?: (messageId?: string) => Promise<boolean> | boolean;
+  onCancelQueued?: (messageId: string) => Promise<boolean> | boolean;
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
@@ -70,6 +74,27 @@ const POLICY_LABELS: Record<ApprovalPolicy, string> = {
 };
 
 const POLICIES: ApprovalPolicy[] = ['ask', 'auto', 'plan'];
+
+function QueueItemIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      className="anix-queue-icon"
+    >
+      <path
+        d="M3 3.5H11.5M3 6.75H8.5M3.5 9.25V11.25C3.5 11.8023 3.94772 12.25 4.5 12.25H12.5M10.25 10L12.5 12.25L10.25 14.5"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 function ContextRingSvg({ pct }: { pct: number }) {
   const r = 5.5;
@@ -122,6 +147,7 @@ export function Composer({
   sending = false,
   onSend,
   onSteerQueued,
+  onCancelQueued,
   onSlashCommand,
   onInterrupt,
   onSetModel,
@@ -133,7 +159,8 @@ export function Composer({
   const [cursor, setCursor] = useState(0);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [steeringNow, setSteeringNow] = useState(false);
+  const [busyQueueIds, setBusyQueueIds] = useState<Record<string, boolean>>({});
+  const [openQueueMenuId, setOpenQueueMenuId] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<
     'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
   >(null);
@@ -174,6 +201,8 @@ export function Composer({
     loadedCtxSidRef.current = null;
     setAttachments([]);
     setOpenMenu(null);
+    setOpenQueueMenuId(null);
+    setBusyQueueIds({});
     setModelSearch('');
   }, [sessionId, activeNodeId]);
 
@@ -201,15 +230,16 @@ export function Composer({
   }, [sessionId, variant, isBusy, workerTotalTurns, workerCtxTokens, workerModel]);
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!openMenu && !openQueueMenuId) return;
     const onDocClick = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
+        setOpenQueueMenuId(null);
       }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [openMenu]);
+  }, [openMenu, openQueueMenuId]);
 
   useEffect(() => {
     if ((openMenu === 'context' || openMenu === 'usage') && sessionId) {
@@ -236,16 +266,13 @@ export function Composer({
     (snapshot?.capabilities.available_models.length ?? 0) === 0 &&
     !focusedWorker?.model;
   const supportsNativeSteer = Boolean(snapshot?.capabilities.supports_native_steer);
-  const queuedMessages = useMemo(() => {
-    const raw = focusedWorker?.queued_messages;
-    if (raw && raw.length > 0) return raw;
-    const count = focusedWorker?.queued_steering_count ?? 0;
-    if (count > 0) {
-      return Array.from({ length: count }, (_, i) => `Queued prompt #${i + 1}`);
-    }
-    return [];
-  }, [focusedWorker?.queued_messages, focusedWorker?.queued_steering_count]);
-  const hasQueuedMessages = queuedMessages.length > 0;
+  const realQueuedItems = useMemo<QueuedPromptSnapshot[]>(
+    () => (focusedWorker?.queued_prompts ?? []).filter((q) => q.text.trim().length > 0),
+    [focusedWorker?.queued_prompts],
+  );
+  const legacyQueuedCount =
+    realQueuedItems.length === 0 ? (focusedWorker?.queued_steering_count ?? 0) : 0;
+  const hasQueuedMessages = realQueuedItems.length > 0 || legacyQueuedCount > 0;
 
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
   const selectableModels = useMemo(() => {
@@ -477,16 +504,88 @@ export function Composer({
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
 
-  const handleSteerQueued = async () => {
-    if (!onSteerQueued || steeringNow || !isBusy || isBootingAcp || !supportsNativeSteer || !hasQueuedMessages) {
+  const restoreTextToDraft = (restored: string) => {
+    setText((prev) => {
+      const next = prev.trim().length > 0 ? `${restored}\n\n${prev}` : restored;
+      setCursor(next.length);
+      return next;
+    });
+    setPaletteDismissed(true);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      }
+    });
+  };
+
+  const handleSteerQueued = async (messageId?: string) => {
+    const key = messageId ?? '__all__';
+    if (
+      !onSteerQueued ||
+      busyQueueIds[key] ||
+      !isBusy ||
+      isBootingAcp ||
+      !supportsNativeSteer ||
+      !hasQueuedMessages
+    ) {
       return;
     }
-    setSteeringNow(true);
+    setBusyQueueIds((prev) => ({ ...prev, [key]: true }));
     try {
-      await onSteerQueued();
+      await onSteerQueued(messageId);
     } finally {
-      setSteeringNow(false);
+      setBusyQueueIds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
+  };
+
+  const handleDeleteQueued = async (messageId: string) => {
+    if (!onCancelQueued || busyQueueIds[messageId]) return;
+    setBusyQueueIds((prev) => ({ ...prev, [messageId]: true }));
+    try {
+      await onCancelQueued(messageId);
+    } finally {
+      setBusyQueueIds((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+    }
+  };
+
+  const handleEditQueued = async (item: QueuedPromptSnapshot) => {
+    if (onCancelQueued) {
+      const ok = await handleDeleteQueuedOk(item.id);
+      if (!ok) return;
+    }
+    restoreTextToDraft(item.text);
+  };
+
+  const handleDeleteQueuedOk = async (messageId: string): Promise<boolean> => {
+    if (!onCancelQueued || busyQueueIds[messageId]) return false;
+    setBusyQueueIds((prev) => ({ ...prev, [messageId]: true }));
+    try {
+      return Boolean(await onCancelQueued(messageId));
+    } finally {
+      setBusyQueueIds((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+    }
+  };
+
+  const handleInterrupt = () => {
+    if (realQueuedItems.length > 0) {
+      restoreTextToDraft(realQueuedItems.map((q) => q.text).join('\n\n'));
+    }
+    onInterrupt();
   };
 
   // Global Alt+M (⌥M) shortcut matching native CLI UX:
@@ -509,7 +608,12 @@ export function Composer({
         (text.trim().length > 0 || attachments.length > 0),
     ),
     canSteerQueued: Boolean(
-      isBusy && !isBootingAcp && supportsNativeSteer && hasQueuedMessages && onSteerQueued && !steeringNow,
+      isBusy &&
+        !isBootingAcp &&
+        supportsNativeSteer &&
+        hasQueuedMessages &&
+        onSteerQueued &&
+        !busyQueueIds['__all__'],
     ),
     sendSteer: () => {
       void handleSend('steer');
@@ -595,47 +699,138 @@ export function Composer({
         </div>
       )}
 
-      {hasQueuedMessages && (
-        <div className="anix-queued-tray" role="status" aria-live="polite">
-          <div className="anix-queued-list">
-            {queuedMessages.map((msg, idx) => (
-              <div key={`${idx}-${msg}`} className="anix-queued-row">
-                <span className="anix-queued-caret" aria-hidden="true">
-                  ▸
-                </span>
-                <span className="anix-queued-text" title={msg}>
-                  {msg}
-                </span>
-                {idx === 0 &&
-                  (supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
-                    <button
-                      type="button"
-                      className="anix-queued-steer-btn"
-                      disabled={steeringNow}
-                      onClick={() => void handleSteerQueued()}
-                      title="Send immediately into active turn without cancelling (Alt+M / ⌥M)"
-                    >
-                      {steeringNow ? (
-                        <Loader2 size={11} className="anix-spin" />
-                      ) : (
-                        <Zap size={11} />
-                      )}
-                      <span>Send now</span>
-                      <kbd className="anix-queued-kbd">⌥M</kbd>
-                    </button>
-                  ) : (
-                    <span className="anix-queued-badge">
-                      {isAcp ? 'Queued · next turn' : 'Queued · next step'}
+      {/* Unified tucked top shelf: optional Codex-style Queue Drawer + Device/Folder bar */}
+      <div className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}`}>
+        {hasQueuedMessages && (
+          <div
+            className={`anix-queue-drawer${realQueuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}
+            role="status"
+            aria-live="polite"
+          >
+            {realQueuedItems.length > 0 ? (
+              realQueuedItems.map((item) => {
+                const rowBusy = Boolean(busyQueueIds[item.id] || busyQueueIds['__all__']);
+                const menuOpen = openQueueMenuId === item.id;
+                return (
+                  <div key={item.id} className="anix-queue-row">
+                    <QueueItemIcon />
+                    <span className="anix-queue-text" title={item.text}>
+                      {item.text}
                     </span>
-                  ))}
+                    <div className="anix-queue-actions">
+                      {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
+                        <button
+                          type="button"
+                          className="anix-queue-steer-btn"
+                          disabled={rowBusy}
+                          onClick={() => void handleSteerQueued(item.id)}
+                          title="立即引导到当前轮次（不中断 · ⌥M）"
+                        >
+                          {rowBusy ? (
+                            <Loader2 size={12.5} className="anix-spin" />
+                          ) : (
+                            <CornerDownRight size={13} />
+                          )}
+                          <span>引导</span>
+                        </button>
+                      ) : (
+                        <span className="anix-queue-hint">
+                          {isAcp ? '下轮执行' : '下步执行'}
+                        </span>
+                      )}
+                      {onCancelQueued && (
+                        <button
+                          type="button"
+                          className="anix-queue-icon-btn danger"
+                          disabled={rowBusy}
+                          onClick={() => void handleDeleteQueued(item.id)}
+                          title="删除"
+                          aria-label="Delete queued message"
+                        >
+                          <Trash2 size={13.5} />
+                        </button>
+                      )}
+                      <div className="anix-popover-anchor">
+                        <button
+                          type="button"
+                          className="anix-queue-icon-btn"
+                          aria-expanded={menuOpen}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setOpenQueueMenuId((v) => (v === item.id ? null : item.id));
+                          }}
+                          title="更多操作"
+                          aria-label="Queued message actions"
+                        >
+                          <MoreHorizontal size={14} />
+                        </button>
+                        {menuOpen && (
+                          <div className="anix-menu-surface" style={{ minWidth: 168 }}>
+                            <button
+                              type="button"
+                              className="anix-menu-item"
+                              onClick={() => {
+                                setOpenQueueMenuId(null);
+                                void handleEditQueued(item);
+                              }}
+                            >
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                <Pencil size={13} />
+                                <span>编辑（退回输入框）</span>
+                              </span>
+                            </button>
+                            {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued && (
+                              <button
+                                type="button"
+                                className="anix-menu-item"
+                                onClick={() => {
+                                  setOpenQueueMenuId(null);
+                                  void handleSteerQueued(item.id);
+                                }}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                  <CornerDownRight size={13} />
+                                  <span>立即引导</span>
+                                </span>
+                                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                                  ⌥M
+                                </span>
+                              </button>
+                            )}
+                            {onCancelQueued && (
+                              <button
+                                type="button"
+                                className="anix-menu-item danger"
+                                onClick={() => {
+                                  setOpenQueueMenuId(null);
+                                  void handleDeleteQueued(item.id);
+                                }}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                  <Trash2 size={13} />
+                                  <span>删除</span>
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="anix-queue-row">
+                <QueueItemIcon />
+                <span className="anix-queue-text muted">
+                  {legacyQueuedCount} 条消息排队等待中…
+                </span>
               </div>
-            ))}
+            )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* ChatGPT Desktop-inspired tucked context tray: Device · Folder · More */}
-      <div className="anix-composer-tray">
+        <div className="anix-composer-tray-bar">
         {/* Device selector */}
         <div className="anix-popover-anchor">
           <button
@@ -888,6 +1083,7 @@ export function Composer({
               </button>
             </div>
           )}
+        </div>
         </div>
       </div>
 
@@ -1311,8 +1507,12 @@ export function Composer({
               <button
                 type="button"
                 className="anix-circle-stop"
-                onClick={onInterrupt}
-                title="Stop generation (SIGINT)"
+                onClick={handleInterrupt}
+                title={
+                  realQueuedItems.length > 0
+                    ? 'Stop current turn & return queued message to input (SIGINT)'
+                    : 'Stop generation (SIGINT)'
+                }
               >
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
                   <rect x="3" y="3" width="10" height="10" rx="2.5" fill="currentColor" />

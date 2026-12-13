@@ -1310,7 +1310,7 @@ impl AcpProcess {
             NativeSteeringMode::QueueOnly,
             on_event,
             || None,
-            |_| {},
+            |_, _| {},
         )
     }
 
@@ -1336,8 +1336,8 @@ impl AcpProcess {
     ) -> Result<PromptTurnResult, String>
     where
         F: FnMut(&AcpEvent),
-        S: FnMut() -> Option<(Vec<ContentBlock>, usize)>,
-        O: FnMut(usize),
+        S: FnMut() -> Option<(Vec<ContentBlock>, usize, Vec<String>)>,
+        O: FnMut(usize, Vec<String>),
     {
         let (mut active_req_id, line) = self
             .codec
@@ -1354,17 +1354,19 @@ impl AcpProcess {
         let mut superseded_req_ids: std::collections::BTreeSet<RpcId> =
             std::collections::BTreeSet::new();
         let mut superseded_usages: Vec<Value> = Vec::new();
-        let mut pending_ext_steers: BTreeMap<RpcId, (Vec<ContentBlock>, usize)> = BTreeMap::new();
-        let mut concurrent_steer_meta: BTreeMap<RpcId, (RpcId, Vec<ContentBlock>, usize)> =
-            BTreeMap::new();
-        let mut pending_concurrent_confirm: BTreeMap<RpcId, (RpcId, usize)> = BTreeMap::new();
+        type PendingExtSteer = (Vec<ContentBlock>, usize, Vec<String>);
+        type ConcurrentSteerMeta = (RpcId, Vec<ContentBlock>, usize, Vec<String>);
+        type ConcurrentConfirm = (RpcId, usize, Vec<String>);
+        let mut pending_ext_steers: BTreeMap<RpcId, PendingExtSteer> = BTreeMap::new();
+        let mut concurrent_steer_meta: BTreeMap<RpcId, ConcurrentSteerMeta> = BTreeMap::new();
+        let mut pending_concurrent_confirm: BTreeMap<RpcId, ConcurrentConfirm> = BTreeMap::new();
         let mut deferred_steers: Vec<Vec<ContentBlock>> = Vec::new();
         let poll_steer_ticks = steering_mode.supports_native_steer();
 
         loop {
             if !cancel_sent
                 && poll_steer_ticks
-                && let Some((steer_blocks, env_count)) = poll_steer()
+                && let Some((steer_blocks, env_count, msg_ids)) = poll_steer()
                 && !steer_blocks.is_empty()
             {
                 match steering_mode {
@@ -1374,7 +1376,7 @@ impl AcpProcess {
                             .encode_session_steering(session_id, &steer_blocks)
                             .map_err(|e| e.to_string())?;
                         self.write_line(&steer_line)?;
-                        pending_ext_steers.insert(steer_id, (steer_blocks, env_count));
+                        pending_ext_steers.insert(steer_id, (steer_blocks, env_count, msg_ids));
                     }
                     NativeSteeringMode::ConcurrentPrompt => {
                         let (next_id, steer_line) = self
@@ -1384,9 +1386,12 @@ impl AcpProcess {
                         self.write_line(&steer_line)?;
                         let prev_id = std::mem::replace(&mut active_req_id, next_id.clone());
                         superseded_req_ids.insert(prev_id.clone());
-                        pending_concurrent_confirm
-                            .insert(prev_id.clone(), (next_id.clone(), env_count));
-                        concurrent_steer_meta.insert(next_id, (prev_id, steer_blocks, env_count));
+                        pending_concurrent_confirm.insert(
+                            prev_id.clone(),
+                            (next_id.clone(), env_count, msg_ids.clone()),
+                        );
+                        concurrent_steer_meta
+                            .insert(next_id, (prev_id, steer_blocks, env_count, msg_ids));
                     }
                     NativeSteeringMode::QueueOnly => {}
                 }
@@ -1447,10 +1452,10 @@ impl AcpProcess {
             on_event(&ev);
             match ev {
                 AcpEvent::SteeringDone { id, outcome, .. } => {
-                    if let Some((blocks, env_count)) = pending_ext_steers.remove(&id) {
+                    if let Some((blocks, env_count, msg_ids)) = pending_ext_steers.remove(&id) {
                         if outcome == "injected" || outcome == "startedNewTurn" {
                             steered_count = steered_count.saturating_add(env_count);
-                            on_steered(env_count);
+                            on_steered(env_count, msg_ids);
                         } else {
                             // `promptRequired` (turn already ending) or `failed`: queue for next turn.
                             deferred_steers.push(blocks);
@@ -1464,10 +1469,12 @@ impl AcpProcess {
                     raw,
                 } if superseded_req_ids.remove(&id) => {
                     let _ = (stop_reason, raw);
-                    if let Some((next_id, env_count)) = pending_concurrent_confirm.remove(&id) {
+                    if let Some((next_id, env_count, msg_ids)) =
+                        pending_concurrent_confirm.remove(&id)
+                    {
                         concurrent_steer_meta.remove(&next_id);
                         steered_count = steered_count.saturating_add(env_count);
-                        on_steered(env_count);
+                        on_steered(env_count, msg_ids);
                     }
                     if let Some(u) = usage {
                         superseded_usages.push(u);
@@ -1494,17 +1501,19 @@ impl AcpProcess {
                             Ok(Some(AcpEvent::SteeringDone {
                                 id: sid, outcome, ..
                             })) => {
-                                if let Some((blocks, env_count)) = pending_ext_steers.remove(&sid) {
+                                if let Some((blocks, env_count, msg_ids)) =
+                                    pending_ext_steers.remove(&sid)
+                                {
                                     if outcome == "injected" || outcome == "startedNewTurn" {
                                         steered_count = steered_count.saturating_add(env_count);
-                                        on_steered(env_count);
+                                        on_steered(env_count, msg_ids);
                                     } else {
                                         deferred_steers.push(blocks);
                                     }
                                 }
                             }
                             Ok(Some(AcpEvent::ResponseError { id: sid, .. })) => {
-                                if let Some((blocks, _)) = pending_ext_steers.remove(&sid) {
+                                if let Some((blocks, _, _)) = pending_ext_steers.remove(&sid) {
                                     deferred_steers.push(blocks);
                                 }
                             }
@@ -1514,12 +1523,14 @@ impl AcpProcess {
                             _ => break,
                         }
                     }
-                    for (_, (blocks, _)) in std::mem::take(&mut pending_ext_steers) {
+                    for (_, (blocks, _, _)) in std::mem::take(&mut pending_ext_steers) {
                         deferred_steers.push(blocks);
                     }
-                    for (_, (_, env_count)) in std::mem::take(&mut pending_concurrent_confirm) {
+                    for (_, (_, env_count, msg_ids)) in
+                        std::mem::take(&mut pending_concurrent_confirm)
+                    {
                         steered_count = steered_count.saturating_add(env_count);
-                        on_steered(env_count);
+                        on_steered(env_count, msg_ids);
                     }
                     return Ok(PromptTurnResult {
                         stop_reason,
@@ -1533,11 +1544,11 @@ impl AcpProcess {
                     });
                 }
                 AcpEvent::ResponseError { id, error, .. } => {
-                    if let Some((blocks, _)) = pending_ext_steers.remove(&id) {
+                    if let Some((blocks, _, _)) = pending_ext_steers.remove(&id) {
                         deferred_steers.push(blocks);
                         continue;
                     }
-                    if let Some((prev_id, blocks, _)) = concurrent_steer_meta.remove(&id) {
+                    if let Some((prev_id, blocks, _, _)) = concurrent_steer_meta.remove(&id) {
                         // Concurrent steer rejected (e.g. race with permission/question prompt):
                         // restore ownership of the running prompt and defer the message cleanly.
                         pending_concurrent_confirm.remove(&prev_id);
@@ -2110,12 +2121,13 @@ done
                                 text: "adjust mid-turn".into(),
                             }],
                             1,
+                            vec!["m-ext".into()],
                         ))
                     } else {
                         None
                     }
                 },
-                |n| {
+                |n, _| {
                     notified.fetch_add(n, Ordering::AcqRel);
                 },
             )
@@ -2240,12 +2252,13 @@ done
                                 text: "also say AGY_STEERED_OK".into(),
                             }],
                             1,
+                            vec!["m-agy".into()],
                         ))
                     } else {
                         None
                     }
                 },
-                |n| {
+                |n, _| {
                     notified.fetch_add(n, Ordering::AcqRel);
                 },
             )

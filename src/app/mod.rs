@@ -1025,11 +1025,12 @@ impl Workbench {
                         .collect();
                 }
                 st.queued_prompts = ws
-                    .queued_messages
+                    .queued_prompts
                     .iter()
-                    .map(|preview| crate::workbench::QueuedPrompt {
-                        preview: preview.clone(),
-                        display: preview.clone(),
+                    .map(|q| crate::workbench::QueuedPrompt {
+                        id: q.id.clone(),
+                        preview: q.text.clone(),
+                        display: q.text.clone(),
                         media: Vec::new(),
                         custom_notice: None,
                     })
@@ -2648,7 +2649,7 @@ impl Workbench {
                     && st.handle.busy
                     && !st.queued_prompts.is_empty()
                 {
-                    if let Err(err) = st.handle.send_steer_queued() {
+                    if let Err(err) = st.handle.send_steer_queued(None) {
                         self.push_notice(
                             terminal,
                             Color::Red,
@@ -2822,6 +2823,28 @@ impl Workbench {
         let Some((is_remote, pid, already_interrupted)) = target else {
             return Ok(false);
         };
+        let restored_queued: Vec<String> = self
+            .session_mut()
+            .workers
+            .get_mut(&wid)
+            .map(|st| {
+                let _ = st.handle.discard_queued_inbox_prompts();
+                std::mem::take(&mut st.queued_prompts)
+                    .into_iter()
+                    .map(|q| q.display)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !restored_queued.is_empty() {
+            let joined = restored_queued.join("\n\n");
+            if self.input.is_empty() {
+                self.input.set_text(joined);
+            } else {
+                let existing = self.input.expanded_text();
+                self.input.set_text(format!("{joined}\n\n{existing}"));
+            }
+        }
         let mut send_failed = false;
         if is_remote {
             let session_id = self.session().meta.id.clone();
@@ -2862,11 +2885,15 @@ impl Workbench {
             st.interrupt_sent_at = Some(Instant::now());
             st.queued_prompts.clear();
         }
-        self.push_notice(
-            terminal,
-            Color::Yellow,
-            format!("⏹ interrupted [{wid}] (SIGINT · press esc again to force-clear)"),
-        )?;
+        let notice = if !restored_queued.is_empty() {
+            format!(
+                "⏹ interrupted [{wid}] (SIGINT; {} queued prompt(s) returned to input)",
+                restored_queued.len()
+            )
+        } else {
+            format!("⏹ interrupted [{wid}] (SIGINT · press esc again to force-clear)")
+        };
+        self.push_notice(terminal, Color::Yellow, notice)?;
         Ok(true)
     }
 

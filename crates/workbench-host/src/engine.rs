@@ -239,33 +239,6 @@ fn run_meta_flusher_loop(flusher: Arc<(Mutex<MetaFlushState>, Condvar)>) {
     }
 }
 
-/// Remove unread prompt envelopes in `<inbox>/new/` when the user explicitly stops/interrupts
-/// an active turn, while preserving `Anix-Control:` envelopes (e.g. `set_config`).
-fn discard_queued_inbox_prompts(inbox_dir: &Path) -> usize {
-    let new_dir = inbox_dir.join("new");
-    let Ok(entries) = std::fs::read_dir(&new_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let keep_control = std::fs::read_to_string(&path).ok().is_some_and(|raw| {
-            raw.lines().take_while(|l| !l.trim().is_empty()).any(|l| {
-                let lower = l.to_ascii_lowercase();
-                lower.starts_with("anix-control:")
-                    && lower["anix-control:".len()..].trim() == "set_config"
-            })
-        });
-        if !keep_control && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 #[derive(Debug)]
 struct SpawnWorkerRequest {
     spec: WorkerSpec,
@@ -3121,7 +3094,8 @@ impl WorkbenchEngine {
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
                     }
-                    st.handle
+                    let msg_id = st
+                        .handle
                         .send_prompt_with_delivery_and_media(
                             &payload,
                             "user",
@@ -3132,6 +3106,7 @@ impl WorkbenchEngine {
                     if defer_into_queue {
                         st.queued_prompts
                             .push(workbench_core::workbench::QueuedPrompt {
+                                id: msg_id,
                                 preview: truncate_line(&display, 80),
                                 display,
                                 media: timeline_media,
@@ -3177,6 +3152,7 @@ impl WorkbenchEngine {
             ClientCommand::SteerQueued {
                 session_id,
                 worker_id,
+                message_id,
             } => {
                 let mut to_emit = Vec::new();
                 {
@@ -3196,7 +3172,44 @@ impl WorkbenchEngine {
                         return Err(format!("worker `{wid}` is not running"));
                     };
                     if st.handle.alive && st.handle.busy && !st.queued_prompts.is_empty() {
-                        st.handle.send_steer_queued().map_err(|e| e.to_string())?;
+                        st.handle
+                            .send_steer_queued(message_id.as_deref())
+                            .map_err(|e| e.to_string())?;
+                        to_emit.push(ServerEvent::WorkersUpdated {
+                            session_id: session_id.clone(),
+                            focused_worker: sess.focused_worker.clone(),
+                            policy: sess.approvals.policy,
+                            capabilities: sess.capabilities.clone(),
+                            acp_replay_pending: sess.acp_replay_pending,
+                            workers: sess.workers_snapshot(Instant::now()),
+                        });
+                    }
+                }
+                for ev in to_emit {
+                    self.emit(ev);
+                }
+                Ok(None)
+            }
+            ClientCommand::CancelQueued {
+                session_id,
+                worker_id,
+                message_id,
+            } => {
+                let mut to_emit = Vec::new();
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    let Some(sess) = guard.host.session_mut(&session_id) else {
+                        return Err(format!("session `{session_id}` not open"));
+                    };
+                    let wid = worker_id.unwrap_or_else(|| sess.focused_worker.clone());
+                    let Some(st) = sess.workers.get_mut(&wid) else {
+                        return Err(format!("worker `{wid}` is not running"));
+                    };
+                    let target = message_id.trim();
+                    let removed_disk = st.handle.remove_queued_inbox_prompt(target);
+                    let before = st.queued_prompts.len();
+                    st.queued_prompts.retain(|q| q.id != target);
+                    if removed_disk || st.queued_prompts.len() != before {
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id: session_id.clone(),
                             focused_worker: sess.focused_worker.clone(),
@@ -3259,13 +3272,19 @@ impl WorkbenchEngine {
                                 workbench_core::platform::StopSignal::Interrupt,
                             );
                         }
-                        // Also discard unread queued prompt files in Maildir `new/` so Stop does
-                        // not immediately launch previously queued steering prompts.
-                        let discarded = discard_queued_inbox_prompts(&st.handle.spec.inbox_dir);
+                        // Remove unread queued prompt files in Maildir `new/` so Stop does not
+                        // immediately launch the next queued turn (clients restore queued text
+                        // back into the composer draft so nothing is lost).
+                        let returned_count = st.queued_prompts.len();
+                        let discarded = st.handle.discard_queued_inbox_prompts();
                         st.queued_prompts.clear();
-                        let msg = if discarded > 0 {
+                        let msg = if returned_count > 0 {
                             format!(
-                                "⏹ interrupted [{wid}] (SIGINT; discarded {discarded} queued prompt(s))"
+                                "⏹ interrupted [{wid}] (SIGINT; {returned_count} queued prompt(s) returned to input)"
+                            )
+                        } else if discarded > 0 {
+                            format!(
+                                "⏹ interrupted [{wid}] (SIGINT; cancelled {discarded} queued prompt(s))"
                             )
                         } else {
                             format!("⏹ interrupted [{wid}] (SIGINT)")

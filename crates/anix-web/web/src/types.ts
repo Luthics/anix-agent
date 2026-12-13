@@ -56,6 +56,11 @@ export interface ActiveToolSnapshot {
   elapsed_ms: number;
 }
 
+export interface QueuedPromptSnapshot {
+  id: string;
+  text: string;
+}
+
 export interface ActiveSubagentSnapshot {
   id: string;
   pid?: number | null;
@@ -86,7 +91,7 @@ export interface WorkerSnapshot {
   active_tools: ActiveToolSnapshot[];
   plan_steps: PlanStep[];
   queued_steering_count: number;
-  queued_messages?: string[];
+  queued_prompts?: QueuedPromptSnapshot[];
   active_holds_count: number;
   active_subagents_count: number;
   active_subagents?: ActiveSubagentSnapshot[];
@@ -410,7 +415,8 @@ export type ClientCommand =
       media_ids?: string[];
       delivery?: PromptDelivery;
     }
-  | { type: 'steer_queued'; session_id: string; worker_id?: string }
+  | { type: 'steer_queued'; session_id: string; worker_id?: string; message_id?: string }
+  | { type: 'cancel_queued'; session_id: string; worker_id?: string; message_id: string }
   | { type: 'interrupt'; session_id: string; worker_id?: string }
   | { type: 'resolve_approval'; session_id: string; approval_id: string; decision: ApprovalDecision }
   | {
