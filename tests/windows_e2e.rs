@@ -240,6 +240,7 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
         acp_mux_sock: None,
         hive_inbox: None,
         host_web_sock: None,
+        is_delegated: false,
     };
 
     let mut handle = WorkerHandle::spawn(spec, tx).expect("spawn anix worker");
