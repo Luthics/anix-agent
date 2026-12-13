@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronUp,
   CornerDownRight,
   Database,
   FileText,
   Folder,
   Gauge,
   Laptop,
+  ListChecks,
   Loader2,
   MoreHorizontal,
   Network,
@@ -20,6 +24,8 @@ import {
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import { summarizePlanSteps } from '../lib/planTool';
+import { PlanChecklist } from './PlanChecklist';
 import {
   computeSlashCandidates,
   detectAtMention,
@@ -161,6 +167,7 @@ export function Composer({
   const [uploading, setUploading] = useState(false);
   const [busyQueueIds, setBusyQueueIds] = useState<Record<string, boolean>>({});
   const [openQueueMenuId, setOpenQueueMenuId] = useState<string | null>(null);
+  const [planExpanded, setPlanExpanded] = useState(false);
   const [openMenu, setOpenMenu] = useState<
     'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
   >(null);
@@ -202,6 +209,7 @@ export function Composer({
     setAttachments([]);
     setOpenMenu(null);
     setOpenQueueMenuId(null);
+    setPlanExpanded(false);
     setBusyQueueIds({});
     setModelSearch('');
   }, [sessionId, activeNodeId]);
@@ -673,8 +681,10 @@ export function Composer({
     snapshot && !sending && !uploading && (text.trim().length > 0 || attachments.length > 0),
   );
   const planSteps = focusedWorker?.plan_steps ?? [];
-  const activeStep = planSteps.find((s) => s.status === 'in_progress');
-  const doneSteps = planSteps.filter((s) => s.status === 'done').length;
+  const planSummary = useMemo(
+    () => (planSteps.length > 0 ? summarizePlanSteps(planSteps) : null),
+    [planSteps],
+  );
 
   const activeCwd = snapshot?.cwd || host?.cwd || '';
   const folderName = useMemo(() => {
@@ -688,17 +698,54 @@ export function Composer({
 
   return (
     <div ref={rootRef} className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
-      {planSteps.length > 0 && (
-        <div className="anix-plan-dock">
-          <strong style={{ color: 'var(--dsw-alias-label-primary)' }}>
-            Plan {doneSteps}/{planSteps.length}
-          </strong>
-          {activeStep && <span>· {activeStep.title}</span>}
-        </div>
-      )}
-
-      {/* Unified tucked top shelf: optional Codex-style Queue Drawer + Device/Folder bar */}
-      <div className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}`}>
+      {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Device/Folder bar */}
+      <div
+        className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${planSummary ? ' has-plan' : ''}`}
+      >
+        {planSummary && (
+          <div className={`anix-plan-drawer${planExpanded ? ' expanded' : ''}`}>
+            <button
+              type="button"
+              className="anix-plan-header"
+              aria-expanded={planExpanded}
+              onClick={() => setPlanExpanded((v) => !v)}
+            >
+              <span
+                className={`anix-plan-status-icon${
+                  planSummary.allDone
+                    ? ' is-done'
+                    : planSummary.failedCount > 0
+                      ? ' is-failed'
+                      : planSummary.activeStep
+                        ? ' is-active'
+                        : ''
+                }`}
+                aria-hidden="true"
+              >
+                {planSummary.allDone ? (
+                  <CheckCircle2 size={14} />
+                ) : planSummary.failedCount > 0 ? (
+                  <AlertCircle size={14} />
+                ) : (
+                  <ListChecks size={14} />
+                )}
+              </span>
+              <span className="anix-plan-count">
+                {planSummary.doneCount}/{planSteps.length}
+              </span>
+              <span className="anix-plan-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="anix-plan-summary" title={planSummary.headline}>
+                {planSummary.headline}
+              </span>
+              <span className="anix-plan-chevron" aria-hidden="true">
+                {planExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </span>
+            </button>
+            {planExpanded && <PlanChecklist steps={planSteps} />}
+          </div>
+        )}
         {hasQueuedMessages && (
           <div
             className={`anix-queue-drawer${queuedItems.length > 5 && !openQueueMenuId ? ' scrollable' : ''}`}

@@ -29,6 +29,7 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
+import { parsePlanToolCall } from '../lib/planTool';
 import { formatShellOutput, parseShellToolCall } from '../lib/shellTool';
 import {
   classifyToolName,
@@ -41,6 +42,7 @@ import {
 } from '../lib/transcriptProjection';
 import type { SessionSnapshot, TimelineItem } from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
+import { PlanChecklist } from './PlanChecklist';
 
 interface TimelineProps {
   snapshot: SessionSnapshot;
@@ -441,15 +443,25 @@ const ToolCallRow = memo(function ToolCallRow({
     () => parseShellToolCall(item.name, item.cmd, item.input),
     [item.name, item.cmd, item.input],
   );
+  const planParsed = useMemo(
+    () => parsePlanToolCall(item.name, item.input, item.cmd),
+    [item.name, item.input, item.cmd],
+  );
+  const displayName =
+    planParsed && /^(other|tool)$/i.test(item.name.trim()) ? 'update_steps' : item.name;
   const inputText = item.input?.trim() || item.cmd?.trim() || '';
   const displayOutput = useMemo(
     () => (shellParsed ? formatShellOutput(item.output) : item.output ?? ''),
     [shellParsed, item.output],
   );
-  const headerCmd = shellParsed ? shellParsed.commandFirstLine : item.cmd;
+  const headerCmd = shellParsed
+    ? shellParsed.commandFirstLine
+    : planParsed
+      ? planParsed.summary
+      : item.cmd;
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
-    shellParsed || inputText || displayOutput.trim().length > 0 || needsHydrate,
+    shellParsed || planParsed || inputText || displayOutput.trim().length > 0 || needsHydrate,
   );
   useEffect(() => {
     if (open && needsHydrate) {
@@ -473,6 +485,8 @@ const ToolCallRow = memo(function ToolCallRow({
                 className="anix-spin"
                 style={{ color: 'var(--dsw-alias-state-business-primary)' }}
               />
+            ) : planParsed ? (
+              <ListChecks size={14} />
             ) : (
               <Terminal size={14} />
             )}
@@ -485,7 +499,7 @@ const ToolCallRow = memo(function ToolCallRow({
         </span>
 
         <span className={`anix-disclosure-title${item.running ? ' anix-shimmer-text' : ''}`}>
-          {item.name}
+          {displayName}
         </span>
 
         {headerCmd && (
@@ -493,7 +507,7 @@ const ToolCallRow = memo(function ToolCallRow({
             <span className="anix-disclosure-dot" />
             <span
               className={`anix-disclosure-summary${failed ? ' error' : ''}`}
-              title={shellParsed?.command || item.cmd}
+              title={shellParsed?.command || planParsed?.summary || item.cmd}
             >
               {headerCmd}
             </span>
@@ -549,7 +563,11 @@ const ToolCallRow = memo(function ToolCallRow({
               )}
             </div>
           )}
-          {shellParsed ? (
+          {planParsed ? (
+            <div className="anix-tool-plan-body">
+              <PlanChecklist steps={planParsed.steps} compact />
+            </div>
+          ) : shellParsed ? (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">CMD</span>
               <pre className="anix-tool-io-pre">{`$ ${shellParsed.command}`}</pre>
@@ -562,7 +580,7 @@ const ToolCallRow = memo(function ToolCallRow({
               </div>
             )
           )}
-          {displayOutput.trim().length > 0 && (
+          {displayOutput.trim().length > 0 && (!planParsed || failed) && (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">OUT</span>
               <pre className="anix-tool-io-pre">{displayOutput}</pre>

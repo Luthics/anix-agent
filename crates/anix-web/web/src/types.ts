@@ -46,7 +46,7 @@ export interface BackendCapabilities {
 
 export interface PlanStep {
   title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'skipped';
+  status: 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
 }
 
 export interface ActiveToolSnapshot {

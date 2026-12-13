@@ -1554,6 +1554,10 @@ a:hover {
   color: var(--dsw-alias-state-business-primary);
 }
 
+.anix-tool-plan-body {
+  padding: 6px 10px;
+}
+
 /* Assistant Markdown Narration (AssistantMarkdown.module.css: 14/24 ladder) */
 .anix-assistant-body {
   font-size: var(--anix-content-font-size);
@@ -2603,21 +2607,6 @@ a:hover {
   padding: 0;
 }
 
-.anix-plan-dock {
-  width: 100%;
-  max-width: calc(var(--anix-composer-card-max-width) - 32px);
-  margin-bottom: 6px;
-  padding: 6px 12px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .anix-composer-card {
   position: relative;
   width: 100%;
@@ -3664,6 +3653,189 @@ button.anix-stat-pill[aria-expanded='true'] {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Expandable Plan / Steps checklist inside unified tucked top shelf */
+.anix-plan-drawer {
+  display: flex;
+  flex-direction: column;
+  padding: 5px 8px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.anix-plan-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: 9px;
+  text-align: left;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+  transition:
+    background var(--ds-transition-duration-fast) var(--ds-ease-in-out),
+    color var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.anix-plan-header:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-plan-status-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.anix-plan-status-icon.is-active {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.anix-plan-status-icon.is-done {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.anix-plan-status-icon.is-failed {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.anix-plan-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-plan-sep {
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+}
+
+.anix-plan-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.anix-plan-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.anix-plan-list {
+  list-style: none;
+  margin: 4px 0 2px;
+  padding: 4px 6px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.anix-plan-list.compact {
+  margin: 0;
+  padding: 2px 2px;
+  max-height: 260px;
+  border-top: none;
+}
+
+.anix-plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.anix-plan-list.compact .anix-plan-step {
+  font-size: 12px;
+  line-height: 17px;
+  padding: 2.5px 4px;
+}
+
+.anix-plan-step-icon {
+  flex: none;
+  width: 15px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-caption);
+}
+
+.anix-plan-list.compact .anix-plan-step-icon {
+  height: 17px;
+}
+
+.anix-plan-step.is-done .anix-plan-step-icon {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.anix-plan-step.is-failed .anix-plan-step-icon {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.anix-plan-active-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, transparent);
+  animation: anix-plan-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes anix-plan-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.6;
+    transform: scale(0.86);
+  }
+}
+
+.anix-plan-step-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  word-break: break-word;
+}
+
+.anix-plan-step.is-in_progress .anix-plan-step-title {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.anix-plan-step.is-done .anix-plan-step-title {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.anix-plan-step.is-skipped .anix-plan-step-title {
+  color: var(--dsw-alias-label-caption);
+  text-decoration: line-through;
+}
+
+.anix-plan-step.is-failed .anix-plan-step-title {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .anix-queue-drawer {
@@ -5220,6 +5392,16 @@ body[data-ds-dark-theme] {
   .anix-composer-tray-bar {
     padding: 4px 8px 15px;
     gap: 2px;
+  }
+
+  .anix-plan-drawer {
+    padding: 4px 6px;
+  }
+
+  .anix-plan-header {
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 12px;
   }
 
   .anix-queue-drawer {

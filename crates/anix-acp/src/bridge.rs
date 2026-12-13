@@ -962,13 +962,33 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 raw.get("locations"),
                                 raw.get("_meta"),
                             );
+                            let raw_tool_name = raw
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or(kind.as_deref())
+                                .unwrap_or("tool");
+                            let plan_steps = extract_plan_steps_from_tool(
+                                raw_tool_name,
+                                title,
+                                raw_input.as_ref(),
+                                raw.get("args"),
+                            );
+                            let tool_name = if plan_steps.is_some()
+                                && matches!(raw_tool_name, "other" | "tool")
+                            {
+                                if is_plan_tool_name(title) {
+                                    title
+                                } else {
+                                    "update_steps"
+                                }
+                            } else {
+                                raw_tool_name
+                            };
+                            if let Some(steps) = plan_steps {
+                                trace.emit("plan_update", json!({ "steps": steps }));
+                            }
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
-                                let tool_name = raw
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .or(kind.as_deref())
-                                    .unwrap_or("tool");
                                 trace.emit(
                                     "tool_start",
                                     json!({
@@ -1067,23 +1087,39 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             let raw_input = raw.get("rawInput");
                             let args = raw.get("args");
                             let locations = raw.get("locations");
-                            let tool_name = raw
+                            let raw_tool_name = raw
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .or_else(|| raw.get("kind").and_then(Value::as_str))
                                 .unwrap_or("tool");
-                            let cmd = extract_tool_cmd(
-                                title.as_deref().unwrap_or(""),
-                                raw_input,
-                                args,
-                                locations,
-                            );
+                            let title_str = title.as_deref().unwrap_or("");
+                            let cmd = extract_tool_cmd(title_str, raw_input, args, locations);
                             let input_detail = extract_tool_input_detail(
                                 raw_input,
                                 args,
                                 locations,
                                 raw.get("_meta"),
                             );
+                            let plan_steps = extract_plan_steps_from_tool(
+                                raw_tool_name,
+                                title_str,
+                                raw_input,
+                                args,
+                            );
+                            let tool_name = if plan_steps.is_some()
+                                && matches!(raw_tool_name, "other" | "tool")
+                            {
+                                if is_plan_tool_name(title_str) {
+                                    title_str
+                                } else {
+                                    "update_steps"
+                                }
+                            } else {
+                                raw_tool_name
+                            };
+                            if let Some(steps) = plan_steps {
+                                trace.emit("plan_update", json!({ "steps": steps }));
+                            }
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
                                 let start_cmd = if cmd.is_empty() {
@@ -1168,28 +1204,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             pending_tool_count.store(pending_tools.len(), Ordering::Release);
                         }
                         SessionUpdate::Plan { entries } => {
-                            let steps: Vec<Value> = entries
-                                .iter()
-                                .filter_map(|e| {
-                                    let title = e
-                                        .get("content")
-                                        .or_else(|| e.get("title"))
-                                        .and_then(Value::as_str)?;
-                                    let raw_st = e
-                                        .get("status")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("pending")
-                                        .to_ascii_lowercase();
-                                    let status = match raw_st.as_str() {
-                                        "completed" | "done" => "done",
-                                        "in_progress" | "running" => "in_progress",
-                                        "skipped" | "cancelled" => "skipped",
-                                        "failed" | "error" => "failed",
-                                        _ => "pending",
-                                    };
-                                    Some(json!({ "title": title, "status": status }))
-                                })
-                                .collect();
+                            let steps = normalize_plan_entries(entries);
                             trace.emit("plan_update", json!({ "steps": steps }));
                         }
                         SessionUpdate::UsageUpdate {
@@ -1894,6 +1909,82 @@ fn summarize_locations(locations: Option<&Value>) -> Option<String> {
         parts.push(format!("+{}", arr.len() - 3));
     }
     Some(parts.join(", "))
+}
+
+fn normalize_plan_entries(entries: &[Value]) -> Vec<Value> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let title = e
+                .get("title")
+                .or_else(|| e.get("content"))
+                .or_else(|| e.get("step"))
+                .or_else(|| e.get("text"))
+                .or_else(|| e.get("task"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let raw_st = e
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase();
+            let status = match raw_st.as_str() {
+                "completed" | "done" | "finished" => "done",
+                "in_progress" | "inprogress" | "running" | "active" => "in_progress",
+                "skipped" | "cancelled" | "canceled" => "skipped",
+                "failed" | "error" => "failed",
+                _ => "pending",
+            };
+            Some(json!({ "title": title, "status": status }))
+        })
+        .collect()
+}
+
+fn is_plan_tool_name(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    let tail = low.rsplit([':', '.', '/']).next().unwrap_or(&low);
+    let clean = tail.strip_prefix("run ").unwrap_or(tail).trim();
+    matches!(
+        clean,
+        "update_steps" | "update_plan" | "todowrite" | "todo_write" | "write_todos" | "manage_todo"
+    )
+}
+
+/// Extract live plan checklist steps from tool calls used by ACP backends that publish
+/// steps via tools instead of `sessionUpdate: "plan"` (e.g. `agy` `update_steps`,
+/// `claude-agent-acp` `TodoWrite`, `codex` `update_plan`).
+fn extract_plan_steps_from_tool(
+    tool_name: &str,
+    title: &str,
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+) -> Option<Vec<Value>> {
+    let named_plan_tool = is_plan_tool_name(tool_name) || is_plan_tool_name(title);
+
+    for container in [raw_input, args] {
+        let Some(obj) = container.and_then(Value::as_object) else {
+            continue;
+        };
+        for key in ["steps", "todos", "plan"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                if !named_plan_tool
+                    && (key == "plan"
+                        || !arr
+                            .iter()
+                            .any(|e| e.get("status").and_then(Value::as_str).is_some()))
+                {
+                    continue;
+                }
+                let steps = normalize_plan_entries(arr);
+                if !steps.is_empty() || named_plan_tool {
+                    return Some(steps);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Strip redundant shell login/command wrappers (`/bin/zsh -lc "..."`, `bash -c '...'`, etc.)
@@ -2891,6 +2982,25 @@ mod tests {
             extract_tool_output(Some(&json!({ "exit_code": 0 })), None),
             None
         );
+        // Plan checklist extraction across agy `update_steps`, claude `TodoWrite`, and codex `update_plan`.
+        let agy_plan = extract_plan_steps_from_tool("update_steps", "", Some(&steps_input), None)
+            .expect("agy update_steps extracts plan");
+        assert_eq!(agy_plan.len(), 2);
+        assert_eq!(agy_plan[0]["status"], "done");
+        assert_eq!(agy_plan[1]["status"], "in_progress");
+
+        let claude_todos = json!({
+            "todos": [
+                { "content": "Read code", "status": "completed" },
+                { "content": "Ship fix", "status": "in_progress" },
+                { "content": "Dropped", "status": "cancelled" }
+            ]
+        });
+        let claude_plan = extract_plan_steps_from_tool("TodoWrite", "", Some(&claude_todos), None)
+            .expect("claude TodoWrite extracts plan");
+        assert_eq!(claude_plan.len(), 3);
+        assert_eq!(claude_plan[0]["status"], "done");
+        assert_eq!(claude_plan[2]["status"], "skipped");
         assert!(is_waiting_tool_status("pending"));
         assert!(is_waiting_tool_status("waiting_input"));
         assert!(!is_waiting_tool_status("completed"));

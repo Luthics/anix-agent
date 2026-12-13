@@ -1217,7 +1217,12 @@ impl SessionRuntime {
                     st.turn_reply_buf.clear();
                     if !st.plan_steps.is_empty()
                         && st.plan_steps.iter().all(|s| {
-                            matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped)
+                            matches!(
+                                s.status,
+                                PlanStepStatus::Done
+                                    | PlanStepStatus::Skipped
+                                    | PlanStepStatus::Failed
+                            )
                         })
                     {
                         st.plan_steps.clear();

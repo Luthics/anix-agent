@@ -938,15 +938,19 @@ fn dispatch_agent_notification(method: &str, params: Value, out: &mut Vec<AcpEve
             raw_output: update_val.get("rawOutput").cloned(),
             raw: update_val,
         },
-        "plan" => {
+        "plan" | "plan_update" => {
             let entries = update_val
                 .get("entries")
                 .or_else(|| update_val.get("steps"))
+                .or_else(|| update_val.get("plan").and_then(|p| p.get("entries")))
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
             SessionUpdate::Plan { entries }
         }
+        "plan_removed" => SessionUpdate::Plan {
+            entries: Vec::new(),
+        },
         "available_commands_update" => {
             let commands = update_val
                 .get("availableCommands")
