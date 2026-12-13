@@ -30,7 +30,12 @@ import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
 import { parsePlanToolCall } from '../lib/planTool';
-import { formatShellOutput, parseShellToolCall } from '../lib/shellTool';
+import {
+  compactToolSummary,
+  extractToolSummary,
+  formatShellOutput,
+  parseShellToolCall,
+} from '../lib/shellTool';
 import {
   classifyToolName,
   findProjectedRowIndexForItem,
@@ -447,18 +452,40 @@ const ToolCallRow = memo(function ToolCallRow({
     () => parsePlanToolCall(item.name, item.input, item.cmd),
     [item.name, item.input, item.cmd],
   );
-  const displayName =
-    planParsed && /^(other|tool)$/i.test(item.name.trim()) ? 'update_steps' : item.name;
+  const toolSummary = useMemo(() => {
+    const raw = shellParsed?.summary ?? extractToolSummary(item.input);
+    if (!raw) return null;
+    const clean = compactToolSummary(raw);
+    return clean || null;
+  }, [shellParsed, item.input]);
+  const toolCategory = useMemo(
+    () =>
+      planParsed
+        ? 'plan'
+        : shellParsed
+          ? 'commands'
+          : classifyToolName(item.name, false),
+    [planParsed, shellParsed, item.name],
+  );
+  const displayName = toolSummary
+    ? toolSummary
+    : planParsed && /^(other|tool)$/i.test(item.name.trim())
+      ? 'update_steps'
+      : item.name;
   const inputText = item.input?.trim() || item.cmd?.trim() || '';
   const displayOutput = useMemo(
     () => (shellParsed ? formatShellOutput(item.output) : item.output ?? ''),
     [shellParsed, item.output],
   );
-  const headerCmd = shellParsed
+  const rawHeaderCmd = shellParsed
     ? shellParsed.commandFirstLine
     : planParsed
       ? planParsed.summary
       : item.cmd;
+  const headerCmd = rawHeaderCmd && rawHeaderCmd !== displayName ? rawHeaderCmd : undefined;
+  const showCardSummary = Boolean(
+    shellParsed?.summary && shellParsed.summary.trim() !== displayName,
+  );
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
     shellParsed || planParsed || inputText || displayOutput.trim().length > 0 || needsHydrate,
@@ -485,10 +512,8 @@ const ToolCallRow = memo(function ToolCallRow({
                 className="anix-spin"
                 style={{ color: 'var(--dsw-alias-state-business-primary)' }}
               />
-            ) : planParsed ? (
-              <ListChecks size={14} />
             ) : (
-              <Terminal size={14} />
+              <ProcessCategoryIcon category={toolCategory} size={14} />
             )}
           </span>
           {hasDetail && (
@@ -498,7 +523,10 @@ const ToolCallRow = memo(function ToolCallRow({
           )}
         </span>
 
-        <span className={`anix-disclosure-title${item.running ? ' anix-shimmer-text' : ''}`}>
+        <span
+          className={`anix-disclosure-title${item.running ? ' anix-shimmer-text' : ''}`}
+          title={toolSummary ? item.name : undefined}
+        >
           {displayName}
         </span>
 
@@ -539,9 +567,9 @@ const ToolCallRow = memo(function ToolCallRow({
 
       {open && hasDetail && (
         <div className="anix-tool-io-card">
-          {shellParsed && (shellParsed.summary || shellParsed.chips.length > 0) && (
+          {shellParsed && (showCardSummary || shellParsed.chips.length > 0) && (
             <div className="anix-tool-meta-bar">
-              {shellParsed.summary && (
+              {showCardSummary && shellParsed.summary && (
                 <div className="anix-tool-meta-summary">{shellParsed.summary}</div>
               )}
               {shellParsed.chips.length > 0 && (

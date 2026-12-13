@@ -534,7 +534,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 Err(err) => {
                     replayed_msgs.clear();
                     latest_context = None;
+                    let is_lock_conflict = is_session_lock_conflict_error(&err);
                     last_err = err;
+                    if is_lock_conflict {
+                        break;
+                    }
                     if attempt + 1 < MAX_LOAD_ATTEMPTS
                         && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
                     {
@@ -555,9 +559,15 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         match loaded {
             Some(s) => s,
             None => {
-                let msg = format!(
-                    "ACP {restore_method} `{resume_id}` failed after {MAX_LOAD_ATTEMPTS} attempts ({last_err}); refusing to overwrite session with a fresh empty session"
-                );
+                let msg = if is_session_lock_conflict_error(&last_err) {
+                    format!(
+                        "ACP {restore_method} `{resume_id}` blocked ({last_err}); close or switch away from this session in the desktop app / other client before resuming"
+                    )
+                } else {
+                    format!(
+                        "ACP {restore_method} `{resume_id}` failed after {MAX_LOAD_ATTEMPTS} attempts ({last_err}); refusing to overwrite session with a fresh empty session"
+                    )
+                };
                 trace.emit(
                     "provider_error",
                     json!({ "code": "acp_session_load_failed", "message": msg }),
@@ -659,6 +669,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut started_tools: HashSet<String> = HashSet::new();
     let mut ended_tools: HashSet<String> = HashSet::new();
     let mut pending_tools: HashSet<String> = HashSet::new();
+    let mut interactive_tools: HashSet<String> = HashSet::new();
     let mut tool_outputs: HashMap<String, String> = HashMap::new();
     let mut tool_exit_codes: HashMap<String, i32> = HashMap::new();
     let mut tool_seq = 0u64;
@@ -1023,20 +1034,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 &mut tool_outputs,
                                 &mut tool_exit_codes,
                             );
+                            if is_interactive_question_tool(tool_name, title) {
+                                interactive_tools.insert(tool_call_id.clone());
+                            }
+                            let is_interactive = interactive_tools.contains(tool_call_id);
                             match status.as_deref() {
-                                Some(st) if is_waiting_tool_status(st) => {
+                                Some(st) if is_waiting_tool_call(st, is_interactive) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
                                             "tool_waiting",
                                             json!({
                                                 "tool_call_id": tool_call_id,
                                                 "status": st,
+                                                "waiting": true,
                                             }),
                                         );
                                     }
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
+                                    interactive_tools.remove(tool_call_id);
                                     let cached_exit = tool_exit_codes.remove(tool_call_id);
                                     tool_outputs.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
@@ -1058,10 +1075,17 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                         );
                                     }
                                 }
-                                Some(_) => {
-                                    pending_tools.remove(tool_call_id);
+                                Some(st) if pending_tools.remove(tool_call_id) => {
+                                    trace.emit(
+                                        "tool_waiting",
+                                        json!({
+                                            "tool_call_id": tool_call_id,
+                                            "status": st,
+                                            "waiting": false,
+                                        }),
+                                    );
                                 }
-                                None => {}
+                                _ => {}
                             }
                             pending_tool_count.store(pending_tools.len(), Ordering::Release);
                             append_log(
@@ -1161,20 +1185,26 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 &mut tool_outputs,
                                 &mut tool_exit_codes,
                             );
+                            if is_interactive_question_tool(tool_name, title_str) {
+                                interactive_tools.insert(tool_call_id.clone());
+                            }
+                            let is_interactive = interactive_tools.contains(tool_call_id);
                             match status.as_deref() {
-                                Some(st) if is_waiting_tool_status(st) => {
+                                Some(st) if is_waiting_tool_call(st, is_interactive) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
                                         trace.emit(
                                             "tool_waiting",
                                             json!({
                                                 "tool_call_id": tool_call_id,
                                                 "status": st,
+                                                "waiting": true,
                                             }),
                                         );
                                     }
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
+                                    interactive_tools.remove(tool_call_id);
                                     let cached_exit = tool_exit_codes.remove(tool_call_id);
                                     tool_outputs.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
@@ -1196,10 +1226,17 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                         );
                                     }
                                 }
-                                Some(_) => {
-                                    pending_tools.remove(tool_call_id);
+                                Some(st) if pending_tools.remove(tool_call_id) => {
+                                    trace.emit(
+                                        "tool_waiting",
+                                        json!({
+                                            "tool_call_id": tool_call_id,
+                                            "status": st,
+                                            "waiting": false,
+                                        }),
+                                    );
                                 }
-                                None => {}
+                                _ => {}
                             }
                             pending_tool_count.store(pending_tools.len(), Ordering::Release);
                         }
@@ -1822,11 +1859,46 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
     }
 }
 
-fn is_waiting_tool_status(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "pending" | "waiting" | "waiting_input" | "awaiting_input"
-    )
+fn is_session_lock_conflict_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("already owned by an active write handle")
+        || low.contains("already locked")
+        || low.contains("active write handle")
+}
+
+fn is_interactive_question_tool(tool_name: &str, title: &str) -> bool {
+    let check = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        let leaf = low.rsplit([':', '.', '/']).next().unwrap_or(&low);
+        let leaf = leaf.rsplit("__").next().unwrap_or(leaf);
+        matches!(
+            leaf,
+            "ask_question"
+                | "ask_user"
+                | "ask_user_question"
+                | "ask_followup_question"
+                | "request_user_input"
+                | "elicitation"
+        ) || leaf.contains("ask_user")
+    };
+    check(tool_name) || check(title)
+}
+
+/// Only report `waiting for input` for explicit user-wait statuses, or for ACP's generic
+/// `"pending"` status when the tool itself is an interactive user-question tool.
+/// Ordinary ACP tools (e.g. `call_mcp_tool` / `anix.wait`, `run_command`) emit `status: "pending"`
+/// while queued or awaiting a tool result — they are NOT waiting for human input.
+fn is_waiting_tool_call(status: &str, is_interactive_question: bool) -> bool {
+    match status.to_ascii_lowercase().as_str() {
+        "waiting"
+        | "waiting_input"
+        | "waiting_for_input"
+        | "awaiting_input"
+        | "awaiting_confirmation"
+        | "requires_action" => true,
+        "pending" => is_interactive_question,
+        _ => false,
+    }
 }
 
 fn is_terminal_tool_status(status: &str) -> bool {
@@ -3001,9 +3073,15 @@ mod tests {
         assert_eq!(claude_plan.len(), 3);
         assert_eq!(claude_plan[0]["status"], "done");
         assert_eq!(claude_plan[2]["status"], "skipped");
-        assert!(is_waiting_tool_status("pending"));
-        assert!(is_waiting_tool_status("waiting_input"));
-        assert!(!is_waiting_tool_status("completed"));
+        assert!(is_interactive_question_tool("ask_question", ""));
+        assert!(!is_interactive_question_tool("call_mcp_tool", "anix.wait"));
+        assert!(!is_waiting_tool_call("pending", false));
+        assert!(is_waiting_tool_call("pending", true));
+        assert!(is_waiting_tool_call("waiting_input", false));
+        assert!(!is_waiting_tool_call("completed", true));
+        assert!(is_session_lock_conflict_error(
+            "ACP session/resume failed (-32603): Internal error — session \"s1\" is already owned by an active write handle"
+        ));
     }
 
     #[test]

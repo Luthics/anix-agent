@@ -1,5 +1,7 @@
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
 import type { TimelineItem } from '../types';
+import { parsePlanToolCall } from './planTool';
+import { compactToolSummary, extractToolSummary, parseShellToolCall } from './shellTool';
 
 export type ProcessCategory =
   | 'thinking'
@@ -234,7 +236,9 @@ export function composeClosedSummary(items: readonly ProcessTimelineItem[]): {
 
   for (const it of items) {
     if (it.kind !== 'tool_call') continue;
-    const cat = classifyToolName(it.name, false);
+    const cat = parsePlanToolCall(it.name, it.input, it.cmd)
+      ? 'plan'
+      : classifyToolName(it.name, false);
     if (!seen.has(cat)) {
       seen.add(cat);
       orderedToolCategories.push(cat);
@@ -346,13 +350,55 @@ function buildProcessGroup(
   }
 
   let liveCategory: ProcessCategory;
+  let liveTitle: string;
   let liveDetail: string | null = null;
   if (activeItem.kind === 'tool_call') {
-    liveCategory = classifyToolName(activeItem.name, Boolean(activeItem.waiting));
-    liveDetail = extractToolDetail(activeItem);
+    const shellParsed = parseShellToolCall(activeItem.name, activeItem.cmd, activeItem.input);
+    const planParsed = parsePlanToolCall(activeItem.name, activeItem.input, activeItem.cmd);
+    const rawSummary = shellParsed?.summary
+      ? compactToolSummary(shellParsed.summary)
+      : extractToolSummary(activeItem.input);
+    liveCategory = activeItem.waiting
+      ? 'questions'
+      : planParsed
+        ? 'plan'
+        : shellParsed
+          ? 'commands'
+          : classifyToolName(activeItem.name, false);
+    if (activeItem.waiting) {
+      liveTitle = LIVE_LABELS.questions;
+      liveDetail = rawSummary || extractToolDetail(activeItem);
+    } else if (rawSummary) {
+      liveTitle = rawSummary;
+      const detail = shellParsed ? shellParsed.commandFirstLine : extractToolDetail(activeItem);
+      liveDetail = detail && detail !== rawSummary ? detail : null;
+    } else if (planParsed) {
+      liveTitle = LIVE_LABELS.plan;
+      liveDetail = planParsed.summary;
+    } else {
+      liveTitle = LIVE_LABELS[liveCategory];
+      liveDetail = shellParsed ? shellParsed.commandFirstLine : extractToolDetail(activeItem);
+    }
   } else {
     liveCategory = 'thinking';
+    liveTitle = LIVE_LABELS.thinking;
     liveDetail = extractReasoningPreview(activeItem.text, Boolean(activeItem.streaming));
+  }
+
+  let closedTitle = closed.title;
+  if (toolCount === 1) {
+    const singleTool = groupItems.find(
+      (it): it is Extract<TimelineItem, { kind: 'tool_call' }> => it.kind === 'tool_call',
+    );
+    if (singleTool) {
+      const shellParsed = parseShellToolCall(singleTool.name, singleTool.cmd, singleTool.input);
+      const summary = shellParsed?.summary
+        ? compactToolSummary(shellParsed.summary)
+        : extractToolSummary(singleTool.input);
+      if (summary) {
+        closedTitle = summary;
+      }
+    }
   }
 
   let reasoningPreview: string | null = null;
@@ -376,9 +422,9 @@ function buildProcessGroup(
     items: groupItems,
     running,
     category: running ? liveCategory : closed.category,
-    liveTitle: LIVE_LABELS[liveCategory],
+    liveTitle,
     liveDetail,
-    closedTitle: closed.title,
+    closedTitle,
     reasoningPreview,
     toolCount,
     reasoningCount,

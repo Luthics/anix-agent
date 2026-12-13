@@ -2075,20 +2075,29 @@ impl Drop for AcpProcess {
 
 fn format_rpc_error(method: &str, err: &acp_codec::RpcError) -> String {
     let detail = err.data.as_ref().and_then(|d| {
-        if let Some(raw_msg) = d.get("message").and_then(Value::as_str) {
-            // Unwrap nested JSON error payloads (e.g. codex-acp's OpenAI error body).
-            if let Ok(inner) = serde_json::from_str::<Value>(raw_msg)
-                && let Some(inner_msg) = inner
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-            {
-                return Some(inner_msg.to_owned());
+        for key in ["message", "details", "detail", "error"] {
+            if let Some(raw_msg) = d.get(key).and_then(Value::as_str) {
+                let trimmed = raw_msg.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Unwrap nested JSON error payloads (e.g. codex-acp's OpenAI error body).
+                if let Ok(inner) = serde_json::from_str::<Value>(trimmed)
+                    && let Some(inner_msg) = inner
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                {
+                    return Some(inner_msg.to_owned());
+                }
+                return Some(trimmed.to_owned());
             }
-            return Some(raw_msg.to_owned());
         }
         if let Some(s) = d.as_str() {
-            return Some(s.to_owned());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
         }
         None
     });
@@ -2473,5 +2482,19 @@ done
         assert_eq!(out_v["truncated"], true);
         assert_eq!(out_v["output"], "ABCDEF");
         let _ = tm.release(&tid);
+
+        // Verify `format_rpc_error` surfaces `data.details` (used by DeepSeek Harness `dsh`).
+        let dsh_err = acp_codec::RpcError {
+            code: -32603,
+            message: "Internal error".to_owned(),
+            data: Some(json!({
+                "details": "session \"session-123\" is already owned by an active write handle"
+            })),
+        };
+        let formatted = format_rpc_error("session/resume", &dsh_err);
+        assert!(
+            formatted.contains("already owned by an active write handle"),
+            "expected dsh data.details in formatted error: {formatted}"
+        );
     }
 }

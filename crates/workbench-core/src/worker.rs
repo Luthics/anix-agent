@@ -134,6 +134,7 @@ pub enum WorkerEvent {
         worker_id: String,
         tool_call_id: String,
         status: String,
+        waiting: bool,
     },
     ToolOutput {
         worker_id: String,
@@ -1305,6 +1306,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
             worker_id: wid,
             tool_call_id: str_field(f.get("tool_call_id")),
             status: str_field(f.get("status")),
+            waiting: f.get("waiting").and_then(Value::as_bool).unwrap_or(true),
         }),
         "wire_shell_output" => Some(WorkerEvent::ToolOutput {
             worker_id: wid,

@@ -290,6 +290,37 @@ describe('projectTimelineRows', () => {
     expect(rows[1].kind === 'process_group' && rows[1].failedCount).toBe(1);
   });
 
+  test('promotes toolSummary to ProcessGroupRow liveTitle and single-tool closedTitle', () => {
+    const pingInput = JSON.stringify({
+      CommandLine: 'ping -c 2 -W 1000 192.168.50.134; ipconfig getifaddr en0',
+      BypassSandbox: true,
+      WaitMsBeforeAsync: 5000,
+      toolSummary: 'Check camera LAN reachability',
+    });
+    const liveItems: TimelineItem[] = [
+      userMsg('u1', 'Check camera'),
+      tool('t1', 'run_command', 'ping -c 2 -W 1000 192.168.50.134', {
+        input: pingInput,
+        running: true,
+      }),
+    ];
+    const liveRows = projectTimelineRows({
+      items: liveItems,
+      isBusy: true,
+      mode: 'standard',
+      foldedReplies: 'all',
+      expandedTurnIds: new Set(),
+      expandedGroupIds: new Set(),
+    });
+    const grp = liveRows[1];
+    expect(grp.kind).toBe('process_group');
+    if (grp.kind === 'process_group') {
+      expect(grp.liveTitle).toBe('Check camera LAN reachability');
+      expect(grp.liveDetail).toBe('ping -c 2 -W 1000 192.168.50.134; ipconfig getifaddr en0');
+      expect(grp.closedTitle).toBe('Check camera LAN reachability');
+    }
+  });
+
   test('findProjectedRowIndexForItem locates folded member items for scroll anchoring', () => {
     const rows = projectTimelineRows({
       items: sampleCompletedTurn,

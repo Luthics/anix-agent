@@ -1516,11 +1516,12 @@ impl SessionRuntime {
             WorkerEvent::ToolWaiting {
                 worker_id,
                 tool_call_id,
+                waiting,
                 ..
             } => {
-                if let Some(patch) = self
-                    .timeline
-                    .on_tool_waiting(&worker_id, &tool_call_id, true)
+                if let Some(patch) =
+                    self.timeline
+                        .on_tool_waiting(&worker_id, &tool_call_id, waiting)
                 {
                     out.patches.push(patch);
                 }

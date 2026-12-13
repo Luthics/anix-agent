@@ -23,6 +23,33 @@ export function isShellToolName(name: string): boolean {
 }
 
 /**
+ * Normalize a human-readable tool summary into a crisp single-line label for row/group headers.
+ */
+export function compactToolSummary(raw: string, maxChars = 96): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
+/**
+ * Extract an explicit `toolSummary` string from any tool's JSON input payload.
+ */
+export function extractToolSummary(input?: string | null): string | null {
+  const trimmed = input?.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const raw = (parsed as Record<string, unknown>).toolSummary;
+    if (typeof raw !== 'string') return null;
+    const clean = compactToolSummary(raw);
+    return clean || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Strip redundant login/shell wrappers (`/bin/zsh -lc "..."`, `bash -c '...'`) so
  * command previews and CMD blocks show the actual user command cleanly.
  */
