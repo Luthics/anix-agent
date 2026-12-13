@@ -11,7 +11,7 @@
 //!   and `Anix-Exit-Code`) and optional `--notify` Maildir.
 //! - Appends structured JSONL observation logs (never mutating or forging an `anix` Tree WAL).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -659,6 +659,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut started_tools: HashSet<String> = HashSet::new();
     let mut ended_tools: HashSet<String> = HashSet::new();
     let mut pending_tools: HashSet<String> = HashSet::new();
+    let mut tool_outputs: HashMap<String, String> = HashMap::new();
+    let mut tool_exit_codes: HashMap<String, i32> = HashMap::new();
     let mut tool_seq = 0u64;
     #[cfg(unix)]
     let initial_ppid = trace.ppid;
@@ -958,6 +960,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 raw_input.as_ref(),
                                 raw.get("args"),
                                 raw.get("locations"),
+                                raw.get("_meta"),
                             );
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
@@ -991,18 +994,15 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(out_text) =
-                                extract_tool_output(raw.get("rawOutput"), raw.get("content"))
-                                && !out_text.is_empty()
-                            {
-                                trace.emit(
-                                    "wire_shell_output",
-                                    json!({
-                                        "tool_call_id": tool_call_id,
-                                        "raw_output": out_text,
-                                    }),
-                                );
-                            }
+                            emit_acp_tool_output_and_meta(
+                                &trace,
+                                tool_call_id,
+                                raw,
+                                raw.get("rawOutput"),
+                                raw.get("content"),
+                                &mut tool_outputs,
+                                &mut tool_exit_codes,
+                            );
                             match status.as_deref() {
                                 Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
@@ -1017,13 +1017,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
+                                    let cached_exit = tool_exit_codes.remove(tool_call_id);
+                                    tool_outputs.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
                                         tool_seq = tool_seq.saturating_add(1);
-                                        let exit_code = if st.eq_ignore_ascii_case("completed") {
-                                            0
-                                        } else {
-                                            1
-                                        };
+                                        let exit_code = resolve_tool_exit_code(
+                                            raw,
+                                            raw.get("rawOutput"),
+                                            cached_exit,
+                                            st,
+                                        );
                                         trace.emit(
                                             "tool_end",
                                             json!({
@@ -1075,8 +1078,12 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 args,
                                 locations,
                             );
-                            let input_detail =
-                                extract_tool_input_detail(raw_input, args, locations);
+                            let input_detail = extract_tool_input_detail(
+                                raw_input,
+                                args,
+                                locations,
+                                raw.get("_meta"),
+                            );
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
                                 let start_cmd = if cmd.is_empty() {
@@ -1109,18 +1116,15 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     }),
                                 );
                             }
-                            if let Some(out_text) =
-                                extract_tool_output(raw_output.as_ref(), content.as_ref())
-                                && !out_text.is_empty()
-                            {
-                                trace.emit(
-                                    "wire_shell_output",
-                                    json!({
-                                        "tool_call_id": tool_call_id,
-                                        "raw_output": out_text,
-                                    }),
-                                );
-                            }
+                            emit_acp_tool_output_and_meta(
+                                &trace,
+                                tool_call_id,
+                                raw,
+                                raw_output.as_ref(),
+                                content.as_ref(),
+                                &mut tool_outputs,
+                                &mut tool_exit_codes,
+                            );
                             match status.as_deref() {
                                 Some(st) if is_waiting_tool_status(st) => {
                                     if pending_tools.insert(tool_call_id.clone()) {
@@ -1135,13 +1139,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 }
                                 Some(st) if is_terminal_tool_status(st) => {
                                     pending_tools.remove(tool_call_id);
+                                    let cached_exit = tool_exit_codes.remove(tool_call_id);
+                                    tool_outputs.remove(tool_call_id);
                                     if ended_tools.insert(tool_call_id.clone()) {
                                         tool_seq = tool_seq.saturating_add(1);
-                                        let exit_code = if st.eq_ignore_ascii_case("completed") {
-                                            0
-                                        } else {
-                                            1
-                                        };
+                                        let exit_code = resolve_tool_exit_code(
+                                            raw,
+                                            raw_output.as_ref(),
+                                            cached_exit,
+                                            st,
+                                        );
                                         trace.emit(
                                             "tool_end",
                                             json!({
@@ -1294,12 +1301,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 && ended_tools.insert(tc_id.clone())
             {
                 tool_seq = tool_seq.saturating_add(1);
+                let exit_code = tool_exit_codes.remove(tc_id).unwrap_or(0);
+                tool_outputs.remove(tc_id);
                 trace.emit(
                     "tool_end",
                     json!({
                         "tool_call_id": tc_id,
                         "turn_id": tool_seq,
-                        "exit_code": 0,
+                        "exit_code": exit_code,
                         "media_count": 0,
                     }),
                 );
@@ -1887,6 +1896,87 @@ fn summarize_locations(locations: Option<&Value>) -> Option<String> {
     Some(parts.join(", "))
 }
 
+/// Strip redundant shell login/command wrappers (`/bin/zsh -lc "..."`, `bash -c '...'`, etc.)
+/// so command previews and safe-command approval matchers inspect the actual user command.
+pub(crate) fn strip_shell_wrapper(command: &str) -> String {
+    let trimmed = command.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    if !matches!(bin, "bash" | "zsh" | "sh" | "dash" | "fish") {
+        return trimmed.to_owned();
+    }
+    let after_bin = trimmed[first.len()..].trim_start();
+    let Some(flag_end) = after_bin.find(char::is_whitespace) else {
+        return trimmed.to_owned();
+    };
+    let flag = &after_bin[..flag_end];
+    let is_c_flag = flag.starts_with('-')
+        && flag.len() >= 2
+        && flag[1..].chars().all(|c| matches!(c, 'l' | 'c' | 'i'))
+        && flag.contains('c');
+    if !is_c_flag {
+        return trimmed.to_owned();
+    }
+    let rest = after_bin[flag_end..].trim_start();
+    if rest.is_empty() || rest.starts_with('-') {
+        return trimmed.to_owned();
+    }
+    if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+        let inner = &rest[1..rest.len() - 1];
+        if !inner.contains('\'') {
+            return inner.to_owned();
+        }
+    }
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        let inner = &rest[1..rest.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        let mut valid_single_quoted = true;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\n') => {}
+                    Some(esc @ ('$' | '`' | '"' | '\\')) => out.push(esc),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else if c == '"' {
+                // Unescaped quote inside indicates multiple shell arguments, not one wrapped command.
+                valid_single_quoted = false;
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        if valid_single_quoted {
+            return out;
+        }
+    }
+    rest.to_owned()
+}
+
+/// Unwrap an argv shell array (e.g. `["/bin/zsh", "-lc", "git status"]`) into a clean command string.
+pub(crate) fn unwrap_shell_argv(strs: &[&str]) -> String {
+    if strs.len() == 3 {
+        let bin = strs[0].rsplit('/').next().unwrap_or(strs[0]);
+        let flag = strs[1];
+        let is_c_flag = flag.starts_with('-')
+            && flag.len() >= 2
+            && flag[1..].chars().all(|c| matches!(c, 'l' | 'c' | 'i'))
+            && flag.contains('c');
+        if matches!(bin, "bash" | "zsh" | "sh" | "dash" | "fish") && is_c_flag {
+            return strs[2].trim().to_owned();
+        }
+    }
+    strip_shell_wrapper(&strs.join(" "))
+}
+
 fn extract_tool_cmd(
     title: &str,
     raw_input: Option<&Value>,
@@ -1896,15 +1986,15 @@ fn extract_tool_cmd(
     for container in [raw_input, args] {
         if let Some(obj) = container.and_then(Value::as_object) {
             // 1. Shell / command (supports both string and argv array like `["/bin/zsh", "-lc", ...]`).
-            for key in ["CommandLine", "command", "cmd"] {
+            for key in ["CommandLine", "command", "cmd", "script"] {
                 if let Some(val) = obj.get(key) {
                     if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        return s.to_owned();
+                        return strip_shell_wrapper(s);
                     }
                     if let Some(arr) = val.as_array() {
                         let strs: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
                         if !strs.is_empty() {
-                            return strs.join(" ");
+                            return unwrap_shell_argv(&strs);
                         }
                     }
                 }
@@ -2052,13 +2142,22 @@ fn extract_tool_cmd(
     title.trim().to_owned()
 }
 
-/// Format structured tool input arguments (bounded to 4 KiB) for expanded tool call inspection.
+/// Format structured tool input arguments (bounded to 4 KiB) for expanded tool call inspection,
+/// enriching shell inputs with `_meta.terminal_info.cwd` when not already present in `rawInput`.
 fn extract_tool_input_detail(
     raw_input: Option<&Value>,
     args: Option<&Value>,
     locations: Option<&Value>,
+    meta: Option<&Value>,
 ) -> Option<String> {
     const MAX_INPUT_BYTES: usize = 4096;
+    let meta_cwd = meta
+        .and_then(|m| m.get("terminal_info"))
+        .and_then(|ti| ti.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let chosen = [raw_input, args].into_iter().flatten().find(|v| match v {
         Value::Null => false,
         Value::Object(m) => !m.is_empty(),
@@ -2068,8 +2167,27 @@ fn extract_tool_input_detail(
     });
     let mut rendered = match chosen {
         Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Object(map)) => {
+            if let Some(cwd) = meta_cwd
+                && !["cwd", "Cwd", "workdir", "working_directory", "dir_path"]
+                    .iter()
+                    .any(|k| map.contains_key(*k))
+            {
+                let mut enriched = map.clone();
+                enriched.insert("cwd".to_owned(), Value::String(cwd.to_owned()));
+                serde_json::to_string_pretty(&Value::Object(enriched)).ok()?
+            } else {
+                serde_json::to_string_pretty(map).ok()?
+            }
+        }
         Some(other) => serde_json::to_string_pretty(other).ok()?,
-        None => summarize_locations(locations)?,
+        None => {
+            if let Some(cwd) = meta_cwd {
+                serde_json::to_string_pretty(&json!({ "cwd": cwd })).ok()?
+            } else {
+                summarize_locations(locations)?
+            }
+        }
     };
     if rendered.is_empty() {
         return None;
@@ -2086,10 +2204,166 @@ fn extract_tool_input_detail(
     Some(rendered)
 }
 
+const MAX_ACCUMULATED_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn append_bounded_tool_output(buf: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > MAX_ACCUMULATED_TOOL_OUTPUT_BYTES {
+        // Keep the most recent tail on a valid UTF-8 boundary so streaming logs stay fresh.
+        let mut start = buf.len() - MAX_ACCUMULATED_TOOL_OUTPUT_BYTES;
+        while start < buf.len() && !buf.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.drain(..start);
+    }
+}
+
+/// Process ACP `_meta.terminal_*` streaming chunks/exit metadata and standard `rawOutput`/`content`,
+/// emitting `wire_shell_output` whenever new output is available.
+fn emit_acp_tool_output_and_meta(
+    trace: &TraceSink,
+    tool_call_id: &str,
+    raw: &Value,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+    tool_outputs: &mut HashMap<String, String>,
+    tool_exit_codes: &mut HashMap<String, i32>,
+) {
+    let mut emitted_from_meta = false;
+    if let Some(meta) = raw.get("_meta").and_then(Value::as_object) {
+        // Streaming or final terminal chunks emitted by `codex-acp` / Zed-convention ACP servers.
+        for key in [
+            "terminal_output_delta",
+            "terminal_output",
+            "mcp_output_delta",
+        ] {
+            if let Some(chunk) = meta
+                .get(key)
+                .and_then(|v| v.get("data"))
+                .and_then(Value::as_str)
+                && !chunk.is_empty()
+            {
+                let acc = tool_outputs.entry(tool_call_id.to_owned()).or_default();
+                append_bounded_tool_output(acc, chunk);
+                trace.emit(
+                    "wire_shell_output",
+                    json!({
+                        "tool_call_id": tool_call_id,
+                        "raw_output": acc.as_str(),
+                    }),
+                );
+                emitted_from_meta = true;
+            }
+        }
+        if let Some(exit_obj) = meta.get("terminal_exit").and_then(Value::as_object) {
+            if let Some(code) = exit_obj.get("exit_code").and_then(Value::as_i64) {
+                tool_exit_codes.insert(tool_call_id.to_owned(), code as i32);
+            } else if let Some(sig) = exit_obj
+                .get("signal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tool_exit_codes.insert(tool_call_id.to_owned(), 1);
+                let acc = tool_outputs.entry(tool_call_id.to_owned()).or_default();
+                append_bounded_tool_output(acc, &format!("\n[terminated by {sig}]"));
+                trace.emit(
+                    "wire_shell_output",
+                    json!({
+                        "tool_call_id": tool_call_id,
+                        "raw_output": acc.as_str(),
+                    }),
+                );
+                emitted_from_meta = true;
+            }
+        }
+    }
+
+    if let Some(out_text) = extract_tool_output(raw_output, content)
+        && !out_text.is_empty()
+    {
+        if emitted_from_meta {
+            // Avoid overwriting richer streamed terminal output with a bare `{ "exit_code": 0 }`.
+            if raw_output.and_then(Value::as_object).is_some_and(|m| {
+                m.len() == 1 && (m.contains_key("exit_code") || m.contains_key("exitCode"))
+            }) {
+                return;
+            }
+        }
+        trace.emit(
+            "wire_shell_output",
+            json!({
+                "tool_call_id": tool_call_id,
+                "raw_output": out_text,
+            }),
+        );
+    }
+}
+
+fn resolve_tool_exit_code(
+    raw: &Value,
+    raw_output: Option<&Value>,
+    cached_exit: Option<i32>,
+    status: &str,
+) -> i32 {
+    if let Some(code) = raw
+        .get("_meta")
+        .and_then(|m| m.get("terminal_exit"))
+        .and_then(|e| e.get("exit_code"))
+        .and_then(Value::as_i64)
+    {
+        return code as i32;
+    }
+    if let Some(code) = cached_exit {
+        return code;
+    }
+    if let Some(code) = raw_output.and_then(|v| {
+        v.get("exit_code")
+            .or_else(|| v.get("exitCode"))
+            .and_then(Value::as_i64)
+    }) {
+        return code as i32;
+    }
+    if status.eq_ignore_ascii_case("completed") {
+        0
+    } else {
+        1
+    }
+}
+
 fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> Option<String> {
     if let Some(v) = raw_output {
         if let Some(s) = v.as_str() {
             return Some(s.to_owned());
+        }
+        if let Some(obj) = v.as_object() {
+            // Unwrap structured shell output objects (`{ stdout, stderr, output, aggregatedOutput }`).
+            let stdout = obj
+                .get("stdout")
+                .or_else(|| obj.get("output"))
+                .or_else(|| obj.get("aggregatedOutput"))
+                .and_then(Value::as_str);
+            let stderr = obj.get("stderr").and_then(Value::as_str);
+            if stdout.is_some() || stderr.is_some() {
+                let mut parts = Vec::new();
+                if let Some(s) = stdout.filter(|s| !s.is_empty()) {
+                    parts.push(s.to_owned());
+                }
+                if let Some(e) = stderr.filter(|s| !s.is_empty()) {
+                    parts.push(e.to_owned());
+                }
+                if !parts.is_empty() {
+                    return Some(parts.join("\n"));
+                }
+                return None;
+            }
+            // Skip bare `{ "exit_code": N }` objects when no actual text output is present.
+            if obj.len() == 1 && (obj.contains_key("exit_code") || obj.contains_key("exitCode")) {
+                return None;
+            }
         }
         if !v.is_null() {
             return serde_json::to_string_pretty(v).ok();
@@ -2104,7 +2378,24 @@ fn extract_tool_output(raw_output: Option<&Value>, content: Option<&Value>) -> O
                 .and_then(Value::as_str)
                 .or_else(|| item.get("text").and_then(Value::as_str))
             {
-                parts.push(t);
+                parts.push(t.to_owned());
+            } else if item.get("type").and_then(Value::as_str) == Some("diff")
+                && let Some(path) = item.get("path").and_then(Value::as_str)
+            {
+                let old_t = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+                let new_t = item.get("newText").and_then(Value::as_str).unwrap_or("");
+                let mut diff = format!("--- a/{path}\n+++ b/{path}");
+                if !old_t.is_empty() {
+                    for l in old_t.lines().take(20) {
+                        diff.push_str(&format!("\n-{l}"));
+                    }
+                }
+                if !new_t.is_empty() {
+                    for l in new_t.lines().take(20) {
+                        diff.push_str(&format!("\n+{l}"));
+                    }
+                }
+                parts.push(diff);
             }
         }
         if !parts.is_empty() {
@@ -2563,9 +2854,42 @@ mod tests {
             "src/main.rs:42"
         );
         assert!(
-            extract_tool_input_detail(Some(&read_input), None, None)
+            extract_tool_input_detail(Some(&read_input), None, None, None)
                 .unwrap()
                 .contains("\"StartLine\": 10")
+        );
+        // Strip `/bin/zsh -lc` wrapper from Codex shell commands and enrich cwd from `_meta.terminal_info`.
+        let codex_input = json!({
+            "command": "/bin/zsh -lc \"git status -sb && echo \\\"ok\\\"\""
+        });
+        let codex_meta = json!({
+            "terminal_info": { "cwd": "/tmp/worktree-1", "terminal_id": "tc-1" },
+            "terminal_exit": { "exit_code": 127, "signal": null, "terminal_id": "tc-1" }
+        });
+        assert_eq!(
+            extract_tool_cmd("exec_command", Some(&codex_input), None, None),
+            "git status -sb && echo \"ok\""
+        );
+        let detail = extract_tool_input_detail(Some(&codex_input), None, None, Some(&codex_meta))
+            .expect("enriched input detail");
+        assert!(detail.contains("/tmp/worktree-1"));
+        assert_eq!(
+            resolve_tool_exit_code(&json!({ "_meta": codex_meta }), None, None, "completed"),
+            127
+        );
+        assert_eq!(
+            unwrap_shell_argv(&["/bin/bash", "-lc", "cargo test"]),
+            "cargo test"
+        );
+        // Structured shell output unwrapping + bare exit_code suppression.
+        assert_eq!(
+            extract_tool_output(Some(&json!({ "stdout": "hello", "stderr": "warn" })), None)
+                .as_deref(),
+            Some("hello\nwarn")
+        );
+        assert_eq!(
+            extract_tool_output(Some(&json!({ "exit_code": 0 })), None),
+            None
         );
         assert!(is_waiting_tool_status("pending"));
         assert!(is_waiting_tool_status("waiting_input"));

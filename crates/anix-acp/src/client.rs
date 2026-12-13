@@ -217,6 +217,8 @@ impl ApprovalBroker {
         cancel_flag: Option<&AtomicBool>,
     ) -> PermissionOutcome {
         let cmd_label = format_permission_cmd(req);
+        let effective_cwd =
+            extract_permission_cwd(req).unwrap_or_else(|| cwd.display().to_string());
         let session_id = std::env::var("ANIX_SESSION_ID")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -225,7 +227,7 @@ impl ApprovalBroker {
             "worker_id": self.worker_id,
             "session_id": session_id,
             "cmd": cmd_label,
-            "cwd": cwd.display().to_string(),
+            "cwd": effective_cwd,
         });
         let Ok(mut stream) = connect_broker_stream(&self.ipc_path) else {
             return select_reject(req);
@@ -407,6 +409,32 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
     false
 }
 
+fn extract_permission_cwd(req: &PermissionRequest) -> Option<String> {
+    let tc = &req.tool_call;
+    for container in [tc.get("rawInput"), tc.get("args")] {
+        if let Some(obj) = container.and_then(Value::as_object) {
+            for key in [
+                "cwd",
+                "Cwd",
+                "workdir",
+                "working_directory",
+                "dir_path",
+                "directory",
+            ] {
+                if let Some(s) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn format_permission_cmd(req: &PermissionRequest) -> String {
     let tc = &req.tool_call;
     let kind = tc
@@ -415,16 +443,62 @@ fn format_permission_cmd(req: &PermissionRequest) -> String {
         .unwrap_or("tool")
         .to_ascii_lowercase();
 
-    // For shell command executions, extract the raw command string so `anix-agent`'s
-    // safe-command matcher and session allowlist work naturally.
-    if kind == "execute" {
+    // For shell command executions, extract and unwrap the raw command string so `anix-agent`'s
+    // safe-command matcher and session allowlist work naturally, while explicitly flagging
+    // sandbox bypass / extra permission escalations.
+    let is_exec_name = tc.get("name").and_then(Value::as_str).is_some_and(|n| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "run_command" | "exec_command" | "bash" | "shell" | "run_shell_command" | "execute"
+        )
+    });
+    if kind == "execute" || is_exec_name {
         for container in [tc.get("rawInput"), tc.get("args")] {
             if let Some(obj) = container.and_then(Value::as_object) {
-                for key in ["CommandLine", "command", "cmd"] {
-                    if let Some(s) = obj.get(key).and_then(Value::as_str)
-                        && !s.trim().is_empty()
+                let unsandboxed = obj
+                    .get("BypassSandbox")
+                    .or_else(|| obj.get("bypassSandbox"))
+                    .or_else(|| obj.get("dangerouslyDisableSandbox"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_daemon = obj
+                    .get("IsDaemon")
+                    .or_else(|| obj.get("run_in_background"))
+                    .or_else(|| obj.get("background"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for key in ["CommandLine", "command", "cmd", "script"] {
+                    let extracted = match obj.get(key) {
+                        Some(Value::String(s)) if !s.trim().is_empty() => {
+                            Some(crate::bridge::strip_shell_wrapper(s))
+                        }
+                        Some(Value::Array(arr)) => {
+                            let strs: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                            (!strs.is_empty()).then(|| crate::bridge::unwrap_shell_argv(&strs))
+                        }
+                        _ => None,
+                    };
+                    if let Some(cmd) = extracted
+                        && !cmd.is_empty()
                     {
-                        return s.trim().to_owned();
+                        let mut tags: Vec<&str> = Vec::new();
+                        if unsandboxed {
+                            tags.push("unsandboxed");
+                        }
+                        if is_daemon {
+                            tags.push("daemon");
+                        }
+                        if obj
+                            .get("additionalPermissions")
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            tags.push("+permissions");
+                        }
+                        return if tags.is_empty() {
+                            cmd
+                        } else {
+                            format!("[{}] {cmd}", tags.join(", "))
+                        };
                     }
                 }
             }
@@ -554,7 +628,7 @@ struct ManagedTerminal {
     child: Child,
     output: Arc<Mutex<Vec<u8>>>,
     truncated: Arc<Mutex<bool>>,
-    exit_status: Option<i32>,
+    exit_status: Option<(Option<i32>, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -580,9 +654,31 @@ impl TerminalManager {
         default_cwd: &Path,
         output_byte_limit: Option<u64>,
     ) -> Result<String, String> {
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .stdin(Stdio::null())
+        let needs_shell = args.is_empty()
+            && !Path::new(command).is_file()
+            && command.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, '|' | '&' | ';' | '>' | '<' | '$' | '`' | '(' | ')')
+            });
+        let mut cmd = if needs_shell {
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd");
+                c.args(["/C", command]);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new("sh");
+                c.args(["-c", command]);
+                c
+            }
+        } else {
+            let mut c = Command::new(command);
+            c.args(args);
+            c
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
@@ -630,7 +726,7 @@ impl TerminalManager {
         if term.exit_status.is_none()
             && let Ok(Some(st)) = term.child.try_wait()
         {
-            term.exit_status = Some(st.code().unwrap_or(-1));
+            term.exit_status = Some(extract_exit_status(st));
         }
         let text = {
             let guard = term.output.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,8 +737,8 @@ impl TerminalManager {
             "output": text,
             "truncated": trunc,
         });
-        if let Some(code) = term.exit_status {
-            res["exitStatus"] = json!({ "exitCode": code });
+        if let Some((code, ref sig)) = term.exit_status {
+            res["exitStatus"] = json!({ "exitCode": code, "signal": sig });
         }
         Ok(res)
     }
@@ -652,18 +748,18 @@ impl TerminalManager {
             .terminals
             .get_mut(terminal_id)
             .ok_or_else(|| format!("unknown terminalId `{terminal_id}`"))?;
-        let code = if let Some(c) = term.exit_status {
-            c
+        let (code, sig) = if let Some(ref saved) = term.exit_status {
+            saved.clone()
         } else {
             let st = term
                 .child
                 .wait()
                 .map_err(|e| format!("wait_for_exit failed: {e}"))?;
-            let c = st.code().unwrap_or(-1);
-            term.exit_status = Some(c);
-            c
+            let pair = extract_exit_status(st);
+            term.exit_status = Some(pair.clone());
+            pair
         };
-        Ok(json!({ "exitCode": code }))
+        Ok(json!({ "exitCode": code, "signal": sig }))
     }
 
     fn kill(&mut self, terminal_id: &str) -> Result<Value, String> {
@@ -690,6 +786,23 @@ impl TerminalManager {
     }
 }
 
+fn extract_exit_status(st: std::process::ExitStatus) -> (Option<i32>, Option<String>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = st.signal() {
+            let sig_name = match sig {
+                libc::SIGINT => "SIGINT".to_owned(),
+                libc::SIGKILL => "SIGKILL".to_owned(),
+                libc::SIGTERM => "SIGTERM".to_owned(),
+                other => format!("SIG{other}"),
+            };
+            return (None, Some(sig_name));
+        }
+    }
+    (Some(st.code().unwrap_or(-1)), None)
+}
+
 fn spawn_pipe_collector<R: Read + Send + 'static>(
     mut reader: R,
     buf: Arc<Mutex<Vec<u8>>>,
@@ -703,13 +816,14 @@ fn spawn_pipe_collector<R: Read + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() + n <= limit {
-                        guard.extend_from_slice(&tmp[..n]);
-                    } else {
-                        let remain = limit.saturating_sub(guard.len());
-                        if remain > 0 {
-                            guard.extend_from_slice(&tmp[..remain]);
+                    guard.extend_from_slice(&tmp[..n]);
+                    if guard.len() > limit {
+                        // ACP v1 spec: truncate from the beginning of the output on a UTF-8 boundary.
+                        let mut cut = guard.len() - limit;
+                        while cut < guard.len() && (guard[cut] & 0b1100_0000) == 0b1000_0000 {
+                            cut += 1;
                         }
+                        guard.drain(..cut);
                         *truncated.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     }
                 }
@@ -2300,5 +2414,64 @@ done
             "name": "run_command",
             "title": "rm -rf /tmp/foo"
         }))));
+    }
+
+    #[test]
+    fn permission_and_terminal_handle_shell_params_and_head_truncation() {
+        let mk = |tc: Value| PermissionRequest {
+            session_id: "s".into(),
+            tool_call: tc,
+            options: Vec::new(),
+            raw: Value::Null,
+        };
+        let req_codex = mk(json!({
+            "kind": "execute",
+            "rawInput": {
+                "command": "/bin/zsh -lc \"git status -sb\"",
+                "cwd": "/tmp/my-repo"
+            }
+        }));
+        assert_eq!(format_permission_cmd(&req_codex), "git status -sb");
+        assert_eq!(
+            extract_permission_cwd(&req_codex).as_deref(),
+            Some("/tmp/my-repo")
+        );
+
+        let req_agy = mk(json!({
+            "name": "run_command",
+            "rawInput": {
+                "CommandLine": "cargo test",
+                "BypassSandbox": true,
+                "IsDaemon": true,
+                "Cwd": "/tmp/ws"
+            }
+        }));
+        assert_eq!(
+            format_permission_cmd(&req_agy),
+            "[unsandboxed, daemon] cargo test"
+        );
+        assert_eq!(extract_permission_cwd(&req_agy).as_deref(), Some("/tmp/ws"));
+
+        // Verify `terminal/create` runs a shell string when `args` is empty and truncates from head.
+        let mut tm = TerminalManager::default();
+        let tid = tm
+            .create(
+                "printf '0123456789ABCDEF'",
+                &[],
+                None,
+                &[],
+                Path::new("/tmp"),
+                Some(6),
+            )
+            .expect("spawn shell string terminal");
+        let wait_v = tm.wait_for_exit(&tid).expect("wait_for_exit");
+        assert_eq!(wait_v["exitCode"], 0);
+        assert!(wait_v["signal"].is_null());
+        // Allow pipe collector thread a brief moment to drain stdout.
+        thread::sleep(Duration::from_millis(50));
+        let out_v = tm.output(&tid).expect("terminal output");
+        assert_eq!(out_v["truncated"], true);
+        assert_eq!(out_v["output"], "ABCDEF");
+        let _ = tm.release(&tid);
     }
 }

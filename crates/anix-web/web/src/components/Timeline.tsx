@@ -10,6 +10,7 @@ import {
   FilePenLine,
   FilePlus2,
   FileText,
+  Folder,
   Globe,
   HelpCircle,
   Image,
@@ -18,6 +19,7 @@ import {
   ListChecks,
   Loader2,
   Search,
+  ShieldAlert,
   Terminal,
   Wrench,
 } from 'lucide-react';
@@ -27,6 +29,7 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
+import { formatShellOutput, parseShellToolCall } from '../lib/shellTool';
 import {
   classifyToolName,
   findProjectedRowIndexForItem,
@@ -434,19 +437,25 @@ const ToolCallRow = memo(function ToolCallRow({
   onHydrateItem?: (id: string) => void | Promise<void>;
 }) {
   const failed = item.exit_code != null && item.exit_code !== 0;
+  const shellParsed = useMemo(
+    () => parseShellToolCall(item.name, item.cmd, item.input),
+    [item.name, item.cmd, item.input],
+  );
   const inputText = item.input?.trim() || item.cmd?.trim() || '';
+  const displayOutput = useMemo(
+    () => (shellParsed ? formatShellOutput(item.output) : item.output ?? ''),
+    [shellParsed, item.output],
+  );
+  const headerCmd = shellParsed ? shellParsed.commandFirstLine : item.cmd;
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
-    inputText || (item.output && item.output.trim().length > 0) || needsHydrate,
+    shellParsed || inputText || displayOutput.trim().length > 0 || needsHydrate,
   );
   useEffect(() => {
     if (open && needsHydrate) {
       onHydrateItem?.(item.id);
     }
   }, [open, needsHydrate, item.id, onHydrateItem]);
-  const isShellCmd =
-    /^(shell|bash|msh|execute|exec_command|run_command)$/i.test(item.name) &&
-    !inputText.startsWith('{');
 
   return (
     <div className="anix-disclosure-root">
@@ -479,19 +488,27 @@ const ToolCallRow = memo(function ToolCallRow({
           {item.name}
         </span>
 
-        {item.cmd && (
+        {headerCmd && (
           <>
             <span className="anix-disclosure-dot" />
             <span
               className={`anix-disclosure-summary${failed ? ' error' : ''}`}
-              title={item.cmd}
+              title={shellParsed?.command || item.cmd}
             >
-              {item.cmd}
+              {headerCmd}
             </span>
           </>
         )}
 
         <span className="anix-disclosure-meta">
+          {shellParsed?.unsandboxed && (
+            <span className="anix-tool-inline-flag warn" title="Executed outside sandbox">
+              unsandboxed
+            </span>
+          )}
+          {shellParsed?.backgroundLabel && (
+            <span className="anix-tool-inline-flag accent">{shellParsed.backgroundLabel}</span>
+          )}
           {item.waiting && (
             <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>
               waiting for input
@@ -508,16 +525,47 @@ const ToolCallRow = memo(function ToolCallRow({
 
       {open && hasDetail && (
         <div className="anix-tool-io-card">
-          {inputText && (
-            <div className="anix-tool-io-section">
-              <span className="anix-tool-io-label">{isShellCmd ? 'CMD' : 'ARGS'}</span>
-              <pre className="anix-tool-io-pre">{isShellCmd ? `$ ${inputText}` : inputText}</pre>
+          {shellParsed && (shellParsed.summary || shellParsed.chips.length > 0) && (
+            <div className="anix-tool-meta-bar">
+              {shellParsed.summary && (
+                <div className="anix-tool-meta-summary">{shellParsed.summary}</div>
+              )}
+              {shellParsed.chips.length > 0 && (
+                <div className="anix-tool-meta-chips">
+                  {shellParsed.chips.map((chip) => (
+                    <span
+                      key={chip.key}
+                      className={`anix-tool-param-chip${chip.tone !== 'default' ? ` ${chip.tone}` : ''}`}
+                      title={chip.title}
+                    >
+                      {chip.key === 'cwd' && <Folder size={11} style={{ flexShrink: 0 }} />}
+                      {chip.key === 'unsandboxed' && (
+                        <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+                      )}
+                      <span>{chip.label}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
-          {item.output && item.output.trim().length > 0 && (
+          {shellParsed ? (
+            <div className="anix-tool-io-section">
+              <span className="anix-tool-io-label">CMD</span>
+              <pre className="anix-tool-io-pre">{`$ ${shellParsed.command}`}</pre>
+            </div>
+          ) : (
+            inputText && (
+              <div className="anix-tool-io-section">
+                <span className="anix-tool-io-label">ARGS</span>
+                <pre className="anix-tool-io-pre">{inputText}</pre>
+              </div>
+            )
+          )}
+          {displayOutput.trim().length > 0 && (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">OUT</span>
-              <pre className="anix-tool-io-pre">{item.output}</pre>
+              <pre className="anix-tool-io-pre">{displayOutput}</pre>
             </div>
           )}
           {needsHydrate && (

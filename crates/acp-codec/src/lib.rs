@@ -1091,20 +1091,27 @@ fn dispatch_agent_request(id: RpcId, method: &str, params: Value, out: &mut Vec<
                         .collect()
                 })
                 .unwrap_or_default();
-            let env = params
-                .get("env")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| {
-                            Some(EnvVarSpec {
-                                name: v.get("name")?.as_str()?.to_owned(),
-                                value: v.get("value")?.as_str()?.to_owned(),
-                            })
+            let env = match params.get("env") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| {
+                        Some(EnvVarSpec {
+                            name: v.get("name")?.as_str()?.to_owned(),
+                            value: v.get("value")?.as_str()?.to_owned(),
                         })
-                        .collect()
-                })
-                .unwrap_or_default();
+                    })
+                    .collect(),
+                Some(Value::Object(map)) => map
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        Some(EnvVarSpec {
+                            name: k.clone(),
+                            value: v.as_str()?.to_owned(),
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             out.push(AcpEvent::TerminalCreate {
                 id,
                 session_id: str_field(&params, "sessionId"),
