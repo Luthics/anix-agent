@@ -21,7 +21,60 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 import { Marked, Renderer, type TokenizerAndRendererExtension, type Tokens } from 'marked';
+import { buildNodeFileTransferUrl, resolveMediaUrl } from '../api';
 import { getLoadedKatex, renderKatexSync } from './richRender';
+
+export interface MarkdownRenderContext {
+  nodeId?: string | null;
+  sessionId?: string | null;
+}
+
+let activeRenderContext: MarkdownRenderContext = {};
+
+/**
+ * Resolve a Markdown image `href` (relative workspace path like `.playwright-cli/page.png`,
+ * absolute Unix/Windows path, `file://` URI, `/api/media/...`, or web URL) to a browser-loadable
+ * URL. Local and relative paths route through the node's authenticated `/api/file?raw=true` endpoint.
+ */
+export function resolveMarkdownImageSrc(
+  rawHref: string,
+  ctx?: MarkdownRenderContext,
+): string {
+  const trimmed = (rawHref || '').trim();
+  if (!trimmed) return '';
+  if (/^(?:https?:|blob:)/i.test(trimmed)) return trimmed;
+  if (/^data:image\//i.test(trimmed)) return trimmed;
+  if (/^(?:javascript|vbscript|data|mailto):/i.test(trimmed)) return '';
+  if (trimmed.startsWith('/api/media/')) {
+    return resolveMediaUrl(trimmed, ctx?.nodeId ?? null);
+  }
+  if (/^\/api\/(?:nodes\/[^/]+\/api\/)?file\?/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  let candidate = trimmed;
+  if (/^file:\/\//i.test(candidate)) {
+    candidate = candidate.replace(/^file:\/\//i, '');
+    if (/^localhost\//i.test(candidate)) {
+      candidate = candidate.slice('localhost'.length);
+    }
+    if (/^\/[A-Za-z]:[\\/]/.test(candidate)) {
+      candidate = candidate.slice(1);
+    }
+  }
+  try {
+    candidate = decodeURIComponent(candidate);
+  } catch {
+    // Keep raw path if not valid percent-encoding
+  }
+  if (!candidate) return '';
+  return buildNodeFileTransferUrl(
+    candidate,
+    'raw',
+    ctx?.nodeId ?? null,
+    ctx?.sessionId ?? null,
+  );
+}
 
 hljs.registerLanguage('bash', bash);
 hljs.registerLanguage('sh', bash);
@@ -564,6 +617,15 @@ const markedInstance = new Marked({
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
       return `<a href="${safeHref}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
     },
+    image({ href, title, text }: { href: string; title?: string | null; text: string }) {
+      const resolved = resolveMarkdownImageSrc(href || '', activeRenderContext);
+      if (!resolved) {
+        return escapeHtml(text || '');
+      }
+      const altAttr = escapeHtml(text || '');
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+      return `<img src="${escapeHtml(resolved)}" alt="${altAttr}"${titleAttr} loading="lazy" />`;
+    },
     table(this: Renderer, token: Tokens.Table) {
       const colCount = token.header.length;
       const visualLen = (raw: string): number => {
@@ -723,16 +785,28 @@ function preprocessFootnotes(source: string): { body: string; footnotesHtml: str
 const CACHE_LIMIT = 400;
 const htmlCache = new Map<string, string>();
 
-export function renderMarkdownHtml(source: string, isStreaming = false): string {
+export function renderMarkdownHtml(
+  source: string,
+  isStreaming = false,
+  ctx?: MarkdownRenderContext,
+): string {
   if (!source) return '';
   const katexReady = getLoadedKatex() !== null;
-  const cacheKey = `${katexReady ? 'k1' : 'k0'}:${source}`;
+  const ctxKey = `${ctx?.nodeId ?? ''}:${ctx?.sessionId ?? ''}`;
+  const cacheKey = `${katexReady ? 'k1' : 'k0'}:${ctxKey}:${source}`;
   if (!isStreaming) {
     const cached = htmlCache.get(cacheKey);
     if (cached !== undefined) return cached;
   }
   const { body, footnotesHtml } = preprocessFootnotes(source);
-  const raw = (markedInstance.parse(body, { async: false }) as string) + footnotesHtml;
+  const prevCtx = activeRenderContext;
+  activeRenderContext = ctx ?? {};
+  let raw: string;
+  try {
+    raw = (markedInstance.parse(body, { async: false }) as string) + footnotesHtml;
+  } finally {
+    activeRenderContext = prevCtx;
+  }
   const clean = DOMPurify.sanitize(raw, {
     USE_PROFILES: { html: true, mathMl: true, svg: true },
     ADD_TAGS: ['details', 'summary', 'mark', 'kbd', 'input'],
@@ -743,6 +817,7 @@ export function renderMarkdownHtml(source: string, isStreaming = false): string 
       'type',
       'checked',
       'disabled',
+      'loading',
       'data-copy-code',
       'data-copy-table',
       'data-expand-table',

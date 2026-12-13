@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
@@ -367,6 +367,8 @@ const AssistantRow = memo(function AssistantRow({
   streaming,
   isLast,
   compactMetrics = false,
+  nodeId,
+  sessionId,
   model,
   provider,
   inputTokens,
@@ -376,12 +378,17 @@ const AssistantRow = memo(function AssistantRow({
   streaming: boolean;
   isLast: boolean;
   compactMetrics?: boolean;
+  nodeId?: string | null;
+  sessionId?: string | null;
   model?: string | null;
   provider?: string | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
 }) {
-  const html = useMemo(() => renderMarkdownHtml(text, streaming), [text, streaming]);
+  const html = useMemo(
+    () => renderMarkdownHtml(text, streaming, { nodeId, sessionId }),
+    [text, streaming, nodeId, sessionId],
+  );
   const bodyRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = bodyRef.current;
@@ -604,6 +611,8 @@ const TimelineRow = memo(function TimelineRow({
   item,
   isLast,
   compactMetrics,
+  nodeId,
+  sessionId,
   expanded,
   onToggleExpanded,
   onInspectCompaction,
@@ -612,6 +621,8 @@ const TimelineRow = memo(function TimelineRow({
   item: TimelineItem;
   isLast: boolean;
   compactMetrics?: boolean;
+  nodeId?: string | null;
+  sessionId?: string | null;
   expanded: boolean;
   onToggleExpanded: (id: string) => void;
   onInspectCompaction?: () => void;
@@ -626,7 +637,7 @@ const TimelineRow = memo(function TimelineRow({
             {item.media && item.media.length > 0 && (
               <div className="anix-user-media-grid">
                 {item.media.map((m) => {
-                  const src = resolveMediaUrl(m.url);
+                  const src = resolveMediaUrl(m.url, nodeId ?? null);
                   return (
                     <a
                       key={m.id}
@@ -673,6 +684,8 @@ const TimelineRow = memo(function TimelineRow({
           streaming={Boolean(item.streaming)}
           isLast={isLast}
           compactMetrics={compactMetrics}
+          nodeId={nodeId}
+          sessionId={sessionId}
           model={item.model}
           provider={item.provider}
           inputTokens={item.input_tokens}
@@ -769,7 +782,10 @@ export function Timeline({
   }, [lightbox]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const programmaticRafRef = useRef<number | null>(null);
   const prevScrollTopRef = useRef(0);
+  const prevScrollHeightRef = useRef(0);
   const anchorItemIdRef = useRef<string | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
@@ -844,9 +860,44 @@ export function Timeline({
 
   const totalSize = virtualizer.getTotalSize();
 
+  const pinScrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (programmaticRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticRafRef.current);
+      programmaticRafRef.current = null;
+    }
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
+    prevScrollHeightRef.current = el.scrollHeight;
+    programmaticRafRef.current = window.requestAnimationFrame(() => {
+      programmaticRafRef.current = null;
+      const target = scrollRef.current;
+      if (stickBottomRef.current && target) {
+        if (target.scrollHeight - target.scrollTop - target.clientHeight > 2) {
+          target.scrollTop = target.scrollHeight;
+        }
+        prevScrollTopRef.current = target.scrollTop;
+        prevScrollHeightRef.current = target.scrollHeight;
+      }
+      programmaticScrollRef.current = false;
+    });
+  }, []);
+
   useEffect(() => {
+    return () => {
+      if (programmaticRafRef.current !== null) {
+        window.cancelAnimationFrame(programmaticRafRef.current);
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
     stickBottomRef.current = true;
+    programmaticScrollRef.current = true;
     prevScrollTopRef.current = 0;
+    prevScrollHeightRef.current = 0;
     anchorItemIdRef.current = null;
     setShowJump(false);
     setExpandedIds(new Set());
@@ -854,15 +905,11 @@ export function Timeline({
     setExpandedGroupIds(new Set());
     if (projectedRows.length > 0) {
       virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
-      requestAnimationFrame(() => {
-        const el = scrollRef.current;
-        if (el) {
-          el.scrollTop = el.scrollHeight;
-          prevScrollTopRef.current = el.scrollTop;
-        }
-      });
+      pinScrollToBottom();
+    } else {
+      programmaticScrollRef.current = false;
     }
-  }, [sessionId]);
+  }, [sessionId, activeNodeId]);
 
   // Preserve reading position after "Show earlier history" prepends older turns.
   useEffect(() => {
@@ -877,24 +924,28 @@ export function Timeline({
   }, [projectedRows, virtualizer]);
 
   const lastSeq = snapshot.timeline.seq;
-  useEffect(() => {
-    if (!stickBottomRef.current || projectedRows.length === 0) return;
-    requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (stickBottomRef.current && el) {
-        el.scrollTop = el.scrollHeight;
-        prevScrollTopRef.current = el.scrollTop;
-      }
-    });
-  }, [lastSeq, projectedRows.length, isBusy]);
+  // Keep viewport pinned to the exact bottom as dynamic rows measure (`totalSize`), streaming
+  // tokens arrive (`lastSeq`), or a newly opened session finishes hydrating.
+  useLayoutEffect(() => {
+    if (!stickBottomRef.current || anchorItemIdRef.current || projectedRows.length === 0) return;
+    pinScrollToBottom();
+  }, [sessionId, activeNodeId, totalSize, projectedRows.length, lastSeq, isBusy, pinScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const top = el.scrollTop;
-    const scrolledUp = top < prevScrollTopRef.current - 4;
+    const height = el.scrollHeight;
+    if (programmaticScrollRef.current) {
+      prevScrollTopRef.current = top;
+      prevScrollHeightRef.current = height;
+      return;
+    }
+    const heightShrank = height < prevScrollHeightRef.current - 2;
+    const scrolledUp = !heightShrank && top < prevScrollTopRef.current - 4;
     prevScrollTopRef.current = top;
-    const dist = el.scrollHeight - top - el.clientHeight;
+    prevScrollHeightRef.current = height;
+    const dist = height - top - el.clientHeight;
     // Immediately honor any intentional upward scroll even when within 64px of bottom so
     // streaming tokens never fight the user's wheel/trackpad gesture.
     if (scrolledUp) {
@@ -903,9 +954,23 @@ export function Timeline({
       return;
     }
     const atBottom = dist < 48;
-    stickBottomRef.current = atBottom;
-    setShowJump(!atBottom && projectedRows.length > 0);
+    if (atBottom) {
+      stickBottomRef.current = true;
+      setShowJump(false);
+    } else if (!stickBottomRef.current) {
+      setShowJump(projectedRows.length > 0);
+    }
   }, [projectedRows.length]);
+
+  const handleMediaLoadCapture = useCallback(
+    (e: React.SyntheticEvent<HTMLDivElement>) => {
+      if (!stickBottomRef.current || anchorItemIdRef.current) return;
+      if ((e.target as HTMLElement | null)?.tagName === 'IMG') {
+        pinScrollToBottom();
+      }
+    },
+    [pinScrollToBottom],
+  );
 
   const jumpToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -915,14 +980,8 @@ export function Timeline({
     if (projectedRows.length > 0) {
       virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
     }
-    requestAnimationFrame(() => {
-      const target = scrollRef.current;
-      if (target) {
-        target.scrollTop = target.scrollHeight;
-        prevScrollTopRef.current = target.scrollTop;
-      }
-    });
-  }, [projectedRows.length, virtualizer]);
+    pinScrollToBottom();
+  }, [projectedRows.length, virtualizer, pinScrollToBottom]);
 
   const handleContainerClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const rawEl = e.target as HTMLElement | null;
@@ -1054,6 +1113,16 @@ export function Timeline({
         ref={scrollRef}
         className="anix-chat-scroll"
         onScroll={handleScroll}
+        onWheel={(e) => {
+          if (e.deltaY < 0) {
+            programmaticScrollRef.current = false;
+            stickBottomRef.current = false;
+          }
+        }}
+        onTouchStart={() => {
+          programmaticScrollRef.current = false;
+        }}
+        onLoadCapture={handleMediaLoadCapture}
         onClick={handleContainerClick}
       >
         <div className="anix-chat-column">
@@ -1076,6 +1145,7 @@ export function Timeline({
                   opacity: loadingEarlier ? 0.72 : 1,
                 }}
                 onClick={() => {
+                  stickBottomRef.current = false;
                   anchorItemIdRef.current = items[0]?.id ?? null;
                   onLoadEarlier();
                 }}
@@ -1160,6 +1230,8 @@ export function Timeline({
                       item={row.item}
                       isLast={vRow.index === projectedRows.length - 1}
                       compactMetrics={compactMetrics}
+                      nodeId={activeNodeId}
+                      sessionId={sessionId}
                       expanded={
                         ((row.item.kind === 'reasoning' && expandThinkingByDefault) ||
                           (row.item.kind === 'tool_call' && expandToolsByDefault))

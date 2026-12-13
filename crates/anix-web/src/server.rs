@@ -4075,18 +4075,11 @@ fn resolve_preview_path(
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("invalid file path".to_owned());
     }
-    let stripped = if let Some(rest) = trimmed.strip_prefix("file://") {
-        // Handle `file:///C:/...` on Windows vs `file:///Users/...` on Unix.
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            &rest[1..]
-        } else {
-            rest
-        }
+    let owned_decoded;
+    let stripped = if trimmed.starts_with("file://") {
+        owned_decoded = workbench_proto::decode_file_uri(trimmed)
+            .ok_or_else(|| "invalid file:// URI".to_owned())?;
+        owned_decoded.as_str()
     } else {
         trimmed
     };
