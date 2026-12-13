@@ -143,10 +143,34 @@ impl TimelineProjection {
                     *streaming = false;
                 }
                 TimelineItemKind::ToolCall {
-                    running, waiting, ..
+                    name,
+                    cmd,
+                    input,
+                    output,
+                    running,
+                    waiting,
+                    meta,
+                    ..
                 } => {
                     *running = false;
                     *waiting = false;
+                    if meta.is_none() {
+                        *meta = Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
+                            name,
+                            cmd,
+                            input.as_deref(),
+                        )));
+                    }
+                    if meta
+                        .as_ref()
+                        .is_some_and(|m| m.category == workbench_proto::ToolCategory::Commands)
+                        && let Some(raw_out) = output.as_deref()
+                    {
+                        let unwrapped = workbench_proto::tool_norm::unwrap_shell_output(raw_out);
+                        if unwrapped != raw_out {
+                            *output = Some(unwrapped);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -477,6 +501,19 @@ impl TimelineProjection {
                     output,
                 } => {
                     let id = self.next_id("tool");
+                    let meta = Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
+                        name, cmd, None,
+                    )));
+                    let clean_output = output.as_deref().map(|raw| {
+                        if meta
+                            .as_ref()
+                            .is_some_and(|m| m.category == workbench_proto::ToolCategory::Commands)
+                        {
+                            workbench_proto::tool_norm::unwrap_shell_output(raw)
+                        } else {
+                            raw.to_owned()
+                        }
+                    });
                     self.append_item(
                         id.clone(),
                         TimelineItemKind::ToolCall {
@@ -485,13 +522,14 @@ impl TimelineProjection {
                             name: name.clone(),
                             cmd: cmd.clone(),
                             input: None,
-                            output: output.clone(),
+                            output: clean_output,
                             exit_code: *exit_code,
                             turn_id: None,
                             duration_ms: None,
                             running: false,
                             waiting: false,
                             omitted_bytes: None,
+                            meta,
                         },
                     );
                 }
@@ -1076,6 +1114,12 @@ impl TimelineProjection {
     ) -> Vec<TimelinePatch> {
         let mut patches = self.finalize_streams(worker_id);
         let id = self.next_id("tool");
+        let input_opt = input.filter(|s| !s.is_empty()).map(str::to_owned);
+        let meta = Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
+            name,
+            cmd,
+            input_opt.as_deref(),
+        )));
         let (idx, patch) = self.append_item(
             id,
             TimelineItemKind::ToolCall {
@@ -1083,7 +1127,7 @@ impl TimelineProjection {
                 worker_id: worker_id.to_owned(),
                 name: name.to_owned(),
                 cmd: cmd.to_owned(),
-                input: input.filter(|s| !s.is_empty()).map(str::to_owned),
+                input: input_opt,
                 output: None,
                 exit_code: None,
                 turn_id: None,
@@ -1091,6 +1135,7 @@ impl TimelineProjection {
                 running: true,
                 waiting: false,
                 omitted_bytes: None,
+                meta,
             },
         );
         self.active_tools
@@ -1115,13 +1160,28 @@ impl TimelineProjection {
         if cmd_opt.is_none() && input_opt.is_none() {
             return None;
         }
-        if let TimelineItemKind::ToolCall { cmd, input, .. } = &mut item.kind {
+        let mut updated_meta = None;
+        if let TimelineItemKind::ToolCall {
+            name,
+            cmd,
+            input,
+            meta,
+            ..
+        } = &mut item.kind
+        {
             if let Some(ref c) = cmd_opt {
                 *cmd = c.clone();
             }
             if let Some(ref inp) = input_opt {
                 *input = Some(inp.clone());
             }
+            let recomputed = Box::new(workbench_proto::tool_norm::normalize_tool_call(
+                name,
+                cmd,
+                input.as_deref(),
+            ));
+            *meta = Some(recomputed.clone());
+            updated_meta = Some(recomputed);
         }
         let id = item.id.clone();
         let seq = self.bump_seq();
@@ -1133,6 +1193,7 @@ impl TimelineProjection {
             id,
             cmd: cmd_opt,
             input: input_opt,
+            meta: updated_meta,
         };
         self.persist_patch(&patch);
         Some(patch)
@@ -1148,9 +1209,24 @@ impl TimelineProjection {
             .active_tools
             .get(&(worker_id.to_owned(), tool_call_id.to_owned()))?;
         let item = self.items.get_mut(idx)?;
-        if let TimelineItemKind::ToolCall { output, .. } = &mut item.kind {
-            *output = Some(raw_output.to_owned());
-        }
+        let clean_output = if let TimelineItemKind::ToolCall {
+            name, output, meta, ..
+        } = &mut item.kind
+        {
+            let is_shell = meta
+                .as_ref()
+                .is_some_and(|m| m.category == workbench_proto::ToolCategory::Commands)
+                || workbench_proto::tool_norm::is_shell_tool_name(name);
+            let formatted = if is_shell {
+                workbench_proto::tool_norm::unwrap_shell_output(raw_output)
+            } else {
+                raw_output.to_owned()
+            };
+            *output = Some(formatted.clone());
+            formatted
+        } else {
+            raw_output.to_owned()
+        };
         let id = item.id.clone();
         let seq = self.bump_seq();
         if let Some(it) = self.items.get_mut(idx) {
@@ -1159,7 +1235,7 @@ impl TimelineProjection {
         let patch = TimelinePatch::UpdateToolOutput {
             seq,
             id,
-            raw_output: raw_output.to_owned(),
+            raw_output: clean_output,
         };
         self.persist_patch(&patch);
         Some(patch)
@@ -1358,6 +1434,7 @@ fn sanitize_patch_for_journal(patch: &TimelinePatch) -> TimelinePatch {
             id,
             cmd,
             input: Some(raw_in),
+            meta,
         } if raw_in.len() > MAX_JOURNAL_TOOL_OUTPUT_BYTES => TimelinePatch::UpdateToolInput {
             seq: *seq,
             id: id.clone(),
@@ -1366,6 +1443,7 @@ fn sanitize_patch_for_journal(patch: &TimelinePatch) -> TimelinePatch {
                 raw_in,
                 MAX_JOURNAL_TOOL_OUTPUT_BYTES,
             )),
+            meta: meta.clone(),
         },
         TimelinePatch::UpdateToolOutput {
             seq,
@@ -1509,11 +1587,18 @@ fn apply_patch_to_vec(
             id,
             cmd: new_cmd,
             input: new_input,
+            meta: new_meta,
         } => {
             *max_seq = (*max_seq).max(seq);
             if let Some(&idx) = idx_by_id.get(&id)
                 && let Some(item) = items.get_mut(idx)
-                && let TimelineItemKind::ToolCall { cmd, input, .. } = &mut item.kind
+                && let TimelineItemKind::ToolCall {
+                    name,
+                    cmd,
+                    input,
+                    meta,
+                    ..
+                } = &mut item.kind
             {
                 item.seq = seq;
                 if let Some(c) = new_cmd {
@@ -1522,6 +1607,13 @@ fn apply_patch_to_vec(
                 if let Some(inp) = new_input {
                     *input = Some(inp);
                 }
+                *meta = new_meta.or_else(|| {
+                    Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
+                        name,
+                        cmd,
+                        input.as_deref(),
+                    )))
+                });
             }
         }
         TimelinePatch::UpdateToolOutput {
@@ -1676,6 +1768,7 @@ pub fn slim_timeline_item(item: &TimelineItem) -> TimelineItem {
             output,
             running,
             omitted_bytes,
+            meta,
             ..
         } if !*running => {
             let input_heavy = input
@@ -1690,6 +1783,16 @@ pub fn slim_timeline_item(item: &TimelineItem) -> TimelineItem {
                 *omitted_bytes = Some(total);
                 if input_heavy {
                     *input = None;
+                    if let Some(m) = meta.as_mut()
+                        && let Some(workbench_proto::ToolCallDetail::Shell {
+                            command,
+                            command_first_line,
+                            ..
+                        }) = m.detail.as_mut()
+                        && command.len() > SLIM_TOOL_INPUT_THRESHOLD_BYTES
+                    {
+                        *command = command_first_line.clone();
+                    }
                 }
                 if output_heavy {
                     *output = None;

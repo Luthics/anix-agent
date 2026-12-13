@@ -29,18 +29,11 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
-import { parsePlanToolCall } from '../lib/planTool';
 import {
-  compactToolSummary,
-  extractToolSummary,
-  formatShellOutput,
-  parseShellToolCall,
-} from '../lib/shellTool';
-import {
-  classifyToolName,
   findProjectedRowIndexForItem,
   liveLabelForCategory,
   projectTimelineRows,
+  toolCategoryOf,
   type ProcessCategory,
   type ProjectedProcessGroupRow,
   type ProjectedTurnSummaryRow,
@@ -444,51 +437,28 @@ const ToolCallRow = memo(function ToolCallRow({
   onHydrateItem?: (id: string) => void | Promise<void>;
 }) {
   const failed = item.exit_code != null && item.exit_code !== 0;
-  const shellParsed = useMemo(
-    () => parseShellToolCall(item.name, item.cmd, item.input),
-    [item.name, item.cmd, item.input],
-  );
-  const planParsed = useMemo(
-    () => parsePlanToolCall(item.name, item.input, item.cmd),
-    [item.name, item.input, item.cmd],
-  );
-  const toolSummary = useMemo(() => {
-    const raw = shellParsed?.summary ?? extractToolSummary(item.input);
-    if (!raw) return null;
-    const clean = compactToolSummary(raw);
-    return clean || null;
-  }, [shellParsed, item.input]);
-  const toolCategory = useMemo(
-    () =>
-      planParsed
-        ? 'plan'
-        : shellParsed
-          ? 'commands'
-          : classifyToolName(item.name, false),
-    [planParsed, shellParsed, item.name],
-  );
+  const meta = item.meta ?? null;
+  const shellDetail = meta?.detail?.type === 'shell' ? meta.detail : null;
+  const planDetail = meta?.detail?.type === 'plan' ? meta.detail : null;
+  const toolSummary = meta?.summary?.trim() || null;
+  const toolCategory = toolCategoryOf(item);
   const displayName = toolSummary
     ? toolSummary
-    : planParsed && /^(other|tool)$/i.test(item.name.trim())
+    : planDetail && /^(other|tool)$/i.test(item.name.trim())
       ? 'update_steps'
       : item.name;
   const inputText = item.input?.trim() || item.cmd?.trim() || '';
-  const displayOutput = useMemo(
-    () => (shellParsed ? formatShellOutput(item.output) : item.output ?? ''),
-    [shellParsed, item.output],
-  );
-  const rawHeaderCmd = shellParsed
-    ? shellParsed.commandFirstLine
-    : planParsed
-      ? planParsed.summary
+  const displayOutput = item.output ?? '';
+  const rawHeaderCmd = shellDetail
+    ? shellDetail.command_first_line
+    : planDetail
+      ? planDetail.summary
       : item.cmd;
   const headerCmd = rawHeaderCmd && rawHeaderCmd !== displayName ? rawHeaderCmd : undefined;
-  const showCardSummary = Boolean(
-    shellParsed?.summary && shellParsed.summary.trim() !== displayName,
-  );
+  const shellChips = shellDetail?.chips ?? [];
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
-    shellParsed || planParsed || inputText || displayOutput.trim().length > 0 || needsHydrate,
+    shellDetail || planDetail || inputText || displayOutput.trim().length > 0 || needsHydrate,
   );
   useEffect(() => {
     if (open && needsHydrate) {
@@ -535,7 +505,7 @@ const ToolCallRow = memo(function ToolCallRow({
             <span className="anix-disclosure-dot" />
             <span
               className={`anix-disclosure-summary${failed ? ' error' : ''}`}
-              title={shellParsed?.command || planParsed?.summary || item.cmd}
+              title={shellDetail?.command || planDetail?.summary || item.cmd}
             >
               {headerCmd}
             </span>
@@ -543,13 +513,13 @@ const ToolCallRow = memo(function ToolCallRow({
         )}
 
         <span className="anix-disclosure-meta">
-          {shellParsed?.unsandboxed && (
+          {shellDetail?.unsandboxed && (
             <span className="anix-tool-inline-flag warn" title="Executed outside sandbox">
               unsandboxed
             </span>
           )}
-          {shellParsed?.backgroundLabel && (
-            <span className="anix-tool-inline-flag accent">{shellParsed.backgroundLabel}</span>
+          {shellDetail?.background_label && (
+            <span className="anix-tool-inline-flag accent">{shellDetail.background_label}</span>
           )}
           {item.waiting && (
             <span style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>
@@ -567,38 +537,33 @@ const ToolCallRow = memo(function ToolCallRow({
 
       {open && hasDetail && (
         <div className="anix-tool-io-card">
-          {shellParsed && (showCardSummary || shellParsed.chips.length > 0) && (
+          {shellDetail && shellChips.length > 0 && (
             <div className="anix-tool-meta-bar">
-              {showCardSummary && shellParsed.summary && (
-                <div className="anix-tool-meta-summary">{shellParsed.summary}</div>
-              )}
-              {shellParsed.chips.length > 0 && (
-                <div className="anix-tool-meta-chips">
-                  {shellParsed.chips.map((chip) => (
-                    <span
-                      key={chip.key}
-                      className={`anix-tool-param-chip${chip.tone !== 'default' ? ` ${chip.tone}` : ''}`}
-                      title={chip.title}
-                    >
-                      {chip.key === 'cwd' && <Folder size={11} style={{ flexShrink: 0 }} />}
-                      {chip.key === 'unsandboxed' && (
-                        <ShieldAlert size={11} style={{ flexShrink: 0 }} />
-                      )}
-                      <span>{chip.label}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
+              <div className="anix-tool-meta-chips">
+                {shellChips.map((chip) => (
+                  <span
+                    key={chip.key}
+                    className={`anix-tool-param-chip${chip.tone && chip.tone !== 'default' ? ` ${chip.tone}` : ''}`}
+                    title={chip.title ?? undefined}
+                  >
+                    {chip.key === 'cwd' && <Folder size={11} style={{ flexShrink: 0 }} />}
+                    {chip.key === 'unsandboxed' && (
+                      <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+                    )}
+                    <span>{chip.label}</span>
+                  </span>
+                ))}
+              </div>
             </div>
           )}
-          {planParsed ? (
+          {planDetail ? (
             <div className="anix-tool-plan-body">
-              <PlanChecklist steps={planParsed.steps} compact />
+              <PlanChecklist steps={planDetail.steps} compact />
             </div>
-          ) : shellParsed ? (
+          ) : shellDetail ? (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">CMD</span>
-              <pre className="anix-tool-io-pre">{`$ ${shellParsed.command}`}</pre>
+              <pre className="anix-tool-io-pre">{`$ ${shellDetail.command}`}</pre>
             </div>
           ) : (
             inputText && (
@@ -608,7 +573,7 @@ const ToolCallRow = memo(function ToolCallRow({
               </div>
             )
           )}
-          {displayOutput.trim().length > 0 && (!planParsed || failed) && (
+          {displayOutput.trim().length > 0 && (!planDetail || failed) && (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">OUT</span>
               <pre className="anix-tool-io-pre">{displayOutput}</pre>
@@ -1232,7 +1197,7 @@ export function Timeline({
                   : 'Thinking deeply…'
                 : focusedWorker?.active_tools.length
                   ? transcriptMode === 'compact'
-                    ? `${liveLabelForCategory(classifyToolName(focusedWorker.active_tools[0].name))}…`
+                    ? `${liveLabelForCategory(focusedWorker.active_tools[0].category ?? 'tools')}…`
                     : `Running ${focusedWorker.active_tools[0].name}…`
                   : transcriptMode === 'compact'
                     ? 'Working…'

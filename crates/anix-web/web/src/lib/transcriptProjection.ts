@@ -1,22 +1,7 @@
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
-import type { TimelineItem } from '../types';
-import { parsePlanToolCall } from './planTool';
-import { compactToolSummary, extractToolSummary, parseShellToolCall } from './shellTool';
+import type { TimelineItem, ToolCategory } from '../types';
 
-export type ProcessCategory =
-  | 'thinking'
-  | 'read'
-  | 'read_image'
-  | 'write'
-  | 'edit'
-  | 'search'
-  | 'commands'
-  | 'web_search'
-  | 'web_fetch'
-  | 'subagents'
-  | 'plan'
-  | 'questions'
-  | 'tools';
+export type ProcessCategory = 'thinking' | ToolCategory;
 
 export type ProcessTimelineItem = Extract<TimelineItem, { kind: 'reasoning' | 'tool_call' }>;
 
@@ -126,97 +111,11 @@ const CLOSED_PHRASES: Record<ProcessCategory, string> = {
   tools: 'used tools',
 };
 
-function normalizeToolLeaf(rawName: string): string {
-  const lower = rawName.trim().toLowerCase();
-  if (!lower) return '';
-  // Strip namespace prefixes like `default_api:read_file`, `functions.exec_command`, `mcp__srv__tool`
-  const colonIdx = lower.lastIndexOf(':');
-  const slashIdx = lower.lastIndexOf('/');
-  const dotIdx = lower.lastIndexOf('.');
-  const sep = Math.max(colonIdx, slashIdx, dotIdx);
-  let leaf = sep >= 0 ? lower.slice(sep + 1) : lower;
-  const dunderIdx = leaf.lastIndexOf('__');
-  if (dunderIdx >= 0) {
-    leaf = leaf.slice(dunderIdx + 2);
-  }
-  return leaf;
-}
-
-export function classifyToolName(rawName: string, waiting = false): ProcessCategory {
-  if (waiting) return 'questions';
-  const leaf = normalizeToolLeaf(rawName);
-  const full = rawName.trim().toLowerCase();
-  if (!leaf) return 'tools';
-
-  if (
-    /^(ask_question|ask_user|ask_user_question|ask_followup_question|elicitation|request_user_input)$/.test(
-      leaf,
-    ) ||
-    leaf.includes('ask_user')
-  ) {
-    return 'questions';
-  }
-  if (
-    /^(update_steps|update_plan|todo_write|todowrite|task_boundary|write_todos|manage_todo)$/.test(
-      leaf,
-    )
-  ) {
-    return 'plan';
-  }
-  if (
-    /^(invoke_subagent|define_subagent|manage_subagents|send_message|delegate|swarm|spawn_agent|spawn_worker|subagent|agent|list_agents|wait_agent|run_workflow)$/.test(
-      leaf,
-    ) ||
-    full.includes('subagent')
-  ) {
-    return 'subagents';
-  }
-  if (/^(search_web|web_search|google_search|brave_search|tavily_search)$/.test(leaf)) {
-    return 'web_search';
-  }
-  if (
-    /^(web_fetch|fetch_url|read_url_content|fetch_webpage|open_url|browser|navigate|click_element)$/.test(
-      leaf,
-    ) ||
-    leaf.startsWith('browser_')
-  ) {
-    return 'web_fetch';
-  }
-  if (/^(view_image|read_image|inspect_image|generate_image)$/.test(leaf)) {
-    return 'read_image';
-  }
-  if (
-    /^(edit|edit_file|replace_file_content|multi_replace_file_content|apply_patch|patch|patch_file|str_replace|str_replace_editor|update_file|notebook_edit)$/.test(
-      leaf,
-    )
-  ) {
-    return 'edit';
-  }
-  if (/^(write|write_file|write_to_file|create_file|save_file|new_file)$/.test(leaf)) {
-    return 'write';
-  }
-  if (
-    /^(grep|grep_search|ripgrep|rg|glob|find|find_by_name|find_files|search|search_files|codebase_search|semantic_search|symbol_search)$/.test(
-      leaf,
-    )
-  ) {
-    return 'search';
-  }
-  if (
-    /^(read|read_file|view_file|view_file_outline|view_code_item|open_file|cat|list_dir|list_directory|ls|stat|read_resource|list_resources|read_terminal)$/.test(
-      leaf,
-    )
-  ) {
-    return 'read';
-  }
-  if (
-    /^(shell|bash|sh|zsh|msh|run_command|exec_command|execute|execute_command|command_status|send_command_input|run_shell|terminal|cmd)$/.test(
-      leaf,
-    )
-  ) {
-    return 'commands';
-  }
-  return 'tools';
+export function toolCategoryOf(
+  item: Extract<TimelineItem, { kind: 'tool_call' }>,
+): ProcessCategory {
+  if (item.waiting) return 'questions';
+  return item.meta?.category ?? 'tools';
 }
 
 export function liveLabelForCategory(cat: ProcessCategory): string {
@@ -236,9 +135,7 @@ export function composeClosedSummary(items: readonly ProcessTimelineItem[]): {
 
   for (const it of items) {
     if (it.kind !== 'tool_call') continue;
-    const cat = parsePlanToolCall(it.name, it.input, it.cmd)
-      ? 'plan'
-      : classifyToolName(it.name, false);
+    const cat: ProcessCategory = it.meta?.category ?? 'tools';
     if (!seen.has(cat)) {
       seen.add(cat);
       orderedToolCategories.push(cat);
@@ -353,31 +250,24 @@ function buildProcessGroup(
   let liveTitle: string;
   let liveDetail: string | null = null;
   if (activeItem.kind === 'tool_call') {
-    const shellParsed = parseShellToolCall(activeItem.name, activeItem.cmd, activeItem.input);
-    const planParsed = parsePlanToolCall(activeItem.name, activeItem.input, activeItem.cmd);
-    const rawSummary = shellParsed?.summary
-      ? compactToolSummary(shellParsed.summary)
-      : extractToolSummary(activeItem.input);
-    liveCategory = activeItem.waiting
-      ? 'questions'
-      : planParsed
-        ? 'plan'
-        : shellParsed
-          ? 'commands'
-          : classifyToolName(activeItem.name, false);
+    const meta = activeItem.meta ?? null;
+    const shellDetail = meta?.detail?.type === 'shell' ? meta.detail : null;
+    const planDetail = meta?.detail?.type === 'plan' ? meta.detail : null;
+    const summary = meta?.summary?.trim() || null;
+    liveCategory = toolCategoryOf(activeItem);
     if (activeItem.waiting) {
       liveTitle = LIVE_LABELS.questions;
-      liveDetail = rawSummary || extractToolDetail(activeItem);
-    } else if (rawSummary) {
-      liveTitle = rawSummary;
-      const detail = shellParsed ? shellParsed.commandFirstLine : extractToolDetail(activeItem);
-      liveDetail = detail && detail !== rawSummary ? detail : null;
-    } else if (planParsed) {
+      liveDetail = summary || extractToolDetail(activeItem);
+    } else if (summary) {
+      liveTitle = summary;
+      const detail = shellDetail ? shellDetail.command_first_line : extractToolDetail(activeItem);
+      liveDetail = detail && detail !== summary ? detail : null;
+    } else if (planDetail) {
       liveTitle = LIVE_LABELS.plan;
-      liveDetail = planParsed.summary;
+      liveDetail = planDetail.summary;
     } else {
       liveTitle = LIVE_LABELS[liveCategory];
-      liveDetail = shellParsed ? shellParsed.commandFirstLine : extractToolDetail(activeItem);
+      liveDetail = shellDetail ? shellDetail.command_first_line : extractToolDetail(activeItem);
     }
   } else {
     liveCategory = 'thinking';
@@ -390,14 +280,9 @@ function buildProcessGroup(
     const singleTool = groupItems.find(
       (it): it is Extract<TimelineItem, { kind: 'tool_call' }> => it.kind === 'tool_call',
     );
-    if (singleTool) {
-      const shellParsed = parseShellToolCall(singleTool.name, singleTool.cmd, singleTool.input);
-      const summary = shellParsed?.summary
-        ? compactToolSummary(shellParsed.summary)
-        : extractToolSummary(singleTool.input);
-      if (summary) {
-        closedTitle = summary;
-      }
+    const summary = singleTool?.meta?.summary?.trim();
+    if (summary) {
+      closedTitle = summary;
     }
   }
 

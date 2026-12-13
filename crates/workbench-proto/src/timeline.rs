@@ -2,6 +2,82 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::PlanStep;
+
+/// Canonical semantic category for a tool call (computed once by daemon, consumed by WebUI & TUI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    Read,
+    ReadImage,
+    Write,
+    Edit,
+    Search,
+    Commands,
+    WebSearch,
+    WebFetch,
+    Subagents,
+    Plan,
+    Questions,
+    #[default]
+    Tools,
+}
+
+/// Visual tone for a structured tool parameter chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChipTone {
+    #[default]
+    Default,
+    Warn,
+    Accent,
+}
+
+/// Single structured parameter chip rendered on a tool call card (e.g. `cwd`, `unsandboxed`, `wait 5s`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolParamChip {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tone: ToolChipTone,
+}
+
+/// Structured tool-kind specific payload normalized once by daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolCallDetail {
+    Shell {
+        command: String,
+        command_first_line: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        unsandboxed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chips: Vec<ToolParamChip>,
+    },
+    Plan {
+        steps: Vec<PlanStep>,
+        summary: String,
+    },
+}
+
+/// Canonical normalized presentation metadata computed by daemon for any `ToolCall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallMeta {
+    pub category: ToolCategory,
+    /// Human-readable short summary (e.g. `toolSummary`, `Check camera LAN reachability`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Optional structured shell or plan payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ToolCallDetail>,
+}
+
 /// Semantic severity for workbench notices (mapped to terminal colors or web badges by each UI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +168,9 @@ pub enum TimelineItemKind {
         /// `/api/sessions/{id}/items/{item_id}`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         omitted_bytes: Option<usize>,
+        /// Daemon-normalized semantic category, human summary, and structured shell/plan detail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Box<ToolCallMeta>>,
     },
     Notice {
         severity: NoticeSeverity,
@@ -160,6 +239,8 @@ pub enum TimelinePatch {
         cmd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Box<ToolCallMeta>>,
     },
     UpdateToolOutput {
         seq: u64,

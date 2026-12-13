@@ -473,6 +473,7 @@ impl WorkerRuntime {
         worker_id: &str,
         now: Instant,
         awaiting_approval: bool,
+        model_label: Option<String>,
     ) -> WorkerSnapshot {
         WorkerSnapshot {
             worker_id: worker_id.to_owned(),
@@ -482,6 +483,7 @@ impl WorkerRuntime {
             receiving_reasoning: self.receiving_reasoning,
             provider: self.handle.current_provider.clone(),
             model: self.handle.current_model.clone(),
+            model_label,
             current_leaf: self.handle.current_leaf,
             session_usage: self.handle.session_usage,
             session_cost_usd: self.handle.session_cost_usd,
@@ -503,6 +505,7 @@ impl WorkerRuntime {
                     name: t.name.clone(),
                     cmd: t.cmd.clone(),
                     elapsed_ms: now.saturating_duration_since(t.started_at).as_millis() as u64,
+                    category: workbench_proto::tool_norm::classify_tool_name(&t.name, false),
                 })
                 .collect(),
             plan_steps: self.plan_steps.clone(),
@@ -993,7 +996,21 @@ impl SessionRuntime {
         let awaiting_user = !self.approvals.is_empty() || !self.elicitations.is_empty();
         self.workers
             .iter()
-            .map(|(wid, st)| st.snapshot(wid, now, awaiting_user))
+            .map(|(wid, st)| {
+                let model_label = (!st.handle.current_model.is_empty()).then(|| {
+                    self.capabilities
+                        .model_options
+                        .iter()
+                        .find(|o| o.id.eq_ignore_ascii_case(&st.handle.current_model))
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| {
+                            workbench_proto::tool_norm::format_model_display_label(
+                                &st.handle.current_model,
+                            )
+                        })
+                });
+                st.snapshot(wid, now, awaiting_user, model_label)
+            })
             .collect()
     }
 
@@ -2179,6 +2196,7 @@ mod tests {
                     acp_meta: Some(Box::new(AcpRunStartMeta {
                         session_id: Some("brand-new-empty-uuid".into()),
                         available_models: Vec::new(),
+                        model_options: Vec::new(),
                         thought_level: None,
                         thought_config_id: None,
                         available_thought_levels: Vec::new(),

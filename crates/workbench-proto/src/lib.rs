@@ -6,10 +6,13 @@ pub mod capabilities;
 pub mod paths;
 pub mod protocol;
 pub mod timeline;
+pub mod tool_norm;
 
 use serde::{Deserialize, Serialize};
 
-pub use capabilities::{AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec};
+pub use capabilities::{
+    AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec, ModelOptionInfo,
+};
 pub use paths::{
     decode_file_uri, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
     is_executable_file, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
@@ -24,7 +27,8 @@ pub use protocol::{
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
-    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot,
+    TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,
+    ToolCategory, ToolChipTone, ToolParamChip,
 };
 
 /// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.

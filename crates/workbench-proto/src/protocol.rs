@@ -34,6 +34,8 @@ pub struct ActiveToolSnapshot {
     pub name: String,
     pub cmd: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub category: crate::ToolCategory,
 }
 
 /// Serializable snapshot of a running sub-agent (`asub` or legacy supervisor) for WebUI / Desktop.
@@ -65,6 +67,9 @@ pub struct WorkerSnapshot {
     pub receiving_reasoning: bool,
     pub provider: String,
     pub model: String,
+    /// Clean daemon-resolved human display label for `model` (e.g. `DeepSeek-V4.1-Flash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_leaf: Option<u64>,
     pub session_usage: TokenUsage,

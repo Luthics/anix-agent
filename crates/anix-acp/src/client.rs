@@ -470,7 +470,7 @@ fn format_permission_cmd(req: &PermissionRequest) -> String {
                 for key in ["CommandLine", "command", "cmd", "script"] {
                     let extracted = match obj.get(key) {
                         Some(Value::String(s)) if !s.trim().is_empty() => {
-                            Some(crate::bridge::strip_shell_wrapper(s))
+                            Some(workbench_proto::tool_norm::strip_shell_wrapper(s))
                         }
                         Some(Value::Array(arr)) => {
                             let strs: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();

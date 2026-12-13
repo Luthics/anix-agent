@@ -1180,6 +1180,10 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let model_options: Vec<workbench_proto::ModelOptionInfo> = f
+                    .get("model_options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
                 let thought_level = f
                     .get("thought_level")
                     .and_then(Value::as_str)
@@ -1218,6 +1222,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     .unwrap_or_default();
                 if session_id.is_some()
                     || !available_models.is_empty()
+                    || !model_options.is_empty()
                     || thought_level.is_some()
                     || thought_config_id.is_some()
                     || !available_thought_levels.is_empty()
@@ -1228,6 +1233,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     Some(Box::new(AcpRunStartMeta {
                         session_id,
                         available_models,
+                        model_options,
                         thought_level,
                         thought_config_id,
                         available_thought_levels,

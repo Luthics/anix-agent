@@ -23,15 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
-import {
-  fmtCost,
-  fmtDuration,
-  fmtTokens,
-  formatModelOptionLabel,
-  shortModelLabel,
-} from '../lib/format';
-import { summarizePlanSteps } from '../lib/planTool';
-import { PlanChecklist } from './PlanChecklist';
+import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import { PlanChecklist, summarizePlanSteps } from './PlanChecklist';
 import {
   computeSlashCandidates,
   detectAtMention,
@@ -326,13 +319,27 @@ export function Composer({
     return out.slice(0, 6);
   }, [host?.recent_models, selectableModels, isAcp, acpProfile]);
 
+  const modelOptionById = useMemo(() => {
+    const map = new Map<string, { label: string; group?: string | null }>();
+    for (const opt of snapshot?.capabilities.model_options ?? []) {
+      map.set(opt.id, { label: opt.label, group: opt.group });
+    }
+    return map;
+  }, [snapshot?.capabilities.model_options]);
+
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     if (!q) return selectableModels;
-    return selectableModels.filter(
-      (m) => m.toLowerCase().includes(q) || formatModelOptionLabel(m).toLowerCase().includes(q),
-    );
-  }, [selectableModels, modelSearch]);
+    return selectableModels.filter((m) => {
+      if (m.toLowerCase().includes(q)) return true;
+      const opt = modelOptionById.get(m);
+      if (!opt) return false;
+      return (
+        opt.label.toLowerCase().includes(q) ||
+        Boolean(opt.group && opt.group.toLowerCase().includes(q))
+      );
+    });
+  }, [selectableModels, modelSearch, modelOptionById]);
 
   const currentModelRaw =
     focusedWorker?.model ||
@@ -343,7 +350,9 @@ export function Composer({
     (snapshot?.draft_provider && snapshot.draft_provider !== '-' ? snapshot.draft_provider : '');
   const currentModelDisplay = isBootingAcp
     ? `Connecting ${acpProfile}…`
-    : shortModelLabel(currentProvider, currentModelRaw);
+    : focusedWorker?.model_label ||
+      modelOptionById.get(currentModelRaw)?.label ||
+      shortModelLabel(currentProvider, currentModelRaw);
 
   const effortSpec = snapshot?.capabilities.effort ?? null;
   const effortOptions = effortSpec?.available ?? [];
@@ -1454,11 +1463,12 @@ export function Composer({
                       <>
                         <div className="anix-menu-section-label">Recent</div>
                         {recentSelectableModels.map((m) => {
-                          const displayLabel = formatModelOptionLabel(m);
+                          const opt = modelOptionById.get(m);
+                          const displayLabel = opt?.label ?? m;
                           const active =
                             m === currentModelRaw ||
                             m === `${currentProvider}/${currentModelRaw}` ||
-                            (!m.startsWith('[') && shortModelLabel('', m) === currentModelRaw);
+                            (!opt && shortModelLabel('', m) === currentModelRaw);
                           const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
                           const rememberedEffort = host?.model_efforts?.[canonicalKey];
                           return (
@@ -1482,11 +1492,16 @@ export function Composer({
                                   fontFamily: 'var(--ds-font-family-code)',
                                   fontSize: 12,
                                 }}
-                                title={displayLabel}
+                                title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
                               >
                                 {displayLabel}
                               </span>
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                {opt?.group && (
+                                  <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                    {opt.group}
+                                  </span>
+                                )}
                                 {rememberedEffort && (
                                   <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
                                     {rememberedEffort}
@@ -1503,11 +1518,12 @@ export function Composer({
                       </>
                     )}
                     {filteredModels.map((m) => {
-                        const displayLabel = formatModelOptionLabel(m);
+                        const opt = modelOptionById.get(m);
+                        const displayLabel = opt?.label ?? m;
                         const active =
                           m === currentModelRaw ||
                           m === `${currentProvider}/${currentModelRaw}` ||
-                          (!m.startsWith('[') && shortModelLabel('', m) === currentModelRaw);
+                          (!opt && shortModelLabel('', m) === currentModelRaw);
                         const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
                         const rememberedEffort = host?.model_efforts?.[canonicalKey];
                         return (
@@ -1531,11 +1547,16 @@ export function Composer({
                                 fontFamily: 'var(--ds-font-family-code)',
                                 fontSize: 12,
                               }}
-                              title={displayLabel}
+                              title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
                             >
                               {displayLabel}
                             </span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                              {opt?.group && (
+                                <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                  {opt.group}
+                                </span>
+                              )}
                               {rememberedEffort && (
                                 <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
                                   {rememberedEffort}

@@ -29,6 +29,12 @@ export interface EffortControlSpec {
   available: string[];
 }
 
+export interface ModelOptionInfo {
+  id: string;
+  label: string;
+  group?: string | null;
+}
+
 export interface BackendCapabilities {
   kind: BackendKind;
   supports_wal_tree: boolean;
@@ -37,6 +43,7 @@ export interface BackendCapabilities {
   supports_compact: boolean;
   supports_worktree_isolation: boolean;
   available_models: string[];
+  model_options?: ModelOptionInfo[];
   effort?: EffortControlSpec | null;
   external_session_id?: string | null;
   supports_load_session?: boolean;
@@ -54,6 +61,7 @@ export interface ActiveToolSnapshot {
   name: string;
   cmd: string;
   elapsed_ms: number;
+  category?: ToolCategory;
 }
 
 export interface QueuedPromptSnapshot {
@@ -79,6 +87,7 @@ export interface WorkerSnapshot {
   receiving_reasoning: boolean;
   provider: string;
   model: string;
+  model_label?: string | null;
   current_leaf?: number | null;
   session_usage: TokenUsage;
   session_cost_usd?: number | null;
@@ -117,6 +126,51 @@ export interface TimelineItemBase {
   seq: number;
   id: string;
   ts: string;
+}
+
+export type ToolCategory =
+  | 'read'
+  | 'read_image'
+  | 'write'
+  | 'edit'
+  | 'search'
+  | 'commands'
+  | 'web_search'
+  | 'web_fetch'
+  | 'subagents'
+  | 'plan'
+  | 'questions'
+  | 'tools';
+
+export type ToolChipTone = 'default' | 'warn' | 'accent';
+
+export interface ToolParamChip {
+  key: string;
+  label: string;
+  title?: string | null;
+  tone?: ToolChipTone;
+}
+
+export type ToolCallDetail =
+  | {
+      type: 'shell';
+      command: string;
+      command_first_line: string;
+      cwd?: string | null;
+      unsandboxed?: boolean;
+      background_label?: string | null;
+      chips?: ToolParamChip[];
+    }
+  | {
+      type: 'plan';
+      steps: PlanStep[];
+      summary: string;
+    };
+
+export interface ToolCallMeta {
+  category: ToolCategory;
+  summary?: string | null;
+  detail?: ToolCallDetail | null;
 }
 
 export interface TimelineMedia {
@@ -165,6 +219,7 @@ export type TimelineItem =
       running?: boolean;
       waiting?: boolean;
       omitted_bytes?: number | null;
+      meta?: ToolCallMeta | null;
     })
   | (TimelineItemBase & {
       kind: 'notice';
@@ -200,7 +255,14 @@ export type TimelinePatch =
       input_tokens?: number | null;
       output_tokens?: number | null;
     }
-  | { op: 'update_tool_input'; seq: number; id: string; cmd?: string | null; input?: string | null }
+  | {
+      op: 'update_tool_input';
+      seq: number;
+      id: string;
+      cmd?: string | null;
+      input?: string | null;
+      meta?: ToolCallMeta | null;
+    }
   | { op: 'update_tool_output'; seq: number; id: string; raw_output: string }
   | { op: 'set_tool_waiting'; seq: number; id: string; waiting: boolean }
   | { op: 'finish_tool'; seq: number; id: string; exit_code: number; turn_id: number; duration_ms: number }

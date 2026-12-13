@@ -116,6 +116,7 @@ function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): 
               seq: p.seq,
               cmd: p.cmd ?? item.cmd,
               input: p.input ?? item.input,
+              meta: p.meta ?? item.meta,
             };
           }
         }

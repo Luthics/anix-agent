@@ -1,6 +1,35 @@
 import { Check, Circle, Minus, X } from 'lucide-react';
 import type { PlanStep } from '../types';
 
+export interface PlanSummary {
+  doneCount: number;
+  failedCount: number;
+  allDone: boolean;
+  activeStep?: PlanStep;
+  headline: string;
+}
+
+export function summarizePlanSteps(steps: PlanStep[]): PlanSummary {
+  const doneCount = steps.filter((s) => s.status === 'done').length;
+  const failedCount = steps.filter((s) => s.status === 'failed').length;
+  const activeStep = steps.find((s) => s.status === 'in_progress');
+  const allDone =
+    steps.length > 0 && steps.every((s) => s.status === 'done' || s.status === 'skipped');
+
+  let headline: string;
+  if (activeStep) {
+    headline = activeStep.title;
+  } else if (allDone) {
+    headline = 'All steps completed';
+  } else if (failedCount > 0) {
+    headline = steps.find((s) => s.status === 'failed')?.title ?? `${failedCount} failed`;
+  } else {
+    headline = steps.find((s) => s.status === 'pending')?.title ?? 'Plan';
+  }
+
+  return { doneCount, failedCount, allDone, activeStep, headline };
+}
+
 interface PlanChecklistProps {
   steps: PlanStep[];
   compact?: boolean;

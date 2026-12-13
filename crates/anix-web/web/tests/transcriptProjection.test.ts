@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  classifyToolName,
   composeClosedSummary,
   findProjectedRowIndexForItem,
   projectTimelineRows,
+  toolCategoryOf,
 } from '../src/lib/transcriptProjection';
-import type { TimelineItem } from '../src/types';
+import type { TimelineItem, ToolCategory } from '../src/types';
 
 let seqCounter = 1;
 function base(id: string) {
@@ -24,8 +24,9 @@ function tool(
   id: string,
   name: string,
   cmd: string,
-  opts: Partial<Extract<TimelineItem, { kind: 'tool_call' }>> = {},
+  opts: Partial<Extract<TimelineItem, { kind: 'tool_call' }>> & { category?: ToolCategory } = {},
 ): TimelineItem {
+  const { category, ...rest } = opts;
   return {
     ...base(id),
     kind: 'tool_call',
@@ -33,11 +34,12 @@ function tool(
     worker_id: 'main',
     name,
     cmd,
-    exit_code: opts.running ? null : 0,
-    duration_ms: opts.running ? null : 400,
+    exit_code: rest.running ? null : 0,
+    duration_ms: rest.running ? null : 400,
     running: false,
     waiting: false,
-    ...opts,
+    meta: rest.meta ?? { category: category ?? 'tools' },
+    ...rest,
   };
 }
 
@@ -53,23 +55,15 @@ function notice(
   return { ...base(id), kind: 'notice', text, severity };
 }
 
-describe('classifyToolName & composeClosedSummary', () => {
-  test('classifies native, ACP, and namespaced tool names accurately', () => {
-    expect(classifyToolName('default_api:read_file')).toBe('read');
-    expect(classifyToolName('view_file')).toBe('read');
-    expect(classifyToolName('functions.exec_command')).toBe('commands');
-    expect(classifyToolName('shell')).toBe('commands');
-    expect(classifyToolName('replace_file_content')).toBe('edit');
-    expect(classifyToolName('apply_patch')).toBe('edit');
-    expect(classifyToolName('write_to_file')).toBe('write');
-    expect(classifyToolName('grep_search')).toBe('search');
-    expect(classifyToolName('search_web')).toBe('web_search');
-    expect(classifyToolName('read_url_content')).toBe('web_fetch');
-    expect(classifyToolName('invoke_subagent')).toBe('subagents');
-    expect(classifyToolName('update_steps')).toBe('plan');
-    expect(classifyToolName('ask_question')).toBe('questions');
-    expect(classifyToolName('mcp__custom__frobnicate')).toBe('tools');
-    expect(classifyToolName('shell', true)).toBe('questions');
+describe('toolCategoryOf & composeClosedSummary', () => {
+  test('reads daemon-provided ToolCallMeta.category and respects waiting override', () => {
+    expect(toolCategoryOf(tool('t1', 'read_file', 'a.rs', { category: 'read' }) as never)).toBe(
+      'read',
+    );
+    expect(
+      toolCategoryOf(tool('t2', 'run_command', 'ls', { category: 'commands', waiting: true }) as never),
+    ).toBe('questions');
+    expect(toolCategoryOf(tool('t3', 'unknown_tool', '', { meta: null }) as never)).toBe('tools');
   });
 
   test('composes concise closed summaries from chronological unique categories', () => {
@@ -79,22 +73,22 @@ describe('classifyToolName & composeClosedSummary', () => {
     });
 
     const single = composeClosedSummary([
-      tool('t1', 'read_file', 'a.rs') as never,
-      tool('t2', 'read_file', 'b.rs') as never,
+      tool('t1', 'read_file', 'a.rs', { category: 'read' }) as never,
+      tool('t2', 'read_file', 'b.rs', { category: 'read' }) as never,
     ]);
     expect(single).toEqual({ title: 'Read files', category: 'read' });
 
     const two = composeClosedSummary([
-      tool('t1', 'grep_search', 'foo') as never,
-      tool('t2', 'edit_file', 'a.rs') as never,
+      tool('t1', 'grep_search', 'foo', { category: 'search' }) as never,
+      tool('t2', 'edit_file', 'a.rs', { category: 'edit' }) as never,
     ]);
     expect(two).toEqual({ title: 'Searched code and edited files', category: 'search' });
 
     const four = composeClosedSummary([
-      tool('t1', 'grep_search', 'foo') as never,
-      tool('t2', 'read_file', 'a.rs') as never,
-      tool('t3', 'edit_file', 'a.rs') as never,
-      tool('t4', 'run_command', 'cargo test') as never,
+      tool('t1', 'grep_search', 'foo', { category: 'search' }) as never,
+      tool('t2', 'read_file', 'a.rs', { category: 'read' }) as never,
+      tool('t3', 'edit_file', 'a.rs', { category: 'edit' }) as never,
+      tool('t4', 'run_command', 'cargo test', { category: 'commands' }) as never,
     ]);
     expect(four).toEqual({ title: 'Searched code, read files, and more', category: 'search' });
   });
@@ -104,10 +98,10 @@ describe('projectTimelineRows', () => {
   const sampleCompletedTurn: TimelineItem[] = [
     userMsg('u1', 'Fix the bug'),
     reasoning('r1', 'Let me inspect the code first.'),
-    tool('t1', 'read_file', 'src/main.rs', { duration_ms: 200 }),
+    tool('t1', 'read_file', 'src/main.rs', { category: 'read', duration_ms: 200 }),
     assistant('a1', 'Found the root cause, applying fix now.'),
-    tool('t2', 'edit_file', 'src/main.rs', { duration_ms: 300 }),
-    tool('t3', 'run_command', 'cargo test', { duration_ms: 1500 }),
+    tool('t2', 'edit_file', 'src/main.rs', { category: 'edit', duration_ms: 300 }),
+    tool('t3', 'run_command', 'cargo test', { category: 'commands', duration_ms: 1500 }),
     assistant('a2', 'All tests pass!'),
   ];
 
@@ -244,8 +238,8 @@ describe('projectTimelineRows', () => {
     const liveItems: TimelineItem[] = [
       userMsg('u1', 'Run tests'),
       reasoning('r1', 'Running cargo test suite...'),
-      tool('t1', 'read_file', 'Cargo.toml'),
-      tool('t2', 'run_command', 'cargo test --workspace', { running: true }),
+      tool('t1', 'read_file', 'Cargo.toml', { category: 'read' }),
+      tool('t2', 'run_command', 'cargo test --workspace', { category: 'commands', running: true }),
     ];
 
     const rows = projectTimelineRows({
@@ -290,18 +284,21 @@ describe('projectTimelineRows', () => {
     expect(rows[1].kind === 'process_group' && rows[1].failedCount).toBe(1);
   });
 
-  test('promotes toolSummary to ProcessGroupRow liveTitle and single-tool closedTitle', () => {
-    const pingInput = JSON.stringify({
-      CommandLine: 'ping -c 2 -W 1000 192.168.50.134; ipconfig getifaddr en0',
-      BypassSandbox: true,
-      WaitMsBeforeAsync: 5000,
-      toolSummary: 'Check camera LAN reachability',
-    });
+  test('promotes daemon meta.summary to ProcessGroupRow liveTitle and single-tool closedTitle', () => {
     const liveItems: TimelineItem[] = [
       userMsg('u1', 'Check camera'),
       tool('t1', 'run_command', 'ping -c 2 -W 1000 192.168.50.134', {
-        input: pingInput,
         running: true,
+        meta: {
+          category: 'commands',
+          summary: 'Check camera LAN reachability',
+          detail: {
+            type: 'shell',
+            command: 'ping -c 2 -W 1000 192.168.50.134; ipconfig getifaddr en0',
+            command_first_line: 'ping -c 2 -W 1000 192.168.50.134; ipconfig getifaddr en0',
+            unsandboxed: true,
+          },
+        },
       }),
     ];
     const liveRows = projectTimelineRows({

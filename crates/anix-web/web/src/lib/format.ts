@@ -46,39 +46,12 @@ export function shortPath(path: string | undefined | null): string {
   return `${parts[0]}/…/${parts.slice(-2).join('/')}`;
 }
 
-function parseModelTuple(raw: string): [string, string] | null {
-  if (!raw.startsWith('[') || !raw.endsWith(']')) return null;
-  try {
-    const arr = JSON.parse(raw);
-    if (
-      Array.isArray(arr) &&
-      arr.length >= 2 &&
-      typeof arr[0] === 'string' &&
-      typeof arr[arr.length - 1] === 'string'
-    ) {
-      return [arr[0], arr[arr.length - 1]];
-    }
-  } catch {
-    // not a JSON tuple
-  }
-  return null;
-}
-
-export function formatModelOptionLabel(model: string): string {
-  const m = model.trim();
-  const tuple = parseModelTuple(m);
-  if (tuple) return `${tuple[0]}/${tuple[1]}`;
-  return m;
-}
-
 export function shortModelLabel(provider: string | undefined | null, model: string | undefined | null): string {
   const m = (model || '').trim();
   if (!m) {
     if (provider && provider.startsWith('acp:')) return provider.slice(4);
     return 'default';
   }
-  const tuple = parseModelTuple(m);
-  if (tuple) return tuple[1];
   const slash = m.lastIndexOf('/');
   return slash >= 0 ? m.slice(slash + 1) : m;
 }

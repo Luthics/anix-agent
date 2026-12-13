@@ -32,6 +32,11 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
+use workbench_proto::ModelOptionInfo;
+use workbench_proto::tool_norm::{
+    extract_plan_steps_from_tool, format_model_display_label, is_interactive_question_tool,
+    is_plan_tool_name, normalize_plan_entries, parse_json_model_tuple, strip_shell_wrapper,
+};
 
 use crate::client::{
     AcpProcess, ApprovalBroker, NativeSteeringMode, PermissionPolicy, ensure_parent,
@@ -613,6 +618,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "shell": "acp",
             "acp_session_id": session.session_id,
             "available_models": session_opts.available_models,
+            "model_options": session_opts.model_options,
             "thought_level": session_opts.active_thought_level,
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
@@ -803,19 +809,20 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 trace.emit(
                     "run_start",
                     json!({
-                        "model": session_opts.active_model,
-                        "provider": provider_label,
-                        "shell": "acp",
-                        "acp_session_id": session.session_id,
-                        "available_models": session_opts.available_models,
-                        "thought_level": session_opts.active_thought_level,
-                        "thought_config_id": session_opts.thought_config_id,
-                        "available_thought_levels": session_opts.available_thought_levels,
-                        "supports_load_session": supports_restore,
-                        "supports_native_steer": supports_native_steer,
-                        "available_commands": last_announced_commands,
-                        "context": latest_context,
-                    }),
+                                "model": session_opts.active_model,
+                                "provider": provider_label,
+                                "shell": "acp",
+                                "acp_session_id": session.session_id,
+                                "available_models": session_opts.available_models,
+                    "model_options": session_opts.model_options,
+                                "thought_level": session_opts.active_thought_level,
+                                "thought_config_id": session_opts.thought_config_id,
+                                "available_thought_levels": session_opts.available_thought_levels,
+                                "supports_load_session": supports_restore,
+                                "supports_native_steer": supports_native_steer,
+                                "available_commands": last_announced_commands,
+                                "context": latest_context,
+                            }),
                 );
                 append_log(
                     opts.log_path.as_deref(),
@@ -1431,6 +1438,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "shell": "acp",
                             "acp_session_id": session.session_id,
                             "available_models": session_opts.available_models,
+            "model_options": session_opts.model_options,
                             "thought_level": session_opts.active_thought_level,
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
@@ -1485,6 +1493,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "shell": "acp",
                             "acp_session_id": session.session_id,
                             "available_models": session_opts.available_models,
+            "model_options": session_opts.model_options,
                             "thought_level": session_opts.active_thought_level,
                             "thought_config_id": session_opts.thought_config_id,
                             "available_thought_levels": session_opts.available_thought_levels,
@@ -1550,6 +1559,7 @@ pub(crate) struct SessionModelOptions {
     pub(crate) model_config_id: Option<String>,
     pub(crate) active_model: String,
     pub(crate) available_models: Vec<String>,
+    pub(crate) model_options: Vec<ModelOptionInfo>,
     pub(crate) thought_config_id: Option<String>,
     pub(crate) active_thought_level: Option<String>,
     pub(crate) available_thought_levels: Vec<String>,
@@ -1612,6 +1622,9 @@ fn apply_session_config(
                         }
                         if !updated.available_models.is_empty() {
                             session_opts.available_models = updated.available_models;
+                        }
+                        if !updated.model_options.is_empty() {
+                            session_opts.model_options = updated.model_options;
                         }
                         if !updated.available_thought_levels.is_empty() {
                             session_opts.thought_config_id = updated.thought_config_id;
@@ -1735,21 +1748,6 @@ fn is_method_not_found_error(err: &str) -> bool {
     err.contains("-32601") || err.to_ascii_lowercase().contains("method not found")
 }
 
-/// Parse JSON-encoded `[provider, model]` tuple strings used by ACP backends such as DeepSeek
-/// Harness (`dsh`), e.g. `["deepseek-account","deepseek-flash"]` -> `("deepseek-account", "deepseek-flash")`.
-fn parse_json_model_tuple(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return None;
-    }
-    let arr: Vec<String> = serde_json::from_str(trimmed).ok()?;
-    if arr.len() >= 2 {
-        Some((arr[0].clone(), arr[arr.len() - 1].clone()))
-    } else {
-        None
-    }
-}
-
 fn model_value_matches_request(candidate: &str, requested: &str) -> bool {
     if candidate.eq_ignore_ascii_case(requested) {
         return true;
@@ -1834,6 +1832,44 @@ fn collect_config_option_values(choices: &[Value], out: &mut Vec<String>) {
     }
 }
 
+/// Collect model IDs together with their human display label and optional provider group from
+/// flat or grouped ACP `configOptions`.
+fn collect_model_options(
+    choices: &[Value],
+    group_label: Option<&str>,
+    ids: &mut Vec<String>,
+    options: &mut Vec<ModelOptionInfo>,
+) {
+    for choice in choices {
+        if let Some(val) = choice.get("value").and_then(Value::as_str) {
+            if !ids.iter().any(|x| x == val) {
+                ids.push(val.to_owned());
+                let label = choice
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format_model_display_label(val));
+                options.push(ModelOptionInfo {
+                    id: val.to_owned(),
+                    label,
+                    group: group_label.map(ToOwned::to_owned),
+                });
+            }
+        } else if let Some(nested) = choice.get("options").and_then(Value::as_array) {
+            let next_group = choice
+                .get("name")
+                .or_else(|| choice.get("group"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(group_label);
+            collect_model_options(nested, next_group, ids, options);
+        }
+    }
+}
+
 fn resolve_acp_mode_value(requested: &str, available: &[String]) -> Option<String> {
     if available.is_empty() {
         return None;
@@ -1869,6 +1905,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
     let mut model_config_id = None;
     let mut cfg_current_model = None;
     let mut cfg_models: Vec<String> = Vec::new();
+    let mut cfg_model_options: Vec<ModelOptionInfo> = Vec::new();
     let mut thought_config_id = None;
     let mut active_thought_level = None;
     let mut available_thought_levels: Vec<String> = Vec::new();
@@ -1892,7 +1929,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                         .map(ToOwned::to_owned);
                 }
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
-                    collect_config_option_values(choices, &mut cfg_models);
+                    collect_model_options(choices, None, &mut cfg_models, &mut cfg_model_options);
                 }
             } else if cat.eq_ignore_ascii_case("thought_level")
                 || id.eq_ignore_ascii_case("thought_level")
@@ -1933,44 +1970,62 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
         .and_then(|m| m.get("currentModelId"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let legacy_models: Vec<String> = raw
+    let legacy_model_options: Vec<ModelOptionInfo> = raw
         .get("models")
         .and_then(|m| m.get("availableModels"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| {
-                    v.get("modelId")
+                    let id = v.get("modelId").and_then(Value::as_str)?;
+                    let label = v
+                        .get("name")
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format_model_display_label(id));
+                    Some(ModelOptionInfo {
+                        id: id.to_owned(),
+                        label,
+                        group: None,
+                    })
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let legacy_models: Vec<String> = legacy_model_options.iter().map(|o| o.id.clone()).collect();
 
-    let (active_model, available_models) = if !cfg_models.is_empty() || cfg_current_model.is_some()
-    {
-        (
-            cfg_current_model
-                .or(legacy_current)
-                .unwrap_or_else(|| fallback_name.to_owned()),
-            if cfg_models.is_empty() {
-                legacy_models
-            } else {
-                cfg_models
-            },
-        )
-    } else {
-        (
-            legacy_current.unwrap_or_else(|| fallback_name.to_owned()),
-            legacy_models,
-        )
-    };
+    let (active_model, available_models, model_options) =
+        if !cfg_models.is_empty() || cfg_current_model.is_some() {
+            (
+                cfg_current_model
+                    .or(legacy_current)
+                    .unwrap_or_else(|| fallback_name.to_owned()),
+                if cfg_models.is_empty() {
+                    legacy_models
+                } else {
+                    cfg_models
+                },
+                if cfg_model_options.is_empty() {
+                    legacy_model_options
+                } else {
+                    cfg_model_options
+                },
+            )
+        } else {
+            (
+                legacy_current.unwrap_or_else(|| fallback_name.to_owned()),
+                legacy_models,
+                legacy_model_options,
+            )
+        };
 
     SessionModelOptions {
         model_config_id,
         active_model,
         available_models,
+        model_options,
         thought_config_id,
         active_thought_level,
         available_thought_levels,
@@ -1985,24 +2040,6 @@ fn is_session_lock_conflict_error(err: &str) -> bool {
     low.contains("already owned by an active write handle")
         || low.contains("already locked")
         || low.contains("active write handle")
-}
-
-fn is_interactive_question_tool(tool_name: &str, title: &str) -> bool {
-    let check = |s: &str| {
-        let low = s.trim().to_ascii_lowercase();
-        let leaf = low.rsplit([':', '.', '/']).next().unwrap_or(&low);
-        let leaf = leaf.rsplit("__").next().unwrap_or(leaf);
-        matches!(
-            leaf,
-            "ask_question"
-                | "ask_user"
-                | "ask_user_question"
-                | "ask_followup_question"
-                | "request_user_input"
-                | "elicitation"
-        ) || leaf.contains("ask_user")
-    };
-    check(tool_name) || check(title)
 }
 
 /// Only report `waiting for input` for explicit user-wait statuses, or for ACP's generic
@@ -2102,147 +2139,6 @@ fn summarize_locations(locations: Option<&Value>) -> Option<String> {
         parts.push(format!("+{}", arr.len() - 3));
     }
     Some(parts.join(", "))
-}
-
-fn normalize_plan_entries(entries: &[Value]) -> Vec<Value> {
-    entries
-        .iter()
-        .filter_map(|e| {
-            let title = e
-                .get("title")
-                .or_else(|| e.get("content"))
-                .or_else(|| e.get("step"))
-                .or_else(|| e.get("text"))
-                .or_else(|| e.get("task"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let raw_st = e
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .trim()
-                .to_ascii_lowercase();
-            let status = match raw_st.as_str() {
-                "completed" | "done" | "finished" => "done",
-                "in_progress" | "inprogress" | "running" | "active" => "in_progress",
-                "skipped" | "cancelled" | "canceled" => "skipped",
-                "failed" | "error" => "failed",
-                _ => "pending",
-            };
-            Some(json!({ "title": title, "status": status }))
-        })
-        .collect()
-}
-
-fn is_plan_tool_name(s: &str) -> bool {
-    let low = s.trim().to_ascii_lowercase();
-    let tail = low.rsplit([':', '.', '/']).next().unwrap_or(&low);
-    let clean = tail.strip_prefix("run ").unwrap_or(tail).trim();
-    matches!(
-        clean,
-        "update_steps" | "update_plan" | "todowrite" | "todo_write" | "write_todos" | "manage_todo"
-    )
-}
-
-/// Extract live plan checklist steps from tool calls used by ACP backends that publish
-/// steps via tools instead of `sessionUpdate: "plan"` (e.g. `agy` `update_steps`,
-/// `claude-agent-acp` `TodoWrite`, `codex` `update_plan`).
-fn extract_plan_steps_from_tool(
-    tool_name: &str,
-    title: &str,
-    raw_input: Option<&Value>,
-    args: Option<&Value>,
-) -> Option<Vec<Value>> {
-    let named_plan_tool = is_plan_tool_name(tool_name) || is_plan_tool_name(title);
-
-    for container in [raw_input, args] {
-        let Some(obj) = container.and_then(Value::as_object) else {
-            continue;
-        };
-        for key in ["steps", "todos", "plan"] {
-            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-                if !named_plan_tool
-                    && (key == "plan"
-                        || !arr
-                            .iter()
-                            .any(|e| e.get("status").and_then(Value::as_str).is_some()))
-                {
-                    continue;
-                }
-                let steps = normalize_plan_entries(arr);
-                if !steps.is_empty() || named_plan_tool {
-                    return Some(steps);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Strip redundant shell login/command wrappers (`/bin/zsh -lc "..."`, `bash -c '...'`, etc.)
-/// so command previews and safe-command approval matchers inspect the actual user command.
-pub(crate) fn strip_shell_wrapper(command: &str) -> String {
-    let trimmed = command.trim();
-    let mut parts = trimmed.split_whitespace();
-    let Some(first) = parts.next() else {
-        return String::new();
-    };
-    let bin = first.rsplit('/').next().unwrap_or(first);
-    if !matches!(bin, "bash" | "zsh" | "sh" | "dash" | "fish") {
-        return trimmed.to_owned();
-    }
-    let after_bin = trimmed[first.len()..].trim_start();
-    let Some(flag_end) = after_bin.find(char::is_whitespace) else {
-        return trimmed.to_owned();
-    };
-    let flag = &after_bin[..flag_end];
-    let is_c_flag = flag.starts_with('-')
-        && flag.len() >= 2
-        && flag[1..].chars().all(|c| matches!(c, 'l' | 'c' | 'i'))
-        && flag.contains('c');
-    if !is_c_flag {
-        return trimmed.to_owned();
-    }
-    let rest = after_bin[flag_end..].trim_start();
-    if rest.is_empty() || rest.starts_with('-') {
-        return trimmed.to_owned();
-    }
-    if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
-        let inner = &rest[1..rest.len() - 1];
-        if !inner.contains('\'') {
-            return inner.to_owned();
-        }
-    }
-    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
-        let inner = &rest[1..rest.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        let mut valid_single_quoted = true;
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('\n') => {}
-                    Some(esc @ ('$' | '`' | '"' | '\\')) => out.push(esc),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else if c == '"' {
-                // Unescaped quote inside indicates multiple shell arguments, not one wrapped command.
-                valid_single_quoted = false;
-                break;
-            } else {
-                out.push(c);
-            }
-        }
-        if valid_single_quoted {
-            return out;
-        }
-    }
-    rest.to_owned()
 }
 
 /// Unwrap an argv shell array (e.g. `["/bin/zsh", "-lc", "git status"]`) into a clean command string.
@@ -3179,8 +3075,11 @@ mod tests {
         let agy_plan = extract_plan_steps_from_tool("update_steps", "", Some(&steps_input), None)
             .expect("agy update_steps extracts plan");
         assert_eq!(agy_plan.len(), 2);
-        assert_eq!(agy_plan[0]["status"], "done");
-        assert_eq!(agy_plan[1]["status"], "in_progress");
+        assert_eq!(agy_plan[0].status, workbench_proto::PlanStepStatus::Done);
+        assert_eq!(
+            agy_plan[1].status,
+            workbench_proto::PlanStepStatus::InProgress
+        );
 
         let claude_todos = json!({
             "todos": [
@@ -3192,8 +3091,11 @@ mod tests {
         let claude_plan = extract_plan_steps_from_tool("TodoWrite", "", Some(&claude_todos), None)
             .expect("claude TodoWrite extracts plan");
         assert_eq!(claude_plan.len(), 3);
-        assert_eq!(claude_plan[0]["status"], "done");
-        assert_eq!(claude_plan[2]["status"], "skipped");
+        assert_eq!(claude_plan[0].status, workbench_proto::PlanStepStatus::Done);
+        assert_eq!(
+            claude_plan[2].status,
+            workbench_proto::PlanStepStatus::Skipped
+        );
         assert!(is_interactive_question_tool("ask_question", ""));
         assert!(!is_interactive_question_tool("call_mcp_tool", "anix.wait"));
         assert!(!is_waiting_tool_call("pending", false));
@@ -3278,6 +3180,14 @@ mod tests {
             "[\"deepseek-account\",\"deepseek-flash\"]"
         );
         assert_eq!(opts.available_models.len(), 4);
+        assert_eq!(opts.model_options.len(), 4);
+        assert_eq!(opts.model_options[0].label, "DeepSeek-V4.1-Flash");
+        assert_eq!(opts.model_options[0].group.as_deref(), Some("DeepSeek"));
+        assert_eq!(opts.model_options[2].label, "DeepSeek-V4.1-Flash");
+        assert_eq!(
+            opts.model_options[2].group.as_deref(),
+            Some("DeepSeek Account")
+        );
         assert_eq!(opts.thought_config_id.as_deref(), Some("reasoning_effort"));
         assert_eq!(opts.active_thought_level.as_deref(), Some("max"));
         assert_eq!(

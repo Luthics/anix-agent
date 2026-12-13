@@ -29,6 +29,18 @@ pub struct EffortControlSpec {
     pub available: Vec<String>,
 }
 
+/// Human-readable display metadata for an announced model option (e.g. from ACP `configOptions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionInfo {
+    /// Exact wire ID sent back to the backend on `set_model` / `set_config_option`.
+    pub id: String,
+    /// Clean human-readable label (e.g. `DeepSeek-V4.1-Flash`).
+    pub label: String,
+    /// Optional provider / account group label (e.g. `DeepSeek Account`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
 /// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpRunStartMeta {
@@ -36,6 +48,8 @@ pub struct AcpRunStartMeta {
     pub session_id: Option<String>,
     #[serde(default)]
     pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_options: Vec<ModelOptionInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +80,9 @@ pub struct BackendCapabilities {
     /// which resolves models from `models.toml` + `/models` cache).
     #[serde(default)]
     pub available_models: Vec<String>,
+    /// Optional structured display metadata (human label + group) for `available_models`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_options: Vec<ModelOptionInfo>,
     /// Unified effort / thought control metadata when the backend exposes selectable levels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<EffortControlSpec>,
@@ -94,6 +111,7 @@ impl BackendCapabilities {
             supports_compact: true,
             supports_worktree_isolation: true,
             available_models: Vec::new(),
+            model_options: Vec::new(),
             effort: Some(EffortControlSpec {
                 config_id: None,
                 current: effort,
@@ -131,6 +149,7 @@ impl BackendCapabilities {
             supports_compact: false,
             supports_worktree_isolation: false,
             available_models: Vec::new(),
+            model_options: Vec::new(),
             effort: None,
             external_session_id,
             supports_load_session: false,
@@ -195,6 +214,9 @@ impl BackendCapabilities {
         if !meta.available_models.is_empty() {
             self.available_models = meta.available_models.clone();
         }
+        if !meta.model_options.is_empty() {
+            self.model_options = meta.model_options.clone();
+        }
         if meta.thought_config_id.is_some()
             || !meta.available_thought_levels.is_empty()
             || meta.thought_level.is_some()
@@ -238,6 +260,7 @@ mod tests {
         acp.apply_acp_run_start(&AcpRunStartMeta {
             session_id: Some("uuid-1234".into()),
             available_models: vec!["claude-opus-5-5".into()],
+            model_options: Vec::new(),
             thought_level: Some("medium".into()),
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],

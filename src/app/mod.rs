@@ -1584,11 +1584,18 @@ impl Workbench {
                     }
                 }
             }
-            TimelinePatch::UpdateToolInput { id, cmd, input, .. } => {
+            TimelinePatch::UpdateToolInput {
+                id,
+                cmd,
+                input,
+                meta,
+                ..
+            } => {
                 if let Some(item) = self.remote_items.get_mut(&id)
                     && let TimelineItemKind::ToolCall {
                         cmd: cmd_slot,
                         input: input_slot,
+                        meta: meta_slot,
                         worker_id,
                         tool_call_id,
                         ..
@@ -1599,6 +1606,9 @@ impl Workbench {
                     }
                     if let Some(ref inp) = input {
                         *input_slot = Some(inp.clone());
+                    }
+                    if meta.is_some() {
+                        *meta_slot = meta;
                     }
                     if let Some(ref c) = cmd {
                         let wid = worker_id.clone();
