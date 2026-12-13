@@ -465,6 +465,7 @@ mod tests {
         c1.send(&ClientCommand::SetPolicy {
             session_id: active_sid.clone(),
             policy: ApprovalPolicy::Auto,
+            mode: None,
         })
         .expect("send SetPolicy");
 
@@ -495,6 +496,7 @@ mod tests {
         c1.send(&ClientCommand::SetPolicy {
             session_id: active_sid.clone(),
             policy: ApprovalPolicy::Plan,
+            mode: None,
         })
         .expect("send SetPolicy Plan");
         std::thread::sleep(Duration::from_millis(100));

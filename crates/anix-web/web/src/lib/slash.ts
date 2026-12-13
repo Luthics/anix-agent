@@ -260,6 +260,25 @@ export function computeSlashCandidates(
   const argLower = argRaw.trim().toLowerCase();
 
   if (cmdName === '/mode') {
+    const backendModes = caps?.mode?.options ?? [];
+    if (backendModes.length > 0) {
+      return backendModes
+        .filter(
+          (m) =>
+            !argLower ||
+            m.id.toLowerCase().includes(argLower) ||
+            m.label.toLowerCase().includes(argLower),
+        )
+        .map((m) => ({
+          id: `mode:${m.id}`,
+          label: m.label,
+          badge: m.group || m.id,
+          description: m.description || m.id,
+          insertValue: `/mode ${m.id}`,
+          executeOnEnter: true,
+          kind: 'arg',
+        }));
+    }
     const modes: Array<[string, string]> = [
       ['ask', 'Prompt before running mutating shell commands'],
       ['auto', 'Auto-approve shell commands'],

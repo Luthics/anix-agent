@@ -1636,10 +1636,39 @@ impl Workbench {
             BuiltinSlashCommand::Mode => {
                 if rest.is_empty() {
                     let cur = self.session().approvals.policy.as_str();
+                    let mode_hint = self
+                        .session()
+                        .capabilities
+                        .mode
+                        .as_ref()
+                        .filter(|m| !m.options.is_empty())
+                        .map(|m| {
+                            let active = m.current.as_deref().unwrap_or(cur);
+                            let ids: Vec<&str> = m.options.iter().map(|o| o.id.as_str()).collect();
+                            format!(
+                                "current mode: {active} (backend modes: {})",
+                                ids.join(" | ")
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!("current mode: {cur} (usage: /mode ask|auto|plan or Shift+Tab)")
+                        });
+                    return self.push_notice(terminal, Color::Gray, mode_hint);
+                }
+                if let Some(matched) = self.session().capabilities.mode.as_ref().and_then(|m| {
+                    m.options
+                        .iter()
+                        .find(|o| {
+                            o.id.eq_ignore_ascii_case(rest) || o.label.eq_ignore_ascii_case(rest)
+                        })
+                        .cloned()
+                }) {
+                    let aligned = workbench_proto::policy_for_acp_mode(&matched.id);
+                    self.set_session_policy_with_mode(aligned, Some(matched.id.clone()));
                     return self.push_notice(
                         terminal,
-                        Color::Gray,
-                        format!("current mode: {cur} (usage: /mode ask|auto|plan or Shift+Tab)"),
+                        Color::Cyan,
+                        format!("◈ mode -> {} ({})", matched.label, matched.id),
                     );
                 }
                 match ApprovalPolicy::parse_str(rest) {

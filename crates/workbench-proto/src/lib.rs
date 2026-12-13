@@ -11,7 +11,8 @@ pub mod tool_norm;
 use serde::{Deserialize, Serialize};
 
 pub use capabilities::{
-    AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec, ModelOptionInfo,
+    AcpRunStartMeta, BackendCapabilities, BackendKind, EffortControlSpec, ModeControlSpec,
+    ModeOptionInfo, ModelOptionInfo, policy_for_acp_mode,
 };
 pub use paths::{
     decode_file_uri, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,

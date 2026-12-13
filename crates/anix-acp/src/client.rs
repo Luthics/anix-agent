@@ -515,11 +515,44 @@ fn format_permission_cmd(req: &PermissionRequest) -> String {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let input_desc = [tc.get("rawInput"), tc.get("input"), tc.get("args")]
+        .into_iter()
+        .flatten()
+        .find_map(|v| {
+            v.get("description")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let meta = req.raw.get("_meta").and_then(Value::as_object);
+    let meta_desc = meta.and_then(|m| {
+        m.get("description")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                m.values().find_map(|v| {
+                    v.get("description")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("title").and_then(Value::as_str))
+                })
+            })
+            .or_else(|| m.get("title").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let is_mcp_approval = meta
+        .and_then(|m| m.get("is_mcp_tool_approval"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    match (title, name) {
-        (Some(t), _) => format!("[acp:{kind}] {t}"),
-        (None, Some(n)) => format!("[acp:{kind}] {n}"),
-        (None, None) => format!("[acp:{kind}] permission request"),
+    match (title, name, input_desc.or(meta_desc)) {
+        (Some(t), _, Some(desc)) if !t.contains(desc) => format!("[acp:{kind}] {t}: {desc}"),
+        (Some(t), _, _) => format!("[acp:{kind}] {t}"),
+        (None, Some(n), Some(desc)) => format!("[acp:{kind}] {n}: {desc}"),
+        (None, Some(n), None) => format!("[acp:{kind}] {n}"),
+        (None, None, Some(desc)) => format!("[acp:{kind}] {desc}"),
+        (None, None, None) if is_mcp_approval => format!("[acp:{kind}] MCP tool approval"),
+        (None, None, None) => format!("[acp:{kind}] permission request"),
     }
 }
 
@@ -2460,6 +2493,29 @@ done
             "[unsandboxed, daemon] cargo test"
         );
         assert_eq!(extract_permission_cwd(&req_agy).as_deref(), Some("/tmp/ws"));
+
+        let req_mcp = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({
+                "toolCallId": "tc-mcp-1",
+                "kind": "execute",
+                "status": "pending"
+            }),
+            options: Vec::new(),
+            raw: json!({
+                "_meta": {
+                    "is_mcp_tool_approval": true,
+                    "permission": {
+                        "title": "MCP tool call approval",
+                        "description": "Allow Computer Use to access SlayTheSpire2"
+                    }
+                }
+            }),
+        };
+        assert_eq!(
+            format_permission_cmd(&req_mcp),
+            "[acp:execute] Allow Computer Use to access SlayTheSpire2"
+        );
 
         // Verify `terminal/create` runs a shell string when `args` is empty and truncates from head.
         let mut tm = TerminalManager::default();

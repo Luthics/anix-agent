@@ -67,7 +67,7 @@ interface ComposerProps {
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
-  onSetPolicy: (policy: ApprovalPolicy) => void;
+  onSetPolicy: (policy: ApprovalPolicy, mode?: string) => void;
   onCompact: () => void;
   onError: (msg: string) => void;
 }
@@ -1339,47 +1339,116 @@ export function Composer({
               )}
             </button>
 
-            {snapshot && (
-              <div className="anix-popover-anchor">
-                <button
-                  type="button"
-                  className="anix-ghost-trigger"
-                  aria-expanded={openMenu === 'policy'}
-                  onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
-                  title="Approval policy"
-                >
-                  <Shield size={13} />
-                  <span>{POLICY_LABELS[snapshot.policy]}</span>
-                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
-                </button>
-                {openMenu === 'policy' && (
-                  <div className="anix-menu-surface align-left" style={{ minWidth: 180 }}>
-                    <div className="anix-menu-list">
-                      {POLICIES.map((p) => (
-                        <button
-                          key={p}
-                          type="button"
-                          className={`anix-menu-item${snapshot.policy === p ? ' active' : ''}`}
-                          onClick={() => {
-                            onSetPolicy(p);
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span>
-                            {p === 'ask'
-                              ? 'Ask before commands'
-                              : p === 'auto'
-                                ? 'Auto approve'
-                                : 'Plan (Read-only)'}
-                          </span>
-                          {snapshot.policy === p && <Check size={14} />}
-                        </button>
-                      ))}
+            {snapshot && (() => {
+              const modeSpec = snapshot.capabilities.mode;
+              const backendModes = modeSpec?.options ?? [];
+              const activeModeId = modeSpec?.current ?? null;
+              const activeModeOpt =
+                (activeModeId ? backendModes.find((m) => m.id === activeModeId) : null) ?? null;
+              const triggerLabel = activeModeOpt?.label ?? POLICY_LABELS[snapshot.policy];
+              const triggerTitle = activeModeOpt?.description
+                ? `${activeModeOpt.label}: ${activeModeOpt.description}`
+                : 'Permission mode';
+              return (
+                <div className="anix-popover-anchor">
+                  <button
+                    type="button"
+                    className="anix-ghost-trigger"
+                    aria-expanded={openMenu === 'policy'}
+                    onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
+                    title={triggerTitle}
+                  >
+                    <Shield size={13} />
+                    <span>{triggerLabel}</span>
+                    <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                  </button>
+                  {openMenu === 'policy' && (
+                    <div
+                      className="anix-menu-surface align-left"
+                      style={{ minWidth: backendModes.length > 0 ? 248 : 180, maxWidth: 320 }}
+                    >
+                      <div className="anix-menu-list">
+                        {backendModes.length > 0
+                          ? backendModes.map((opt, idx) => {
+                              const prevGroup = idx > 0 ? backendModes[idx - 1]?.group : null;
+                              const showGroup = Boolean(opt.group && opt.group !== prevGroup);
+                              const active = activeModeId === opt.id;
+                              return (
+                                <div key={opt.id}>
+                                  {showGroup && (
+                                    <div
+                                      className="anix-menu-section-label"
+                                      style={idx > 0 ? { marginTop: 4 } : undefined}
+                                    >
+                                      {opt.group}
+                                    </div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className={`anix-menu-item${active ? ' active' : ''}`}
+                                    style={{ alignItems: 'flex-start', padding: '7px 10px' }}
+                                    onClick={() => {
+                                      onSetPolicy(snapshot.policy, opt.id);
+                                      setOpenMenu(null);
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        alignItems: 'flex-start',
+                                        gap: 2,
+                                        minWidth: 0,
+                                        textAlign: 'left',
+                                      }}
+                                    >
+                                      <span>{opt.label}</span>
+                                      {opt.description && (
+                                        <span
+                                          style={{
+                                            fontSize: 11,
+                                            lineHeight: 1.35,
+                                            color: 'var(--dsw-alias-label-tertiary)',
+                                            whiteSpace: 'normal',
+                                          }}
+                                        >
+                                          {opt.description}
+                                        </span>
+                                      )}
+                                    </span>
+                                    {active && (
+                                      <Check size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                                    )}
+                                  </button>
+                                </div>
+                              );
+                            })
+                          : POLICIES.map((p) => (
+                              <button
+                                key={p}
+                                type="button"
+                                className={`anix-menu-item${snapshot.policy === p ? ' active' : ''}`}
+                                onClick={() => {
+                                  onSetPolicy(p);
+                                  setOpenMenu(null);
+                                }}
+                              >
+                                <span>
+                                  {p === 'ask'
+                                    ? 'Ask before commands'
+                                    : p === 'auto'
+                                      ? 'Auto approve'
+                                      : 'Plan (Read-only)'}
+                                </span>
+                                {snapshot.policy === p && <Check size={14} />}
+                              </button>
+                            ))}
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="anix-toolbar-right">

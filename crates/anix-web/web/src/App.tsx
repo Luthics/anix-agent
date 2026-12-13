@@ -699,13 +699,30 @@ export function App() {
         }
         case '/mode': {
           const next = rest.toLowerCase();
-          if (next === 'ask' || next === 'auto' || next === 'plan') {
+          const backendModes = snapshot.capabilities.mode?.options ?? [];
+          const matchedMode = backendModes.find(
+            (m) => m.id.toLowerCase() === next || m.label.toLowerCase() === next,
+          );
+          if (matchedMode) {
+            sendCommand({
+              type: 'set_policy',
+              session_id: snapshot.session_id,
+              policy: snapshot.policy,
+              mode: matchedMode.id,
+            });
+            pushToast(`Mode → ${matchedMode.label}`, 'info');
+          } else if (next === 'ask' || next === 'auto' || next === 'plan') {
             sendCommand({
               type: 'set_policy',
               session_id: snapshot.session_id,
               policy: next,
             });
             pushToast(`Approval policy → ${next}`, 'info');
+          } else if (backendModes.length > 0) {
+            pushToast(
+              `Usage: /mode <${backendModes.map((m) => m.id).join('|')}>`,
+              'error',
+            );
           } else {
             pushToast('Usage: /mode <ask|auto|plan>', 'error');
           }
@@ -953,12 +970,13 @@ export function App() {
           effort,
         });
       }}
-      onSetPolicy={(policy) => {
+      onSetPolicy={(policy, mode) => {
         if (!snapshot) return;
         sendCommand({
           type: 'set_policy',
           session_id: snapshot.session_id,
           policy,
+          ...(mode ? { mode } : {}),
         });
       }}
       onCompact={() => {

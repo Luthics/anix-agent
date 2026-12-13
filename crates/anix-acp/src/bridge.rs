@@ -32,11 +32,11 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
-use workbench_proto::ModelOptionInfo;
 use workbench_proto::tool_norm::{
     extract_plan_steps_from_tool, format_model_display_label, is_interactive_question_tool,
     is_plan_tool_name, normalize_plan_entries, parse_json_model_tuple, strip_shell_wrapper,
 };
+use workbench_proto::{ModeOptionInfo, ModelOptionInfo};
 
 use crate::client::{
     AcpProcess, ApprovalBroker, NativeSteeringMode, PermissionPolicy, ensure_parent,
@@ -622,6 +622,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "thought_level": session_opts.active_thought_level,
             "thought_config_id": session_opts.thought_config_id,
             "available_thought_levels": session_opts.available_thought_levels,
+            "mode_config_id": session_opts.mode_config_id,
+            "active_mode": session_opts.active_mode,
+            "mode_options": session_opts.mode_options,
             "supports_load_session": supports_restore,
             "supports_native_steer": supports_native_steer,
             "available_commands": last_announced_commands,
@@ -819,6 +822,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 "thought_level": session_opts.active_thought_level,
                                 "thought_config_id": session_opts.thought_config_id,
                                 "available_thought_levels": session_opts.available_thought_levels,
+                                "mode_config_id": session_opts.mode_config_id,
+                                "active_mode": session_opts.active_mode,
+                                "mode_options": session_opts.mode_options,
                                 "supports_load_session": supports_restore,
                                 "supports_native_steer": supports_native_steer,
                                 "available_commands": last_announced_commands,
@@ -1579,6 +1585,7 @@ pub(crate) struct SessionModelOptions {
     pub(crate) mode_config_id: Option<String>,
     pub(crate) active_mode: Option<String>,
     pub(crate) available_modes: Vec<String>,
+    pub(crate) mode_options: Vec<ModeOptionInfo>,
 }
 
 /// Apply live or startup model / reasoning-effort / mode updates over ACP JSON-RPC without
@@ -1649,6 +1656,7 @@ fn apply_session_config(
                             session_opts.mode_config_id = updated.mode_config_id;
                             session_opts.active_mode = updated.active_mode;
                             session_opts.available_modes = updated.available_modes;
+                            session_opts.mode_options = updated.mode_options;
                         }
                     }
                 }
@@ -1739,9 +1747,21 @@ fn apply_session_config(
             {
                 let cfg_id = session_opts.mode_config_id.as_deref().unwrap_or("mode");
                 match proc.set_config_option(session_id, cfg_id, &target, timeout) {
-                    Ok(_) => {
-                        session_opts.active_mode = Some(target);
+                    Ok(resp_val) => {
+                        session_opts.active_mode = Some(target.clone());
                         changed = true;
+                        if resp_val.get("configOptions").is_some() {
+                            let updated =
+                                extract_session_options(&resp_val, &session_opts.active_model);
+                            if !updated.available_modes.is_empty() {
+                                session_opts.mode_config_id = updated.mode_config_id;
+                                if updated.active_mode.is_some() {
+                                    session_opts.active_mode = updated.active_mode;
+                                }
+                                session_opts.available_modes = updated.available_modes;
+                                session_opts.mode_options = updated.mode_options;
+                            }
+                        }
                     }
                     Err(err) => {
                         trace.emit(
@@ -1883,6 +1903,57 @@ fn collect_model_options(
     }
 }
 
+/// Collect backend permission / execution mode IDs together with their human display label,
+/// optional description, and optional group from flat or grouped ACP `configOptions`.
+fn collect_mode_options(
+    choices: &[Value],
+    group_label: Option<&str>,
+    ids: &mut Vec<String>,
+    options: &mut Vec<ModeOptionInfo>,
+) {
+    for choice in choices {
+        if let Some(val) = choice
+            .get("value")
+            .or_else(|| choice.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !ids.iter().any(|x| x == val) {
+                ids.push(val.to_owned());
+                let label = choice
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| val.to_owned());
+                let description = choice
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                options.push(ModeOptionInfo {
+                    id: val.to_owned(),
+                    label,
+                    description,
+                    group: group_label.map(ToOwned::to_owned),
+                });
+            }
+        } else if let Some(nested) = choice.get("options").and_then(Value::as_array) {
+            let next_group = choice
+                .get("name")
+                .or_else(|| choice.get("group"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(group_label);
+            collect_mode_options(nested, next_group, ids, options);
+        }
+    }
+}
+
 fn resolve_acp_mode_value(requested: &str, available: &[String]) -> Option<String> {
     if available.is_empty() {
         return None;
@@ -1894,13 +1965,25 @@ fn resolve_acp_mode_value(requested: &str, available: &[String]) -> Option<Strin
         "plan" => &["plan", "architect", "readonly", "read-only"],
         "auto" => &[
             "auto",
+            "agent-full-access",
+            "full-access",
+            "full_access",
+            "danger-full-access",
             "bypassPermissions",
             "dontAsk",
             "yolo",
             "acceptEdits",
             "default",
         ],
-        "default" | "ask" => &["default", "ask", "code", "normal", "standard"],
+        "default" | "ask" => &[
+            "default",
+            "ask",
+            "workspace-write",
+            "agent",
+            "code",
+            "normal",
+            "standard",
+        ],
         _ => &[],
     };
     for cand in candidates {
@@ -1925,6 +2008,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
     let mut mode_config_id = None;
     let mut active_mode = None;
     let mut available_modes: Vec<String> = Vec::new();
+    let mut mode_options: Vec<ModeOptionInfo> = Vec::new();
 
     if let Some(opts) = raw.get("configOptions").and_then(Value::as_array) {
         for opt in opts {
@@ -1971,9 +2055,25 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                         .map(ToOwned::to_owned);
                 }
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
-                    collect_config_option_values(choices, &mut available_modes);
+                    collect_mode_options(choices, None, &mut available_modes, &mut mode_options);
                 }
             }
+        }
+    }
+
+    if mode_options.is_empty()
+        && let Some(modes_obj) = raw.get("modes").and_then(Value::as_object)
+    {
+        if active_mode.is_none() {
+            active_mode = modes_obj
+                .get("currentModeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if let Some(choices) = modes_obj.get("availableModes").and_then(Value::as_array) {
+            collect_mode_options(choices, None, &mut available_modes, &mut mode_options);
         }
     }
 
@@ -2045,6 +2145,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
         mode_config_id,
         active_mode,
         available_modes,
+        mode_options,
     }
 }
 
@@ -3124,6 +3225,7 @@ mod tests {
     fn resolve_acp_mode_value_maps_logical_policies_to_backend_modes() {
         let claude_modes = vec![
             "default".to_owned(),
+            "acceptEdits".to_owned(),
             "plan".to_owned(),
             "bypassPermissions".to_owned(),
         ];
@@ -3139,7 +3241,80 @@ mod tests {
             resolve_acp_mode_value("default", &claude_modes).as_deref(),
             Some("default")
         );
+        assert_eq!(
+            resolve_acp_mode_value("acceptEdits", &claude_modes).as_deref(),
+            Some("acceptEdits")
+        );
+
+        let codex_modes = vec![
+            "read-only".to_owned(),
+            "workspace-write".to_owned(),
+            "agent".to_owned(),
+            "agent-full-access".to_owned(),
+        ];
+        assert_eq!(
+            resolve_acp_mode_value("plan", &codex_modes).as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            resolve_acp_mode_value("default", &codex_modes).as_deref(),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            resolve_acp_mode_value("auto", &codex_modes).as_deref(),
+            Some("agent-full-access")
+        );
+        assert_eq!(
+            resolve_acp_mode_value("agent", &codex_modes).as_deref(),
+            Some("agent")
+        );
         assert_eq!(resolve_acp_mode_value("plan", &[]), None);
+
+        // Grouped codex-acp configOptions (`Sandbox Modes` + `Permission Profiles`) preserve labels,
+        // descriptions, and groups cleanly.
+        let codex_resp = json!({
+            "configOptions": [{
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "agent",
+                "options": [
+                    {
+                        "group": "sandbox-modes",
+                        "name": "Sandbox Modes",
+                        "options": [
+                            { "value": "read-only", "name": "Read-only", "description": "Requires approval" },
+                            { "value": "workspace-write", "name": "Workspace access", "description": "Edit workspace files" },
+                            { "value": "agent", "name": "Auto review", "description": "Only ask for unsafe actions" },
+                            { "value": "agent-full-access", "name": "Full access", "description": "Unrestricted access" }
+                        ]
+                    },
+                    {
+                        "group": "permission-profiles",
+                        "name": "Permission Profiles",
+                        "options": [
+                            { "value": "permission-profile:cua", "name": "cua", "description": "Custom CUA profile" }
+                        ]
+                    }
+                ]
+            }]
+        });
+        let extracted = extract_session_options(&codex_resp, "codex");
+        assert_eq!(extracted.mode_config_id.as_deref(), Some("mode"));
+        assert_eq!(extracted.active_mode.as_deref(), Some("agent"));
+        assert_eq!(extracted.mode_options.len(), 5);
+        assert_eq!(extracted.mode_options[3].id, "agent-full-access");
+        assert_eq!(extracted.mode_options[3].label, "Full access");
+        assert_eq!(
+            extracted.mode_options[3].group.as_deref(),
+            Some("Sandbox Modes")
+        );
+        assert_eq!(extracted.mode_options[4].id, "permission-profile:cua");
+        assert_eq!(
+            extracted.mode_options[4].group.as_deref(),
+            Some("Permission Profiles")
+        );
     }
 
     #[test]

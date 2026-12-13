@@ -219,6 +219,9 @@ pub struct CreateSessionRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub policy: Option<ApprovalPolicy>,
+    /// Optional backend-native ACP mode ID (e.g. Codex `agent-full-access`, Claude `acceptEdits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_mode: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -416,10 +419,12 @@ pub enum ClientCommand {
         elicitation_id: String,
         decision: ElicitationDecision,
     },
-    /// Change live approval policy (`ask` | `auto` | `plan`).
+    /// Change live approval policy (`ask` | `auto` | `plan`) and/or backend-native ACP mode ID.
     SetPolicy {
         session_id: String,
         policy: ApprovalPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     /// Switch active model / provider / effort on the session.
     SetModel {

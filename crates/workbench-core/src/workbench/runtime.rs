@@ -1148,6 +1148,15 @@ impl SessionRuntime {
                                 meta_dirty = true;
                             }
                         }
+                        if let Some(ref mode) = meta.active_mode {
+                            if let Some(st) = self.workers.get_mut(&worker_id) {
+                                st.handle.spec.acp_mode = Some(mode.clone());
+                            }
+                            if self.meta.acp_mode.as_deref() != Some(mode.as_str()) {
+                                self.meta.acp_mode = Some(mode.clone());
+                                meta_dirty = true;
+                            }
+                        }
                     }
                     let is_real_model = !model.trim().is_empty()
                         && model.trim() != "default"
@@ -2193,6 +2202,7 @@ mod tests {
             provider: Some("acp:agy".into()),
             acp_profile: Some("agy".into()),
             acp_session_id: acp_session_id.map(str::to_owned),
+            acp_mode: None,
             reasoning_effort: None,
             approval_policy: ApprovalPolicy::Ask,
             import_source: None,
@@ -2248,6 +2258,9 @@ mod tests {
                         thought_level: None,
                         thought_config_id: None,
                         available_thought_levels: Vec::new(),
+                        mode_config_id: None,
+                        active_mode: None,
+                        mode_options: Vec::new(),
                         supports_load_session: true,
                         supports_native_steer: true,
                         available_commands: Vec::new(),

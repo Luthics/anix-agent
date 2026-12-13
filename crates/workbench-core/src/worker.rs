@@ -1209,6 +1209,20 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let mode_config_id = f
+                    .get("mode_config_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let active_mode = f
+                    .get("active_mode")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mode_options: Vec<workbench_proto::ModeOptionInfo> = f
+                    .get("mode_options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
                 let supports_load_session = f
                     .get("supports_load_session")
                     .and_then(Value::as_bool)
@@ -1232,6 +1246,9 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     || thought_level.is_some()
                     || thought_config_id.is_some()
                     || !available_thought_levels.is_empty()
+                    || mode_config_id.is_some()
+                    || active_mode.is_some()
+                    || !mode_options.is_empty()
                     || supports_load_session
                     || supports_native_steer
                     || !available_commands.is_empty()
@@ -1243,6 +1260,9 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                         thought_level,
                         thought_config_id,
                         available_thought_levels,
+                        mode_config_id,
+                        active_mode,
+                        mode_options,
                         supports_load_session,
                         supports_native_steer,
                         available_commands,

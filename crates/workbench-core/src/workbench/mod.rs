@@ -356,7 +356,12 @@ impl WorkbenchHost {
                 None
             },
             acp_mode: if is_main && sess.meta.acp_profile.is_some() {
-                Some(acp_mode_for_policy(sess.approvals.policy).to_owned())
+                Some(
+                    sess.meta
+                        .acp_mode
+                        .clone()
+                        .unwrap_or_else(|| acp_mode_for_policy(sess.approvals.policy).to_owned()),
+                )
             } else {
                 None
             },
@@ -401,6 +406,7 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".into(),
             acp_profile: acp_profile.map(str::to_owned),
             acp_session_id: None,
+            acp_mode: None,
             import_source: None,
             external_session_id: None,
             last_context_tokens: None,

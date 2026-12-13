@@ -3379,16 +3379,27 @@ fn create_managed_worktree(
 
 fn parse_delegated_policy(
     raw: Option<&str>,
-) -> Result<Option<workbench_proto::ApprovalPolicy>, String> {
+    is_native: bool,
+) -> Result<(Option<workbench_proto::ApprovalPolicy>, Option<String>), String> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     match val.to_ascii_lowercase().as_str() {
-        "auto" => Ok(Some(workbench_proto::ApprovalPolicy::Auto)),
-        "ask" => Ok(Some(workbench_proto::ApprovalPolicy::Ask)),
-        "plan" | "readonly" | "read-only" => Ok(Some(workbench_proto::ApprovalPolicy::Plan)),
+        "auto" => Ok((Some(workbench_proto::ApprovalPolicy::Auto), None)),
+        "ask" => Ok((Some(workbench_proto::ApprovalPolicy::Ask), None)),
+        "plan" | "readonly" | "ro" => Ok((Some(workbench_proto::ApprovalPolicy::Plan), None)),
+        other
+            if !is_native
+                && other.len() <= 64
+                && other
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) =>
+        {
+            let aligned = workbench_proto::policy_for_acp_mode(val);
+            Ok((Some(aligned), Some(val.to_owned())))
+        }
         other => Err(format!(
-            "unknown permission policy `{other}` (expected `auto`, `ask`, or `plan`)"
+            "unknown permission policy `{other}` (expected `auto`, `ask`, `plan`, or a backend-native ACP mode ID such as `agent-full-access`)"
         )),
     }
 }
@@ -3620,16 +3631,18 @@ async fn api_delegate_session(
         }
     };
 
-    let explicit_policy = match parse_delegated_policy(req.policy.as_deref()) {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": err })),
-            )
-                .into_response();
-        }
-    };
+    let is_native = profile.eq_ignore_ascii_case("anix");
+    let (explicit_policy, explicit_acp_mode) =
+        match parse_delegated_policy(req.policy.as_deref(), is_native) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+        };
 
     let explicit_parent = req
         .parent_session_id
@@ -3679,7 +3692,6 @@ async fn api_delegate_session(
         (base_cwd, None, None)
     };
 
-    let is_native = profile.eq_ignore_ascii_case("anix");
     let node_default_policy = state.engine.default_approval_policy();
     let policy = resolve_delegated_policy(
         explicit_policy,
@@ -3711,6 +3723,7 @@ async fn api_delegate_session(
         acp_resume_session: None,
         cwd: Some(exec_cwd.display().to_string()),
         policy: Some(policy),
+        acp_mode: explicit_acp_mode,
         title: Some(short_title),
         parent_session_id: parent_sid.clone(),
         delegated_by: Some(
@@ -7767,22 +7780,38 @@ mod light_node_tests {
             ApprovalPolicy::Ask
         );
 
-        // Parser checks.
-        assert_eq!(parse_delegated_policy(None).unwrap(), None);
-        assert_eq!(parse_delegated_policy(Some("  ")).unwrap(), None);
+        // Parser checks (native rejects arbitrary mode IDs; ACP accepts backend-native mode IDs).
+        assert_eq!(parse_delegated_policy(None, true).unwrap(), (None, None));
         assert_eq!(
-            parse_delegated_policy(Some("AUTO")).unwrap(),
-            Some(ApprovalPolicy::Auto)
+            parse_delegated_policy(Some("  "), true).unwrap(),
+            (None, None)
         );
         assert_eq!(
-            parse_delegated_policy(Some("ask")).unwrap(),
-            Some(ApprovalPolicy::Ask)
+            parse_delegated_policy(Some("AUTO"), true).unwrap(),
+            (Some(ApprovalPolicy::Auto), None)
         );
         assert_eq!(
-            parse_delegated_policy(Some("plan")).unwrap(),
-            Some(ApprovalPolicy::Plan)
+            parse_delegated_policy(Some("ask"), true).unwrap(),
+            (Some(ApprovalPolicy::Ask), None)
         );
-        assert!(parse_delegated_policy(Some("yolo")).is_err());
+        assert_eq!(
+            parse_delegated_policy(Some("plan"), true).unwrap(),
+            (Some(ApprovalPolicy::Plan), None)
+        );
+        assert!(parse_delegated_policy(Some("agent-full-access"), true).is_err());
+        assert_eq!(
+            parse_delegated_policy(Some("agent-full-access"), false).unwrap(),
+            (Some(ApprovalPolicy::Auto), Some("agent-full-access".into()))
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("workspace-write"), false).unwrap(),
+            (Some(ApprovalPolicy::Ask), Some("workspace-write".into()))
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("read-only"), false).unwrap(),
+            (Some(ApprovalPolicy::Plan), Some("read-only".into()))
+        );
+        assert!(parse_delegated_policy(Some("bad mode; rm -rf /"), false).is_err());
     }
 
     #[test]

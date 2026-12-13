@@ -50,6 +50,9 @@ pub struct SessionMeta {
     pub acp_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// Backend-native ACP permission/execution mode ID (e.g. `agent-full-access`, `acceptEdits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_mode: Option<String>,
     /// External import origin (`"agy"` / `"claude"` / `"codex"`) for static `/import` WAL copies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_source: Option<String>,
@@ -692,6 +695,7 @@ impl SessionStore {
             reasoning_effort: None,
             acp_profile: None,
             acp_session_id: None,
+            acp_mode: None,
             import_source: None,
             external_session_id: None,
             last_context_tokens: None,
@@ -2228,6 +2232,7 @@ mod tests {
             reasoning_effort: None,
             acp_profile: Some("agy".into()),
             acp_session_id: Some("conv-uuid-123".into()),
+            acp_mode: None,
             import_source: None,
             external_session_id: None,
             last_context_tokens: None,

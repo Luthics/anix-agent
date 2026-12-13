@@ -2164,7 +2164,20 @@ impl WorkbenchEngine {
             .store
             .resolve_agent_path(None)
             .map_err(|e| e.to_string())?;
-        let policy = req.policy.unwrap_or(guard.host.agent_config.default_mode);
+        let acp_mode = req
+            .acp_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let policy = req
+            .policy
+            .or_else(|| {
+                acp_mode
+                    .as_deref()
+                    .map(workbench_proto::policy_for_acp_mode)
+            })
+            .unwrap_or(guard.host.agent_config.default_mode);
         let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
 
         let (provider, model) = if let Some(ref prof) = req.acp_profile {
@@ -2247,6 +2260,7 @@ impl WorkbenchEngine {
         let mut acp_telemetry = None;
         if let Some(ref prof) = req.acp_profile {
             meta.acp_profile = Some(prof.clone());
+            meta.acp_mode = acp_mode.clone();
             meta.acp_session_id = req
                 .acp_resume_session
                 .as_deref()
@@ -3410,25 +3424,53 @@ impl WorkbenchEngine {
                 }
                 Ok(None)
             }
-            ClientCommand::SetPolicy { session_id, policy } => {
+            ClientCommand::SetPolicy {
+                session_id,
+                policy,
+                mode,
+            } => {
                 let mut to_emit = Vec::new();
                 {
                     let mut guard = self.inner.lock().unwrap();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
-                    sess.approvals.policy = policy;
-                    sess.meta.approval_policy = policy;
+                    let requested_mode = mode
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let effective_policy = if let Some(ref raw_mode) = requested_mode {
+                        workbench_proto::policy_for_acp_mode(raw_mode)
+                    } else {
+                        policy
+                    };
+                    sess.approvals.policy = effective_policy;
+                    sess.meta.approval_policy = effective_policy;
+                    if sess.meta.acp_profile.is_some() {
+                        sess.meta.acp_mode = requested_mode.clone();
+                        if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                            if let Some(ref raw_mode) = requested_mode {
+                                mode_spec.current = Some(raw_mode.clone());
+                            } else {
+                                // Clear optimistic current until ACP `run_start` reconciles exact mode ID.
+                                mode_spec.current = None;
+                            }
+                        }
+                    }
                     let drained = sess.approvals.drain_auto_decidable_front_ids();
                     let remaining = sess.approvals.len();
                     sess.persist_meta_if_materialized();
-                    // Sync policy mode (`plan` / `default` / `auto`) live to any running ACP worker.
+                    // Sync explicit backend mode (or logical policy) live to any running ACP worker.
                     if sess.meta.acp_profile.is_some()
                         && let Some(w) = sess.workers.get("main")
                         && w.handle.alive
                     {
+                        let wire_mode = requested_mode
+                            .as_deref()
+                            .unwrap_or_else(|| acp_mode_for_policy(effective_policy));
                         let body = serde_json::json!({
-                            "mode": acp_mode_for_policy(policy),
+                            "mode": wire_mode,
                         })
                         .to_string();
                         let _ = w.handle.send_control("set_config", &body);
@@ -3448,6 +3490,7 @@ impl WorkbenchEngine {
                         acp_replay_pending: sess.acp_replay_pending,
                         workers: sess.workers_snapshot(Instant::now()),
                     });
+                    to_emit.push(ServerEvent::SessionsChanged);
                 }
                 for ev in to_emit {
                     self.emit(ev);
@@ -4430,11 +4473,12 @@ fn respawn_worker_locked(
             .acp_profile
             .as_ref()
             .map(|_| sess.session_dir.join("acp-bridge.jsonl"));
-        spec.acp_mode = sess
-            .meta
-            .acp_profile
-            .as_ref()
-            .map(|_| acp_mode_for_policy(sess.approvals.policy).to_owned());
+        spec.acp_mode = sess.meta.acp_profile.as_ref().map(|_| {
+            sess.meta
+                .acp_mode
+                .clone()
+                .unwrap_or_else(|| acp_mode_for_policy(sess.approvals.policy).to_owned())
+        });
         if sess.meta.cwd.is_dir() {
             spec.cwd = sess.meta.cwd.clone();
         }

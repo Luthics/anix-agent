@@ -35,6 +35,19 @@ export interface ModelOptionInfo {
   group?: string | null;
 }
 
+export interface ModeOptionInfo {
+  id: string;
+  label: string;
+  description?: string | null;
+  group?: string | null;
+}
+
+export interface ModeControlSpec {
+  config_id?: string | null;
+  current?: string | null;
+  options: ModeOptionInfo[];
+}
+
 export interface BackendCapabilities {
   kind: BackendKind;
   supports_wal_tree: boolean;
@@ -45,6 +58,7 @@ export interface BackendCapabilities {
   available_models: string[];
   model_options?: ModelOptionInfo[];
   effort?: EffortControlSpec | null;
+  mode?: ModeControlSpec | null;
   external_session_id?: string | null;
   supports_load_session?: boolean;
   supports_native_steer?: boolean;
@@ -486,7 +500,7 @@ export type ClientCommand =
       elicitation_id: string;
       decision: ElicitationDecision;
     }
-  | { type: 'set_policy'; session_id: string; policy: ApprovalPolicy }
+  | { type: 'set_policy'; session_id: string; policy: ApprovalPolicy; mode?: string }
   | { type: 'set_model'; session_id: string; model: string; effort?: string }
   | { type: 'focus_worker'; session_id: string; worker_id: string }
   | { type: 'compact'; session_id: string; worker_id?: string }

@@ -177,8 +177,7 @@ fn tool_definitions() -> Value {
                     },
                     "policy": {
                         "type": "string",
-                        "enum": ["auto", "ask", "plan"],
-                        "description": "Optional permission policy (`auto`, `ask`, `plan`). When omitted: `readonly` defaults to `plan`; `worktree` inherits the parent session's policy (or target node default_mode)."
+                        "description": "Optional permission policy (`auto`, `ask`, `plan`) or backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `agent`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). When omitted: `readonly` defaults to `plan`; `worktree` inherits the parent session's policy (or target node default_mode)."
                     },
                     "model": {
                         "type": "string",

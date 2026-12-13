@@ -41,6 +41,66 @@ pub struct ModelOptionInfo {
     pub group: Option<String>,
 }
 
+/// Human-readable display metadata for a backend-announced permission / execution mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeOptionInfo {
+    /// Exact wire ID sent back to the backend on `set_config_option` (e.g. `agent-full-access`, `acceptEdits`).
+    pub id: String,
+    /// Clean human-readable label (e.g. `Full access`, `Auto review`, `Workspace access`).
+    pub label: String,
+    /// Optional concise description advertised by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional group label (e.g. `Sandbox Modes`, `Permission Profiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Unified permission / execution mode selector when the backend advertises native modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeControlSpec {
+    /// Optional ACP `config_id` required by `set_config_option` (typically `"mode"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    /// Currently active backend mode ID (if announced or configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Backend-advertised selectable mode options in display order.
+    #[serde(default)]
+    pub options: Vec<ModeOptionInfo>,
+}
+
+/// Infer the aligned Host [`crate::ApprovalPolicy`] for a backend-native ACP mode ID so the
+/// Host `ApprovalQueue` never conflicts with the backend's own permission preset.
+pub fn policy_for_acp_mode(mode_id: &str) -> crate::ApprovalPolicy {
+    let low = mode_id.trim().to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "plan" | "architect" | "readonly" | "read-only" | "read_only"
+    ) || low.contains("read-only")
+        || low.contains("readonly")
+    {
+        crate::ApprovalPolicy::Plan
+    } else if matches!(
+        low.as_str(),
+        "auto"
+            | "agent-full-access"
+            | "full-access"
+            | "full_access"
+            | "danger-full-access"
+            | "bypasspermissions"
+            | "dontask"
+            | "yolo"
+    ) || low.contains("full-access")
+        || low.contains("full_access")
+        || low.contains("bypass")
+    {
+        crate::ApprovalPolicy::Auto
+    } else {
+        crate::ApprovalPolicy::Ask
+    }
+}
+
 /// Optional ACP session capabilities announced on `run_start` by `anix-acp bridge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpRunStartMeta {
@@ -56,6 +116,12 @@ pub struct AcpRunStartMeta {
     pub thought_config_id: Option<String>,
     #[serde(default)]
     pub available_thought_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mode_options: Vec<ModeOptionInfo>,
     /// Whether the ACP backend advertised `loadSession` (safe to idle-sleep and respawn).
     #[serde(default)]
     pub supports_load_session: bool,
@@ -86,6 +152,9 @@ pub struct BackendCapabilities {
     /// Unified effort / thought control metadata when the backend exposes selectable levels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<EffortControlSpec>,
+    /// Backend-announced permission / execution modes (when exposed via ACP `configOptions`/`modes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Box<ModeControlSpec>>,
     /// External ACP session identifier (when bridged via `anix-acp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
@@ -125,6 +194,7 @@ impl BackendCapabilities {
                     "max".into(),
                 ],
             }),
+            mode: None,
             external_session_id: None,
             supports_load_session: true,
             // Native `anix` automatically injects Maildir messages at the next lossless tool-step
@@ -151,6 +221,7 @@ impl BackendCapabilities {
             available_models: Vec::new(),
             model_options: Vec::new(),
             effort: None,
+            mode: None,
             external_session_id,
             supports_load_session: false,
             supports_native_steer: default_steer,
@@ -236,6 +307,27 @@ impl BackendCapabilities {
                 effort.current = meta.thought_level.clone();
             }
         }
+        if meta.mode_config_id.is_some()
+            || !meta.mode_options.is_empty()
+            || meta.active_mode.is_some()
+        {
+            let mode = self.mode.get_or_insert_with(|| {
+                Box::new(ModeControlSpec {
+                    config_id: None,
+                    current: None,
+                    options: Vec::new(),
+                })
+            });
+            if meta.mode_config_id.is_some() {
+                mode.config_id = meta.mode_config_id.clone();
+            }
+            if !meta.mode_options.is_empty() {
+                mode.options = meta.mode_options.clone();
+            }
+            if meta.active_mode.is_some() {
+                mode.current = meta.active_mode.clone();
+            }
+        }
     }
 }
 
@@ -264,10 +356,44 @@ mod tests {
             thought_level: Some("medium".into()),
             thought_config_id: Some("thought_level".into()),
             available_thought_levels: vec!["low".into(), "medium".into(), "high".into()],
+            mode_config_id: Some("mode".into()),
+            active_mode: Some("agent-full-access".into()),
+            mode_options: vec![
+                ModeOptionInfo {
+                    id: "read-only".into(),
+                    label: "Read-only".into(),
+                    description: Some("Requires approval to edit files".into()),
+                    group: None,
+                },
+                ModeOptionInfo {
+                    id: "agent-full-access".into(),
+                    label: "Full access".into(),
+                    description: Some("Unrestricted access".into()),
+                    group: None,
+                },
+            ],
             supports_load_session: true,
             supports_native_steer: true,
             available_commands: vec!["goal".into(), "compact".into()],
         });
+
+        assert_eq!(
+            policy_for_acp_mode("read-only"),
+            crate::ApprovalPolicy::Plan
+        );
+        assert_eq!(
+            policy_for_acp_mode("workspace-write"),
+            crate::ApprovalPolicy::Ask
+        );
+        assert_eq!(policy_for_acp_mode("agent"), crate::ApprovalPolicy::Ask);
+        assert_eq!(
+            policy_for_acp_mode("agent-full-access"),
+            crate::ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            policy_for_acp_mode("bypassPermissions"),
+            crate::ApprovalPolicy::Auto
+        );
 
         let json = serde_json::to_string(&acp).expect("serialize capabilities");
         let back: BackendCapabilities =

@@ -847,17 +847,36 @@ impl Workbench {
     }
 
     pub(super) fn set_session_policy(&mut self, policy: ApprovalPolicy) {
+        self.set_session_policy_with_mode(policy, None);
+    }
+
+    pub(super) fn set_session_policy_with_mode(
+        &mut self,
+        policy: ApprovalPolicy,
+        mode: Option<String>,
+    ) {
+        let effective_policy = mode
+            .as_deref()
+            .map(workbench_proto::policy_for_acp_mode)
+            .unwrap_or(policy);
         {
             let sess = self.session_mut();
-            sess.approvals.policy = policy;
-            sess.meta.approval_policy = policy;
+            sess.approvals.policy = effective_policy;
+            sess.meta.approval_policy = effective_policy;
+            if sess.meta.acp_profile.is_some() {
+                sess.meta.acp_mode = mode.clone();
+                if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                    mode_spec.current = mode.clone();
+                }
+            }
         }
         if let Some(client) = self.live_host_client()
             && self.session().persisted
         {
             let _ = client.send(&ClientCommand::SetPolicy {
                 session_id: self.session().meta.id.clone(),
-                policy,
+                policy: effective_policy,
+                mode,
             });
         } else {
             self.persist_meta_if_materialized();
