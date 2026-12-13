@@ -1578,37 +1578,60 @@ fn apply_session_config(
         && !raw_model.trim().is_empty()
         && raw_model.trim() != "default"
     {
-        let target = raw_model.trim();
-        let set_res = if let Some(ref model_cfg_id) = session_opts.model_config_id {
-            proc.set_config_option(session_id, model_cfg_id, target, timeout)
-                .or_else(|_| proc.set_model(session_id, target, timeout))
-        } else {
-            proc.set_model(session_id, target, timeout)
-                .or_else(|_| proc.set_config_option(session_id, "model", target, timeout))
-        };
-        match set_res {
-            Ok(resp_val) => {
-                session_opts.active_model = target.to_owned();
-                changed = true;
-                if resp_val.get("configOptions").is_some() {
-                    let updated = extract_session_options(&resp_val, target);
-                    if !updated.available_thought_levels.is_empty() {
-                        session_opts.thought_config_id = updated.thought_config_id;
-                        session_opts.active_thought_level = updated.active_thought_level;
-                        session_opts.available_thought_levels = updated.available_thought_levels;
+        let target = resolve_acp_model_value(
+            raw_model.trim(),
+            &session_opts.active_model,
+            &session_opts.available_models,
+        );
+        if !target.eq_ignore_ascii_case(&session_opts.active_model) {
+            let set_res = if let Some(ref model_cfg_id) = session_opts.model_config_id {
+                match proc.set_config_option(session_id, model_cfg_id, &target, timeout) {
+                    Ok(v) => Ok(v),
+                    Err(cfg_err) if is_method_not_found_error(&cfg_err) => {
+                        proc.set_model(session_id, &target, timeout)
                     }
-                    if !updated.available_modes.is_empty() {
-                        session_opts.mode_config_id = updated.mode_config_id;
-                        session_opts.active_mode = updated.active_mode;
-                        session_opts.available_modes = updated.available_modes;
+                    Err(cfg_err) => Err(cfg_err),
+                }
+            } else {
+                match proc.set_model(session_id, &target, timeout) {
+                    Ok(v) => Ok(v),
+                    Err(model_err) if is_method_not_found_error(&model_err) => {
+                        proc.set_config_option(session_id, "model", &target, timeout)
+                    }
+                    Err(model_err) => Err(model_err),
+                }
+            };
+            match set_res {
+                Ok(resp_val) => {
+                    session_opts.active_model = target.clone();
+                    changed = true;
+                    if resp_val.get("configOptions").is_some() {
+                        let updated = extract_session_options(&resp_val, &target);
+                        if !updated.active_model.is_empty() {
+                            session_opts.active_model = updated.active_model;
+                        }
+                        if !updated.available_models.is_empty() {
+                            session_opts.available_models = updated.available_models;
+                        }
+                        if !updated.available_thought_levels.is_empty() {
+                            session_opts.thought_config_id = updated.thought_config_id;
+                            session_opts.active_thought_level = updated.active_thought_level;
+                            session_opts.available_thought_levels =
+                                updated.available_thought_levels;
+                        }
+                        if !updated.available_modes.is_empty() {
+                            session_opts.mode_config_id = updated.mode_config_id;
+                            session_opts.active_mode = updated.active_mode;
+                            session_opts.available_modes = updated.available_modes;
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
-                );
+                Err(err) => {
+                    trace.emit(
+                        "warning",
+                        json!({ "message": format!("ACP model `{target}` rejected ({err}); keeping `{}`", session_opts.active_model) }),
+                    );
+                }
             }
         }
     }
@@ -1628,7 +1651,12 @@ fn apply_session_config(
                         .find(|v| v.eq_ignore_ascii_case(cand))
                         .cloned()
                 });
-                if let Some(target_effort) = fallback {
+                if let Some(target_effort) = fallback
+                    && session_opts
+                        .active_thought_level
+                        .as_deref()
+                        .is_none_or(|cur| !cur.eq_ignore_ascii_case(&target_effort))
+                {
                     match proc.set_config_option(session_id, cfg_id, &target_effort, timeout) {
                         Ok(_) => {
                             session_opts.active_thought_level = Some(target_effort);
@@ -1644,16 +1672,24 @@ fn apply_session_config(
                 }
             }
         } else {
-            match proc.set_config_option(session_id, cfg_id, trimmed, timeout) {
-                Ok(_) => {
-                    session_opts.active_thought_level = Some(trimmed.to_owned());
-                    changed = true;
-                }
-                Err(err) => {
-                    trace.emit(
-                        "warning",
-                        json!({ "message": format!("ACP {cfg_id} `{trimmed}` rejected ({err})") }),
-                    );
+            let target_effort =
+                resolve_acp_effort_value(trimmed, &session_opts.available_thought_levels);
+            if session_opts
+                .active_thought_level
+                .as_deref()
+                .is_none_or(|cur| !cur.eq_ignore_ascii_case(&target_effort))
+            {
+                match proc.set_config_option(session_id, cfg_id, &target_effort, timeout) {
+                    Ok(_) => {
+                        session_opts.active_thought_level = Some(target_effort);
+                        changed = true;
+                    }
+                    Err(err) => {
+                        trace.emit(
+                            "warning",
+                            json!({ "message": format!("ACP {cfg_id} `{target_effort}` rejected ({err})") }),
+                        );
+                    }
                 }
             }
         }
@@ -1693,6 +1729,109 @@ fn apply_session_config(
     }
 
     changed
+}
+
+fn is_method_not_found_error(err: &str) -> bool {
+    err.contains("-32601") || err.to_ascii_lowercase().contains("method not found")
+}
+
+/// Parse JSON-encoded `[provider, model]` tuple strings used by ACP backends such as DeepSeek
+/// Harness (`dsh`), e.g. `["deepseek-account","deepseek-flash"]` -> `("deepseek-account", "deepseek-flash")`.
+fn parse_json_model_tuple(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let arr: Vec<String> = serde_json::from_str(trimmed).ok()?;
+    if arr.len() >= 2 {
+        Some((arr[0].clone(), arr[arr.len() - 1].clone()))
+    } else {
+        None
+    }
+}
+
+fn model_value_matches_request(candidate: &str, requested: &str) -> bool {
+    if candidate.eq_ignore_ascii_case(requested) {
+        return true;
+    }
+    if let Some((group, model)) = parse_json_model_tuple(candidate) {
+        return model.eq_ignore_ascii_case(requested)
+            || format!("{group}/{model}").eq_ignore_ascii_case(requested);
+    }
+    false
+}
+
+/// Resolve a requested model name (which may be a short name such as `deepseek-flash` from
+/// imported session metadata or `provider/model`) to the exact ACP option value advertised in
+/// `configOptions`, preferring the currently active account/provider group when ambiguous.
+fn resolve_acp_model_value(requested: &str, active: &str, available: &[String]) -> String {
+    if !active.is_empty() && model_value_matches_request(active, requested) {
+        return active.to_owned();
+    }
+    if let Some(exact) = available.iter().find(|v| v.eq_ignore_ascii_case(requested)) {
+        return exact.clone();
+    }
+    if let Some(qualified) = available.iter().find(|v| {
+        parse_json_model_tuple(v)
+            .is_some_and(|(g, m)| format!("{g}/{m}").eq_ignore_ascii_case(requested))
+    }) {
+        return qualified.clone();
+    }
+    let active_group = parse_json_model_tuple(active).map(|(g, _)| g);
+    let mut first_match: Option<String> = None;
+    for cand in available {
+        if let Some((g, m)) = parse_json_model_tuple(cand)
+            && m.eq_ignore_ascii_case(requested)
+        {
+            if active_group
+                .as_deref()
+                .is_some_and(|ag| g.eq_ignore_ascii_case(ag))
+            {
+                return cand.clone();
+            }
+            if first_match.is_none() {
+                first_match = Some(cand.clone());
+            }
+        }
+    }
+    first_match.unwrap_or_else(|| requested.to_owned())
+}
+
+fn resolve_acp_effort_value(requested: &str, available: &[String]) -> String {
+    if available.is_empty() {
+        return requested.to_owned();
+    }
+    if let Some(exact) = available.iter().find(|v| v.eq_ignore_ascii_case(requested)) {
+        return exact.clone();
+    }
+    let aliases: &[&str] = match requested.to_ascii_lowercase().as_str() {
+        "xhigh" => &["xhigh", "max", "high"],
+        "max" => &["max", "xhigh", "high"],
+        "medium" => &["medium", "med", "high", "low"],
+        "none" | "minimal" => &["none", "off", "minimal", "low"],
+        "off" => &["off", "none", "low"],
+        _ => &[],
+    };
+    for cand in aliases {
+        if let Some(found) = available.iter().find(|v| v.eq_ignore_ascii_case(cand)) {
+            return found.clone();
+        }
+    }
+    requested.to_owned()
+}
+
+/// Flatten both flat `SessionConfigSelectOption[]` (`{ value }`) and grouped
+/// `SessionConfigSelectGroup[]` (`{ group, options: [{ value }] }`) from ACP `configOptions`.
+fn collect_config_option_values(choices: &[Value], out: &mut Vec<String>) {
+    for choice in choices {
+        if let Some(val) = choice.get("value").and_then(Value::as_str) {
+            if !out.iter().any(|x| x == val) {
+                out.push(val.to_owned());
+            }
+        } else if let Some(nested) = choice.get("options").and_then(Value::as_array) {
+            collect_config_option_values(nested, out);
+        }
+    }
 }
 
 fn resolve_acp_mode_value(requested: &str, available: &[String]) -> Option<String> {
@@ -1753,13 +1892,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                         .map(ToOwned::to_owned);
                 }
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
-                    for choice in choices {
-                        if let Some(val) = choice.get("value").and_then(Value::as_str)
-                            && !cfg_models.iter().any(|x| x == val)
-                        {
-                            cfg_models.push(val.to_owned());
-                        }
-                    }
+                    collect_config_option_values(choices, &mut cfg_models);
                 }
             } else if cat.eq_ignore_ascii_case("thought_level")
                 || id.eq_ignore_ascii_case("thought_level")
@@ -1775,13 +1908,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                         .map(ToOwned::to_owned);
                 }
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
-                    for choice in choices {
-                        if let Some(val) = choice.get("value").and_then(Value::as_str)
-                            && !available_thought_levels.iter().any(|x| x == val)
-                        {
-                            available_thought_levels.push(val.to_owned());
-                        }
-                    }
+                    collect_config_option_values(choices, &mut available_thought_levels);
                 }
             } else if cat.eq_ignore_ascii_case("mode") || id.eq_ignore_ascii_case("mode") {
                 if mode_config_id.is_none() && !id.is_empty() {
@@ -1794,13 +1921,7 @@ pub(crate) fn extract_session_options(raw: &Value, fallback_name: &str) -> Sessi
                         .map(ToOwned::to_owned);
                 }
                 if let Some(choices) = opt.get("options").and_then(Value::as_array) {
-                    for choice in choices {
-                        if let Some(val) = choice.get("value").and_then(Value::as_str)
-                            && !available_modes.iter().any(|x| x == val)
-                        {
-                            available_modes.push(val.to_owned());
-                        }
-                    }
+                    collect_config_option_values(choices, &mut available_modes);
                 }
             }
         }
@@ -3104,5 +3225,93 @@ mod tests {
             Some("default")
         );
         assert_eq!(resolve_acp_mode_value("plan", &[]), None);
+    }
+
+    #[test]
+    fn extracts_grouped_dsh_config_options_and_resolves_short_model_names() {
+        let dsh_resume = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-account\",\"deepseek-flash\"]",
+                    "options": [
+                        {
+                            "group": "deepseek-official",
+                            "name": "DeepSeek",
+                            "options": [
+                                { "value": "[\"deepseek-official\",\"deepseek-flash\"]", "name": "DeepSeek-V4.1-Flash" },
+                                { "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "name": "DeepSeek-V4-Pro" }
+                            ]
+                        },
+                        {
+                            "group": "deepseek-account",
+                            "name": "DeepSeek Account",
+                            "options": [
+                                { "value": "[\"deepseek-account\",\"deepseek-flash\"]", "name": "DeepSeek-V4.1-Flash" },
+                                { "value": "[\"deepseek-account\",\"deepseek-v4-pro\"]", "name": "DeepSeek-V4-Pro" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "max",
+                    "options": [
+                        { "value": "off", "name": "Off" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" }
+                    ]
+                }
+            ]
+        });
+
+        let opts = extract_session_options(&dsh_resume, "dsh");
+        assert_eq!(opts.model_config_id.as_deref(), Some("model"));
+        assert_eq!(
+            opts.active_model,
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        );
+        assert_eq!(opts.available_models.len(), 4);
+        assert_eq!(opts.thought_config_id.as_deref(), Some("reasoning_effort"));
+        assert_eq!(opts.active_thought_level.as_deref(), Some("max"));
+        assert_eq!(
+            opts.available_thought_levels,
+            vec!["off", "low", "high", "max"]
+        );
+
+        // Short name matching currently active tuple resolves to active value (no-op, zero warning).
+        assert_eq!(
+            resolve_acp_model_value("deepseek-flash", &opts.active_model, &opts.available_models),
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        );
+        // Switching to `deepseek-v4-pro` stays in the active `deepseek-account` group.
+        assert_eq!(
+            resolve_acp_model_value(
+                "deepseek-v4-pro",
+                &opts.active_model,
+                &opts.available_models
+            ),
+            "[\"deepseek-account\",\"deepseek-v4-pro\"]"
+        );
+        // Qualified `provider/model` resolves to the explicit group.
+        assert_eq!(
+            resolve_acp_model_value(
+                "deepseek-official/deepseek-v4-pro",
+                &opts.active_model,
+                &opts.available_models
+            ),
+            "[\"deepseek-official\",\"deepseek-v4-pro\"]"
+        );
+        // Effort alias `xhigh` maps cleanly to `max` on dsh.
+        assert_eq!(
+            resolve_acp_effort_value("xhigh", &opts.available_thought_levels),
+            "max"
+        );
     }
 }

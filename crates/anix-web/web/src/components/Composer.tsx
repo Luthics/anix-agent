@@ -23,7 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
-import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import {
+  fmtCost,
+  fmtDuration,
+  fmtTokens,
+  formatModelOptionLabel,
+  shortModelLabel,
+} from '../lib/format';
 import { summarizePlanSteps } from '../lib/planTool';
 import { PlanChecklist } from './PlanChecklist';
 import {
@@ -323,7 +329,9 @@ export function Composer({
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     if (!q) return selectableModels;
-    return selectableModels.filter((m) => m.toLowerCase().includes(q));
+    return selectableModels.filter(
+      (m) => m.toLowerCase().includes(q) || formatModelOptionLabel(m).toLowerCase().includes(q),
+    );
   }, [selectableModels, modelSearch]);
 
   const currentModelRaw =
@@ -1446,10 +1454,11 @@ export function Composer({
                       <>
                         <div className="anix-menu-section-label">Recent</div>
                         {recentSelectableModels.map((m) => {
+                          const displayLabel = formatModelOptionLabel(m);
                           const active =
                             m === currentModelRaw ||
                             m === `${currentProvider}/${currentModelRaw}` ||
-                            shortModelLabel('', m) === currentModelRaw;
+                            (!m.startsWith('[') && shortModelLabel('', m) === currentModelRaw);
                           const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
                           const rememberedEffort = host?.model_efforts?.[canonicalKey];
                           return (
@@ -1473,8 +1482,9 @@ export function Composer({
                                   fontFamily: 'var(--ds-font-family-code)',
                                   fontSize: 12,
                                 }}
+                                title={displayLabel}
                               >
-                                {m}
+                                {displayLabel}
                               </span>
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                                 {rememberedEffort && (
@@ -1493,10 +1503,11 @@ export function Composer({
                       </>
                     )}
                     {filteredModels.map((m) => {
+                        const displayLabel = formatModelOptionLabel(m);
                         const active =
                           m === currentModelRaw ||
                           m === `${currentProvider}/${currentModelRaw}` ||
-                          shortModelLabel('', m) === currentModelRaw;
+                          (!m.startsWith('[') && shortModelLabel('', m) === currentModelRaw);
                         const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
                         const rememberedEffort = host?.model_efforts?.[canonicalKey];
                         return (
@@ -1520,8 +1531,9 @@ export function Composer({
                                 fontFamily: 'var(--ds-font-family-code)',
                                 fontSize: 12,
                               }}
+                              title={displayLabel}
                             >
-                              {m}
+                              {displayLabel}
                             </span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                               {rememberedEffort && (
