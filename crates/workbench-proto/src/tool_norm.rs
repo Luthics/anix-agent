@@ -362,6 +362,109 @@ pub fn summarize_plan_steps(steps: &[PlanStep]) -> String {
     }
 }
 
+/// Extract a standard MCP tool invocation envelope (`{server, tool, arguments}` or
+/// `{ServerName, ToolName, Arguments}`) from a structured tool input object.
+pub fn extract_mcp_call(obj: &Map<String, Value>) -> Option<(&str, &str, Option<&Value>)> {
+    let srv = obj
+        .get("ServerName")
+        .or_else(|| obj.get("server"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let tool = obj
+        .get("ToolName")
+        .or_else(|| obj.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let args = obj.get("Arguments").or_else(|| obj.get("arguments"));
+    Some((srv, tool, args))
+}
+
+/// Format a concise single-line preview for any JSON value (bounded to `max_chars`),
+/// surfacing nested scalar values instead of collapsing objects to bare `{key1, key2}` lists.
+pub fn compact_value_preview(val: &Value, max_chars: usize) -> Option<String> {
+    compact_value_preview_depth(val, max_chars, 0)
+}
+
+fn compact_value_preview_depth(val: &Value, max_chars: usize, depth: u8) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => compact_single_line(s, max_chars),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            if arr.iter().all(Value::is_string) {
+                let joined = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                compact_single_line(&joined, max_chars)
+            } else {
+                Some(format!("[{} items]", arr.len()))
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            if depth >= 2 {
+                let keys: Vec<&str> = map.keys().take(3).map(String::as_str).collect();
+                let suffix = if map.len() > 3 { ", …" } else { "" };
+                return compact_single_line(&format!("{{{}{suffix}}}", keys.join(", ")), max_chars);
+            }
+            let mut pairs = Vec::new();
+            for (k, v) in map {
+                if let Some(pv) = compact_value_preview_depth(v, max_chars.min(48), depth + 1) {
+                    pairs.push(format!("{k}={pv}"));
+                }
+                if pairs.len() >= 3 {
+                    break;
+                }
+            }
+            if pairs.is_empty() {
+                return None;
+            }
+            compact_single_line(&pairs.join(", "), max_chars)
+        }
+    }
+}
+
+/// Extract a concise single-line human summary from an MCP tool's `arguments` payload.
+pub fn summarize_mcp_args(args: Option<&Value>, max_chars: usize) -> Option<String> {
+    let val = args?;
+    match val {
+        Value::Object(map) => {
+            for key in [
+                "title",
+                "summary",
+                "toolSummary",
+                "description",
+                "path",
+                "file_path",
+                "url",
+                "query",
+                "command",
+                "task",
+                "prompt",
+                "code",
+            ] {
+                if let Some(s) = map.get(key).and_then(Value::as_str)
+                    && let Some(preview) = compact_single_line(s, max_chars)
+                {
+                    return Some(preview);
+                }
+            }
+            compact_value_preview_depth(val, max_chars, 1)
+        }
+        _ => compact_value_preview_depth(val, max_chars, 1),
+    }
+}
+
 /// Normalize any tool call (`name`, `cmd`, optional raw `input`) into canonical [`ToolCallMeta`].
 pub fn normalize_tool_call(name: &str, cmd: &str, input: Option<&str>) -> ToolCallMeta {
     let parsed_val: Option<Value> = input
@@ -394,15 +497,39 @@ pub fn normalize_tool_call(name: &str, cmd: &str, input: Option<&str>) -> ToolCa
         };
     }
 
-    // 3. Any other tool: canonical category + optional explicit `toolSummary`
-    let summary = parsed_obj
+    // 3. Any other tool: canonical category + explicit `toolSummary` or MCP `server.tool` label.
+    let explicit_summary = parsed_obj
         .and_then(|obj| obj.get("toolSummary"))
         .and_then(Value::as_str)
         .and_then(|s| compact_single_line(s, 96));
 
+    if let Some(obj) = parsed_obj
+        && let Some((srv, tool, _args)) = extract_mcp_call(obj)
+    {
+        let inner_cat = classify_tool_name(tool, false);
+        let category = if inner_cat == ToolCategory::Commands {
+            ToolCategory::Tools
+        } else {
+            inner_cat
+        };
+        return ToolCallMeta {
+            category,
+            summary: explicit_summary.or_else(|| Some(format!("{srv}.{tool}"))),
+            detail: None,
+        };
+    }
+
+    // If a structured JSON tool call failed shell detection (no command field, non-shell keys),
+    // do not mislabel a generic ACP kind like `execute` as a shell command.
+    let category = if parsed_obj.is_some() && is_shell_tool_name(name) {
+        ToolCategory::Tools
+    } else {
+        classify_tool_name(name, false)
+    };
+
     ToolCallMeta {
-        category: classify_tool_name(name, false),
-        summary,
+        category,
+        summary: explicit_summary,
         detail: None,
     }
 }
@@ -558,35 +685,44 @@ fn compact_path(raw: &str) -> String {
 }
 
 fn compact_extra_value(val: &Value) -> Option<String> {
-    match val {
-        Value::Null | Value::Bool(false) => None,
-        Value::Bool(true) => Some("true".to_owned()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::String(s) => compact_single_line(s, 44),
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                return None;
-            }
-            if arr.iter().all(Value::is_string) {
-                let joined = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                compact_single_line(&joined, 44)
-            } else {
-                Some(format!("{} items", arr.len()))
-            }
-        }
-        Value::Object(map) => {
-            if map.is_empty() {
-                return None;
-            }
-            let keys: Vec<&str> = map.keys().take(3).map(String::as_str).collect();
-            let suffix = if map.len() > 3 { ", …" } else { "" };
-            Some(format!("{{{}{suffix}}}", keys.join(", ")))
-        }
+    if matches!(val, Value::Null | Value::Bool(false)) {
+        return None;
     }
+    compact_value_preview(val, 64)
+}
+
+fn is_shell_meta_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cwd"
+            | "Cwd"
+            | "workdir"
+            | "working_directory"
+            | "dir_path"
+            | "directory"
+            | "BypassSandbox"
+            | "bypassSandbox"
+            | "dangerouslyDisableSandbox"
+            | "sandbox_permissions"
+            | "IsDaemon"
+            | "isDaemon"
+            | "run_in_background"
+            | "background"
+            | "additionalPermissions"
+            | "url"
+            | "NotificationTimeoutSeconds"
+            | "timeout_sec"
+            | "timeout_ms"
+            | "timeout"
+            | "WaitMsBeforeAsync"
+            | "kill_on_timeout"
+            | "shell"
+            | "tty"
+            | "toolSummary"
+            | "description"
+            | "justification"
+            | "reason"
+    )
 }
 
 fn parse_shell_tool_call(
@@ -636,7 +772,10 @@ fn parse_shell_tool_call(
     let command = match command {
         Some(c) => c,
         None => {
-            if !name_is_shell {
+            // Only fall back to `cmd` when the JSON object carries exclusively shell metadata
+            // (e.g. `{"cwd": "/repo"}` from terminal_info); any structured non-shell payload
+            // (MCP `{server, tool, arguments}`, code REPL `{code, title}`, etc.) is NOT a shell call.
+            if !name_is_shell || !obj.keys().all(|k| is_shell_meta_key(k)) {
                 return None;
             }
             let fallback = cmd.trim();
@@ -1069,5 +1208,54 @@ mod tests {
             format_model_display_label("openai/gpt-6.3-astra"),
             "gpt-6.3-astra"
         );
+    }
+
+    #[test]
+    fn non_shell_structured_execute_calls_are_not_misclassified_as_shell() {
+        // Codex ACP MCP call arrives with generic kind `execute` and `{server, tool, arguments}`.
+        let mcp_in = json!({
+            "server": "cua_repl",
+            "tool": "js",
+            "arguments": {
+                "code": "await g.getAXStateAndScreenshot()",
+                "title": "确认放大后的画布范围"
+            }
+        })
+        .to_string();
+        let meta = normalize_tool_call(
+            "execute",
+            "arguments={code, title}, server=cua_repl, tool=js",
+            Some(&mcp_in),
+        );
+        assert_eq!(meta.category, ToolCategory::Tools);
+        assert_eq!(meta.summary.as_deref(), Some("cua_repl.js"));
+        assert!(meta.detail.is_none());
+
+        // Arbitrary non-shell JSON tool labeled `execute` (e.g. REPL / API tool) also stays non-shell.
+        let repl_in = json!({ "code": "print(1 + 1)", "title": "Math check" }).to_string();
+        let repl_meta = normalize_tool_call("execute", "Math check", Some(&repl_in));
+        assert_eq!(repl_meta.category, ToolCategory::Tools);
+        assert!(repl_meta.detail.is_none());
+
+        // Real shell call whose rawInput only carries terminal_info `cwd` still parses as Shell.
+        let cwd_only = json!({ "cwd": "/repo" }).to_string();
+        let shell_meta = normalize_tool_call("execute", "git status", Some(&cwd_only));
+        assert_eq!(shell_meta.category, ToolCategory::Commands);
+        match shell_meta.detail.expect("cwd-only shell detail") {
+            ToolCallDetail::Shell { command, cwd, .. } => {
+                assert_eq!(command, "git status");
+                assert_eq!(cwd.as_deref(), Some("/repo"));
+            }
+            other => panic!("expected shell detail, got {other:?}"),
+        }
+
+        // Nested value preview shows actual key=val contents rather than bare `{code, title}`.
+        let preview = compact_value_preview(
+            &json!({ "title": "Inspect canvas", "code": "await g.shot()" }),
+            64,
+        )
+        .expect("preview");
+        assert!(preview.contains("Inspect canvas"));
+        assert!(!preview.starts_with("{code"));
     }
 }

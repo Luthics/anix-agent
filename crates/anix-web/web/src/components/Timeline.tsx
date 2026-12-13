@@ -29,6 +29,7 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
+import { parseStructuredArgs } from '../lib/toolArgs';
 import {
   findProjectedRowIndexForItem,
   liveLabelForCategory,
@@ -463,6 +464,10 @@ const ToolCallRow = memo(function ToolCallRow({
       : item.cmd;
   const headerCmd = rawHeaderCmd && rawHeaderCmd !== displayName ? rawHeaderCmd : undefined;
   const shellChips = shellDetail?.chips ?? [];
+  const structuredArgs = useMemo(
+    () => (open && !planDetail && !shellDetail ? parseStructuredArgs(item.input) : null),
+    [open, planDetail, shellDetail, item.input],
+  );
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
     shellDetail || planDetail || inputText || displayOutput.trim().length > 0 || needsHydrate,
@@ -563,6 +568,17 @@ const ToolCallRow = memo(function ToolCallRow({
               </div>
             </div>
           )}
+          {structuredArgs && structuredArgs.chips.length > 0 && (
+            <div className="anix-tool-meta-bar">
+              <div className="anix-tool-meta-chips">
+                {structuredArgs.chips.map((chip) => (
+                  <span key={chip.key} className="anix-tool-param-chip" title={chip.label}>
+                    <span>{chip.label}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {planDetail ? (
             <div className="anix-tool-plan-body">
               <PlanChecklist steps={planDetail.steps} compact />
@@ -572,6 +588,20 @@ const ToolCallRow = memo(function ToolCallRow({
               <span className="anix-tool-io-label">CMD</span>
               <pre className="anix-tool-io-pre">{`$ ${shellDetail.command}`}</pre>
             </div>
+          ) : structuredArgs ? (
+            structuredArgs.blocks.length > 0 && (
+              <div className="anix-tool-io-section">
+                <span className="anix-tool-io-label">ARGS</span>
+                <div className="anix-tool-arg-blocks">
+                  {structuredArgs.blocks.map((blk) => (
+                    <div key={blk.key} className="anix-tool-arg-block">
+                      <div className="anix-tool-arg-key">{blk.key}</div>
+                      <pre className="anix-tool-io-pre">{blk.text}</pre>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )
           ) : (
             inputText && (
               <div className="anix-tool-io-section">

@@ -1484,6 +1484,32 @@ a:hover {
   word-break: break-all;
 }
 
+.anix-tool-arg-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.anix-tool-arg-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.anix-tool-arg-block + .anix-tool-arg-block {
+  padding-top: 8px;
+  border-top: 0.5px dashed var(--dsw-alias-border-l1);
+}
+
+.anix-tool-arg-key {
+  font-size: 10.5px;
+  line-height: 15px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-caption);
+}
+
 .anix-tool-meta-bar {
   display: flex;
   flex-direction: column;

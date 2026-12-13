@@ -154,13 +154,11 @@ impl TimelineProjection {
                 } => {
                     *running = false;
                     *waiting = false;
-                    if meta.is_none() {
-                        *meta = Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
-                            name,
-                            cmd,
-                            input.as_deref(),
-                        )));
-                    }
+                    *meta = Some(Box::new(workbench_proto::tool_norm::normalize_tool_call(
+                        name,
+                        cmd,
+                        input.as_deref(),
+                    )));
                     if meta
                         .as_ref()
                         .is_some_and(|m| m.category == workbench_proto::ToolCategory::Commands)

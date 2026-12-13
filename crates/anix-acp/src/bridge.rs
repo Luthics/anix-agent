@@ -33,8 +33,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use workbench_proto::tool_norm::{
-    extract_plan_steps_from_tool, format_model_display_label, is_interactive_question_tool,
-    is_plan_tool_name, normalize_plan_entries, parse_json_model_tuple, strip_shell_wrapper,
+    compact_value_preview, extract_mcp_call, extract_plan_steps_from_tool,
+    format_model_display_label, is_interactive_question_tool, is_plan_tool_name,
+    normalize_plan_entries, parse_json_model_tuple, strip_shell_wrapper, summarize_mcp_args,
 };
 use workbench_proto::{ModeOptionInfo, ModelOptionInfo};
 
@@ -1010,17 +1011,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 raw_input.as_ref(),
                                 raw.get("args"),
                             );
-                            let tool_name = if plan_steps.is_some()
-                                && matches!(raw_tool_name, "other" | "tool")
-                            {
-                                if is_plan_tool_name(title) {
-                                    title
-                                } else {
-                                    "update_steps"
-                                }
-                            } else {
-                                raw_tool_name
-                            };
+                            let tool_name = resolve_effective_tool_name(
+                                raw_tool_name,
+                                title,
+                                raw_input.as_ref(),
+                                raw.get("args"),
+                                plan_steps.is_some(),
+                            );
                             if let Some(steps) = plan_steps {
                                 trace.emit("plan_update", json!({ "steps": steps }));
                             }
@@ -1060,7 +1057,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 &mut tool_outputs,
                                 &mut tool_exit_codes,
                             );
-                            if is_interactive_question_tool(tool_name, title) {
+                            if is_interactive_question_tool(&tool_name, title) {
                                 interactive_tools.insert(tool_call_id.clone());
                             }
                             let is_interactive = interactive_tools.contains(tool_call_id);
@@ -1156,24 +1153,20 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 raw_input,
                                 args,
                             );
-                            let tool_name = if plan_steps.is_some()
-                                && matches!(raw_tool_name, "other" | "tool")
-                            {
-                                if is_plan_tool_name(title_str) {
-                                    title_str
-                                } else {
-                                    "update_steps"
-                                }
-                            } else {
-                                raw_tool_name
-                            };
+                            let tool_name = resolve_effective_tool_name(
+                                raw_tool_name,
+                                title_str,
+                                raw_input,
+                                args,
+                                plan_steps.is_some(),
+                            );
                             if let Some(steps) = plan_steps {
                                 trace.emit("plan_update", json!({ "steps": steps }));
                             }
                             if started_tools.insert(tool_call_id.clone()) {
                                 turn_started_tools.insert(tool_call_id.clone());
                                 let start_cmd = if cmd.is_empty() {
-                                    title.as_deref().unwrap_or(tool_name).to_owned()
+                                    title.as_deref().unwrap_or(&tool_name).to_owned()
                                 } else {
                                     cmd
                                 };
@@ -1211,7 +1204,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 &mut tool_outputs,
                                 &mut tool_exit_codes,
                             );
-                            if is_interactive_question_tool(tool_name, title_str) {
+                            if is_interactive_question_tool(&tool_name, title_str) {
                                 interactive_tools.insert(tool_call_id.clone());
                             }
                             let is_interactive = interactive_tools.contains(tool_call_id);
@@ -2189,47 +2182,33 @@ fn is_generic_tool_title(s: &str) -> bool {
         || t.eq_ignore_ascii_case("Guardian Review")
 }
 
-fn compact_scalar_preview(v: &Value, max_chars: usize) -> Option<String> {
-    let raw = match v {
-        Value::Null => return None,
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
-        }
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                return None;
-            }
-            if arr.iter().all(Value::is_string) {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                format!("[{} items]", arr.len())
-            }
-        }
-        Value::Object(map) => {
-            if map.is_empty() {
-                return None;
-            }
-            format!(
-                "{{{}}}",
-                map.keys().take(3).cloned().collect::<Vec<_>>().join(", ")
-            )
-        }
-    };
-    if raw.chars().count() <= max_chars {
-        Some(raw)
-    } else {
-        let cut: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
-        Some(format!("{}…", cut.trim_end()))
+fn resolve_effective_tool_name(
+    raw_tool_name: &str,
+    title: &str,
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+    has_plan_steps: bool,
+) -> String {
+    if has_plan_steps && matches!(raw_tool_name, "other" | "tool") {
+        return if is_plan_tool_name(title) {
+            title.to_owned()
+        } else {
+            "update_steps".to_owned()
+        };
     }
+    if matches!(
+        raw_tool_name.trim().to_ascii_lowercase().as_str(),
+        "execute" | "other" | "tool" | "call_mcp_tool"
+    ) {
+        for container in [raw_input, args] {
+            if let Some(obj) = container.and_then(Value::as_object)
+                && let Some((srv, tool, _)) = extract_mcp_call(obj)
+            {
+                return format!("{srv}.{tool}");
+            }
+        }
+    }
+    raw_tool_name.to_owned()
 }
 
 fn summarize_locations(locations: Option<&Value>) -> Option<String> {
@@ -2293,11 +2272,11 @@ fn extract_tool_cmd(
                     }
                 }
             }
-            // 2. MCP tool invocation (`ServerName.ToolName`).
-            if let (Some(srv), Some(tool)) = (
-                obj.get("ServerName").and_then(Value::as_str),
-                obj.get("ToolName").and_then(Value::as_str),
-            ) {
+            // 2. MCP tool invocation (`{server, tool, arguments}` or `{ServerName, ToolName, Arguments}`).
+            if let Some((srv, tool, mcp_args)) = extract_mcp_call(obj) {
+                if let Some(arg_preview) = summarize_mcp_args(mcp_args, 96) {
+                    return arg_preview;
+                }
                 return format!("{srv}.{tool}");
             }
             // 3. Subagent delegation (`Role (TypeName)`).
@@ -2372,7 +2351,7 @@ fn extract_tool_cmd(
                 let p = obj
                     .get("Prompt")
                     .and_then(Value::as_str)
-                    .and_then(|s| compact_scalar_preview(&Value::String(s.to_owned()), 72));
+                    .and_then(|s| compact_value_preview(&Value::String(s.to_owned()), 72));
                 return match p {
                     Some(msg) => format!("in {sec}s: {msg}"),
                     None => format!("in {sec}s"),
@@ -2417,7 +2396,7 @@ fn extract_tool_cmd(
             if !obj.is_empty() {
                 let mut kvs = Vec::new();
                 for (k, v) in obj {
-                    if let Some(val_s) = compact_scalar_preview(v, 48) {
+                    if let Some(val_s) = compact_value_preview(v, 48) {
                         kvs.push(format!("{k}={val_s}"));
                     }
                     if kvs.len() >= 3 {
@@ -2436,7 +2415,7 @@ fn extract_tool_cmd(
     title.trim().to_owned()
 }
 
-/// Format structured tool input arguments (bounded to 4 KiB) for expanded tool call inspection,
+/// Format structured tool input arguments (bounded to 16 KiB) for expanded tool call inspection,
 /// enriching shell inputs with `_meta.terminal_info.cwd` when not already present in `rawInput`.
 fn extract_tool_input_detail(
     raw_input: Option<&Value>,
@@ -2444,7 +2423,7 @@ fn extract_tool_input_detail(
     locations: Option<&Value>,
     meta: Option<&Value>,
 ) -> Option<String> {
-    const MAX_INPUT_BYTES: usize = 4096;
+    const MAX_INPUT_BYTES: usize = 16 * 1024;
     let meta_cwd = meta
         .and_then(|m| m.get("terminal_info"))
         .and_then(|ti| ti.get("cwd"))
@@ -3163,6 +3142,36 @@ mod tests {
         assert_eq!(
             extract_tool_cmd("exec_command", Some(&codex_input), None, None),
             "git status -sb && echo \"ok\""
+        );
+        // MCP envelopes (both lowercase Codex and PascalCase AGY) resolve cleanly to server.tool + arg preview.
+        let codex_mcp = json!({
+            "server": "cua_repl",
+            "tool": "js",
+            "arguments": {
+                "code": "await g.getAXStateAndScreenshot()",
+                "title": "确认放大后的画布范围"
+            }
+        });
+        assert_eq!(
+            resolve_effective_tool_name("execute", "", Some(&codex_mcp), None, false),
+            "cua_repl.js"
+        );
+        assert_eq!(
+            extract_tool_cmd("execute", Some(&codex_mcp), None, None),
+            "确认放大后的画布范围"
+        );
+        let agy_mcp = json!({
+            "ServerName": "anix",
+            "ToolName": "list_agents",
+            "Arguments": {}
+        });
+        assert_eq!(
+            resolve_effective_tool_name("call_mcp_tool", "", Some(&agy_mcp), None, false),
+            "anix.list_agents"
+        );
+        assert_eq!(
+            extract_tool_cmd("call_mcp_tool", Some(&agy_mcp), None, None),
+            "anix.list_agents"
         );
         let detail = extract_tool_input_detail(Some(&codex_input), None, None, Some(&codex_meta))
             .expect("enriched input detail");
