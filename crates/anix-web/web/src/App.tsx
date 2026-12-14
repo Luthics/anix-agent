@@ -27,6 +27,7 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useClusterSessions } from './hooks/useClusterSessions';
+import { cleanSessionTitle } from './lib/format';
 import {
   COMPACT_MODE_PATCH,
   isCompactModeEnabled,
@@ -310,7 +311,7 @@ export function App() {
           : activeLightNodeId
             ? activeLightNodeId
             : snapshot?.title
-              ? snapshot.title.replace(/^\[acp:[^\]]+\]\s*/, '').trim()
+              ? cleanSessionTitle(snapshot.title, '')
               : '';
 
     const baseTitle = contextTitle ? `${contextTitle} · Anix` : 'Anix';

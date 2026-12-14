@@ -62,11 +62,19 @@ export function folderBaseName(path: string | undefined | null, fallback = 'Work
   return parts[parts.length - 1] || path || fallback;
 }
 
-export function cleanSessionTitle(raw: string): string {
+export function fmtBytes(bytes: number, mbDecimals = 1): string {
+  if (!Number.isFinite(bytes)) return String(bytes);
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(mbDecimals)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function cleanSessionTitle(raw: string, fallback = 'New session'): string {
   return (
     raw
-      .replace(/^\[acp:[^\]]+\]\s*/, '')
+      .replace(/^\[acp:[^\]]+\]\s*/i, '')
       .replace(/^\[(agy|claude|codex|dsh|sub)\]\s*/i, '')
-      .trim() || 'New session'
+      .trim() || fallback
   );
 }

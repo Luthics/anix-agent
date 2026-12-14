@@ -13,29 +13,12 @@ use std::time::{Duration, Instant};
 
 use workbench_proto::{ClientCommand, HostFrame, PROTOCOL_VERSION, ServerEvent};
 
+pub use workbench_proto::{ENV_HOST_SOCKET, read_loopback_descriptor};
+
 #[cfg(unix)]
 type AttachStream = std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
 type AttachStream = std::net::TcpStream;
-
-/// Parse a Windows loopback descriptor file (`"<ip>:<port> <token>"`).
-pub fn read_loopback_descriptor(path: &Path) -> io::Result<(String, String)> {
-    let raw = std::fs::read_to_string(path)?;
-    let mut parts = raw.split_whitespace();
-    let addr = parts.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing address in loopback descriptor",
-        )
-    })?;
-    let token = parts.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing token in loopback descriptor",
-        )
-    })?;
-    Ok((addr.to_owned(), token.to_owned()))
-}
 
 #[cfg(unix)]
 fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
@@ -51,9 +34,6 @@ fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
     stream.flush()?;
     Ok(stream)
 }
-
-/// Environment variable overriding the default host socket path.
-pub const ENV_HOST_SOCKET: &str = "ANIX_AGENT_SOCKET";
 
 /// Optional wakeup callback invoked from the background socket reader thread whenever a frame
 /// arrives or the socket closes, allowing event loops (TUI / Desktop) to wake with zero latency.
@@ -137,28 +117,12 @@ impl ThinHostClient {
     /// Default socket path: `$ANIX_AGENT_SOCKET`, else `$XDG_STATE_HOME/anix-agent/host.sock`
     /// (or `~/.local/state/anix-agent/host.sock`).
     pub fn default_socket_path() -> PathBuf {
-        if let Some(p) = std::env::var_os(ENV_HOST_SOCKET).filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
-        }
-        let state_root = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".local").join("state"))
-                .unwrap_or_else(std::env::temp_dir),
-        };
-        state_root.join("anix-agent").join("host.sock")
+        workbench_proto::default_host_socket_path()
     }
 
     /// Companion internal HTTP/WS Unix socket path served by the host daemon beside `host_sock`.
     pub fn web_socket_path(host_sock: &Path) -> PathBuf {
-        if host_sock.extension().and_then(|s| s.to_str()) == Some("sock") {
-            host_sock.with_extension("web.sock")
-        } else {
-            let mut s = host_sock.as_os_str().to_os_string();
-            s.push(".web.sock");
-            PathBuf::from(s)
-        }
+        workbench_proto::host_web_socket_path(host_sock)
     }
 
     /// Exclusive advisory lockfile guarding `host_sock` and its companion `web.sock`.

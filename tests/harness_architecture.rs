@@ -120,6 +120,65 @@ fn relay_e2e_never_clears_entire_session_table_on_capacity() {
 }
 
 #[test]
+fn single_source_for_local_ipc_shell_quote_and_title_cleanup() {
+    let root = repo_root();
+    let mut rust_files = Vec::new();
+    walk_files(&root.join("src"), &["rs"], &mut rust_files);
+    walk_files(&root.join("crates"), &["rs"], &mut rust_files);
+
+    for file in rust_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let body = fs::read_to_string(&file).expect("read rs file");
+
+        if rel != "crates/workbench-proto/src/local_ipc.rs"
+            && rel != "crates/hive-auth/src/transport.rs"
+        {
+            assert!(
+                !body.contains("fn decode_chunked_body(")
+                    && !body.contains("fn decode_chunked_body<")
+                    && !body.contains("fn decode_http_chunked("),
+                "Duplicated HTTP chunked decoder in `{rel}` — use `workbench_proto::decode_chunked_body` / `local_http_ipc_json`"
+            );
+        }
+        if rel != "crates/workbench-proto/src/local_ipc.rs" {
+            assert!(
+                !body.contains("fn read_loopback_descriptor("),
+                "Duplicated loopback descriptor parser in `{rel}` — use `workbench_proto::read_loopback_descriptor`"
+            );
+        }
+        if rel != "crates/workbench-proto/src/paths.rs" {
+            assert!(
+                !body.contains("fn shell_quote(") && !body.contains("fn shell_quote_arg("),
+                "Duplicated shell_quote helper in `{rel}` — use `workbench_proto::shell_quote`"
+            );
+        }
+    }
+
+    let web_src = root.join("crates/anix-web/web/src");
+    let mut ts_files = Vec::new();
+    walk_files(&web_src, &["ts", "tsx"], &mut ts_files);
+    for file in ts_files {
+        let rel = file
+            .strip_prefix(&web_src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "lib/format.ts" {
+            continue;
+        }
+        let body = fs::read_to_string(&file).expect("read ts/tsx file");
+        assert!(
+            !body.contains(".replace(/^\\[acp:[^\\]]+\\]"),
+            "Duplicated ACP title prefix regex in `web/src/{rel}` — import `cleanSessionTitle` from `lib/format.ts`"
+        );
+    }
+}
+
+#[test]
 fn monolith_file_size_ratchet_prevents_silent_rebloat() {
     let root = repo_root();
     // High-water marks (lines). Lower these ceilings as modules are split/slimmed — never raise
@@ -127,24 +186,27 @@ fn monolith_file_size_ratchet_prevents_silent_rebloat() {
     let ceilings: &[(&str, usize)] = &[
         ("crates/anix-web/src/server/mod.rs", 800),
         ("crates/anix-web/src/server/auth.rs", 350),
-        ("crates/anix-web/src/server/sessions.rs", 1_800),
+        ("crates/anix-web/src/server/sessions.rs", 1_720),
         ("crates/anix-web/src/server/config.rs", 1_650),
         ("crates/anix-web/src/server/hive.rs", 1_250),
         ("crates/anix-web/src/server/fleet_api.rs", 1_000),
         ("crates/anix-web/src/server/node_proxy.rs", 850),
         ("crates/anix-web/src/server/files_ws.rs", 750),
         ("crates/anix-web/src/server/light_node.rs", 600),
-        ("crates/workbench-host/src/engine.rs", 5_500),
+        ("crates/anix-web/src/lib.rs", 2_300),
+        ("crates/anix-hive/src/cli.rs", 3_060),
+        ("crates/workbench-host/src/engine.rs", 5_400),
         (
             "crates/anix-web/web/src/components/SettingsModal.tsx",
             2_950,
         ),
         ("crates/anix-web/web/src/components/Composer.tsx", 2_200),
-        ("crates/anix-acp/src/supervisor.rs", 730),
-        ("crates/anix-acp/src/mcp.rs", 1_060),
+        ("crates/anix-acp/src/supervisor.rs", 720),
+        ("crates/anix-acp/src/mcp.rs", 1_000),
         ("crates/anix-web/src/service.rs", 2_320),
         ("crates/workbench-core/src/pricing.rs", 620),
-        ("src/statusbar.rs", 990),
+        ("src/statusbar.rs", 930),
+        ("src/update.rs", 820),
     ];
 
     for (rel, max_lines) in ceilings {

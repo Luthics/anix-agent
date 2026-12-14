@@ -3,6 +3,7 @@
 //! Shared by `workbench-core`, `anix-agent`, `anix-web`, and future Tauri Desktop clients.
 
 pub mod capabilities;
+pub mod local_ipc;
 pub mod paths;
 pub mod protocol;
 pub mod timeline;
@@ -15,10 +16,14 @@ pub use capabilities::{
     ModeControlSpec, ModeOptionInfo, ModelOptionInfo, acp_mode_requires_pool_switch,
     agy_bypass_mode_option, is_agy_bypass_mode, policy_for_acp_mode,
 };
+pub use local_ipc::{
+    ENV_HOST_SOCKET, LocalIpcError, decode_chunked_body, decode_chunked_bytes,
+    default_host_socket_path, host_web_socket_path, local_http_ipc_json, read_loopback_descriptor,
+};
 pub use paths::{
     decode_file_uri, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
     is_executable_file, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
-    resolve_exe_candidate, scan_workspace_files, strip_frontmatter,
+    resolve_exe_candidate, scan_workspace_files, shell_quote, strip_frontmatter,
 };
 pub use protocol::{
     ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,

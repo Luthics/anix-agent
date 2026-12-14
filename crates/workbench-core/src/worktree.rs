@@ -71,6 +71,114 @@ pub enum IsolationExitStatus {
     },
 }
 
+/// Lightweight, zero-subprocess Git branch reader walking upward from `cwd` to `.git/HEAD`.
+/// Handles standard repositories, linked worktrees, and submodules (`gitdir: ...`).
+pub fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let head_path = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|raw| {
+                    raw.trim()
+                        .strip_prefix("gitdir:")
+                        .map(str::trim)
+                        .map(ToOwned::to_owned)
+                })
+                .map(|rel| {
+                    let p = Path::new(&rel);
+                    if p.is_absolute() {
+                        p.join("HEAD")
+                    } else {
+                        dir.join(p).join("HEAD")
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some(hp) = head_path
+            && let Ok(head) = fs::read_to_string(hp)
+        {
+            let trimmed = head.trim();
+            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+                return Some(branch.to_owned());
+            }
+            if trimmed.len() >= 7 {
+                return Some(trimmed[..7].to_owned());
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Lightweight Git worktree dirty check (skips spawning `git` outside Git repositories).
+pub fn detect_git_dirty(cwd: &Path, include_untracked: bool) -> bool {
+    if detect_git_branch(cwd).is_none() {
+        return false;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).args(["status", "--porcelain"]);
+    if !include_untracked {
+        cmd.arg("--untracked-files=no");
+    }
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| out.status.success() && !out.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+/// Return `(branch, dirty)` for `cwd` (including untracked files in `dirty`).
+pub fn detect_git_status(cwd: &Path) -> (Option<String>, bool) {
+    let branch = detect_git_branch(cwd);
+    let dirty = branch.is_some() && detect_git_dirty(cwd, true);
+    (branch, dirty)
+}
+
+/// Create a new named branch worktree (`git worktree add -b <branch> <dest> HEAD`) and return the
+/// canonical repository root.
+pub fn create_named_git_worktree(
+    base_cwd: &Path,
+    dest: &Path,
+    branch: &str,
+) -> Result<PathBuf, String> {
+    let top = Command::new("git")
+        .arg("-C")
+        .arg(base_cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed checking git repository: {e}"))?;
+    if !top.status.success() {
+        return Err(
+            "`workspace: worktree` requires a git repository (use `readonly` for non-git directories)"
+                .to_owned(),
+        );
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "add", "-b", branch])
+        .arg(dest)
+        .arg("HEAD")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed spawning `git worktree add`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`git worktree add` failed: {}", stderr.trim()));
+    }
+    Ok(repo_root)
+}
+
 /// Create a detached `git worktree` under `dest` anchored to the current repository's `HEAD`.
 ///
 /// Fails fast with an actionable hint when `cwd` is NOT inside a Git repository (never silently
@@ -346,7 +454,11 @@ mod tests {
         // Dirty worktree: preserved on exit with exact changed file count.
         let wt2_dir = base.join("wt2");
         let iso2 = create_git_worktree(&sub, &wt2_dir).unwrap();
+        assert!(detect_git_branch(&wt2_dir).is_some());
+        assert!(!detect_git_dirty(&wt2_dir, true));
         fs::write(wt2_dir.join("crates/app/lib.rs"), "pub fn edited() {}\n").unwrap();
+        assert!(detect_git_dirty(&wt2_dir, false));
+        assert!(detect_git_status(&wt2_dir).1);
         match finalize_isolation(&iso2) {
             IsolationExitStatus::WorktreePreserved {
                 path,

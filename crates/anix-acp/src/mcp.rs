@@ -4,7 +4,7 @@
 //! Routes orchestration tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`)
 //! to `anix-agent daemon` over `ANIX_HOST_WEB_SOCK` (never writing diagnostics to `stdout`).
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -286,11 +286,8 @@ fn resolve_host_web_sock() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| workbench_proto::discover_home_dir().map(|h| h.join(".local").join("state")))?;
-    let default_sock = state_home.join("anix-agent").join("host.web.sock");
+    let default_sock =
+        workbench_proto::host_web_socket_path(&workbench_proto::default_host_socket_path());
     default_sock.exists().then_some(default_sock)
 }
 
@@ -779,64 +776,17 @@ fn daemon_ipc_json(
     body: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(u16, String), String> {
-    #[cfg(unix)]
-    let (mut stream, auth_header) = {
-        let s = std::os::unix::net::UnixStream::connect(web_sock)
-            .map_err(|e| format!("IPC_CONNECT: connect `{}` failed: {e}", web_sock.display()))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-        (s, String::new())
-    };
-    #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
-        let raw = std::fs::read_to_string(web_sock)
-            .map_err(|e| format!("IPC_CONNECT: read `{}` failed: {e}", web_sock.display()))?;
-        let mut parts = raw.split_whitespace();
-        let (Some(addr), Some(tok)) = (parts.next(), parts.next()) else {
-            return Err(format!(
-                "IPC_CONNECT: malformed descriptor `{}`",
-                web_sock.display()
-            ));
-        };
-        let s = std::net::TcpStream::connect(addr)
-            .map_err(|e| format!("IPC_CONNECT: connect `{addr}` failed: {e}"))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
-    };
-
-    let body_bytes = body.unwrap_or("").as_bytes();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(body_bytes))
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("daemon IPC write failed: {e}"))?;
-
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("daemon IPC read failed: {e}"))?;
-    let (head, resp_body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed daemon IPC HTTP response".to_owned())?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
-    });
-    let decoded = if is_chunked {
-        decode_http_chunked(resp_body)
-    } else {
-        resp_body.to_owned()
-    };
-    Ok((status, decoded))
+    workbench_proto::local_http_ipc_json(
+        web_sock,
+        method,
+        path,
+        body,
+        Duration::from_secs(timeout_secs),
+    )
+    .map_err(|err| match err {
+        workbench_proto::LocalIpcError::Connect(msg) => format!("IPC_CONNECT: {msg}"),
+        other => format!("daemon {other}"),
+    })
 }
 
 fn fetch_local_hive_node_id(web_sock: &Path) -> Option<String> {
@@ -927,23 +877,6 @@ fn infer_local_parent_context(
             matches!(pol, "auto" | "ask" | "plan").then(|| pol.to_owned())
         });
     (Some(parent_id), policy)
-}
-
-fn decode_http_chunked(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((size_hex, after)) = rest.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size_hex.trim().split(';').next().unwrap_or(""), 16)
-        else {
-            break;
-        };
-        if n == 0 || after.len() < n {
-            break;
-        }
-        out.push_str(&after[..n]);
-        rest = after[n..].strip_prefix("\r\n").unwrap_or(&after[n..]);
-    }
-    out
 }
 
 #[cfg(test)]

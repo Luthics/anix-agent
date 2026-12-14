@@ -1,0 +1,241 @@
+//! Pure-stdlib local daemon IPC helpers (Unix domain sockets on Unix, authenticated loopback
+//! descriptor TCP on Windows) shared across `workbench-client`, `anix-web`, `anix-hive`, and
+//! `anix-acp`.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::paths::discover_home_dir;
+
+/// Environment variable overriding the default host daemon socket path.
+pub const ENV_HOST_SOCKET: &str = "ANIX_AGENT_SOCKET";
+
+/// Structured error returned by [`local_http_ipc_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalIpcError {
+    /// Failed to locate or connect to the local daemon socket / loopback descriptor.
+    Connect(String),
+    /// Failed while writing the request or reading the response over the socket.
+    Io(String),
+    /// The daemon returned a malformed HTTP/1.1 framing response.
+    Protocol(String),
+}
+
+impl LocalIpcError {
+    /// Returns `true` when the local daemon socket itself could not be reached.
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Connect(_))
+    }
+}
+
+impl fmt::Display for LocalIpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect(msg) | Self::Io(msg) | Self::Protocol(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LocalIpcError {}
+
+/// Resolve the default local `anix-agent daemon` control socket path (`ANIX_AGENT_SOCKET` >
+/// `$XDG_STATE_HOME/anix-agent/host.sock` > `~/.local/state/anix-agent/host.sock`).
+pub fn default_host_socket_path() -> PathBuf {
+    if let Some(p) = std::env::var_os(ENV_HOST_SOCKET).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let state_root = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => discover_home_dir()
+            .map(|h| h.join(".local").join("state"))
+            .unwrap_or_else(std::env::temp_dir),
+    };
+    state_root.join("anix-agent").join("host.sock")
+}
+
+/// Companion internal HTTP/WS Unix socket (or Windows loopback descriptor) beside `host_sock`.
+pub fn host_web_socket_path(host_sock: &Path) -> PathBuf {
+    if host_sock.extension().and_then(|s| s.to_str()) == Some("sock") {
+        host_sock.with_extension("web.sock")
+    } else {
+        let mut s = host_sock.as_os_str().to_os_string();
+        s.push(".web.sock");
+        PathBuf::from(s)
+    }
+}
+
+/// Parse a Windows loopback descriptor file (`"<ip>:<port> <token>"`).
+pub fn read_loopback_descriptor(path: &Path) -> io::Result<(String, String)> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut parts = raw.split_whitespace();
+    let addr = parts.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing address in loopback descriptor",
+        )
+    })?;
+    let token = parts.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing token in loopback descriptor",
+        )
+    })?;
+    Ok((addr.to_owned(), token.to_owned()))
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body directly on bytes so multi-byte UTF-8
+/// sequences split across chunk boundaries decode losslessly.
+pub fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = std::str::from_utf8(&rest[..crlf]).unwrap_or("");
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(n) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        let after = &rest[crlf + 2..];
+        if n == 0 || after.len() < n {
+            break;
+        }
+        out.extend_from_slice(&after[..n]);
+        let rem = &after[n..];
+        rest = rem.strip_prefix(b"\r\n").unwrap_or(rem);
+    }
+    out
+}
+
+/// Decode a UTF-8 HTTP/1.1 `Transfer-Encoding: chunked` body into a `String`.
+pub fn decode_chunked_body(raw: &str) -> String {
+    String::from_utf8_lossy(&decode_chunked_bytes(raw.as_bytes())).into_owned()
+}
+
+/// Perform a single synchronous HTTP/1.1 JSON request over the daemon's internal `host.web.sock`
+/// (Unix domain socket on Unix; Bearer-authenticated loopback TCP descriptor on Windows).
+pub fn local_http_ipc_json(
+    web_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), LocalIpcError> {
+    #[cfg(unix)]
+    let (mut stream, auth_header) = {
+        let s = std::os::unix::net::UnixStream::connect(web_sock).map_err(|e| {
+            LocalIpcError::Connect(format!(
+                "cannot connect to local daemon `{}` ({e})",
+                web_sock.display()
+            ))
+        })?;
+        let _ = s.set_read_timeout(Some(timeout));
+        (s, String::new())
+    };
+    #[cfg(not(unix))]
+    let (mut stream, auth_header) = {
+        let (addr, tok) = read_loopback_descriptor(web_sock).map_err(|e| {
+            LocalIpcError::Connect(format!(
+                "cannot read local daemon descriptor `{}` ({e})",
+                web_sock.display()
+            ))
+        })?;
+        let s = std::net::TcpStream::connect(&addr).map_err(|e| {
+            LocalIpcError::Connect(format!("cannot connect to local daemon `{addr}` ({e})"))
+        })?;
+        let _ = s.set_read_timeout(Some(timeout));
+        (s, format!("Authorization: Bearer {tok}\r\n"))
+    };
+
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.write_all(body_bytes))
+        .and_then(|()| stream.flush())
+        .map_err(|e| LocalIpcError::Io(format!("IPC write failed: {e}")))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| LocalIpcError::Io(format!("IPC read failed: {e}")))?;
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(LocalIpcError::Protocol(
+            "malformed local IPC HTTP response".to_owned(),
+        ));
+    };
+    let head = String::from_utf8_lossy(&raw[..split_pos]);
+    let resp_body = &raw[split_pos + 4..];
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let decoded = if is_chunked {
+        String::from_utf8_lossy(&decode_chunked_bytes(resp_body)).into_owned()
+    } else {
+        String::from_utf8_lossy(resp_body).into_owned()
+    };
+    Ok((status, decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_chunked_handles_extensions_and_split_utf8() {
+        assert_eq!(
+            decode_chunked_body("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+            "hello world"
+        );
+
+        // Split the 3-byte UTF-8 sequence for '你' (E4 BD A0) across two HTTP chunks.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"2\r\n");
+        wire.extend_from_slice(&[0xE4, 0xBD]);
+        wire.extend_from_slice(b"\r\n4\r\n");
+        wire.extend_from_slice(&[0xA0, 0xE5, 0xA5, 0xBD]);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let decoded = String::from_utf8(decode_chunked_bytes(&wire)).expect("valid utf-8");
+        assert_eq!(decoded, "你好");
+    }
+
+    #[test]
+    fn host_web_socket_path_handles_sock_and_custom_extensions() {
+        assert_eq!(
+            host_web_socket_path(Path::new("/tmp/host.sock")),
+            PathBuf::from("/tmp/host.web.sock")
+        );
+        assert_eq!(
+            host_web_socket_path(Path::new("/tmp/custom")),
+            PathBuf::from("/tmp/custom.web.sock")
+        );
+    }
+
+    #[test]
+    fn read_loopback_descriptor_validates_fields() {
+        let dir = std::env::temp_dir().join(format!("ax-desc-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_path = dir.join("ok.sock");
+        std::fs::write(&ok_path, "127.0.0.1:41234 secret-token\n").unwrap();
+        assert_eq!(
+            read_loopback_descriptor(&ok_path).unwrap(),
+            ("127.0.0.1:41234".to_owned(), "secret-token".to_owned())
+        );
+
+        let bad_path = dir.join("bad.sock");
+        std::fs::write(&bad_path, "127.0.0.1:41234\n").unwrap();
+        assert!(read_loopback_descriptor(&bad_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

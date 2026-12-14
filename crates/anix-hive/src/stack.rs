@@ -167,7 +167,7 @@ pub fn default_hive_state_dir() -> PathBuf {
     {
         return PathBuf::from(xdg).join("anix-agent/hive");
     }
-    if let Some(home) = home_dir() {
+    if let Some(home) = workbench_proto::discover_home_dir() {
         return home
             .join(".local")
             .join("state")
@@ -321,7 +321,7 @@ pub fn user_config_path() -> PathBuf {
     {
         Some(PathBuf::from(xdg))
     } else {
-        home_dir().map(|h| h.join(".config"))
+        workbench_proto::discover_home_dir().map(|h| h.join(".config"))
     };
     if let Some(root) = config_root {
         return root.join("anix-agent/hive.toml");
@@ -362,10 +362,6 @@ fn expand_tilde(path: &Path) -> PathBuf {
         return path.to_path_buf();
     };
     workbench_proto::expand_tilde(&path.to_string_lossy(), &home)
-}
-
-fn home_dir() -> Option<PathBuf> {
-    workbench_proto::discover_home_dir()
 }
 
 #[cfg(test)]

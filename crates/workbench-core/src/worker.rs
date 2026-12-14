@@ -606,9 +606,9 @@ impl WorkerHandle {
                 let self_exe = spec.self_exe.clone().unwrap_or_else(env_self_exe);
                 let shell_chain = format!(
                     "{} approve-wrap --ipc {} --worker-id {} -- {}",
-                    shell_quote(&self_exe.display().to_string()),
-                    shell_quote(&spec.approve_sock.display().to_string()),
-                    shell_quote(&spec.id),
+                    workbench_proto::shell_quote(&self_exe.display().to_string()),
+                    workbench_proto::shell_quote(&spec.approve_sock.display().to_string()),
+                    workbench_proto::shell_quote(&spec.id),
                     base_shell
                 );
                 c.args(["--shell", &shell_chain]);
@@ -1539,16 +1539,6 @@ fn format_cli_param(key: &str, val: &Value) -> String {
     }
     let encoded = serde_json::to_string(val).unwrap_or_else(|_| "null".into());
     format!("{key}={encoded}")
-}
-
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
-    {
-        return s.to_owned();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

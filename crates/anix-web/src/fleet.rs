@@ -239,6 +239,47 @@ pub fn cached_latest_github_tag() -> Option<String> {
     })
 }
 
+/// Return `GITHUB_TOKEN` or `GH_TOKEN` if set and non-empty.
+pub fn github_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract a `v*` release tag from a GitHub `/releases/tag/vX.Y.Z` redirect URL.
+pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let last = trimmed.rsplit('/').next()?;
+    if last.starts_with('v') && last.len() > 1 {
+        Some(last.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Extract a `.tar.gz` archive into `dest_dir` using system `tar`.
+pub fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+    let out = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+        .map_err(|e| format!("failed invoking `tar`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("tar extraction failed for {}", archive.display())
+        } else {
+            format!("tar extraction failed: {detail}")
+        });
+    }
+    Ok(())
+}
+
 pub fn resolve_latest_github_tag(repo: &str, force_refresh: bool) -> Result<String, String> {
     if !force_refresh
         && let Ok(guard) = latest_tag_cache().lock()
@@ -251,6 +292,7 @@ pub fn resolve_latest_github_tag(repo: &str, force_refresh: bool) -> Result<Stri
     let url = format!("https://github.com/{repo}/releases/latest");
     let mut resolved: Option<String> = None;
 
+    // 1. Fast public redirect lookup (avoids GitHub REST API rate limits).
     if let Ok(out) = Command::new("curl")
         .args([
             "-fsSIL",
@@ -264,16 +306,38 @@ pub fn resolve_latest_github_tag(repo: &str, force_refresh: bool) -> Result<Stri
         ])
         .output()
         && out.status.success()
+        && let Some(tag) = extract_tag_from_redirect_url(&String::from_utf8_lossy(&out.stdout))
     {
-        let eff = String::from_utf8_lossy(&out.stdout);
-        if let Some((_, tail)) = eff.trim().rsplit_once("/tag/") {
-            let clean = tail.trim_end_matches('/');
-            if !clean.is_empty() {
-                resolved = normalize_release_tag(clean).ok();
-            }
+        resolved = normalize_release_tag(&tag).ok();
+    }
+
+    // 2. Private repo / token fallback via GitHub REST API.
+    if resolved.is_none()
+        && let Some(tok) = github_token()
+    {
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        if let Ok(out) = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "12",
+                "-H",
+                &format!("Authorization: Bearer {tok}"),
+                "-H",
+                "Accept: application/vnd.github+json",
+                &api_url,
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(tag) = val.get("tag_name").and_then(serde_json::Value::as_str)
+            && tag.starts_with('v')
+        {
+            resolved = normalize_release_tag(tag).ok();
         }
     }
 
+    // 3. Authenticated `gh` CLI fallback.
     if resolved.is_none()
         && let Ok(out) = Command::new("gh")
             .args([
@@ -292,7 +356,9 @@ pub fn resolve_latest_github_tag(repo: &str, force_refresh: bool) -> Result<Stri
     }
 
     let tag = resolved.ok_or_else(|| {
-        format!("could not resolve latest release tag for `{repo}` (GitHub unreachable)")
+        format!(
+            "failed to resolve latest release tag for `{repo}` (ensure network/curl works, or log in with `gh auth login` / set GITHUB_TOKEN)"
+        )
     })?;
     if let Ok(mut guard) = latest_tag_cache().lock() {
         *guard = Some((Instant::now(), tag.clone()));
@@ -575,17 +641,7 @@ pub fn verify_and_install_archive(
         .map_err(|e| format!("failed creating extract temp dir: {e}"))?;
 
     let install_res = (|| -> Result<PathBuf, String> {
-        let out = Command::new("tar")
-            .arg("-xzf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(&extract_dir)
-            .output()
-            .map_err(|e| format!("failed invoking `tar`: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("tar extraction failed: {}", stderr.trim()));
-        }
+        extract_tar_gz(archive_path, &extract_dir)?;
         let src_bin = find_agent_binary_in_extracted(&extract_dir)
             .ok_or_else(|| "archive missing `bin/anix-agent` binary".to_owned())?;
         let prefix = match prefix_override {

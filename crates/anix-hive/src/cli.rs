@@ -959,35 +959,11 @@ fn run_resolve(
 }
 
 fn default_host_socket(socket_override: Option<PathBuf>) -> PathBuf {
-    socket_override.unwrap_or_else(|| {
-        if let Ok(p) = std::env::var("ANIX_AGENT_SOCKET")
-            && !p.is_empty()
-        {
-            return PathBuf::from(p);
-        }
-        let state_base = std::env::var_os("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-                    .map(|h| PathBuf::from(h).join(".local").join("state"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        state_base.join("anix-agent").join("host.sock")
-    })
+    socket_override.unwrap_or_else(workbench_proto::default_host_socket_path)
 }
 
 fn default_host_web_socket(socket_override: Option<PathBuf>) -> PathBuf {
-    let host_sock = default_host_socket(socket_override);
-    if host_sock.extension().and_then(|s| s.to_str()) == Some("sock") {
-        host_sock.with_extension("web.sock")
-    } else {
-        let mut s = host_sock.as_os_str().to_os_string();
-        s.push(".web.sock");
-        PathBuf::from(s)
-    }
+    workbench_proto::host_web_socket_path(&default_host_socket(socket_override))
 }
 
 fn uds_http_json(
@@ -996,66 +972,14 @@ fn uds_http_json(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    #[cfg(unix)]
-    let (mut stream, auth_header) = {
-        use std::os::unix::net::UnixStream;
-        let s = UnixStream::connect(web_sock).map_err(|e| {
-            format!(
-                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
+    workbench_proto::local_http_ipc_json(web_sock, method, path, body, Duration::from_secs(5))
+        .map_err(|err| match err {
+            workbench_proto::LocalIpcError::Connect(_) => format!(
+                "cannot reach local `anix-agent daemon` at `{}` ({err}); start `anix-agent` or `anix-agent daemon` first",
                 web_sock.display()
-            )
-        })?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        (s, String::new())
-    };
-    #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
-        let raw = fs::read_to_string(web_sock).map_err(|e| {
-            format!(
-                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
-                web_sock.display()
-            )
-        })?;
-        let mut parts = raw.split_whitespace();
-        let (Some(addr), Some(tok)) = (parts.next(), parts.next()) else {
-            return Err(format!(
-                "malformed loopback descriptor at `{}`",
-                web_sock.display()
-            ));
-        };
-        let s = std::net::TcpStream::connect(addr).map_err(|e| {
-            format!(
-                "cannot reach local `anix-agent daemon` at `{}` ({e}); start `anix-agent` or `anix-agent daemon` first",
-                web_sock.display()
-            )
-        })?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
-    };
-
-    let payload = body.unwrap_or("");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed writing daemon request: {e}"))?;
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("failed reading daemon response: {e}"))?;
-    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
-        return Err("malformed HTTP response from daemon".into());
-    };
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    Ok((status, resp_body.to_owned()))
+            ),
+            other => other.to_string(),
+        })
 }
 
 /// Live Hive topology & paths retrieved from the running `anix-agent daemon`.
@@ -2792,31 +2716,6 @@ fn run_policy_apply(json: bool, config: Option<PathBuf>, socket: Option<PathBuf>
     ExitCode::SUCCESS
 }
 
-fn shell_quote_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            matches!(
-                b,
-                b'A'..=b'Z'
-                    | b'a'..=b'z'
-                    | b'0'..=b'9'
-                    | b'_'
-                    | b'-'
-                    | b'.'
-                    | b'/'
-                    | b':'
-                    | b'='
-                    | b'@'
-                    | b'+'
-                    | b','
-            )
-        })
-    {
-        return arg.to_owned();
-    }
-    format!("'{}'", arg.replace('\'', "'\\''"))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_exec(
     target: String,
@@ -2849,7 +2748,7 @@ fn run_exec(
         cmd[0].clone()
     } else {
         cmd.iter()
-            .map(|arg| shell_quote_arg(arg))
+            .map(|arg| workbench_proto::shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ")
     };

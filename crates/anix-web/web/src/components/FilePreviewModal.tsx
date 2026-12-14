@@ -16,6 +16,7 @@ import {
   type NodeFilePreviewDto,
 } from '../api';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { fmtBytes } from '../lib/format';
 import { highlightCodeHtml } from '../lib/markdown';
 
 export interface FilePreviewTarget {
@@ -30,12 +31,6 @@ interface FilePreviewModalProps {
   sessionId?: string | null;
   onClose: () => void;
   onNavigate: (next: FilePreviewTarget) => void;
-}
-
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function FilePreviewModal({
@@ -301,7 +296,7 @@ export function FilePreviewModal({
                 }}
               >
                 <span>
-                  {data.lang} · {data.total_lines} lines · {fmtSize(data.size)}
+                  {data.lang} · {data.total_lines} lines · {fmtBytes(data.size)}
                 </span>
                 {data.truncated && (
                   <span style={{ color: '#f59e0b' }}>
@@ -385,7 +380,7 @@ export function FilePreviewModal({
                       </span>
                     </span>
                     <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', flexShrink: 0 }}>
-                      {entry.is_dir ? 'dir' : fmtSize(entry.size)}
+                      {entry.is_dir ? 'dir' : fmtBytes(entry.size)}
                     </span>
                   </button>
                 ))}
@@ -452,7 +447,7 @@ export function FilePreviewModal({
                 </a>
               )}
               <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
-                {data.mime} · {fmtSize(data.size)}
+                {data.mime} · {fmtBytes(data.size)}
               </span>
             </div>
           )}
@@ -471,7 +466,7 @@ export function FilePreviewModal({
               <FileText size={28} />
               <div style={{ fontWeight: 600 }}>{data.name}</div>
               <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                Binary file ({data.mime} · {fmtSize(data.size)}) — cannot preview as text
+                Binary file ({data.mime} · {fmtBytes(data.size)}) — cannot preview as text
               </div>
               <a
                 href={downloadUrl}

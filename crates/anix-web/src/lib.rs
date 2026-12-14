@@ -1,7 +1,10 @@
 //! `anix-web` — Unified Layer 3 WebUI + optional embedded Layer 4 Hive Mesh Axum server.
 
 pub(crate) mod fleet;
-pub use fleet::{compute_file_sha256, parse_sha256sums};
+pub use fleet::{
+    compute_file_sha256, detect_current_target, extract_tag_from_redirect_url, extract_tar_gz,
+    github_token, parse_sha256sums, resolve_install_prefix, resolve_latest_github_tag,
+};
 pub mod proxy;
 pub mod server;
 pub mod service;
@@ -1010,85 +1013,19 @@ fn local_web_ipc_json_timeout(
     body: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(u16, String), String> {
-    use std::io::{Read, Write};
-
-    #[cfg(unix)]
-    let (mut stream, auth_header) = {
-        let s = std::os::unix::net::UnixStream::connect(web_sock).map_err(|e| {
-            format!(
-                "cannot connect to local daemon `{}` ({e}); is `anix-agent daemon` or `anix-agent web` running?",
-                web_sock.display()
-            )
-        })?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
-        (s, String::new())
-    };
-    #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
-        let (addr, tok) =
-            workbench_core::hostclient::read_loopback_descriptor(web_sock).map_err(|e| {
-                format!(
-                    "cannot read local daemon descriptor `{}` ({e})",
-                    web_sock.display()
-                )
-            })?;
-        let s = std::net::TcpStream::connect(&addr)
-            .map_err(|e| format!("cannot connect to local daemon `{addr}` ({e})"))?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
-    };
-
-    let body_bytes = body.unwrap_or("").as_bytes();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(body_bytes))
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("IPC write failed: {e}"))?;
-
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("IPC read failed: {e}"))?;
-    let (head, resp_body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed local IPC HTTP response".to_owned())?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
-    });
-    let decoded = if is_chunked {
-        decode_chunked_body(resp_body)
-    } else {
-        resp_body.to_owned()
-    };
-    Ok((status, decoded))
-}
-
-fn decode_chunked_body(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((size_hex, after)) = rest.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size_hex.trim().split(';').next().unwrap_or(""), 16)
-        else {
-            break;
-        };
-        if n == 0 || after.len() < n {
-            break;
+    workbench_proto::local_http_ipc_json(
+        web_sock,
+        method,
+        path,
+        body,
+        Duration::from_secs(timeout_secs),
+    )
+    .map_err(|err| match err {
+        workbench_proto::LocalIpcError::Connect(msg) => {
+            format!("{msg}; is `anix-agent daemon` or `anix-agent web` running?")
         }
-        out.push_str(&after[..n]);
-        rest = after[n..].strip_prefix("\r\n").unwrap_or(&after[n..]);
-    }
-    out
+        other => other.to_string(),
+    })
 }
 
 fn run_web_approve(host_sock: &Path, code: &str, label: Option<&str>) -> ExitCode {
@@ -1868,30 +1805,18 @@ fn read_lock_pid(path: &Path) -> Option<u32> {
 }
 
 fn probe_daemon_hive_summary(web_sock: &Path) -> Option<String> {
-    use std::io::{Read, Write};
-
-    #[cfg(unix)]
-    let (mut stream, auth_header) = {
-        let s = std::os::unix::net::UnixStream::connect(web_sock).ok()?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        (s, String::new())
+    let (200, body) = workbench_proto::local_http_ipc_json(
+        web_sock,
+        "GET",
+        "/api/hive/status",
+        None,
+        Duration::from_secs(2),
+    )
+    .ok()?
+    else {
+        return None;
     };
-    #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
-        let (addr, tok) = workbench_core::hostclient::read_loopback_descriptor(web_sock).ok()?;
-        let s = std::net::TcpStream::connect(&addr).ok()?;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
-    };
-
-    let req = format!(
-        "GET /api/hive/status HTTP/1.1\r\nHost: localhost\r\n{auth_header}Connection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
-    let (_, body) = raw.split_once("\r\n\r\n")?;
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
     if !v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
         return Some("disabled (outdated daemon — run `anix-agent daemon restart`)".into());
     }
@@ -1980,38 +1905,16 @@ fn run_daemon_start(path: &Path) -> ExitCode {
 /// Ensures Windows runs `engine.shutdown()`, worker cleanup, and socket removal cleanly instead
 /// of jumping straight to `TerminateProcess`.
 fn request_graceful_daemon_shutdown(web_sock: &Path) -> bool {
-    use std::io::{Read, Write};
-
-    #[cfg(unix)]
-    let (mut stream, auth_header) = {
-        let Ok(s) = std::os::unix::net::UnixStream::connect(web_sock) else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        (s, String::new())
-    };
-    #[cfg(not(unix))]
-    let (mut stream, auth_header) = {
-        let Ok((addr, tok)) = workbench_core::hostclient::read_loopback_descriptor(web_sock) else {
-            return false;
-        };
-        let Ok(s) = std::net::TcpStream::connect(&addr) else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        (s, format!("Authorization: Bearer {tok}\r\n"))
-    };
-
-    let req = format!(
-        "POST /api/internal/shutdown HTTP/1.1\r\nHost: localhost\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let _ = stream.flush();
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    raw.starts_with("HTTP/1.1 200")
+    matches!(
+        workbench_proto::local_http_ipc_json(
+            web_sock,
+            "POST",
+            "/api/internal/shutdown",
+            None,
+            Duration::from_secs(2),
+        ),
+        Ok((200, _))
+    )
 }
 
 fn stop_process_by_socket(path: &Path) -> Result<Option<u32>, String> {
@@ -2296,7 +2199,7 @@ mod web_auth_tests {
     #[test]
     fn decode_chunked_body_and_truncate_display_handle_utf8_cleanly() {
         let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked_body(chunked), "hello world");
+        assert_eq!(workbench_proto::decode_chunked_body(chunked), "hello world");
 
         let cjk = "你好世界测试消息";
         assert_eq!(truncate_display(cjk, 4), "你好世界… (+4 chars)");

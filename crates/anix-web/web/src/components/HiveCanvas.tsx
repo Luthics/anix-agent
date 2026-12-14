@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { type DisplayPrefs, hiveWindowShortLabel } from '../hooks/useDisplayPrefs';
 import type { EdgePulse, HiveSseStatus } from '../hooks/useHiveMesh';
+import { cleanSessionTitle, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshEdge, GlobalMeshNode, GlobalMeshView, SessionListItem } from '../types';
 
@@ -243,16 +244,6 @@ function agentMonogram(agent: SessionListItem): string {
   if (p === 'gemini') return 'GM';
   if (p) return p.slice(0, 2).toUpperCase();
   return 'NX';
-}
-
-function agentCleanTitle(title: string): string {
-  return title.replace(/^\[acp:[^\]]+\]\s*/i, '').trim() || 'Untitled session';
-}
-
-function folderBase(path?: string | null): string {
-  if (!path) return '';
-  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || path;
 }
 
 function agentOrbitOffset(idx: number): Point {
@@ -1017,7 +1008,7 @@ export function HiveCanvas({
           gw.id.toLowerCase().includes(q) ||
           (gw.os || '').toLowerCase().includes(q) ||
           (gw.advertise || '').toLowerCase().includes(q) ||
-          agents.some((a) => agentCleanTitle(a.title).toLowerCase().includes(q))
+          agents.some((a) => cleanSessionTitle(a.title, 'Untitled session').toLowerCase().includes(q))
         );
       })
       .sort((a, b) => {
@@ -1884,7 +1875,7 @@ export function HiveCanvas({
                 style={{ background: agentAccentColor(hoveredAgent.agent) }}
               />
               <span className="anix-hive-agent-tooltip-title">
-                {agentCleanTitle(hoveredAgent.agent.title)}
+                {cleanSessionTitle(hoveredAgent.agent.title, 'Untitled session')}
               </span>
             </div>
             <div className="anix-hive-agent-tooltip-meta">
@@ -1909,7 +1900,7 @@ export function HiveCanvas({
             </div>
             {hoveredAgent.agent.cwd && (
               <div className="anix-hive-agent-tooltip-cwd">
-                {folderBase(hoveredAgent.agent.cwd)} · Click to open chat
+                {folderBaseName(hoveredAgent.agent.cwd, '')} · Click to open chat
               </div>
             )}
           </div>

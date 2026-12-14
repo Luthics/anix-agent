@@ -17,7 +17,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
-import { folderBaseName } from '../lib/format';
+import { cleanSessionTitle, folderBaseName } from '../lib/format';
 import type { SessionSnapshot } from '../types';
 
 export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive' | 'device';
@@ -71,7 +71,7 @@ export function Header({
   }, [snapshot?.session_id]);
 
   const rawTitle = snapshot?.title || 'New session';
-  const cleanTitle = rawTitle.replace(/^\[acp:[^\]]+\]\s*/, '');
+  const cleanTitle = cleanSessionTitle(rawTitle);
   const acpProfile =
     snapshot?.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
   const anyWorkerBusy = Boolean(snapshot?.workers.some((w) => w.busy));

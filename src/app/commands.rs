@@ -47,124 +47,40 @@ impl Workbench {
 
     pub(super) fn known_models(&self) -> Vec<String> {
         let active_prov = self.focused_provider();
-        let mut out = Vec::new();
-        let mut push_unique = |spec: String| {
-            let t = spec.trim();
-            if !t.is_empty() && t != "default" && t != "-" && !out.iter().any(|x| x == t) {
-                out.push(t.to_owned());
-            }
-        };
-
-        // 1. Active focused worker / draft `provider/model`.
         let active_canon = self.focused_canonical_model();
-        push_unique(active_canon);
 
-        // 1b. Live models advertised by the active ACP session (e.g. `acp:agy/claude-opus-5-5-high`).
+        // Live models advertised by the active ACP session (e.g. `acp:agy/claude-opus-5-5-high`).
         if let Some(ref prof) = self.session().meta.acp_profile {
-            let acp_prov = format!("acp:{prof}");
             let acp_models = &self.session().capabilities.available_models;
-            for m in acp_models {
-                push_unique(format_provider_model(Some(&acp_prov), m));
-            }
             if !acp_models.is_empty() {
+                let acp_prov = format!("acp:{prof}");
+                let mut out = Vec::new();
+                let mut push_unique = |spec: String| {
+                    let t = spec.trim();
+                    if !t.is_empty() && t != "default" && t != "-" && !out.iter().any(|x| x == t) {
+                        out.push(t.to_owned());
+                    }
+                };
+                push_unique(active_canon);
+                for m in acp_models {
+                    push_unique(format_provider_model(Some(&acp_prov), m));
+                }
                 return out;
             }
         }
 
-        // 2. Static models from `anix models --json --offline` + explicit entries in `models.toml`.
-        for cp in &self.host.configured_providers {
-            for m in &cp.models {
-                push_unique(format_provider_model(Some(&cp.name), m));
-            }
-        }
-        for (prov, entries) in &self.host.models_file.models {
-            for m in entries.keys() {
-                push_unique(format_provider_model(Some(prov), m));
-            }
-        }
-
-        // 3. Session meta / draft defaults.
         let sess = self.session();
         let draft_prov = (!sess.draft_provider.trim().is_empty() && sess.draft_provider != "-")
             .then_some(sess.draft_provider.as_str());
+        let mut leading = vec![active_canon];
         if let Some(ref m) = sess.meta.model {
             let p = sess.meta.provider.as_deref().or(draft_prov);
-            push_unique(format_provider_model(p, m));
+            leading.push(format_provider_model(p, m));
         }
-        push_unique(format_provider_model(draft_prov, &sess.draft_model));
+        leading.push(format_provider_model(draft_prov, &sess.draft_model));
 
-        // 4. Recently used models from `$XDG_STATE_HOME/anix-agent/state.json`.
-        for raw in &self.host.agent_state.recent_models {
-            let r = raw.trim();
-            if r.is_empty() || r == "default" || r == "-" || r.starts_with("acp:") {
-                continue;
-            }
-            if !r.contains('/') {
-                let (p, m) = parse_provider_model_spec(
-                    r,
-                    &self.host.configured_providers,
-                    active_prov.as_deref(),
-                );
-                push_unique(format_provider_model(p.as_deref(), &m));
-            } else {
-                let (head, _) = r.split_once('/').unwrap_or(("", r));
-                let head_is_known = self
-                    .host
-                    .configured_providers
-                    .iter()
-                    .any(|cp| cp.name.eq_ignore_ascii_case(head))
-                    || active_prov
-                        .as_deref()
-                        .is_some_and(|ap| ap.eq_ignore_ascii_case(head))
-                    || matches!(
-                        head.to_ascii_lowercase().as_str(),
-                        "openai-responses" | "openai-compat" | "anthropic"
-                    );
-                if head_is_known {
-                    let (p, m) = parse_provider_model_spec(
-                        r,
-                        &self.host.configured_providers,
-                        active_prov.as_deref(),
-                    );
-                    push_unique(format_provider_model(p.as_deref(), &m));
-                } else {
-                    let owners: Vec<&ConfiguredProvider> = self
-                        .host
-                        .configured_providers
-                        .iter()
-                        .filter(|cp| cp.models.iter().any(|m| m == r))
-                        .collect();
-                    if owners.len() == 1 {
-                        push_unique(format_provider_model(Some(&owners[0].name), r));
-                    } else {
-                        push_unique(r.to_owned());
-                    }
-                }
-            }
-        }
-
-        // 5. Live-synced models cached in `$XDG_CACHE_HOME/anix-agent/models-cache.json`.
-        for cp in &self.host.configured_providers {
-            if let Some(models) = self.host.models_cache.providers.get(&cp.name) {
-                for m in models {
-                    push_unique(format_provider_model(Some(&cp.name), &m.id));
-                }
-            }
-        }
-        for (prov, models) in &self.host.models_cache.providers {
-            if self
-                .host
-                .configured_providers
-                .iter()
-                .any(|cp| cp.name == *prov)
-            {
-                continue;
-            }
-            for m in models {
-                push_unique(format_provider_model(Some(prov), &m.id));
-            }
-        }
-        out
+        self.host
+            .collect_known_models(active_prov.as_deref(), &leading)
     }
 
     pub(super) fn filtered_models(

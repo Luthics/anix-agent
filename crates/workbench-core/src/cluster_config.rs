@@ -44,13 +44,6 @@ fn default_true() -> bool {
 
 // ─────────────────────────────── Paths ───────────────────────────────
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn xdg_config_root() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let t = xdg.trim();
@@ -58,7 +51,9 @@ fn xdg_config_root() -> PathBuf {
             return PathBuf::from(t);
         }
     }
-    home_dir().join(".config")
+    workbench_proto::discover_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
 }
 
 fn xdg_state_root() -> PathBuf {
@@ -68,7 +63,10 @@ fn xdg_state_root() -> PathBuf {
             return PathBuf::from(t);
         }
     }
-    home_dir().join(".local").join("state")
+    workbench_proto::discover_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("state")
 }
 
 /// All filesystem paths owned by a node's config manager (injectable in tests).

@@ -8,9 +8,7 @@
 //! - `{right}` — push everything after this token flush to the right edge of the current row
 //! - `{nl}` — split the status bar into multiple rows (up to 3; each row supports `{right}`)
 
-use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -21,6 +19,7 @@ use crate::config::BangMode;
 pub use workbench_core::statusbar_presets::{
     DEFAULT_STATUS_BAR, PRESET_DSH, PRESET_DSH2, PRESET_FULL, PRESET_MINIMAL, resolve_preset,
 };
+pub use workbench_core::worktree::detect_git_branch;
 
 const MAX_STATUS_BAR_LINES: usize = 3;
 
@@ -632,62 +631,7 @@ pub fn sample_system_telemetry() -> SystemTelemetry {
 
 /// Lightweight Git tracked-worktree dirty check (skips spawning `git` outside Git repos).
 pub fn detect_git_dirty(cwd: &Path) -> bool {
-    if detect_git_branch(cwd).is_none() {
-        return false;
-    }
-    Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|out| out.status.success() && !out.stdout.is_empty())
-        .unwrap_or(false)
-}
-
-/// Lightweight, zero-subprocess Git branch reader walking upward from `cwd` to `.git/HEAD`.
-pub fn detect_git_branch(cwd: &Path) -> Option<String> {
-    let mut cur = Some(cwd);
-    while let Some(dir) = cur {
-        let dot_git = dir.join(".git");
-        let head_path = if dot_git.is_dir() {
-            Some(dot_git.join("HEAD"))
-        } else if dot_git.is_file() {
-            // Git worktree / submodule `.git` file: `gitdir: <path>`
-            fs::read_to_string(&dot_git)
-                .ok()
-                .and_then(|raw| {
-                    raw.trim()
-                        .strip_prefix("gitdir:")
-                        .map(str::trim)
-                        .map(ToOwned::to_owned)
-                })
-                .map(|rel| {
-                    let p = Path::new(&rel);
-                    if p.is_absolute() {
-                        p.join("HEAD")
-                    } else {
-                        dir.join(p).join("HEAD")
-                    }
-                })
-        } else {
-            None
-        };
-        if let Some(hp) = head_path
-            && let Ok(head) = fs::read_to_string(hp)
-        {
-            let trimmed = head.trim();
-            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-                return Some(branch.to_owned());
-            }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_owned());
-            }
-        }
-        cur = dir.parent();
-    }
-    None
+    workbench_core::worktree::detect_git_dirty(cwd, false)
 }
 
 fn expand_template(tpl: &str, vars: &StatusVars, base_style: Style) -> Vec<Span<'static>> {

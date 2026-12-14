@@ -181,30 +181,13 @@ fn post_update_service_check(prefix: &Path, target_tag: &str) {
 }
 
 pub fn detect_target() -> Result<&'static str, String> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Ok("x86_64-unknown-linux-musl")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Ok("aarch64-unknown-linux-musl")
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Ok("aarch64-apple-darwin")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Ok("x86_64-apple-darwin")
-    } else if cfg!(all(
-        target_os = "windows",
-        target_arch = "x86_64",
-        target_env = "gnu"
-    )) {
-        Ok("x86_64-pc-windows-gnu")
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Ok("x86_64-pc-windows-msvc")
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        Ok("aarch64-pc-windows-msvc")
-    } else {
-        Err(format!(
+    match anix_web::detect_current_target() {
+        "unknown" => Err(format!(
             "unsupported platform: {}-{}",
             std::env::consts::OS,
             std::env::consts::ARCH
-        ))
+        )),
+        target => Ok(target),
     }
 }
 
@@ -212,24 +195,7 @@ fn resolve_prefix(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    if let Ok(env_prefix) = std::env::var("ANIX_PREFIX") {
-        let trimmed = env_prefix.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let canon = crate::platform::canonicalize_display(&exe);
-        if let Some(bin_dir) = canon.parent()
-            && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
-            && let Some(prefix) = bin_dir.parent()
-        {
-            return Ok(prefix.to_path_buf());
-        }
-    }
-    let home = crate::platform::discover_home_dir()
-        .ok_or_else(|| "home directory is not set".to_owned())?;
-    Ok(home.join(".local"))
+    anix_web::resolve_install_prefix()
 }
 
 fn resolve_config_dir() -> Result<PathBuf, String> {
@@ -318,82 +284,12 @@ fn detect_installed_anix_version(prefix: &Path) -> Option<String> {
     parse_anix_version_output(&text)
 }
 
-fn github_token() -> Option<String> {
-    std::env::var("GITHUB_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("GH_TOKEN").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let last = trimmed.rsplit('/').next()?;
-    if last.starts_with('v') && last.len() > 1 {
-        Some(last.to_owned())
-    } else {
-        None
-    }
+    anix_web::extract_tag_from_redirect_url(url)
 }
 
 fn resolve_latest_tag(repo: &str) -> Result<String, String> {
-    // 1. Fast public redirect lookup (avoids GitHub REST API rate limits).
-    let latest_url = format!("https://github.com/{repo}/releases/latest");
-    if let Ok(out) = Command::new("curl")
-        .args([
-            "-fsSL",
-            "-o",
-            crate::platform::null_device(),
-            "-w",
-            "%{url_effective}",
-            &latest_url,
-        ])
-        .output()
-        && out.status.success()
-        && let Some(tag) = extract_tag_from_redirect_url(&String::from_utf8_lossy(&out.stdout))
-    {
-        return Ok(tag);
-    }
-
-    // 2. Private repo / token fallback via GitHub API.
-    if let Some(tok) = github_token() {
-        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        if let Ok(out) = Command::new("curl")
-            .args([
-                "-fsSL",
-                "-H",
-                &format!("Authorization: Bearer {tok}"),
-                "-H",
-                "Accept: application/vnd.github+json",
-                &api_url,
-            ])
-            .output()
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
-            && let Some(tag) = val.get("tag_name").and_then(Value::as_str)
-            && tag.starts_with('v')
-        {
-            return Ok(tag.to_owned());
-        }
-    }
-
-    // 3. Authenticated `gh` CLI fallback.
-    if let Ok(out) = Command::new("gh")
-        .args([
-            "release", "view", "-R", repo, "--json", "tagName", "-q", ".tagName",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let tag = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if tag.starts_with('v') {
-            return Ok(tag);
-        }
-    }
-
-    Err(format!(
-        "failed to resolve latest release tag for {repo} (ensure network/curl works, or log in with `gh auth login` / set GITHUB_TOKEN)"
-    ))
+    anix_web::resolve_latest_github_tag(repo, true)
 }
 
 fn curl_download(url: &str, dest: &Path) -> bool {
@@ -449,7 +345,7 @@ fn download_release_assets(
     }
 
     // 3. GitHub REST API token fallback.
-    if let Some(tok) = github_token() {
+    if let Some(tok) = anix_web::github_token() {
         let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
         let out = Command::new("curl")
             .args([
@@ -527,17 +423,7 @@ pub fn verify_sha256(archive_path: &Path, sums_path: &Path) -> Result<(), String
 }
 
 fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<(), String> {
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dest_dir)
-        .status()
-        .map_err(|e| format!("failed to invoke tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("tar extraction failed for {}", archive.display()));
-    }
-    Ok(())
+    anix_web::extract_tar_gz(archive, dest_dir)
 }
 
 /// Atomically installs an executable file via a sibling temp file + `rename` so replacing

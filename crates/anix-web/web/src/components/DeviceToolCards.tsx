@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Activity, Loader2, Play, RefreshCw, Sliders } from 'lucide-react';
 import { invokeHiveNodeTool, type HiveNodeToolResponseDto, type NodeCapabilityActionDto } from '../api';
 import { allowAutoQuery } from '../lib/deviceTools';
+import { fmtBytes } from '../lib/format';
 
 interface JsonSchemaProperty {
   type?: string;
@@ -95,14 +96,6 @@ export function fmtClock(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour12: false });
 }
 
-function fmtBytesCompact(bytes: number): string {
-  if (!Number.isFinite(bytes)) return String(bytes);
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 function fmtDurationCompact(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return String(ms);
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -145,7 +138,7 @@ function formatMetricValue(key: string, v: unknown): { display: string; title: s
     if (lower.endsWith('_temp_c')) return { display: `${v} °C`, title: `${v} °C` };
     if (lower.endsWith('_mv')) return { display: `${v} mV`, title: `${v} mV` };
     if (lower.endsWith('_bytes')) {
-      return { display: fmtBytesCompact(v), title: `${v.toLocaleString()} bytes` };
+      return { display: fmtBytes(v, 2), title: `${v.toLocaleString()} bytes` };
     }
     if (lower.endsWith('_ms')) {
       return { display: fmtDurationCompact(v), title: `${v.toLocaleString()} ms` };

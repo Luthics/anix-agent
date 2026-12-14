@@ -43,7 +43,9 @@ use workbench_core::workbench::{
 use workbench_core::worker::{
     WorkerHandle, WorkerMessage, WorkerSpec, ensure_maildir, run_anix_fork,
 };
-use workbench_core::worktree::{WorkerIsolation, create_git_worktree, finalize_isolation};
+use workbench_core::worktree::{
+    WorkerIsolation, create_git_worktree, detect_git_status, finalize_isolation,
+};
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
@@ -1610,7 +1612,9 @@ impl WorkbenchEngine {
             (
                 guard.host.store.clone(),
                 guard.host.store.cwd.clone(),
-                collect_known_models(&guard.host),
+                guard
+                    .host
+                    .collect_known_models(guard.host.kernel_default_provider.as_deref(), &[]),
                 guard.host.agent_state.recent_models.clone(),
                 guard.host.agent_state.model_efforts.clone(),
                 guard
@@ -1833,7 +1837,9 @@ impl WorkbenchEngine {
                 guard.host.models_cache = cache;
             }
             guard.host.refresh_active_draft_defaults();
-            collect_known_models(&guard.host)
+            guard
+                .host
+                .collect_known_models(guard.host.kernel_default_provider.as_deref(), &[])
         };
         self.host_gen.fetch_add(1, Ordering::AcqRel);
         self.emit(ServerEvent::HostChanged);
@@ -5101,49 +5107,6 @@ fn seed_acp_capabilities_from_cache(sess: &mut SessionRuntime, cache: &ModelsCac
     }
 }
 
-fn collect_known_models(host: &WorkbenchHost) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push = |s: String| {
-        if !s.is_empty() && seen.insert(s.to_ascii_lowercase()) {
-            out.push(s);
-        }
-    };
-    if let Some(ref dm) = host.kernel_default_model {
-        let m = dm.trim();
-        if !m.is_empty() && m != "default" {
-            push(format_provider_model(
-                host.kernel_default_provider.as_deref(),
-                m,
-            ));
-        }
-    }
-    for cp in &host.configured_providers {
-        for m in &cp.models {
-            push(format_provider_model(Some(&cp.name), m));
-        }
-    }
-    for (prov, entries) in &host.models_file.models {
-        for m in entries.keys() {
-            push(format_provider_model(Some(prov), m));
-        }
-    }
-    for raw in &host.agent_state.recent_models {
-        let r = raw.trim();
-        if !r.is_empty() && !r.starts_with("acp:") {
-            push(r.to_owned());
-        }
-    }
-    for cp in &host.configured_providers {
-        if let Some(models) = host.models_cache.providers.get(&cp.name) {
-            for m in models {
-                push(format_provider_model(Some(&cp.name), &m.id));
-            }
-        }
-    }
-    out
-}
-
 fn truncate_line(s: &str, max_chars: usize) -> String {
     let single = s
         .lines()
@@ -5163,27 +5126,6 @@ fn truncate_line(s: &str, max_chars: usize) -> String {
 
 fn detect_hostname() -> String {
     workbench_core::platform::detect_hostname()
-}
-
-fn detect_git_status(cwd: &Path) -> (Option<String>, bool) {
-    let branch = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let dirty = branch.is_some()
-        && Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(cwd)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| !o.stdout.is_empty());
-    (branch, dirty)
 }
 
 fn collect_git_diff(cwd: &Path) -> DiffResponse {

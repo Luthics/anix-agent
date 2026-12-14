@@ -640,19 +640,6 @@ pub(super) fn has_active_waiter(
 pub(super) fn create_managed_worktree(
     base_cwd: &std::path::Path,
 ) -> Result<(PathBuf, String, PathBuf), String> {
-    let top = std::process::Command::new("git")
-        .arg("-C")
-        .arg(base_cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|e| format!("failed checking git repository: {e}"))?;
-    if !top.status.success() {
-        return Err(
-            "`workspace: worktree` requires a git repository (use `readonly` for non-git directories)"
-                .to_owned(),
-        );
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -663,22 +650,9 @@ pub(super) fn create_managed_worktree(
         .join("anix")
         .join("worktrees")
         .join(format!("sub-{short}"));
-    if let Some(parent) = wt_dir.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let branch = format!("anix/sub-{short}");
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&wt_dir)
-        .arg("HEAD")
-        .output()
-        .map_err(|e| format!("failed spawning `git worktree add`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`git worktree add` failed: {}", stderr.trim()));
-    }
+    let repo_root =
+        workbench_core::worktree::create_named_git_worktree(base_cwd, &wt_dir, &branch)?;
     Ok((wt_dir, branch, repo_root))
 }
 

@@ -26,7 +26,7 @@ import {
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import { fmtBytes, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
 import { parseStructuredArgs } from '../lib/toolArgs';
@@ -242,12 +242,6 @@ const ProcessGroupRow = memo(function ProcessGroupRow({
   );
 });
 
-function fmtByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function CopyIconButton({ text, title = 'Copy' }: { text: string; title?: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -354,7 +348,7 @@ const ReasoningRow = memo(function ReasoningRow({
               }}
             >
               <Loader2 size={12} className="anix-spin" />
-              <span>Loading full reasoning ({fmtByteSize(omittedBytes ?? 0)})…</span>
+              <span>Loading full reasoning ({fmtBytes(omittedBytes ?? 0)})…</span>
             </div>
           )}
         </div>
@@ -628,7 +622,7 @@ const ToolCallRow = memo(function ToolCallRow({
               }}
             >
               <Loader2 size={12} className="anix-spin" />
-              <span>Loading full output ({fmtByteSize(item.omitted_bytes ?? 0)})…</span>
+              <span>Loading full output ({fmtBytes(item.omitted_bytes ?? 0)})…</span>
             </div>
           )}
         </div>

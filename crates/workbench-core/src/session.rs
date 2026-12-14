@@ -638,7 +638,7 @@ impl SessionStore {
             return self.ensure_default_agent();
         };
 
-        let expanded = expand_tilde(raw, &self.home_dir);
+        let expanded = workbench_proto::expand_tilde(raw, &self.home_dir);
         if expanded.is_file() {
             return Ok(crate::platform::canonicalize_display(&expanded));
         }
@@ -2187,10 +2187,6 @@ pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
 
 pub fn is_executable(path: &Path) -> bool {
     crate::platform::is_executable(path)
-}
-
-fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {
-    workbench_proto::expand_tilde(raw, home_dir)
 }
 
 fn compute_project_slug(cwd: &Path) -> String {

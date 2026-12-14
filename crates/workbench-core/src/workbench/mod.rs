@@ -9,13 +9,15 @@ pub mod elicitation;
 pub mod runtime;
 pub mod timeline;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use crate::approve::ApprovalServer;
 use crate::config::{AgentConfig, AgentState};
 use crate::models::{ModelsCacheFile, ModelsFile, query_anix_models, resolve_context_window};
-use crate::session::{ConfiguredProvider, SessionStore};
+use crate::session::{
+    ConfiguredProvider, SessionStore, format_provider_model, parse_provider_model_spec,
+};
 use crate::worker::WorkerSpec;
 
 pub use approval::{
@@ -370,6 +372,100 @@ impl WorkbenchHost {
             host_web_sock: self.host_web_sock.clone(),
             is_delegated: sess.meta.parent_session_id.is_some() || sess.meta.delegated_by.is_some(),
         }
+    }
+
+    /// Collect deduplicated canonical `provider/model` candidates across kernel defaults,
+    /// configured providers, `models.toml`, recent state history, and live model cache.
+    pub fn collect_known_models(
+        &self,
+        active_provider: Option<&str>,
+        extra_leading: &[String],
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |spec: String| {
+            let t = spec.trim();
+            if !t.is_empty() && t != "default" && t != "-" && seen.insert(t.to_ascii_lowercase()) {
+                out.push(t.to_owned());
+            }
+        };
+
+        for item in extra_leading {
+            push_unique(item.clone());
+        }
+        if let Some(ref dm) = self.kernel_default_model {
+            let m = dm.trim();
+            if !m.is_empty() && m != "default" {
+                push_unique(format_provider_model(
+                    self.kernel_default_provider.as_deref(),
+                    m,
+                ));
+            }
+        }
+        for cp in &self.configured_providers {
+            for m in &cp.models {
+                push_unique(format_provider_model(Some(&cp.name), m));
+            }
+        }
+        for (prov, entries) in &self.models_file.models {
+            for m in entries.keys() {
+                push_unique(format_provider_model(Some(prov), m));
+            }
+        }
+        for raw in &self.agent_state.recent_models {
+            let r = raw.trim();
+            if r.is_empty() || r == "default" || r == "-" || r.starts_with("acp:") {
+                continue;
+            }
+            if !r.contains('/') {
+                let (p, m) =
+                    parse_provider_model_spec(r, &self.configured_providers, active_provider);
+                push_unique(format_provider_model(p.as_deref(), &m));
+            } else {
+                let (head, _) = r.split_once('/').unwrap_or(("", r));
+                let head_is_known = self
+                    .configured_providers
+                    .iter()
+                    .any(|cp| cp.name.eq_ignore_ascii_case(head))
+                    || active_provider.is_some_and(|ap| ap.eq_ignore_ascii_case(head))
+                    || matches!(
+                        head.to_ascii_lowercase().as_str(),
+                        "openai-responses" | "openai-compat" | "anthropic"
+                    );
+                if head_is_known {
+                    let (p, m) =
+                        parse_provider_model_spec(r, &self.configured_providers, active_provider);
+                    push_unique(format_provider_model(p.as_deref(), &m));
+                } else {
+                    let owners: Vec<&ConfiguredProvider> = self
+                        .configured_providers
+                        .iter()
+                        .filter(|cp| cp.models.iter().any(|m| m == r))
+                        .collect();
+                    if owners.len() == 1 {
+                        push_unique(format_provider_model(Some(&owners[0].name), r));
+                    } else {
+                        push_unique(r.to_owned());
+                    }
+                }
+            }
+        }
+        for cp in &self.configured_providers {
+            if let Some(models) = self.models_cache.providers.get(&cp.name) {
+                for m in models {
+                    push_unique(format_provider_model(Some(&cp.name), &m.id));
+                }
+            }
+        }
+        for (prov, models) in &self.models_cache.providers {
+            if self.configured_providers.iter().any(|cp| cp.name == *prov) {
+                continue;
+            }
+            for m in models {
+                push_unique(format_provider_model(Some(prov), &m.id));
+            }
+        }
+        out
     }
 
     /// Gracefully shut down every worker across all open sessions.

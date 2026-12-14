@@ -182,6 +182,17 @@ pub fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// POSIX single-quote a shell argument when it contains characters outside a safe unquoted subset.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
+    {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Decode a `file://` URI into a filesystem path (normalizing `file:///C:/...` on Windows).
 pub fn decode_file_uri(uri: &str) -> Option<String> {
     let rest = uri.trim().strip_prefix("file://")?;

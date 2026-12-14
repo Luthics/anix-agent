@@ -593,9 +593,9 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
     {
         let shell_chain = format!(
             "{} approve-wrap --ipc {} --worker-id {} -- msh",
-            shell_quote(&agent_bin.display().to_string()),
-            shell_quote(&ipc.display().to_string()),
-            shell_quote(params.child_id)
+            workbench_proto::shell_quote(&agent_bin.display().to_string()),
+            workbench_proto::shell_quote(&ipc.display().to_string()),
+            workbench_proto::shell_quote(params.child_id)
         );
         cmd.args(["--shell", &shell_chain]);
     } else {
@@ -704,14 +704,4 @@ fn git_diffstat(wt_dir: &Path) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if s.is_empty() { None } else { Some(s) }
-}
-
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
-    {
-        return s.to_owned();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
 }

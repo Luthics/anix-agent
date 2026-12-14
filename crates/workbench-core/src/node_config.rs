@@ -45,7 +45,11 @@ pub fn resolve_anix_config_path(override_path: Option<&Path>) -> PathBuf {
             return PathBuf::from(t).join("anix").join("config.toml");
         }
     }
-    home_dir().join(".config").join("anix").join("config.toml")
+    workbench_proto::discover_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("anix")
+        .join("config.toml")
 }
 
 /// Resolve the local config audit log path (`~/.local/state/anix-agent/config-audit.jsonl`).
@@ -58,18 +62,12 @@ pub fn config_audit_log_path() -> PathBuf {
                 .join("config-audit.jsonl");
         }
     }
-    home_dir()
+    workbench_proto::discover_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("state")
         .join("anix-agent")
         .join("config-audit.jsonl")
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ─────────────────────────────── Wire DTOs (Safe Read Views) ───────────────────────────────
