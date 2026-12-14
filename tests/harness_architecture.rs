@@ -125,7 +125,15 @@ fn monolith_file_size_ratchet_prevents_silent_rebloat() {
     // High-water marks (lines). Lower these ceilings as modules are split/slimmed — never raise
     // without an explicit architectural reason.
     let ceilings: &[(&str, usize)] = &[
-        ("crates/anix-web/src/server.rs", 8_800),
+        ("crates/anix-web/src/server/mod.rs", 800),
+        ("crates/anix-web/src/server/auth.rs", 350),
+        ("crates/anix-web/src/server/sessions.rs", 1_800),
+        ("crates/anix-web/src/server/config.rs", 1_650),
+        ("crates/anix-web/src/server/hive.rs", 1_250),
+        ("crates/anix-web/src/server/fleet_api.rs", 1_000),
+        ("crates/anix-web/src/server/node_proxy.rs", 850),
+        ("crates/anix-web/src/server/files_ws.rs", 750),
+        ("crates/anix-web/src/server/light_node.rs", 600),
         ("crates/workbench-host/src/engine.rs", 5_500),
         (
             "crates/anix-web/web/src/components/SettingsModal.tsx",

@@ -1,0 +1,559 @@
+use super::*;
+
+#[cfg(test)]
+mod light_node_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_describe_filters_internal_caps_and_reads_labels() {
+        let mut labels = BTreeMap::new();
+        labels.insert("os".into(), "espidf".into());
+        labels.insert("arch".into(), "xtensa".into());
+        labels.insert("chip".into(), "esp32s3-n16r8".into());
+        labels.insert("runtime".into(), "anix-esp32-hive".into());
+
+        let topo = anix_hive::TopologySnapshot {
+            ok: true,
+            node_id: "mac".into(),
+            listen: Some("127.0.0.1:19001".into()),
+            advertise: "127.0.0.1:19001".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            uptime_ms: 1000,
+            inflight: 0,
+            dlq_count: 0,
+            workbench_available: true,
+            relay_url: None,
+            relay_connected: true,
+            relays: Vec::new(),
+            capabilities: vec!["spawn.agent".into()],
+            labels: BTreeMap::new(),
+            taints: Vec::new(),
+            seeds: Vec::new(),
+            peers: vec![anix_hive::TopologyPeerView {
+                id: "esp32-s3".into(),
+                endpoint: "anixr://esp32-s3".into(),
+                scheme: "anixr".into(),
+                capabilities: vec![
+                    "esp32s3".into(),
+                    "rgb_led".into(),
+                    "gpio".into(),
+                    "device_info".into(),
+                    "ping.esp32-s3".into(),
+                    "describe.esp32-s3".into(),
+                    "tool.esp32-s3".into(),
+                ],
+                labels,
+                taints: Vec::new(),
+                is_relay: true,
+                dynamic: true,
+                enabled: true,
+                cost_tier: 2,
+                max_concurrency: 4,
+                inflight: 0,
+                ewma_latency_ms: 110.0,
+                successes: 3,
+                failures: 0,
+                pheromones: BTreeMap::new(),
+            }],
+            recent_events: Vec::new(),
+        };
+
+        let (schema, has_describe, has_tool) = build_fallback_node_describe("esp32-s3", &topo);
+        assert!(has_describe);
+        assert!(has_tool);
+        assert_eq!(schema.node_id, "esp32-s3");
+        assert_eq!(schema.os, "espidf");
+        assert_eq!(schema.arch, "xtensa");
+        assert_eq!(schema.runtime, "anix-esp32-hive");
+        assert_eq!(schema.supports_tool_direct, Some(true));
+        assert_eq!(
+            schema.capabilities,
+            vec!["esp32s3", "rgb_led", "gpio", "device_info"]
+        );
+    }
+
+    #[test]
+    fn describe_preserves_flat_and_android_safety_metadata() {
+        let meta = serde_json::json!({
+            "sensitivity": "medium", "side_effect": false, "requires_presence": true,
+            "auto_query": false, "background_allowed": false, "approval": "prompt_owner", "backend":"framework"
+        });
+        for nested in [false, true] {
+            let mut raw = if nested {
+                serde_json::json!({"safety": meta})
+            } else {
+                meta.clone()
+            };
+            raw["name"] = "clipboard_read".into();
+            let action: NodeCapabilityAction = serde_json::from_value(raw).unwrap();
+            let mut result = serde_json::to_value(action).unwrap();
+            let obj = result.as_object_mut().unwrap();
+            for field in ["name", "kind", "description", "parameters"] {
+                obj.remove(field);
+            }
+            assert_eq!(if nested { &result["safety"] } else { &result }, &meta);
+        }
+        let legacy: NodeCapabilityAction = serde_json::from_str(r#"{"name":"rgb_led"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({
+                "name": "rgb_led", "kind": "action", "description": "", "parameters": null
+            })
+        );
+    }
+
+    #[test]
+    fn merge_describe_hydrates_missing_metadata_from_topology() {
+        let raw = r#"{
+            "schema_version": 1,
+            "node_id": "esp32-s3",
+            "kind": "iot",
+            "supports_chat": true,
+            "actions": [
+                {
+                    "name": "rgb_led",
+                    "kind": "action",
+                    "description": "Set onboard RGB LED",
+                    "parameters": {"type": "object", "properties": {"r": {"type": "integer"}}},
+                    "ui": {"widget": "rgb_sliders"}
+                }
+            ]
+        }"#;
+        let parsed: NodeDescribeSchema = serde_json::from_str(raw).unwrap();
+        let mut labels = BTreeMap::new();
+        labels.insert("chip".into(), "esp32s3-n16r8".into());
+        let fallback = NodeDescribeSchema {
+            schema_version: 1,
+            node_id: "esp32-s3".into(),
+            kind: "iot".into(),
+            runtime: "anix-esp32-hive".into(),
+            os: "espidf".into(),
+            arch: "xtensa".into(),
+            supports_chat: true,
+            supports_tool_direct: Some(true),
+            supports_history: None,
+            supports_set_model: None,
+            model: None,
+            dialect: None,
+            models: Vec::new(),
+            labels,
+            capabilities: vec!["rgb_led".into()],
+            actions: Vec::new(),
+        };
+
+        let merged = merge_describe_with_topology(parsed, "esp32-s3", &fallback, true);
+        assert_eq!(merged.runtime, "anix-esp32-hive");
+        assert_eq!(merged.os, "espidf");
+        assert_eq!(
+            merged.labels.get("chip").map(String::as_str),
+            Some("esp32s3-n16r8")
+        );
+        assert_eq!(merged.supports_tool_direct, Some(true));
+        assert_eq!(merged.actions.len(), 1);
+        assert_eq!(
+            merged.actions[0]
+                .ui
+                .as_ref()
+                .and_then(|u| u.widget.as_deref()),
+            Some("rgb_sliders")
+        );
+    }
+
+    #[test]
+    fn resolve_delegated_policy_respects_explicit_parent_and_node_default() {
+        use workbench_proto::ApprovalPolicy;
+
+        // Explicit policy always wins (even on readonly).
+        assert_eq!(
+            resolve_delegated_policy(
+                Some(ApprovalPolicy::Auto),
+                "readonly",
+                Some(ApprovalPolicy::Plan),
+                ApprovalPolicy::Ask
+            ),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(
+                Some(ApprovalPolicy::Plan),
+                "worktree",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Auto
+            ),
+            ApprovalPolicy::Plan
+        );
+
+        // Omitted policy + readonly => Plan.
+        assert_eq!(
+            resolve_delegated_policy(
+                None,
+                "readonly",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Auto
+            ),
+            ApprovalPolicy::Plan
+        );
+
+        // Omitted policy + worktree => inherit parent first, else target node's default_mode (NOT hardcoded Ask).
+        assert_eq!(
+            resolve_delegated_policy(
+                None,
+                "worktree",
+                Some(ApprovalPolicy::Auto),
+                ApprovalPolicy::Ask
+            ),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Auto),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Ask),
+            ApprovalPolicy::Ask
+        );
+
+        // Parser checks (native rejects arbitrary mode IDs; ACP accepts backend-native mode IDs).
+        assert_eq!(parse_delegated_policy(None, true).unwrap(), (None, None));
+        assert_eq!(
+            parse_delegated_policy(Some("  "), true).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("AUTO"), true).unwrap(),
+            (Some(ApprovalPolicy::Auto), None)
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("ask"), true).unwrap(),
+            (Some(ApprovalPolicy::Ask), None)
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("plan"), true).unwrap(),
+            (Some(ApprovalPolicy::Plan), None)
+        );
+        assert!(parse_delegated_policy(Some("agent-full-access"), true).is_err());
+        assert_eq!(
+            parse_delegated_policy(Some("agent-full-access"), false).unwrap(),
+            (Some(ApprovalPolicy::Auto), Some("agent-full-access".into()))
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("workspace-write"), false).unwrap(),
+            (Some(ApprovalPolicy::Ask), Some("workspace-write".into()))
+        );
+        assert_eq!(
+            parse_delegated_policy(Some("read-only"), false).unwrap(),
+            (Some(ApprovalPolicy::Plan), Some("read-only".into()))
+        );
+        assert!(parse_delegated_policy(Some("bad mode; rm -rf /"), false).is_err());
+    }
+
+    #[test]
+    fn gzip_and_ws_compression_roundtrip_and_thresholds() {
+        use std::io::Read as _;
+
+        // Small payloads remain uncompressed text frames.
+        let small = r#"{"type":"timeline_patches","patches":[]}"#.to_owned();
+        assert!(matches!(
+            encode_ws_outgoing(small.clone(), true),
+            Message::Text(_)
+        ));
+        // Large JSON payloads compress into gzip binary frames when `compress == true`.
+        let large = format!(
+            "{{\"type\":\"snapshot\",\"items\":[{}]}}",
+            (0..200)
+                .map(|i| format!(
+                    "{{\"id\":\"t-{i}\",\"kind\":\"tool_call\",\"cmd\":\"cargo test\"}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(large.len() > WS_GZIP_MIN_BYTES);
+        assert!(matches!(
+            encode_ws_outgoing(large.clone(), false),
+            Message::Text(_)
+        ));
+        match encode_ws_outgoing(large.clone(), true) {
+            Message::Binary(bytes) => {
+                assert!(bytes.len() < large.len() / 2);
+                assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+                let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+                let mut out = String::new();
+                dec.read_to_string(&mut out).expect("gunzip ws payload");
+                assert_eq!(out, large);
+            }
+            other => panic!("expected gzip Binary frame, got {other:?}"),
+        }
+
+        // SSE and binary images must never be gzipped; JSON/JS/CSS/HTML should.
+        assert!(!is_compressible_content_type("text/event-stream"));
+        assert!(!is_compressible_content_type("image/png"));
+        assert!(is_compressible_content_type(
+            "application/json; charset=utf-8"
+        ));
+        assert!(is_compressible_content_type("application/javascript"));
+        assert!(is_compressible_content_type("text/css"));
+    }
+
+    #[test]
+    fn query_bool_flags_accept_numeric_and_standard_values() {
+        let q1: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&raw=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("raw=1 must parse");
+        assert_eq!(q1.0.path, "/tmp/a.png");
+        assert_eq!(q1.0.raw, Some(true));
+        assert_eq!(q1.0.download, None);
+
+        let q2: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&raw=true&download=0"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("raw=true&download=0 must parse");
+        assert_eq!(q2.0.raw, Some(true));
+        assert_eq!(q2.0.download, Some(false));
+
+        let q3: Query<ReadFileQuery> = Query::try_from_uri(
+            &"/api/file?path=%2Ftmp%2Fa.png&download=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("download=1 must parse");
+        assert_eq!(q3.0.download, Some(true));
+
+        let q4: Query<FleetLatestQuery> =
+            Query::try_from_uri(&"/api/fleet/latest?refresh=1".parse::<Uri>().unwrap())
+                .expect("refresh=1 must parse");
+        assert_eq!(q4.0.refresh, Some(true));
+
+        let q5: Query<FleetMatrixQuery> =
+            Query::try_from_uri(&"/api/fleet/matrix?refresh_latest=1".parse::<Uri>().unwrap())
+                .expect("refresh_latest=1 must parse");
+        assert_eq!(q5.0.refresh_latest, Some(true));
+
+        let q6: Query<NodeDescribeQuery> = Query::try_from_uri(
+            &"/api/hive/nodes/n1/describe?force=1"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("force=1 must parse");
+        assert_eq!(q6.0.force, Some(true));
+
+        let q7: Query<NotificationsQuery> =
+            Query::try_from_uri(&"/api/hive/notifications?unread=1".parse::<Uri>().unwrap())
+                .expect("unread=1 must parse");
+        assert_eq!(q7.0.unread, Some(true));
+
+        let q8: Query<UsageStatsQuery> = Query::try_from_uri(
+            &"/api/usage/stats?include_external=0"
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .expect("include_external=0 must parse");
+        assert_eq!(q8.0.include_external, Some(false));
+    }
+
+    #[test]
+    fn resolve_delegated_parent_never_chains_sibling_subagents_and_matches_ancestor_cwd() {
+        let mk =
+            |id: &str, cwd: &str, busy: bool, parent: Option<&str>, delegated_by: Option<&str>| {
+                workbench_proto::SessionListItem {
+                    id: id.to_owned(),
+                    title: id.to_owned(),
+                    cwd: cwd.to_owned(),
+                    is_current_project: false,
+                    created_at: "2026-12-13T00:00:00Z".to_owned(),
+                    updated_at: "2026-12-13T00:00:00Z".to_owned(),
+                    model: None,
+                    provider: None,
+                    acp_profile: Some("codex".to_owned()),
+                    acp_session_id: None,
+                    import_source: None,
+                    parent_session_id: parent.map(str::to_owned),
+                    parent_node: None,
+                    delegated_by: delegated_by.map(str::to_owned),
+                    workspace_mode: None,
+                    worktree_branch: None,
+                    worktree_repo_root: None,
+                    turn_count: 1,
+                    is_open: true,
+                    is_busy: busy,
+                    has_pending_approval: false,
+                    has_pending_elicitation: false,
+                    has_unread: false,
+                    last_preview: None,
+                    active_activity: None,
+                }
+            };
+
+        // Sibling readonly subagent W1 is newest and busy in the same cwd,
+        // while root session ai-dj-neon is older and busy: W2 must attach to ai-dj-neon, NOT W1!
+        let sessions = vec![
+            mk(
+                "s-w1",
+                "/proj/ai-dj",
+                true,
+                Some("s-root"),
+                Some("mcp:anix"),
+            ),
+            mk("s-root", "/proj/ai-dj", true, None, None),
+            mk("s-other", "/proj/spark", true, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/proj/ai-dj")),
+                &sessions
+            )
+            .as_deref(),
+            Some("s-root")
+        );
+
+        // Explicit child parent normalizes all the way up to the top-level root (flattens staircase).
+        let chain = vec![
+            mk("s-w2", "/proj/ai-dj", false, Some("s-w1"), Some("mcp:anix")),
+            mk(
+                "s-w1",
+                "/proj/ai-dj",
+                false,
+                Some("s-root"),
+                Some("mcp:anix"),
+            ),
+            mk("s-root", "/proj/ai-dj", false, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(Some("s-w2"), None, &chain).as_deref(),
+            Some("s-root")
+        );
+
+        // Ancestor cwd match: orchestrator in `/works/anix` delegates into `/works/anix/anix-tui`
+        // while a sibling readonly subagent is already busy in `/works/anix/anix-tui`.
+        let ancestor_cases = vec![
+            mk(
+                "s-a22",
+                "/works/anix/anix-tui",
+                true,
+                None,
+                Some("mcp:anix"),
+            ),
+            mk("s-orch", "/works/anix", true, None, None),
+            mk("s-spark", "/works/spark", true, None, None),
+        ];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/works/anix/anix-tui")),
+                &ancestor_cases
+            )
+            .as_deref(),
+            Some("s-orch")
+        );
+
+        // If only delegated sessions are busy (e.g. external IDE delegated), do NOT attach to a delegated sibling.
+        let external_only = vec![mk(
+            "s-a22",
+            "/works/anix/anix-tui",
+            true,
+            None,
+            Some("mcp:anix"),
+        )];
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/works/anix/anix-tui")),
+                &external_only
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn delegated_parent_wakeup_helpers_approval_parsing_and_waiter_guard() {
+        let req_allow = ApproveSessionApiRequest {
+            approval_id: "apr-1".into(),
+            action: "allow_always_session".into(),
+            reason: None,
+            cmd: None,
+        };
+        assert_eq!(
+            parse_approval_decision(&req_allow).unwrap(),
+            workbench_proto::ApprovalDecision::AllowAlwaysSession
+        );
+
+        let req_deny = ApproveSessionApiRequest {
+            approval_id: "apr-2".into(),
+            action: "deny".into(),
+            reason: Some("do not touch Disk 0".into()),
+            cmd: None,
+        };
+        assert_eq!(
+            parse_approval_decision(&req_deny).unwrap(),
+            workbench_proto::ApprovalDecision::Deny {
+                reason: Some("do not touch Disk 0".into()),
+            }
+        );
+
+        let req_bad_edit = ApproveSessionApiRequest {
+            approval_id: "apr-3".into(),
+            action: "edit".into(),
+            reason: None,
+            cmd: None,
+        };
+        assert!(parse_approval_decision(&req_bad_edit).is_err());
+
+        let prompt = build_delegated_prompt(
+            "Build VM",
+            "readonly",
+            workbench_proto::ApprovalPolicy::Auto,
+            std::path::Path::new("/tmp/vms"),
+            Some("s-parent"),
+            Some("luthicszhao-mb3"),
+            &[],
+        );
+        assert!(prompt.contains("parent_session: luthicszhao-mb3:s-parent"));
+        assert!(prompt.contains("orchestrator agent, not a human user"));
+
+        let apr = workbench_proto::ApprovalSummary {
+            approval_id: "apr-42".into(),
+            session_id: "s-child".into(),
+            worker_id: "main".into(),
+            cmd: "rm -rf /tmp/foo".into(),
+            cwd: "/tmp".into(),
+            always_allow_bin: None,
+            remote: false,
+        };
+        let apr_msg = format_parent_approval_wakeup("luthics-yii:s-child", "Phase 1", &apr);
+        assert!(apr_msg.contains("approval_id: apr-42"));
+        assert!(apr_msg.contains("approve(id=\"luthics-yii:s-child\", approval_id=\"apr-42\""));
+
+        let done_msg = format_parent_completion_wakeup(
+            "luthics-yii:s-child",
+            &serde_json::json!({
+                "title": "Phase 1",
+                "status": "done",
+                "turns": 3,
+                "summary": "Can I write VM files under D:\\VMs?",
+            }),
+        );
+        assert!(done_msg.contains("child_id: luthics-yii:s-child"));
+        assert!(done_msg.contains("Can I write VM files under D:\\VMs?"));
+        assert!(done_msg.contains("send(id=\"luthics-yii:s-child\""));
+
+        let waiters: Arc<StdMutex<HashMap<String, usize>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        assert!(!has_active_waiter(&waiters, "s-child"));
+        {
+            let _g1 = WaiterGuard::enter(&waiters, "s-child");
+            assert!(has_active_waiter(&waiters, "s-child"));
+            {
+                let _g2 = WaiterGuard::enter(&waiters, "s-child");
+                assert!(has_active_waiter(&waiters, "s-child"));
+            }
+            assert!(has_active_waiter(&waiters, "s-child"));
+        }
+        assert!(!has_active_waiter(&waiters, "s-child"));
+    }
+}
