@@ -301,3 +301,74 @@ fn parse_csv(raw: &str) -> Vec<String> {
         .map(ToString::to_string)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn logical_target_parses_all_schemes_and_rejects_malformed() {
+        assert_eq!(
+            LogicalTarget::parse("peer://mac-1").unwrap(),
+            LogicalTarget::Peer("mac-1".into())
+        );
+        assert_eq!(
+            LogicalTarget::parse("CAP://Code.Review?os=macos").unwrap(),
+            LogicalTarget::Capability("code.review?os=macos".into())
+        );
+        assert_eq!(
+            LogicalTarget::parse("cap://code.review?os=macos")
+                .unwrap()
+                .pheromone_key(),
+            "code.review"
+        );
+        assert_eq!(
+            LogicalTarget::parse("swarm://ci-alerts").unwrap(),
+            LogicalTarget::Swarm("ci-alerts".into())
+        );
+
+        assert!(LogicalTarget::parse("http://bad").is_err());
+        assert!(LogicalTarget::parse("peer://").is_err());
+        assert!(LogicalTarget::parse("missing-scheme").is_err());
+    }
+
+    #[test]
+    fn routing_headers_roundtrip_and_clamp_hop_limit() {
+        let mut h = MaildirHeaders::default();
+        h.extra.insert(KEY_TO.into(), "cap://exec.linux".into());
+        h.extra.insert(KEY_HOP_LIMIT.into(), "99".into());
+        h.extra
+            .insert(KEY_ROUTE_PATH.into(), "node-a, node-b".into());
+        h.extra.insert(KEY_EXCLUDE.into(), "bad-node".into());
+        h.extra.insert(KEY_ATTEMPT.into(), "2".into());
+        h.extra.insert(KEY_TRACE_ID.into(), "tr-1".into());
+        h.extra.insert(KEY_IDEMPOTENCY_KEY.into(), "idem-1".into());
+
+        let parsed = RoutingMeta::from_headers(&h).expect("parse RoutingMeta");
+        assert_eq!(parsed.hop_limit, MAX_HOP_LIMIT);
+        assert_eq!(parsed.route_path, vec!["node-a", "node-b"]);
+        assert_eq!(parsed.exclude, vec!["bad-node"]);
+        assert_eq!(parsed.attempt, 2);
+
+        let mut h2 = MaildirHeaders::default();
+        parsed.write_to_headers(&mut h2);
+        let reparsed = RoutingMeta::from_headers(&h2).expect("reparse RoutingMeta");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn message_kind_defaults_to_request_and_parses_variants() {
+        let mut h = MaildirHeaders::default();
+        assert_eq!(MessageKind::from_headers(&h), MessageKind::Request);
+        for (raw, expected) in [
+            ("reply", MessageKind::Reply),
+            ("PROGRESS", MessageKind::Progress),
+            ("cancel", MessageKind::Cancel),
+            ("unknown", MessageKind::Request),
+        ] {
+            h.extra.insert(KEY_MSG_KIND.into(), raw.into());
+            assert_eq!(MessageKind::from_headers(&h), expected);
+        }
+    }
+}

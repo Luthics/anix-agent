@@ -35,7 +35,10 @@ pub fn claim_new(dir: &Path) -> io::Result<Vec<ClaimedMessage>> {
         .filter_map(|e| {
             let path = e.path();
             if path.is_file() {
-                e.file_name().into_string().ok()
+                e.file_name()
+                    .into_string()
+                    .ok()
+                    .filter(|name| !name.starts_with('.'))
             } else {
                 None
             }
@@ -416,5 +419,56 @@ impl Drop for MultiDirWatcher {
             libc::close(self.wake_rd);
             libc::close(self.wake_wr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deliver_claim_fifo_and_archive_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ax-hive-md-{}", Uuid::new_v4().simple()));
+        let env1 = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("node-a".into()),
+                message_id: Some("m-1".into()),
+                ..Default::default()
+            },
+            body: "first payload".into(),
+        };
+        let env2 = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("node-b".into()),
+                message_id: Some("m-2".into()),
+                ..Default::default()
+            },
+            body: "second payload".into(),
+        };
+
+        let f1 = deliver_maildir(&dir, &env1).expect("deliver 1");
+        let f2 = deliver_maildir(&dir, &env2).expect("deliver 2");
+        // Hidden files must be ignored by claim_new.
+        fs::write(dir.join("new").join(".hidden"), b"ignore").unwrap();
+        // Corrupt non-UTF8 file must be quarantined to done/ rather than stalling the inbox.
+        fs::write(dir.join("new").join("zzz-corrupt.msg"), [0xFF, 0xFE, 0x00]).unwrap();
+
+        let claimed = claim_new(&dir).expect("claim_new");
+        assert_eq!(claimed.len(), 2);
+        assert_eq!(claimed[0].filename, f1);
+        assert_eq!(claimed[0].envelope.body, "first payload");
+        assert_eq!(claimed[1].filename, f2);
+        assert_eq!(claimed[1].envelope.body, "second payload");
+        assert!(dir.join("done").join("zzz-corrupt.msg").is_file());
+
+        archive_done(&dir, &f1);
+        assert!(dir.join("done").join(&f1).is_file());
+        assert!(!dir.join("cur").join(&f1).exists());
+
+        // Missing reply directory returns Ok(false) without panicking.
+        let missing = dir.join("nonexistent-reply-dir");
+        assert!(!deliver_reply(&missing, "m-1", "n1", 0, "ok").expect("deliver_reply missing"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

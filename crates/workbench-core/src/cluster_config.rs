@@ -1108,4 +1108,47 @@ mod tests {
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&dst_root);
     }
+
+    #[test]
+    fn agent_filename_validation_models_toml_guard_and_sync_policy_normalize() {
+        assert_eq!(
+            validate_agent_filename("code-helper.agent").unwrap(),
+            "code-helper.agent"
+        );
+        assert!(validate_agent_filename("review").is_err());
+        assert!(validate_agent_filename("../escape.agent").is_err());
+        assert!(validate_agent_filename("sub/dir.agent").is_err());
+        assert!(validate_agent_filename("").is_err());
+
+        let root = std::env::temp_dir().join(format!("ax-ccfg-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let models_toml = root.join("models.toml");
+        write_models_toml_validated(&models_toml, "version = 1\n").expect("valid models.toml");
+        // Invalid TOML must fail without clobbering the previous valid file.
+        assert!(write_models_toml_validated(&models_toml, "[[[broken toml").is_err());
+        assert_eq!(fs::read_to_string(&models_toml).unwrap(), "version = 1\n");
+
+        let agents_dir = root.join("agents");
+        let saved =
+            save_agent_file(&agents_dir, "audit.agent", "system prompt").expect("save agent");
+        assert_eq!(saved, "audit.agent");
+        assert!(delete_agent_file(&agents_dir, "audit.agent").expect("delete agent"));
+        assert!(!delete_agent_file(&agents_dir, "audit.agent").expect("idempotent delete"));
+
+        let mut pol = NodeSyncPolicy {
+            pinned_providers: vec![" openai ".into(), "openai".into(), "".into()],
+            pinned_agents: vec![
+                "../evil.agent".into(),
+                "no-ext".into(),
+                "review.agent".into(),
+                "review.agent".into(),
+            ],
+            ..Default::default()
+        };
+        pol.normalize();
+        assert_eq!(pol.pinned_providers, vec!["openai"]);
+        assert_eq!(pol.pinned_agents, vec!["review.agent"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

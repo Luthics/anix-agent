@@ -282,3 +282,103 @@ impl NotificationStore {
         removed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_auth::NodeRole;
+
+    fn temp_store_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ax-notify-{tag}-{}.json", Uuid::new_v4().simple()))
+    }
+
+    #[test]
+    fn parse_body_supports_json_defaults_and_plain_text() {
+        let j =
+            NotifyPayload::parse_body(r#"{"title":"Alert","body":"disk 95%","severity":"warn"}"#);
+        assert_eq!(j.title, "Alert");
+        assert_eq!(j.body, "disk 95%");
+        assert_eq!(j.severity, "warn");
+
+        let j_min = NotifyPayload::parse_body(r#"{"body":"first line\nsecond line"}"#);
+        assert_eq!(j_min.title, "first line");
+        assert_eq!(j_min.severity, "info");
+
+        let plain = NotifyPayload::parse_body("Build finished\nAll green");
+        assert_eq!(plain.title, "Build finished");
+        assert_eq!(plain.body, "Build finished\nAll green");
+        assert_eq!(plain.severity, "info");
+    }
+
+    #[test]
+    fn from_caller_stamps_cryptographic_provenance_and_untrusted_tags() {
+        let local = NotificationRecord::from_caller(
+            &VerifiedCaller::LocalAdmin,
+            NotifyPayload::parse_body("local note"),
+        );
+        assert_eq!(local.trust, "local");
+        assert_eq!(local.from_role, "local_admin");
+
+        let debug_peer = VerifiedCaller::RemoteNode {
+            node_id: "feishu-bot".into(),
+            key_fp: "deadbeef".into(),
+            cert_serial: 1,
+            role: NodeRole::Worker,
+            tags: vec!["debug".into()],
+        };
+        let rec = NotificationRecord::from_caller(
+            &debug_peer,
+            NotifyPayload {
+                title: "Report".into(),
+                body: "details".into(),
+                severity: "ERROR".into(),
+            },
+        );
+        assert_eq!(rec.from_node, "feishu-bot");
+        assert_eq!(rec.trust, "untrusted_report");
+        assert_eq!(rec.severity, "error");
+        assert!(!rec.read);
+    }
+
+    #[test]
+    fn notification_store_persists_reloads_acks_deletes_and_caps_capacity() {
+        let path = temp_store_path("lifecycle");
+        let store = NotificationStore::open(Some(path.clone()));
+        let r1 = store.push(NotificationRecord::from_caller(
+            &VerifiedCaller::LocalAdmin,
+            NotifyPayload::parse_body("first"),
+        ));
+        let r2 = store.push(NotificationRecord::from_caller(
+            &VerifiedCaller::LocalAdmin,
+            NotifyPayload::parse_body("second"),
+        ));
+        assert_eq!(store.unread_count(), 2);
+
+        // Fresh handle reloads from disk cleanly.
+        let reloaded = NotificationStore::open(Some(path.clone()));
+        assert_eq!(reloaded.list(false).len(), 2);
+        assert_eq!(reloaded.list(false)[0].id, r2.id);
+
+        assert_eq!(reloaded.ack(&r1.id), 1);
+        assert_eq!(reloaded.ack(&r1.id), 0); // idempotent
+        assert_eq!(reloaded.unread_count(), 1);
+        assert_eq!(reloaded.ack("all"), 1);
+        assert_eq!(reloaded.unread_count(), 0);
+
+        assert_eq!(reloaded.delete(&r1.id), 1);
+        assert_eq!(reloaded.list(false).len(), 1);
+        assert_eq!(reloaded.delete("all"), 1);
+        assert!(reloaded.list(false).is_empty());
+
+        // Enforce MAX_NOTIFICATIONS cap.
+        for i in 0..(MAX_NOTIFICATIONS + 15) {
+            store.push(NotificationRecord::from_caller(
+                &VerifiedCaller::LocalAdmin,
+                NotifyPayload::parse_body(&format!("msg-{i}")),
+            ));
+        }
+        assert_eq!(store.list(false).len(), MAX_NOTIFICATIONS);
+
+        let _ = fs::remove_file(&path);
+    }
+}

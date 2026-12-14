@@ -54,7 +54,7 @@ fn layer3_4_forbids_embedded_llm_http_clients_and_keeps_proto_pure() {
         }
     }
 
-    const FORBIDDEN_HTTP_CLIENTS: &[&str] = &["reqwest", "ureq", "isahc", "surf"];
+    const FORBIDDEN_HTTP_CLIENTS: &[&str] = &["reqwest", "ureq", "isahc", "surf", "time"];
     for manifest in &manifests {
         let raw = fs::read_to_string(manifest).expect("read Cargo.toml");
         for dep in FORBIDDEN_HTTP_CLIENTS {
@@ -65,7 +65,8 @@ fn layer3_4_forbids_embedded_llm_http_clients_and_keeps_proto_pure() {
                 }
                 assert!(
                     !t.starts_with(&format!("{dep} =")) && !t.starts_with(&format!("{dep}.")),
-                    "Layer 3-4 violation: `{}` must not depend on `{dep}` (all LLM HTTP belongs in Layer 1 `anix`)",
+                    "Workspace dependency guardrail violation: `{}` must not depend on `{dep}` \
+                     (LLM HTTP belongs in Layer 1 `anix`; RFC 3339 time lives in `workbench_proto::time`)",
                     manifest.display()
                 );
             }
@@ -156,6 +157,12 @@ fn single_source_for_local_ipc_shell_quote_and_title_cleanup() {
                 "Duplicated shell_quote helper in `{rel}` — use `workbench_proto::shell_quote`"
             );
         }
+        if rel != "crates/workbench-proto/src/time.rs" {
+            assert!(
+                !body.contains("fn days_from_civil(") && !body.contains("fn civil_from_days("),
+                "Duplicated civil calendar arithmetic in `{rel}` — use `workbench_proto::time`"
+            );
+        }
     }
 
     let web_src = root.join("crates/anix-web/web/src");
@@ -167,14 +174,26 @@ fn single_source_for_local_ipc_shell_quote_and_title_cleanup() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == "lib/format.ts" {
-            continue;
-        }
         let body = fs::read_to_string(&file).expect("read ts/tsx file");
-        assert!(
-            !body.contains(".replace(/^\\[acp:[^\\]]+\\]"),
-            "Duplicated ACP title prefix regex in `web/src/{rel}` — import `cleanSessionTitle` from `lib/format.ts`"
-        );
+        if rel != "lib/format.ts" {
+            assert!(
+                !body.contains(".replace(/^\\[acp:[^\\]]+\\]"),
+                "Duplicated ACP title prefix regex in `web/src/{rel}` — import `cleanSessionTitle` from `lib/format.ts`"
+            );
+            assert!(
+                !body.contains("function fmtBytes(")
+                    && !body.contains("function formatBytes(")
+                    && !body.contains("function fmtByteSize(")
+                    && !body.contains("function fmtSize("),
+                "Duplicated byte-size formatter in `web/src/{rel}` — import `fmtBytes` from `lib/format.ts`"
+            );
+        }
+        if rel != "lib/clipboard.ts" {
+            assert!(
+                !body.contains("navigator.clipboard.writeText"),
+                "Raw `navigator.clipboard.writeText` in `web/src/{rel}` crashes on non-HTTPS LAN — import `copyTextToClipboard` from `lib/clipboard.ts`"
+            );
+        }
     }
 }
 
@@ -187,7 +206,7 @@ fn monolith_file_size_ratchet_prevents_silent_rebloat() {
         ("crates/anix-web/src/server/mod.rs", 800),
         ("crates/anix-web/src/server/auth.rs", 350),
         ("crates/anix-web/src/server/sessions.rs", 1_720),
-        ("crates/anix-web/src/server/config.rs", 1_650),
+        ("crates/anix-web/src/server/config.rs", 1_420),
         ("crates/anix-web/src/server/hive.rs", 1_250),
         ("crates/anix-web/src/server/fleet_api.rs", 1_000),
         ("crates/anix-web/src/server/node_proxy.rs", 850),
@@ -195,16 +214,17 @@ fn monolith_file_size_ratchet_prevents_silent_rebloat() {
         ("crates/anix-web/src/server/light_node.rs", 600),
         ("crates/anix-web/src/lib.rs", 2_300),
         ("crates/anix-hive/src/cli.rs", 3_060),
-        ("crates/workbench-host/src/engine.rs", 5_400),
+        ("crates/anix-hive/src/mesh_http.rs", 2_630),
+        ("crates/workbench-host/src/engine.rs", 5_360),
         (
             "crates/anix-web/web/src/components/SettingsModal.tsx",
-            2_950,
+            2_910,
         ),
-        ("crates/anix-web/web/src/components/Composer.tsx", 2_200),
+        ("crates/anix-web/web/src/components/Composer.tsx", 2_150),
         ("crates/anix-acp/src/supervisor.rs", 720),
         ("crates/anix-acp/src/mcp.rs", 1_000),
-        ("crates/anix-web/src/service.rs", 2_320),
-        ("crates/workbench-core/src/pricing.rs", 620),
+        ("crates/anix-web/src/service.rs", 2_100),
+        ("crates/workbench-core/src/pricing.rs", 580),
         ("src/statusbar.rs", 930),
         ("src/update.rs", 820),
     ];

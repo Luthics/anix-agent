@@ -504,4 +504,55 @@ mod tests {
             (2026, 12, 15)
         );
     }
+
+    #[test]
+    fn validates_bad_rates_overlapping_tiers_and_currency_edge_cases() {
+        let neg = ModelPrice {
+            input: Some(-1.0),
+            ..Default::default()
+        };
+        assert!(neg.validate().is_err());
+
+        let nan = ModelPrice {
+            output: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(nan.validate().is_err());
+
+        // Negative or non-finite tier rates are also rejected.
+        let bad_tier_rate = ModelPrice {
+            tiers: vec![PriceTier {
+                max_input: Some(64_000),
+                input: Some(-0.5),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(bad_tier_rate.validate().is_err());
+
+        let inf_tier_rate = ModelPrice {
+            tiers: vec![PriceTier {
+                max_input: Some(64_000),
+                output: Some(f64::INFINITY),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(inf_tier_rate.validate().is_err());
+
+        // Currency conversion: same-currency identity, unknown currency returns None, zero FX rejected.
+        let fx = BTreeMap::from([("CNY".to_owned(), 7.2), ("BAD".to_owned(), 0.0)]);
+        assert_eq!(
+            convert_currency(5.0, "USD", "USD", &fx, &BTreeMap::new()),
+            Some((5.0, false))
+        );
+        assert_eq!(
+            convert_currency(5.0, "ZZZ", "USD", &fx, &BTreeMap::new()),
+            None
+        );
+        assert_eq!(
+            convert_currency(5.0, "BAD", "USD", &fx, &BTreeMap::new()),
+            None
+        );
+    }
 }

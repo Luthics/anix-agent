@@ -1063,4 +1063,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn secret_masking_validators_and_audit_log_enforce_safety() {
+        // Empty secrets return None; short secrets (< 8 chars) never expose plaintext characters.
+        assert_eq!(mask_secret_hint("   "), None);
+        assert_eq!(mask_secret_hint("abc").as_deref(), Some("••••"));
+        assert_eq!(mask_secret_hint("1234567").as_deref(), Some("••••"));
+        let hint = mask_secret_hint("sk-1234567890abcdef").expect("non-empty hint");
+        assert_eq!(hint, "•••cdef");
+        assert!(!hint.contains("sk-"));
+        assert!(!hint.contains("567890"));
+
+        assert!(validate_provider_name("openai-responses").is_ok());
+        assert!(validate_provider_name("bad name").is_err());
+        assert!(validate_provider_name("").is_err());
+        assert!(validate_provider_bin("anix-provider-openai").is_ok());
+        assert!(validate_provider_bin("../evil").is_err());
+        assert!(validate_provider_bin("/usr/bin/sh").is_err());
+        assert!(validate_http_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("https://evil.com\r\nX-Inject: 1").is_err());
+        assert!(validate_env_name("OPENAI_API_KEY").is_ok());
+        assert!(validate_env_name("BAD-ENV").is_err());
+        assert!(validate_env_name("").is_err());
+
+        // Audit log tolerates corrupt lines and respects limit (newest first).
+        let dir = temp_path("audit");
+        let log_path = dir.join("audit.jsonl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&log_path, "corrupt-not-json\n").unwrap();
+        append_config_audit_at(&log_path, "local:web", "providers", "first").unwrap();
+        append_config_audit_at(&log_path, "admin@mac", "hive", "second").unwrap();
+        append_config_audit_at(&log_path, "local:web", "agent", "third").unwrap();
+
+        let recent = read_recent_config_audit_at(&log_path, 2);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].summary, "third");
+        assert_eq!(recent[1].summary, "second");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

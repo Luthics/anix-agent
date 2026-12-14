@@ -480,3 +480,398 @@ fn server_source_helper_finds_files() {
         manifest_dir.join("src/server.rs").is_file() || manifest_dir.join("src/server").is_dir()
     );
 }
+
+#[tokio::test]
+async fn anti_spoofing_blocks_forged_verified_caller_on_daemon_only_config_endpoints() {
+    let harness = IsolatedHarness::new();
+    // Simulate a browser-facing server (`local_ipc = false`, `auth_required = false` so the
+    // request reaches the handler itself, proving the handler independently rejects spoofed headers).
+    let app = build_router(harness.state(false, false));
+
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/config/internal/export",
+            Body::from(r#"{"sections":{},"next_rev":1}"#),
+        ),
+        (Method::GET, "/api/config/cluster/bundle", Body::empty()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("x-anix-verified-caller", "admin@forged-node")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Forged x-anix-verified-caller on `{uri}` with local_ipc=false MUST return 403"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_pairing_auth_flow_issues_cookie_enforces_https_secure_and_revokes() {
+    let harness = IsolatedHarness::new();
+    let web_auth = Arc::new(WebAuthManager::open(None));
+
+    // Shared WebAuthManager between the external browser router (`local_ipc = false`) and
+    // the local daemon IPC router (`local_ipc = true`) where `anix-agent web approve` runs.
+    let mut browser_state = harness.state(true, false);
+    browser_state.web_auth = Arc::clone(&web_auth);
+    let browser_app = build_router(browser_state);
+
+    let mut local_state = harness.state(true, true);
+    local_state.web_auth = Arc::clone(&web_auth);
+    let local_app = build_router(local_state);
+
+    // 1. Start pairing from browser.
+    let start_resp = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/pair/start")
+                .header(header::USER_AGENT, "HarnessBrowser/1.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_json: serde_json::Value =
+        serde_json::from_slice(&start_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let cid = start_json["challenge_id"].as_str().unwrap().to_owned();
+    let code = start_json["code"].as_str().unwrap().to_owned();
+
+    // 2. Browser MUST NOT be allowed to self-approve (`local_ipc = false` -> 403).
+    let spoof_approve = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/approve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "code": code, "label": "evil" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_approve.status(), StatusCode::FORBIDDEN);
+
+    // 3. Local IPC approves the pairing code.
+    let ok_approve = local_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/approve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "code": code, "label": "MacBook" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_approve.status(), StatusCode::OK);
+
+    // 4. Browser polls over HTTPS reverse proxy -> receives HttpOnly + Secure cookie.
+    let poll_resp = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/auth/pair/poll?id={cid}"))
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_resp.status(), StatusCode::OK);
+    let set_cookie = poll_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("expected Set-Cookie header")
+        .to_owned();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Secure"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+    // 5. Cookie grants access to protected `/api/host` and `/api/auth/sessions` (no secret_hash).
+    let host_resp = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/host")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(host_resp.status(), StatusCode::OK);
+
+    let sess_resp = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let sess_body = String::from_utf8(
+        sess_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!sess_body.contains("secret_hash"));
+    let sess_json: serde_json::Value = serde_json::from_str(&sess_body).unwrap();
+    let web_sid = sess_json["sessions"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 6. Revoking the browser session immediately invalidates the cookie (401).
+    let rev_resp = browser_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/auth/sessions/{web_sid}"))
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+
+    let after_rev = browser_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/host")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_rev.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn file_api_serves_text_dir_binary_and_blocks_inline_svg_html_xss() {
+    let harness = IsolatedHarness::new();
+    let proj = harness.root.join("project");
+    fs::write(
+        proj.join("hello.rs"),
+        "fn main() {\n    println!(\"ok\");\n}\n",
+    )
+    .unwrap();
+    fs::write(proj.join("blob.bin"), b"\x00\x01\x02binary").unwrap();
+    fs::write(proj.join("xss.svg"), b"<svg onload=alert(1)/>").unwrap();
+    fs::write(proj.join("page.html"), b"<script>alert(1)</script>").unwrap();
+    fs::write(proj.join("dot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Text file preview JSON.
+    let txt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/file?path={}",
+                    proj.join("hello.rs").display()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(txt_resp.status(), StatusCode::OK);
+    let txt_json: serde_json::Value =
+        serde_json::from_slice(&txt_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(txt_json["kind"], "text");
+    assert_eq!(txt_json["lang"], "rust");
+    assert_eq!(txt_json["total_lines"], 3);
+
+    // 2. Directory listing.
+    let dir_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/file?path={}", proj.display()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dir_resp.status(), StatusCode::OK);
+    let dir_json: serde_json::Value =
+        serde_json::from_slice(&dir_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dir_json["kind"], "dir");
+
+    // 3. Binary detection.
+    let bin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/file?path={}",
+                    proj.join("blob.bin").display()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bin_resp.status(), StatusCode::OK);
+    let bin_json: serde_json::Value =
+        serde_json::from_slice(&bin_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bin_json["kind"], "binary");
+
+    // 4. Safe raster PNG serves inline with `nosniff`; SVG and HTML MUST force `attachment` download!
+    let png_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/file?path={}&raw=true",
+                    proj.join("dot.png").display()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_resp.status(), StatusCode::OK);
+    assert_eq!(
+        png_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert!(
+        png_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .is_none()
+    );
+
+    for dangerous in ["xss.svg", "page.html"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/file?path={}&raw=true",
+                        proj.join(dangerous).display()
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            disp.starts_with("attachment;"),
+            "`{dangerous}` with raw=true MUST force Content-Disposition: attachment, got `{disp}`"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+    }
+
+    // 5. NUL byte in path rejected cleanly with 400.
+    let nul_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/file?path=%2Ftmp%2Fbad%00file")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nul_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn fleet_upgrade_endpoints_reject_traversal_and_invalid_digests() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+
+    // Path traversal filename rejected cleanly.
+    let bad_chunk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/fleet/upgrade/chunk")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "upload_id": "up-1234",
+                        "filename": "../evil.tar.gz",
+                        "offset": 0,
+                        "total_bytes": 16,
+                        "data_b64": "AAAA"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_chunk.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid SHA-256 digest rejected on apply.
+    let bad_apply = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/fleet/upgrade/apply")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "upload_id": "up-1234",
+                        "filename": "anix-agent-v0.0.19-linux.tar.gz",
+                        "sha256": "not-a-valid-sha256"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
+}

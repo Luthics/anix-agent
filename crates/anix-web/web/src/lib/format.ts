@@ -103,6 +103,7 @@ export function cleanPreviewText(raw?: string | null): string | null {
     text = text
       .replace(/\|[-:\s|]+\|/g, ' ')
       .replace(/\s*\|\s*/g, ' · ')
+      .trim()
       .replace(/^·\s*|\s*·$/g, '');
   }
   const collapsed = text.replace(/\s+/g, ' ').trim();

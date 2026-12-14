@@ -657,4 +657,75 @@ mod tests {
                 .allowed
         );
     }
+
+    #[test]
+    fn workbench_http_and_ws_action_mapping_enforces_least_privilege_and_fail_closed() {
+        // Internal shutdown/auth endpoints must stay local-only (`InternalAdmin`).
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/internal/shutdown"),
+            Action::InternalAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/auth/approve"),
+            Action::InternalAdmin
+        );
+        // Node config & fleet upgrades require ConfigAdmin / Admin.
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/config/providers"),
+            Action::ConfigAdmin
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/fleet/upgrade/apply"),
+            Action::ConfigAdmin
+        );
+        // Read-only session/file queries map to WorkbenchRead; mutations map to WorkbenchWrite.
+        assert_eq!(
+            Action::for_workbench_http("GET", "api/sessions"),
+            Action::WorkbenchRead
+        );
+        assert_eq!(
+            Action::for_workbench_http("POST", "api/sessions/s-1/send"),
+            Action::WorkbenchWrite
+        );
+        // WS commands: subscribe/refresh are read; unknown commands fail-closed to write!
+        assert_eq!(
+            Action::for_workbench_ws_command("subscribe"),
+            Action::WorkbenchRead
+        );
+        assert_eq!(
+            Action::for_workbench_ws_command("send_prompt"),
+            Action::WorkbenchWrite
+        );
+        assert_eq!(
+            Action::for_workbench_ws_command("brand_new_mutating_cmd"),
+            Action::WorkbenchWrite
+        );
+
+        // Even with wildcard `allow: ["*"]`, remote worker CANNOT invoke ConfigAdmin or InternalAdmin!
+        let wildcard_acl = AclEngine::new(vec![AclRule {
+            src: vec!["*".into()],
+            dst: vec!["*".into()],
+            allow: vec!["*".into()],
+            deny: vec![],
+        }]);
+        let worker = remote("w-1", NodeRole::Worker, &[]);
+        let admin = remote("adm-1", NodeRole::Admin, &[]);
+        assert!(!wildcard_acl.check(&worker, &Action::ConfigAdmin).allowed);
+        assert!(!wildcard_acl.check(&admin, &Action::InternalAdmin).allowed);
+        assert!(
+            !wildcard_acl
+                .check(&admin, &Action::MeshRegisterLocal)
+                .allowed
+        );
+        assert!(wildcard_acl.check(&admin, &Action::ConfigAdmin).allowed);
+    }
+
+    #[test]
+    fn glob_match_handles_wildcards_question_marks_and_repeated_stars() {
+        assert!(glob_match("cap:exec.*", "cap:exec.linux-1"));
+        assert!(glob_match("a?c*e", "abcdefe"));
+        assert!(!glob_match("a?c", "abdc"));
+        assert!(glob_match("*****a", "bbbbba"));
+        assert!(!glob_match("*****a", "bbbbbb"));
+    }
 }

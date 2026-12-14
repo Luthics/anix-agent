@@ -1205,3 +1205,62 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_framer_handles_crlf_split_utf8_and_trailing_finish() {
+        let mut framer = NdjsonFramer::new();
+        let mut lines = Vec::new();
+        // Split a 3-byte UTF-8 CJK character ('你' = E4 BD A0) across chunks with CRLF.
+        framer.feed(&[b'{', b'"', b'k', b'"', b':', b'"', 0xE4, 0xBD], |l| {
+            lines.push(l.to_owned())
+        });
+        assert!(lines.is_empty());
+        framer.feed(&[0xA0, b'"', b'}', b'\r', b'\n', b'x', b'y'], |l| {
+            lines.push(l.to_owned())
+        });
+        assert_eq!(lines, vec!["{\"k\":\"你\"}".to_owned()]);
+        // Unterminated trailing line emitted on finish().
+        let mut trailing = Vec::new();
+        framer.finish(|l| trailing.push(l.to_owned()));
+        assert_eq!(trailing, vec!["xy".to_owned()]);
+        trailing.clear();
+        framer.finish(|l| trailing.push(l.to_owned()));
+        assert!(trailing.is_empty());
+    }
+
+    #[test]
+    fn parse_rpc_id_and_extract_chunk_text_cover_variants() {
+        assert_eq!(parse_rpc_id(&json!(42)), Some(RpcId::Num(42)));
+        assert_eq!(
+            parse_rpc_id(&json!("req-7")),
+            Some(RpcId::Str("req-7".into()))
+        );
+        assert_eq!(parse_rpc_id(&json!(null)), None);
+
+        assert_eq!(
+            extract_chunk_text(&json!({"content": {"text": "abc"}})),
+            "abc"
+        );
+        assert_eq!(extract_chunk_text(&json!({"content": "raw"})), "raw");
+        assert_eq!(extract_chunk_text(&json!({"text": "fallback"})), "fallback");
+    }
+
+    #[test]
+    fn client_ignores_non_json_banner_lines_and_handles_string_rpc_ids() {
+        let mut client = AcpClient::new();
+        let mut events = Vec::new();
+        client.feed_bytes(
+            b"not json stderr banner\n{\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":\"/tmp/a.rs\",\"line\":5,\"limit\":20}}\n",
+            &mut events,
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::FsReadTextFile { id: RpcId::Str(s), path, line: Some(5), limit: Some(20), .. }
+            if s == "srv-1" && path == "/tmp/a.rs"
+        )));
+    }
+}

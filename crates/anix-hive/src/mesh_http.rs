@@ -2127,12 +2127,17 @@ async fn serve_mesh_tcp_connection(
 
 /// Extract `host:port` from `anixh://host:port[/...]`, `http://host:port[/...]`, or bare `host:port`.
 pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
-    let rest = endpoint
+    let trimmed = endpoint.trim();
+    let rest = trimmed
         .strip_prefix("anixh://")
-        .or_else(|| endpoint.strip_prefix("http://"))
-        .unwrap_or(endpoint);
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
     let host_port = rest.split('/').next().unwrap_or("").trim();
-    if host_port.is_empty() || !host_port.contains(':') {
+    let valid = host_port
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+    if !valid {
         return Err(format!(
             "invalid hive mesh address `{endpoint}` (expected `anixh://host:port`)"
         ));
@@ -2511,4 +2516,79 @@ anix-agent hive send --wait --timeout 15 peer://{node_id} "hello from remote"
             "未设置（仅限 Tailscale 内网测试）".into()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_for_envelope_enforces_target_and_ping_mapping() {
+        let mut env = MaildirEnvelope {
+            headers: hive_router::MaildirHeaders::default(),
+            body: "hi".into(),
+        };
+        env.headers
+            .extra
+            .insert("to".into(), "cap://exec.mac-1".into());
+        assert_eq!(
+            action_for_envelope(&env, "mac-1"),
+            Some(Action::Capability("exec.mac-1".into()))
+        );
+
+        env.headers
+            .extra
+            .insert("to".into(), "peer://laptop-1".into());
+        assert_eq!(
+            action_for_envelope(&env, "mac-1"),
+            Some(Action::Capability("peer.laptop-1".into()))
+        );
+
+        // Self-targeted ping maps to `cap:ping.<self>`; non-ping body stays `cap:peer.<self>`.
+        env.headers.extra.insert("to".into(), "peer://mac-1".into());
+        env.body = "ping".into();
+        assert_eq!(
+            action_for_envelope(&env, "mac-1"),
+            Some(Action::Capability("ping.mac-1".into()))
+        );
+        env.body = "run command".into();
+        assert_eq!(
+            action_for_envelope(&env, "mac-1"),
+            Some(Action::Capability("peer.mac-1".into()))
+        );
+
+        env.headers
+            .extra
+            .insert("to".into(), "swarm://alerts".into());
+        assert_eq!(
+            action_for_envelope(&env, "mac-1"),
+            Some(Action::Capability("alerts".into()))
+        );
+
+        // Missing `Anix-To` returns None (fail-closed in caller).
+        env.headers.extra.clear();
+        assert_eq!(action_for_envelope(&env, "mac-1"), None);
+    }
+
+    #[test]
+    fn parse_mesh_host_port_and_hop_by_hop_headers_behave_safely() {
+        assert_eq!(
+            parse_mesh_host_port("anixh://100.64.0.1:19001").unwrap(),
+            "100.64.0.1:19001"
+        );
+        assert_eq!(
+            parse_mesh_host_port("https://relay.example.com:443/path").unwrap(),
+            "relay.example.com:443"
+        );
+        assert!(parse_mesh_host_port("   ").is_err());
+
+        assert!(is_hop_by_hop_header(&header::CONNECTION));
+        assert!(is_hop_by_hop_header(&header::TRANSFER_ENCODING));
+        assert!(!is_hop_by_hop_header(&header::CONTENT_TYPE));
+
+        assert_eq!(
+            append_internal_token_query("/api/host?token=outer&a=1", Some("inner")),
+            "/api/host?a=1&token=inner"
+        );
+    }
 }

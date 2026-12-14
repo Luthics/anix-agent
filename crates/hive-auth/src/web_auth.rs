@@ -579,4 +579,33 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn rejects_wrong_code_parses_multi_cookie_and_revokes_all_sessions() {
+        let mgr = WebAuthManager::open(None);
+        let ch = mgr.start_pairing("Chrome/130");
+        assert!(mgr.approve_pairing_code("WRONG-CODE", None).is_err());
+
+        let view1 = mgr
+            .approve_pairing_code(&ch.code, Some("Laptop".into()))
+            .unwrap();
+        let (_, secret1) = mgr.poll_pairing(&ch.challenge_id);
+        let s1 = secret1.expect("first secret");
+
+        let ticket = mgr.create_one_time_login(Some("Phone".into()));
+        let (s2, _) = mgr.redeem_one_time_login(&ticket.code, "Safari").unwrap();
+
+        // Multi-cookie header with unrelated cookies extracts the valid session cleanly.
+        let hdr = format!("theme=dark; {SESSION_COOKIE_NAME}={s1}; other=1");
+        assert_eq!(mgr.verify_cookie_header(&hdr), Some(view1.session_id));
+        assert!(mgr.verify_cookie_header("theme=dark; other=1").is_none());
+        assert_eq!(mgr.list_sessions().len(), 2);
+
+        // Unknown session ID returns 0; `"all"` revokes every active browser session.
+        assert_eq!(mgr.revoke_session("nonexistent-id").unwrap(), 0);
+        assert_eq!(mgr.revoke_session("all").unwrap(), 2);
+        assert!(mgr.verify_session_secret(&s1).is_none());
+        assert!(mgr.verify_session_secret(&s2).is_none());
+        assert!(mgr.list_sessions().is_empty());
+    }
 }

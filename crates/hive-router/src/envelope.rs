@@ -276,3 +276,62 @@ fn starts_with_anix_header(raw: &str) -> bool {
 fn sanitize_header_val(v: &str) -> String {
     v.replace(['\r', '\n'], " ").trim().to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrips_headers_extra_and_utf8_body() {
+        let mut headers = MaildirHeaders {
+            from: Some("node-a".into()),
+            message_id: Some("msg-42".into()),
+            reply_to: Some("node-a".into()),
+            ..Default::default()
+        };
+        headers
+            .extra
+            .insert("to".into(), "cap://code.review".into());
+        headers.extra.insert("hop-limit".into(), "3".into());
+        let env = MaildirEnvelope {
+            headers,
+            body: "你好\nWorld".into(),
+        };
+
+        let wire = env.format();
+        let parsed = MaildirEnvelope::parse(&wire, "fallback");
+        assert_eq!(parsed.headers.from.as_deref(), Some("node-a"));
+        assert_eq!(parsed.headers.message_id.as_deref(), Some("msg-42"));
+        assert_eq!(parsed.headers.reply_to.as_deref(), Some("node-a"));
+        assert_eq!(
+            parsed.headers.extra.get("to").map(String::as_str),
+            Some("cap://code.review")
+        );
+        assert_eq!(
+            parsed.headers.extra.get("hop-limit").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(parsed.body, "你好\nWorld");
+    }
+
+    #[test]
+    fn envelope_sanitizes_crlf_header_injection_and_handles_plain_body() {
+        let env = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("evil\r\nAnix-Control: cancel".into()),
+                ..Default::default()
+            },
+            body: "payload".into(),
+        };
+        let wire = env.format();
+        let parsed = MaildirEnvelope::parse(&wire, "fb-1");
+        assert_eq!(parsed.headers.control, None);
+        assert!(parsed.headers.from.as_deref().unwrap().contains("evil"));
+        assert_eq!(parsed.message_id(), "fb-1");
+
+        // Body without Anix-* headers is preserved verbatim with fallback message ID.
+        let plain = MaildirEnvelope::parse("just plain text\nline 2", "fb-2");
+        assert_eq!(plain.message_id(), "fb-2");
+        assert_eq!(plain.body, "just plain text\nline 2");
+    }
+}
