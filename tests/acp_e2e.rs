@@ -643,14 +643,11 @@ fn bridge_streams_trace_fd_and_delegates_approvals_over_uds() {
 
 #[cfg(unix)]
 #[test]
-fn mcp_thin_proxy_delegates_through_supervisor_uds_and_emits_subagent_trace() {
+fn mcp_stdio_lists_orchestrator_tools_and_runs_standalone_delegate() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
-    use std::sync::{Arc, Mutex};
 
-    use anix_acp::supervisor::{Supervisor, SupervisorConfig};
-
-    let tmp = TempDir::new("mcp-sup");
+    let tmp = TempDir::new("mcp-standalone");
     let script = write_mock_server(tmp.path());
     let profile_path = tmp.path().join("mock-child.toml");
     fs::write(
@@ -662,30 +659,11 @@ fn mcp_thin_proxy_delegates_through_supervisor_uds_and_emits_subagent_trace() {
     )
     .expect("write mock child profile");
 
-    let trace_events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let trace_capture = Arc::clone(&trace_events);
-    let sup = Supervisor::start(SupervisorConfig {
-        root_worker_id: "main".into(),
-        cwd: tmp.path().to_path_buf(),
-        approve_ipc: None,
-        depth: 0,
-        max_depth: 1,
-        max_concurrency: 3,
-        max_spawns: 4,
-        on_trace: Some(Arc::new(move |ev| {
-            trace_capture.lock().unwrap().push(ev);
-        })),
-    })
-    .expect("start supervisor");
-
     let bin = env!("CARGO_BIN_EXE_anix-agent");
     let mut mcp = Command::new(bin)
-        .args([
-            "acp",
-            "mcp",
-            "--ctl",
-            &sup.ctl_socket_path().display().to_string(),
-        ])
+        .args(["acp", "mcp"])
+        .env("ANIX_HOST_WEB_SOCK", tmp.path().join("absent.sock"))
+        .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -743,7 +721,7 @@ fn mcp_thin_proxy_delegates_through_supervisor_uds_and_emits_subagent_trace() {
             "name": "delegate",
             "arguments": {
                 "profile": profile_path.display().to_string(),
-                "task": "hello from parent",
+                "task": "hello standalone",
                 "workspace": "readonly",
                 "wait_s": 15
             }
@@ -752,55 +730,17 @@ fn mcp_thin_proxy_delegates_through_supervisor_uds_and_emits_subagent_trace() {
     assert_eq!(delegated["result"]["isError"], false, "resp: {delegated}");
     let text = delegated["result"]["content"][0]["text"].as_str().unwrap();
     let snap: Value = serde_json::from_str(text).expect("valid delegate snapshot");
-    assert_eq!(snap["id"], "main.1");
     assert_eq!(snap["status"], "done");
     assert_eq!(snap["turns"], 1);
-    assert_eq!(snap["resumable"], true);
     assert!(
         snap["summary"]
             .as_str()
-            .is_some_and(|s| s.contains("hello from parent"))
-    );
-
-    // Turn 2: follow up on the exact same `main.1` subagent conversation via `send`.
-    let followed = call_mcp(serde_json::json!({
-        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-        "params": {
-            "name": "send",
-            "arguments": {
-                "id": "main.1",
-                "message": "follow-up turn 2",
-                "wait_s": 15
-            }
-        }
-    }));
-    assert_eq!(followed["result"]["isError"], false, "resp: {followed}");
-    let text2 = followed["result"]["content"][0]["text"].as_str().unwrap();
-    let snap2: Value = serde_json::from_str(text2).expect("valid send snapshot");
-    assert_eq!(snap2["id"], "main.1");
-    assert_eq!(snap2["status"], "done");
-    assert_eq!(snap2["turns"], 2);
-    assert_eq!(
-        snap2["summary"],
-        "RESUMED:mock-sess-1|ECHO:follow-up turn 2"
+            .is_some_and(|s| s.contains("hello standalone"))
     );
 
     drop(stdin);
     let st = mcp.wait().expect("wait mcp exit");
     assert!(st.success());
-
-    let captured = trace_events.lock().unwrap();
-    assert!(
-        captured
-            .iter()
-            .any(|e| e["status"] == "started" && e["id"] == "main.1")
-    );
-    assert!(
-        captured
-            .iter()
-            .any(|e| e["status"] == "finished" && e["id"] == "main.1")
-    );
-    sup.shutdown();
 }
 
 #[cfg(unix)]

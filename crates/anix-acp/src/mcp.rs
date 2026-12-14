@@ -1,8 +1,8 @@
 //! Stateless stdio MCP Server (`anix-acp mcp`) injected into ACP sessions via `session/new` /
 //! `session/load` (`mcpServers`).
 //!
-//! Acts purely as a thin JSON-RPC 2.0 stdio <-> `ANIX_ACP_CTL` UDS proxy to the parent
-//! `anix-acp bridge` Supervisor. Never writes diagnostics to `stdout` (JSON-RPC only).
+//! Routes orchestration tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`)
+//! to `anix-agent daemon` over `ANIX_HOST_WEB_SOCK` (never writing diagnostics to `stdout`).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,18 +15,8 @@ use crate::supervisor::{DelegateRequest, discover_agents, run_once};
 const MCP_PROTOCOL_FALLBACK: &str = "2024-11-05";
 
 /// Run the stdio MCP server loop until EOF on stdin.
-pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
-    let ctl_sock = ctl_sock_override.or_else(|| {
-        std::env::var("ANIX_ACP_CTL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-    });
-    let host_web_sock = if ctl_sock.is_none() {
-        resolve_host_web_sock()
-    } else {
-        None
-    };
+pub fn run_mcp_stdio() -> Result<(), String> {
+    let host_web_sock = resolve_host_web_sock();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -83,8 +73,7 @@ pub fn run_mcp_stdio(ctl_sock_override: Option<PathBuf>) -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let (text, is_error) =
-                    handle_tool_call(host_web_sock.as_deref(), ctl_sock.as_deref(), name, args);
+                let (text, is_error) = handle_tool_call(host_web_sock.as_deref(), name, args);
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -346,13 +335,8 @@ fn decorate_remote_snapshot(val: &mut Value, node: Option<&str>) {
     }
 }
 
-fn handle_tool_call(
-    host_web_sock: Option<&Path>,
-    ctl_sock: Option<&Path>,
-    name: &str,
-    args: Value,
-) -> (String, bool) {
-    // 1. Preferred: daemon-backed Workbench delegation (first-class sessions + cross-node Hive).
+fn handle_tool_call(host_web_sock: Option<&Path>, name: &str, args: Value) -> (String, bool) {
+    // 1. Authoritative path: daemon-backed Workbench delegation (first-class sessions + cross-node Hive).
     if let Some(web_sock) = host_web_sock {
         match handle_daemon_tool_call(web_sock, name, args.clone()) {
             Ok(val) => {
@@ -370,47 +354,7 @@ fn handle_tool_call(
         }
     }
 
-    // 2. Legacy per-bridge Supervisor UDS (used by standalone `anix-acp bridge` & tests).
-    if let Some(sock) = ctl_sock {
-        match query_supervisor_uds(sock, name, args.clone()) {
-            Ok(val) => {
-                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                if ok {
-                    let result = val.get("result").cloned().unwrap_or(Value::Null);
-                    return (
-                        serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into()),
-                        false,
-                    );
-                }
-                let err = val
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("supervisor error");
-                return (err.to_owned(), true);
-            }
-            Err(err) => {
-                // Only fall back to standalone `run_once` if `delegate` or `list_agents` was called.
-                if name == "list_agents" {
-                    let fallback = json!({
-                        "agents": discover_agents(),
-                        "note": format!("supervisor UDS unavailable ({err}); standalone fallback"),
-                    });
-                    return (
-                        serde_json::to_string_pretty(&fallback).unwrap_or_else(|_| "{}".into()),
-                        false,
-                    );
-                }
-                if name != "delegate" {
-                    return (
-                        format!("failed connecting to Anix supervisor UDS: {err}"),
-                        true,
-                    );
-                }
-            }
-        }
-    }
-
-    // Standalone fallback when `ANIX_ACP_CTL` is not set or unreachable.
+    // 2. Standalone one-shot fallback when `anix-agent daemon` is not running.
     match name {
         "list_agents" => {
             let out = json!({ "agents": discover_agents() });
@@ -433,52 +377,10 @@ fn handle_tool_call(
             Err(err) => (format!("invalid delegate arguments: {err}"), true),
         },
         _ => (
-            format!("tool `{name}` requires an active Anix supervisor (`ANIX_ACP_CTL`)"),
+            format!("tool `{name}` requires a running `anix-agent daemon` (`ANIX_HOST_WEB_SOCK`)"),
             true,
         ),
     }
-}
-
-fn query_supervisor_uds(sock: &Path, op: &str, params: Value) -> Result<Value, String> {
-    #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(sock)
-        .map_err(|e| format!("connect `{}` failed: {e}", sock.display()))?;
-    #[cfg(not(unix))]
-    let mut stream = {
-        let raw = std::fs::read_to_string(sock)
-            .map_err(|e| format!("read `{}` failed: {e}", sock.display()))?;
-        let mut parts = raw.split_whitespace();
-        let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
-            return Err(format!(
-                "malformed supervisor descriptor `{}`",
-                sock.display()
-            ));
-        };
-        let mut s = std::net::TcpStream::connect(addr)
-            .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
-        let _ = s.set_nodelay(true);
-        writeln!(s, "AUTH {token}")
-            .and_then(|_| s.flush())
-            .map_err(|e| format!("supervisor auth handshake failed: {e}"))?;
-        s
-    };
-
-    let payload = json!({ "op": op, "params": params });
-    let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    stream
-        .write_all(format!("{encoded}\n").as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write to supervisor failed: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read from supervisor failed: {e}"))?;
-    if n == 0 {
-        return Err("supervisor closed connection".to_owned());
-    }
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid supervisor response: {e}"))
 }
 
 fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<Value, String> {

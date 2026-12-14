@@ -49,11 +49,7 @@ pub enum AcpCommand {
     },
     /// Run the stateless stdio MCP orchestrator proxy (internal plumbing auto-injected by `acp bridge`).
     #[command(hide = true)]
-    Mcp {
-        /// Override `ANIX_ACP_CTL` Unix domain socket path.
-        #[arg(long = "ctl")]
-        ctl: Option<PathBuf>,
-    },
+    Mcp,
     /// Probe an ACP server's negotiated capabilities, commands, and mediation behavior.
     Probe {
         /// Load command/args from a profile (`agy`, `gemini`, `codex`, `claude`, or path to `.toml`).
@@ -278,7 +274,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 }
             }
         }
-        AcpCommand::Mcp { ctl } => match run_mcp_stdio(ctl) {
+        AcpCommand::Mcp => match run_mcp_stdio() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("anix-agent acp mcp: {err}");

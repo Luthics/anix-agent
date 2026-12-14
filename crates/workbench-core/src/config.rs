@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::session::ensure_dir_0700;
-use crate::statusbar_presets::{
-    DEFAULT_STATUS_BAR, LEGACY_DEFAULT_STATUS_BAR, LEGACY_PRESET_FULL, PRESET_FULL, PRESET_MINIMAL,
-    PREV_DEFAULT_STATUS_BAR, PREV_PRESET_FULL, PREV_PRESET_MINIMAL, resolve_preset,
-};
+use crate::statusbar_presets::{DEFAULT_STATUS_BAR, resolve_preset};
 use workbench_proto::ApprovalPolicy;
 
 /// Behavior after an inline `! <cmd>` direct shell command completes.
@@ -443,22 +440,12 @@ impl AgentConfig {
     pub fn load_or_init_at(path: &Path) -> io::Result<Self> {
         if path.is_file() {
             let raw = fs::read_to_string(path)?;
-            let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| {
+            let cfg: Self = serde_json::from_str(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid JSON in `{}`: {e}", path.display()),
                 )
             })?;
-            // Gently upgrade unmodified built-in presets so `{effort}` and `{subs}` appear cleanly.
-            if cfg.status_bar == LEGACY_DEFAULT_STATUS_BAR
-                || cfg.status_bar == PREV_DEFAULT_STATUS_BAR
-            {
-                cfg.status_bar = DEFAULT_STATUS_BAR.to_owned();
-            } else if cfg.status_bar == PREV_PRESET_MINIMAL {
-                cfg.status_bar = PRESET_MINIMAL.to_owned();
-            } else if cfg.status_bar == PREV_PRESET_FULL || cfg.status_bar == LEGACY_PRESET_FULL {
-                cfg.status_bar = PRESET_FULL.to_owned();
-            }
             return Ok(cfg);
         }
         let cfg = Self::default();

@@ -19,9 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::cli::ApprovalPolicy;
 use crate::config::BangMode;
 pub use workbench_core::statusbar_presets::{
-    DEFAULT_STATUS_BAR, LEGACY_DEFAULT_STATUS_BAR, LEGACY_PRESET_FULL, PRESET_DSH, PRESET_DSH2,
-    PRESET_FULL, PRESET_MINIMAL, PREV_DEFAULT_STATUS_BAR, PREV_PRESET_FULL, PREV_PRESET_MINIMAL,
-    resolve_preset,
+    DEFAULT_STATUS_BAR, PRESET_DSH, PRESET_DSH2, PRESET_FULL, PRESET_MINIMAL, resolve_preset,
 };
 
 const MAX_STATUS_BAR_LINES: usize = 3;
