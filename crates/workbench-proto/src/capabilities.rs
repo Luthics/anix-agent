@@ -89,6 +89,8 @@ pub fn policy_for_acp_mode(mode_id: &str) -> crate::ApprovalPolicy {
             | "full_access"
             | "danger-full-access"
             | "bypasspermissions"
+            | "dangerously-skip-permissions"
+            | "turbo"
             | "dontask"
             | "yolo"
     ) || low.contains("full-access")
@@ -98,6 +100,51 @@ pub fn policy_for_acp_mode(mode_id: &str) -> crate::ApprovalPolicy {
         crate::ApprovalPolicy::Auto
     } else {
         crate::ApprovalPolicy::Ask
+    }
+}
+
+/// Canonical virtual ACP mode ID for Antigravity (`agy`) sessions routed to the dedicated
+/// `--dangerously-skip-permissions` mux pool (zero-review / no-sandbox Turbo mode).
+pub const AGY_BYPASS_MODE_ID: &str = "bypassPermissions";
+
+/// Returns `true` when an Antigravity (`agy`) session mode requests the dedicated
+/// `--dangerously-skip-permissions` server pool.
+pub fn is_agy_bypass_mode(profile: &str, mode: Option<&str>) -> bool {
+    if !profile.eq_ignore_ascii_case("agy") {
+        return false;
+    }
+    mode.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "bypasspermissions" | "turbo" | "dangerously-skip-permissions" | "yolo"
+        )
+    })
+}
+
+/// Returns `true` when switching between `running_mode` and `desired_mode` crosses a
+/// process-level ACP server flag boundary (requiring a mux pool switch rather than an
+/// in-place `session/set_config_option`).
+pub fn acp_mode_requires_pool_switch(
+    profile: Option<&str>,
+    running_mode: Option<&str>,
+    desired_mode: Option<&str>,
+) -> bool {
+    let Some(prof) = profile else {
+        return false;
+    };
+    is_agy_bypass_mode(prof, running_mode) != is_agy_bypass_mode(prof, desired_mode)
+}
+
+/// Display metadata for Antigravity's synthetic process-level Turbo / no-review mode.
+pub fn agy_bypass_mode_option() -> ModeOptionInfo {
+    ModeOptionInfo {
+        id: AGY_BYPASS_MODE_ID.to_owned(),
+        label: "Turbo (No review)".to_owned(),
+        description: Some(
+            "Auto-approve all tools without review or sandbox (--dangerously-skip-permissions)."
+                .to_owned(),
+        ),
+        group: None,
     }
 }
 
@@ -263,6 +310,36 @@ impl BackendCapabilities {
             .unwrap_or(&[])
     }
 
+    /// Seed cached ACP profile models & thought levels for a cold/unwarmed ACP session.
+    ///
+    /// Live `run_start` announcements always supersede cached entries.
+    pub fn apply_cached_acp_models(
+        &mut self,
+        available_models: &[String],
+        model_options: &[ModelOptionInfo],
+        effort_levels: &[String],
+    ) {
+        if !self.is_acp() {
+            return;
+        }
+        if self.available_models.is_empty() && !available_models.is_empty() {
+            self.available_models = available_models.to_vec();
+        }
+        if self.model_options.is_empty() && !model_options.is_empty() {
+            self.model_options = model_options.to_vec();
+        }
+        if !effort_levels.is_empty() {
+            let effort = self.effort.get_or_insert_with(|| EffortControlSpec {
+                config_id: None,
+                current: None,
+                available: Vec::new(),
+            });
+            if effort.available.is_empty() {
+                effort.available = effort_levels.to_vec();
+            }
+        }
+    }
+
     /// Update backend capabilities from an ACP `run_start` announcement.
     pub fn apply_acp_run_start(&mut self, meta: &AcpRunStartMeta) {
         if let Some(ref sid) = meta.session_id {
@@ -394,10 +471,95 @@ mod tests {
             policy_for_acp_mode("bypassPermissions"),
             crate::ApprovalPolicy::Auto
         );
+        assert_eq!(policy_for_acp_mode("turbo"), crate::ApprovalPolicy::Auto);
+        assert!(is_agy_bypass_mode("agy", Some(AGY_BYPASS_MODE_ID)));
+        assert!(is_agy_bypass_mode("agy", Some("turbo")));
+        assert!(!is_agy_bypass_mode("agy", Some("auto")));
+        assert!(!is_agy_bypass_mode("claude", Some(AGY_BYPASS_MODE_ID)));
+        assert!(acp_mode_requires_pool_switch(
+            Some("agy"),
+            Some("auto"),
+            Some(AGY_BYPASS_MODE_ID),
+        ));
+        assert!(acp_mode_requires_pool_switch(
+            Some("agy"),
+            Some(AGY_BYPASS_MODE_ID),
+            Some("default"),
+        ));
+        assert!(!acp_mode_requires_pool_switch(
+            Some("agy"),
+            Some("default"),
+            Some("auto"),
+        ));
+        assert!(!acp_mode_requires_pool_switch(
+            Some("claude"),
+            Some("default"),
+            Some(AGY_BYPASS_MODE_ID),
+        ));
 
         let json = serde_json::to_string(&acp).expect("serialize capabilities");
         let back: BackendCapabilities =
             serde_json::from_str(&json).expect("deserialize capabilities");
         assert_eq!(back, acp);
+    }
+
+    #[test]
+    fn cached_acp_models_seed_cold_session_without_overwriting_live_options() {
+        let mut acp = BackendCapabilities::for_acp("agy", None);
+        let cached_opts = vec![ModelOptionInfo {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            group: Some("Google".into()),
+        }];
+        acp.apply_cached_acp_models(
+            &["gemini-4-neon".into(), "claude-opus-5-5".into()],
+            &cached_opts,
+            &["low".into(), "high".into()],
+        );
+        assert_eq!(
+            acp.available_models,
+            vec!["gemini-4-neon".to_owned(), "claude-opus-5-5".to_owned()]
+        );
+        assert_eq!(acp.model_options, cached_opts);
+        assert_eq!(
+            acp.effort.as_ref().map(|e| e.available.clone()),
+            Some(vec!["low".to_owned(), "high".to_owned()])
+        );
+
+        // Live `run_start` supersedes cached options, and subsequent cached calls never overwrite live data.
+        acp.apply_acp_run_start(&AcpRunStartMeta {
+            session_id: Some("sess-1".into()),
+            available_models: vec!["live-model".into()],
+            model_options: vec![ModelOptionInfo {
+                id: "live-model".into(),
+                label: "Live Model".into(),
+                group: None,
+            }],
+            thought_level: Some("xhigh".into()),
+            thought_config_id: Some("reasoning_effort".into()),
+            available_thought_levels: vec!["medium".into(), "xhigh".into()],
+            mode_config_id: None,
+            active_mode: None,
+            mode_options: Vec::new(),
+            supports_load_session: true,
+            supports_native_steer: true,
+            available_commands: Vec::new(),
+        });
+        acp.apply_cached_acp_models(
+            &["stale-cached".into()],
+            &[ModelOptionInfo {
+                id: "stale-cached".into(),
+                label: "Stale".into(),
+                group: None,
+            }],
+            &["low".into()],
+        );
+        assert_eq!(acp.available_models, vec!["live-model".to_owned()]);
+        assert_eq!(acp.model_options.len(), 1);
+        assert_eq!(acp.model_options[0].id, "live-model");
+        assert_eq!(
+            acp.effort.as_ref().map(|e| e.available.clone()),
+            Some(vec!["medium".to_owned(), "xhigh".to_owned()])
+        );
     }
 }

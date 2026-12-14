@@ -347,6 +347,16 @@ export function computeSlashCandidates(
         executeOnEnter: true,
         kind: 'arg',
       }));
+    if (isNative && (!argLower || 'refresh'.startsWith(argLower))) {
+      matches.unshift({
+        id: 'model:refresh',
+        label: 'refresh',
+        description: 'Fetch live /models catalog from configured providers',
+        insertValue: '/model refresh',
+        executeOnEnter: true,
+        kind: 'arg',
+      });
+    }
     if (!argLower || 'effort'.startsWith(argLower)) {
       matches.push({
         id: 'model:effort',

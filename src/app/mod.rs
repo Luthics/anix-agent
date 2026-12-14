@@ -1296,6 +1296,10 @@ impl Workbench {
                     picker.clamp_selection();
                 }
             }
+            ServerEvent::HostChanged => {
+                self.host.models_cache = ModelsCacheFile::load_default();
+                let _ = self.reload_catalog_offline();
+            }
         }
         Ok(())
     }

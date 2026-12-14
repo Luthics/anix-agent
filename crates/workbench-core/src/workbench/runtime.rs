@@ -376,6 +376,10 @@ pub struct WorkerRuntime {
     pub active_tools: Vec<ToolRunState>,
     pub active_subagents: Vec<TrackedSubagent>,
     pub plan_steps: Vec<PlanStep>,
+    /// Whether `plan_steps` received a `PlanUpdate` during the active non-compact cycle.
+    pub plan_touched_this_cycle: bool,
+    /// Consecutive completed non-compact cycles that ended without updating `plan_steps`.
+    pub plan_untouched_cycles: u8,
     pub isolation: WorkerIsolation,
     pub awaiting_user_cycle: bool,
     pub awaiting_compact: bool,
@@ -433,6 +437,8 @@ impl WorkerRuntime {
             active_tools: Vec::new(),
             active_subagents: Vec::new(),
             plan_steps: Vec::new(),
+            plan_touched_this_cycle: false,
+            plan_untouched_cycles: 0,
             isolation: WorkerIsolation::Shared,
             awaiting_user_cycle: false,
             awaiting_compact: false,
@@ -568,6 +574,13 @@ pub enum RuntimeEffect {
     },
     /// Record a canonical `<provider>/<model>` entry in host MRU state.
     RecordRecentModel { canonical: String },
+    /// Persist discovered ACP profile model & effort options for cold sessions / New Session modal.
+    CacheAcpProfileModels {
+        profile: String,
+        available_models: Vec<String>,
+        model_options: Vec<workbench_proto::ModelOptionInfo>,
+        available_thought_levels: Vec<String>,
+    },
     /// Persist `SessionMeta` to disk if the session has been materialized.
     PersistMeta,
     /// Emit a semantic notice line to the UI.
@@ -1046,6 +1059,7 @@ impl SessionRuntime {
             draft_effort: self.meta.reasoning_effort.clone(),
             import_source: effective_import_source(&self.meta),
             parent_session_id: self.meta.parent_session_id.clone(),
+            parent_node: self.meta.parent_node.clone(),
             delegated_by: self.meta.delegated_by.clone(),
             workspace_mode: self.meta.workspace_mode.clone(),
             worktree_branch: self.meta.worktree_branch.clone(),
@@ -1115,7 +1129,36 @@ impl SessionRuntime {
                 let mut meta_dirty = false;
                 if worker_id == "main" {
                     if let Some(meta) = acp_meta {
+                        let defer_pool_mode_override = worker_id == "main"
+                            && workbench_proto::acp_mode_requires_pool_switch(
+                                self.meta.acp_profile.as_deref(),
+                                meta.active_mode.as_deref(),
+                                self.meta.acp_mode.as_deref(),
+                            )
+                            && self.workers.get(&worker_id).is_some_and(|st| {
+                                st.handle.busy
+                                    || st.awaiting_user_cycle
+                                    || !st.queued_prompts.is_empty()
+                            });
+                        let preserved_mode = defer_pool_mode_override
+                            .then(|| self.meta.acp_mode.clone())
+                            .flatten();
                         self.capabilities.apply_acp_run_start(&meta);
+                        if let Some(ref prof) = self.meta.acp_profile
+                            && (!meta.available_models.is_empty() || !meta.model_options.is_empty())
+                        {
+                            out.effects.push(RuntimeEffect::CacheAcpProfileModels {
+                                profile: prof.clone(),
+                                available_models: meta.available_models.clone(),
+                                model_options: meta.model_options.clone(),
+                                available_thought_levels: meta.available_thought_levels.clone(),
+                            });
+                        }
+                        if let Some(pending_mode) = preserved_mode
+                            && let Some(ref mut mode_spec) = self.capabilities.mode
+                        {
+                            mode_spec.current = Some(pending_mode);
+                        }
                         if let Some(ref sid) = meta.session_id {
                             match self.meta.acp_session_id.as_deref() {
                                 None => {
@@ -1152,7 +1195,9 @@ impl SessionRuntime {
                             if let Some(st) = self.workers.get_mut(&worker_id) {
                                 st.handle.spec.acp_mode = Some(mode.clone());
                             }
-                            if self.meta.acp_mode.as_deref() != Some(mode.as_str()) {
+                            if !defer_pool_mode_override
+                                && self.meta.acp_mode.as_deref() != Some(mode.as_str())
+                            {
                                 self.meta.acp_mode = Some(mode.clone());
                                 meta_dirty = true;
                             }
@@ -1248,17 +1293,21 @@ impl SessionRuntime {
                     st.receiving_reasoning = false;
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
-                    if !st.plan_steps.is_empty()
-                        && st.plan_steps.iter().all(|s| {
-                            matches!(
-                                s.status,
-                                PlanStepStatus::Done
-                                    | PlanStepStatus::Skipped
-                                    | PlanStepStatus::Failed
-                            )
-                        })
-                    {
-                        st.plan_steps.clear();
+                    if !is_compact_cycle {
+                        st.plan_touched_this_cycle = false;
+                        if !st.plan_steps.is_empty()
+                            && st.plan_steps.iter().all(|s| {
+                                matches!(
+                                    s.status,
+                                    PlanStepStatus::Done
+                                        | PlanStepStatus::Skipped
+                                        | PlanStepStatus::Failed
+                                )
+                            })
+                        {
+                            st.plan_steps.clear();
+                            st.plan_untouched_cycles = 0;
+                        }
                     }
                     if st.busy_since.is_none() {
                         st.busy_since = Some(now);
@@ -1810,6 +1859,8 @@ impl SessionRuntime {
             WorkerEvent::PlanUpdate { worker_id, steps } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     st.plan_steps = steps;
+                    st.plan_touched_this_cycle = true;
+                    st.plan_untouched_cycles = 0;
                 }
             }
             WorkerEvent::SubagentUpdate {
@@ -1862,6 +1913,7 @@ impl SessionRuntime {
                         .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
                     reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
                     st.last_exit_code = Some(exit_code);
+                    let was_compact_cycle = st.compacting;
                     st.handle.busy = false;
                     st.active_cycle_running = false;
                     st.busy_since = None;
@@ -1869,6 +1921,23 @@ impl SessionRuntime {
                     st.awaiting_compact = false;
                     st.receiving_reasoning = false;
                     st.active_tools.clear();
+                    if !was_compact_cycle {
+                        if !st.plan_steps.is_empty() {
+                            if st.plan_touched_this_cycle {
+                                st.plan_untouched_cycles = 0;
+                            } else {
+                                st.plan_untouched_cycles =
+                                    st.plan_untouched_cycles.saturating_add(1);
+                                if st.plan_untouched_cycles >= 2 {
+                                    st.plan_steps.clear();
+                                    st.plan_untouched_cycles = 0;
+                                }
+                            }
+                        } else {
+                            st.plan_untouched_cycles = 0;
+                        }
+                        st.plan_touched_this_cycle = false;
+                    }
                     if !st.turn_reply_buf.trim().is_empty() {
                         reply_preview = st
                             .turn_reply_buf
@@ -2213,6 +2282,7 @@ mod tests {
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
+            parent_node: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,
@@ -2275,6 +2345,57 @@ mod tests {
             p,
             TimelinePatch::Append { item }
                 if matches!(&item.kind, TimelineItemKind::Notice { severity: NoticeSeverity::Warning, text, .. } if text.contains("preserving original session ID"))
+        )));
+    }
+
+    #[test]
+    fn run_start_emits_cache_acp_profile_models_effect() {
+        let mut sess = make_test_session(Some("orig-uuid-1234"));
+        let out = sess.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::RunStart {
+                    worker_id: "main".into(),
+                    model: "gemini-4-neon".into(),
+                    provider: "acp:agy".into(),
+                    shell: "acp".into(),
+                    leaf_id: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    acp_meta: Some(Box::new(AcpRunStartMeta {
+                        session_id: Some("orig-uuid-1234".into()),
+                        available_models: vec!["gemini-4-neon".into(), "claude-opus-5-5".into()],
+                        model_options: vec![workbench_proto::ModelOptionInfo {
+                            id: "gemini-4-neon".into(),
+                            label: "Gemini 4 Neon".into(),
+                            group: Some("Google".into()),
+                        }],
+                        thought_level: Some("high".into()),
+                        thought_config_id: Some("reasoning".into()),
+                        available_thought_levels: vec!["low".into(), "high".into()],
+                        mode_config_id: None,
+                        active_mode: None,
+                        mode_options: Vec::new(),
+                        supports_load_session: true,
+                        supports_native_steer: true,
+                        available_commands: Vec::new(),
+                    })),
+                },
+            },
+            Instant::now(),
+        );
+        assert!(out.accepted);
+        assert!(out.effects.iter().any(|e| matches!(
+            e,
+            RuntimeEffect::CacheAcpProfileModels {
+                profile,
+                available_models,
+                available_thought_levels,
+                ..
+            } if profile == "agy"
+                && available_models.len() == 2
+                && available_thought_levels == &["low".to_owned(), "high".to_owned()]
         )));
     }
 
@@ -2663,5 +2784,145 @@ mod tests {
         assert!(!st.compacting);
         assert!(!st.awaiting_compact);
         assert!(!st.handle.busy);
+    }
+
+    #[test]
+    fn plan_steps_lifecycle_clears_completed_on_next_cycle_and_stale_unfinished_after_two_turns() {
+        let mut sess = make_test_session(None);
+        let mk_step = |title: &str, status: PlanStepStatus| PlanStep {
+            title: title.into(),
+            status,
+        };
+        let cycle_start = |sess: &mut SessionRuntime, cycle_id: u64, source: &str| {
+            let _ = sess.apply_worker_event(
+                WorkerMessage {
+                    instance_id: 1,
+                    event: WorkerEvent::CycleStart {
+                        worker_id: "main".into(),
+                        cycle_id,
+                        source: source.into(),
+                    },
+                },
+                Instant::now(),
+            );
+        };
+        let cycle_end = |sess: &mut SessionRuntime, cycle_id: u64, source: &str| {
+            let _ = sess.apply_worker_event(
+                WorkerMessage {
+                    instance_id: 1,
+                    event: WorkerEvent::CycleEnd {
+                        worker_id: "main".into(),
+                        cycle_id,
+                        source: source.into(),
+                        reason: "end_turn".into(),
+                        exit_code: 0,
+                        turns: 1,
+                        cycle_usage: None,
+                        session_usage: None,
+                        session_cost_usd: None,
+                        context: None,
+                        leaf_id: None,
+                    },
+                },
+                Instant::now(),
+            );
+        };
+        let push_plan = |sess: &mut SessionRuntime, steps: Vec<PlanStep>| {
+            let _ = sess.apply_worker_event(
+                WorkerMessage {
+                    instance_id: 1,
+                    event: WorkerEvent::PlanUpdate {
+                        worker_id: "main".into(),
+                        steps,
+                    },
+                },
+                Instant::now(),
+            );
+        };
+
+        // 1. Completed plan survives its own CycleEnd and a `/compact` cycle, then clears on next user CycleStart.
+        cycle_start(&mut sess, 1, "user");
+        push_plan(
+            &mut sess,
+            vec![
+                mk_step("Inspect", PlanStepStatus::Done),
+                mk_step("Verify", PlanStepStatus::Done),
+            ],
+        );
+        cycle_end(&mut sess, 1, "user");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+
+        cycle_start(&mut sess, 2, "compact");
+        cycle_end(&mut sess, 2, "compact");
+        assert_eq!(
+            sess.workers["main"].plan_steps.len(),
+            2,
+            "compact cycle must not clear plan"
+        );
+
+        cycle_start(&mut sess, 3, "user");
+        assert!(
+            sess.workers["main"].plan_steps.is_empty(),
+            "completed plan must clear when next non-compact cycle begins"
+        );
+        cycle_end(&mut sess, 3, "user");
+
+        // 2. Unfinished zombie plan survives 1 untouched cycle (and compact cycles), resets if touched,
+        //    and auto-clears once 2 consecutive non-compact cycles complete without updating it.
+        cycle_start(&mut sess, 4, "user");
+        push_plan(
+            &mut sess,
+            vec![
+                mk_step("Step 1", PlanStepStatus::Done),
+                mk_step("Step 2", PlanStepStatus::InProgress),
+            ],
+        );
+        cycle_end(&mut sess, 4, "user");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 0);
+
+        // First untouched user cycle -> kept (untouched == 1)
+        cycle_start(&mut sess, 5, "user");
+        cycle_end(&mut sess, 5, "user");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 1);
+
+        // Compact cycle must not advance untouched count
+        cycle_start(&mut sess, 6, "compact");
+        cycle_end(&mut sess, 6, "compact");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 1);
+
+        // Touching the plan in cycle 7 resets untouched count back to 0
+        cycle_start(&mut sess, 7, "user");
+        push_plan(
+            &mut sess,
+            vec![
+                mk_step("Step 1", PlanStepStatus::Done),
+                mk_step("Step 2", PlanStepStatus::Pending),
+            ],
+        );
+        cycle_end(&mut sess, 7, "user");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 0);
+
+        // Two consecutive untouched non-compact cycles -> auto-cleared at end of cycle 9
+        cycle_start(&mut sess, 8, "user");
+        cycle_end(&mut sess, 8, "user");
+        assert_eq!(sess.workers["main"].plan_steps.len(), 2);
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 1);
+
+        cycle_start(&mut sess, 9, "user");
+        assert_eq!(
+            sess.workers["main"].plan_steps.len(),
+            2,
+            "plan remains visible during cycle 9 in case the agent resumes it"
+        );
+        cycle_end(&mut sess, 9, "user");
+        assert!(
+            sess.workers["main"].plan_steps.is_empty(),
+            "stale unfinished plan must auto-clear after 2 untouched non-compact cycles"
+        );
+        assert_eq!(sess.workers["main"].plan_untouched_cycles, 0);
     }
 }

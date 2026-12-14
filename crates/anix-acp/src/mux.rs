@@ -19,7 +19,7 @@
 //!   sessions; when all clients disconnect for the idle sleep timeout, the shared upstream child
 //!   is terminated cleanly to reclaim memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ use uuid::Uuid;
 use crate::profiles;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
@@ -198,6 +199,10 @@ enum PendingTarget {
     InternalInit {
         tx: mpsc::SyncSender<Value>,
     },
+    InternalClose {
+        session_id: String,
+        tx: Option<mpsc::SyncSender<Value>>,
+    },
 }
 
 struct MuxState {
@@ -206,6 +211,7 @@ struct MuxState {
     init_result: Option<Value>,
     clients: HashMap<u64, mpsc::Sender<String>>,
     session_owner: HashMap<String, u64>,
+    loaded_sessions: HashSet<String>,
     pending_c2u: HashMap<u64, PendingTarget>,
     pending_u2c: HashMap<(u64, u64), Value>,
     next_client_id: u64,
@@ -222,6 +228,7 @@ impl MuxState {
             init_result: None,
             clients: HashMap::new(),
             session_owner: HashMap::new(),
+            loaded_sessions: HashSet::new(),
             pending_c2u: HashMap::new(),
             pending_u2c: HashMap::new(),
             next_client_id: 1,
@@ -260,6 +267,7 @@ impl MuxState {
         }
         self.init_result = None;
         self.session_owner.clear();
+        self.loaded_sessions.clear();
         self.pending_c2u.clear();
         self.pending_u2c.clear();
         self.last_zero_clients_at = None;
@@ -573,6 +581,9 @@ impl MuxServer {
             // side-channel callbacks arriving before the RPC response route to this client.
             if let Some(ref sid) = req_sid {
                 st.session_owner.insert(sid.clone(), client_id);
+                if method_name == "session/load" || method_name == "session/resume" {
+                    st.loaded_sessions.insert(sid.clone());
+                }
             }
             let upstream_id = st.next_upstream_id;
             st.next_upstream_id += 1;
@@ -627,9 +638,15 @@ impl MuxServer {
     }
 
     fn cleanup_client(&self, client_id: u64) {
-        let (stdin_tx, cancel_sids, abort_server_ids) = {
+        let (stdin_tx, cancel_sids, close_reqs, abort_server_ids) = {
             let mut st = self.state.lock().unwrap();
             st.clients.remove(&client_id);
+            let owned_sids: Vec<String> = st
+                .session_owner
+                .iter()
+                .filter(|(_, owner)| **owner == client_id)
+                .map(|(sid, _)| sid.clone())
+                .collect();
             st.session_owner.retain(|_, owner| *owner != client_id);
 
             let mut cancel_sids = Vec::new();
@@ -663,8 +680,26 @@ impl MuxServer {
             if st.clients.is_empty() {
                 st.last_zero_clients_at = Some(Instant::now());
             }
+            let supports_close = upstream_supports_session_close(st.init_result.as_ref());
             let tx = st.upstream.as_ref().map(|u| u.stdin_tx.clone());
-            (tx, cancel_sids, abort_server_ids)
+            let mut close_reqs = Vec::new();
+            if tx.is_some() && supports_close {
+                for sid in owned_sids {
+                    if st.loaded_sessions.contains(&sid) {
+                        let req_id = st.next_upstream_id;
+                        st.next_upstream_id += 1;
+                        st.pending_c2u.insert(
+                            req_id,
+                            PendingTarget::InternalClose {
+                                session_id: sid.clone(),
+                                tx: None,
+                            },
+                        );
+                        close_reqs.push((req_id, sid));
+                    }
+                }
+            }
+            (tx, cancel_sids, close_reqs, abort_server_ids)
         };
 
         if let Some(tx) = stdin_tx {
@@ -684,7 +719,58 @@ impl MuxServer {
                 });
                 let _ = tx.send(format!("{cancel_notif}\n"));
             }
+            for (req_id, sid) in close_reqs {
+                let close_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/close",
+                    "params": { "sessionId": sid },
+                });
+                let _ = tx.send(format!("{close_req}\n"));
+            }
         }
+    }
+
+    /// Synchronously send `session/close` for `session_id` if this mux's upstream currently holds
+    /// it loaded and advertises `sessionCapabilities.close`, ensuring cross-pool handoffs (e.g.
+    /// `agy` <-> `agy-yolo`) never race against an active write handle lock.
+    fn close_session_sync(&self, session_id: &str, timeout: Duration) {
+        let pending = {
+            let mut st = self.state.lock().unwrap();
+            let has_session = st.loaded_sessions.contains(session_id)
+                || st.session_owner.contains_key(session_id);
+            if !has_session || !upstream_supports_session_close(st.init_result.as_ref()) {
+                return;
+            }
+            let Some(stdin_tx) = st.upstream.as_ref().map(|u| u.stdin_tx.clone()) else {
+                return;
+            };
+            st.session_owner.remove(session_id);
+            let req_id = st.next_upstream_id;
+            st.next_upstream_id += 1;
+            let (tx, rx) = mpsc::sync_channel::<Value>(1);
+            st.pending_c2u.insert(
+                req_id,
+                PendingTarget::InternalClose {
+                    session_id: session_id.to_owned(),
+                    tx: Some(tx),
+                },
+            );
+            (stdin_tx, req_id, rx)
+        };
+
+        let (stdin_tx, req_id, rx) = pending;
+        let close_req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/close",
+            "params": { "sessionId": session_id },
+        });
+        if stdin_tx.send(format!("{close_req}\n")).is_ok() {
+            let _ = rx.recv_timeout(timeout);
+        }
+        let mut st = self.state.lock().unwrap();
+        st.loaded_sessions.remove(session_id);
     }
 
     fn shutdown(&self) {
@@ -698,6 +784,22 @@ impl MuxServer {
         }
         let _ = fs::remove_file(&self.endpoint);
     }
+}
+
+fn upstream_supports_session_close(init_result: Option<&Value>) -> bool {
+    let Some(res) = init_result else {
+        return false;
+    };
+    let Some(caps) = res
+        .get("agentCapabilities")
+        .or_else(|| res.get("agent_capabilities"))
+    else {
+        return false;
+    };
+    caps.get("sessionCapabilities")
+        .or_else(|| caps.get("session_capabilities"))
+        .and_then(|sc| sc.get("close"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
 fn extract_session_id(msg: &Value) -> Option<String> {
@@ -725,6 +827,17 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
             Some(PendingTarget::InternalInit { tx }) => {
                 let _ = tx.try_send(msg);
             }
+            Some(PendingTarget::InternalClose { session_id, tx }) => {
+                {
+                    let mut st = state.lock().unwrap();
+                    if !st.session_owner.contains_key(&session_id) {
+                        st.loaded_sessions.remove(&session_id);
+                    }
+                }
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(msg);
+                }
+            }
             Some(PendingTarget::Client {
                 client_id,
                 orig_id,
@@ -746,8 +859,14 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
                         if let Some(sid) = resp_sid
                             && msg.get("result").is_some()
                         {
-                            st.session_owner.insert(sid, client_id);
+                            st.session_owner.insert(sid.clone(), client_id);
+                            st.loaded_sessions.insert(sid);
                         }
+                    } else if method == "session/close"
+                        && let Some(sid) = session_id
+                    {
+                        st.session_owner.remove(&sid);
+                        st.loaded_sessions.remove(&sid);
                     }
                     st.clients.get(&client_id).cloned()
                 };
@@ -867,21 +986,21 @@ impl AcpMuxPool {
     /// on first use. Returns `Ok(None)` when multiplexing is disabled for this profile (so the
     /// caller falls back to dedicated per-session spawning).
     pub fn ensure_mux_socket(&self, profile: &str) -> Result<Option<PathBuf>, String> {
-        self.ensure_mux_socket_for_session(profile, None)
+        self.ensure_mux_socket_for_session(profile, None, None)
     }
 
-    /// Session-aware variant of [`Self::ensure_mux_socket`]: when resuming an Antigravity Desktop
-    /// conversation (`~/.gemini/antigravity`), launches/reuses a dedicated `agy-antigravity` mux
-    /// server with `--app-data-dir antigravity` so `session/load` succeeds natively without
-    /// interfering with CLI (`antigravity-cli`) sessions.
-    pub fn ensure_mux_socket_for_session(
-        &self,
+    /// Resolve the mux pool key and effective launch profile for a session.
+    ///
+    /// - When resuming an Antigravity Desktop conversation (`~/.gemini/antigravity`), routes to
+    ///   `agy-antigravity` with `--app-data-dir antigravity`.
+    /// - When an Antigravity (`agy`) session selects `bypassPermissions` (Turbo / no-review),
+    ///   routes to a dedicated `*-yolo` mux pool launched with `--dangerously-skip-permissions` so
+    ///   normal `Ask`/`Auto`/`Plan` sessions stay isolated on the standard `agy` mux.
+    pub fn resolve_mux_launch(
         profile: &str,
         resume_session: Option<&str>,
-    ) -> Result<Option<PathBuf>, String> {
-        if !is_multiplex_env_enabled() {
-            return Ok(None);
-        }
+        mode: Option<&str>,
+    ) -> Result<Option<(String, profiles::AgentProfile)>, String> {
         let mut spec = profiles::load_profile(profile)?;
         if !spec.multiplex {
             return Ok(None);
@@ -896,8 +1015,35 @@ impl AcpMuxPool {
                 spec.args.push("--app-data-dir".to_owned());
                 spec.args.push(app_dir.to_owned());
             }
-            mux_key = format!("{}-{app_dir}", spec.name);
+            mux_key = format!("{mux_key}-{app_dir}");
         }
+        if workbench_proto::is_agy_bypass_mode(profile, mode) {
+            if !spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+            {
+                spec.args.push("--dangerously-skip-permissions".to_owned());
+            }
+            mux_key = format!("{mux_key}-yolo");
+        }
+        Ok(Some((mux_key, spec)))
+    }
+
+    /// Session-aware variant of [`Self::ensure_mux_socket`] supporting per-session mux pool routing
+    /// (Antigravity Desktop data dir + per-session `agy` `--dangerously-skip-permissions` pool).
+    pub fn ensure_mux_socket_for_session(
+        &self,
+        profile: &str,
+        resume_session: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
+        if !is_multiplex_env_enabled() {
+            return Ok(None);
+        }
+        let Some((mux_key, spec)) = Self::resolve_mux_launch(profile, resume_session, mode)? else {
+            return Ok(None);
+        };
         self.ensure_mux_for_command(
             &mux_key,
             &spec.command,
@@ -906,6 +1052,22 @@ impl AcpMuxPool {
             default_idle_sleep(),
         )
         .map(Some)
+    }
+
+    /// Release an ACP session handle across any active shared mux server that supports
+    /// `session/close` (used before switching a session between `agy` and `agy-yolo` pools).
+    pub fn release_session(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let servers: Vec<Arc<MuxServer>> = {
+            let guard = self.servers.lock().unwrap();
+            guard.values().cloned().collect()
+        };
+        for srv in servers {
+            srv.close_session_sync(sid, SESSION_CLOSE_TIMEOUT);
+        }
     }
 
     /// Low-level helper to ensure a shared mux listener for an arbitrary command (used both by
@@ -990,5 +1152,71 @@ impl AcpMuxPool {
 impl Drop for AcpMuxPool {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_mux_launch_splits_agy_bypass_into_dedicated_yolo_pool() {
+        let (std_key, std_spec) = AcpMuxPool::resolve_mux_launch("agy", None, Some("auto"))
+            .expect("resolve standard agy")
+            .expect("agy multiplexes");
+        assert_eq!(std_key, "agy");
+        assert!(
+            !std_spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        let (yolo_key, yolo_spec) =
+            AcpMuxPool::resolve_mux_launch("agy", None, Some(workbench_proto::AGY_BYPASS_MODE_ID))
+                .expect("resolve bypass agy")
+                .expect("agy multiplexes");
+        assert_eq!(yolo_key, "agy-yolo");
+        assert!(
+            yolo_spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        // Non-agy profiles are unaffected by agy bypass routing.
+        let (codex_key, codex_spec) = AcpMuxPool::resolve_mux_launch(
+            "codex",
+            None,
+            Some(workbench_proto::AGY_BYPASS_MODE_ID),
+        )
+        .expect("resolve codex")
+        .expect("codex multiplexes");
+        assert_eq!(codex_key, "codex");
+        assert!(
+            !codex_spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+    }
+
+    #[test]
+    fn detects_upstream_session_close_capability() {
+        let agy_init = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "load": {}, "close": {} }
+            }
+        });
+        assert!(upstream_supports_session_close(Some(&agy_init)));
+
+        let no_close = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "loadSession": true }
+        });
+        assert!(!upstream_supports_session_close(Some(&no_close)));
+        assert!(!upstream_supports_session_close(None));
     }
 }

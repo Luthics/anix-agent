@@ -430,6 +430,29 @@ export function useWorkbench(
 
   const refreshSessions = useCallback(() => runRefreshSessions(true), [runRefreshSessions]);
 
+  const hostRefreshTimerRef = useRef<number | null>(null);
+  const refreshHost = useCallback(async () => {
+    const epoch = nodeEpochRef.current;
+    const targetNode = activeNodeIdRef.current;
+    try {
+      const info = await fetchHost(targetNode);
+      if (nodeEpochRef.current !== epoch) return;
+      const cacheKey = targetNode ?? '__local__';
+      hostCacheRef.current.set(cacheKey, info);
+      setHost(info);
+    } catch {
+      // ignore transient refresh failures
+    }
+  }, []);
+
+  const scheduleRefreshHost = useCallback(() => {
+    if (hostRefreshTimerRef.current !== null) return;
+    hostRefreshTimerRef.current = window.setTimeout(() => {
+      hostRefreshTimerRef.current = null;
+      void refreshHost();
+    }, 150);
+  }, [refreshHost]);
+
   const scheduleRefreshSessions = useCallback(() => {
     const SESSIONS_REFRESH_COOLDOWN_MS = 800;
     const epoch = nodeEpochRef.current;
@@ -1194,6 +1217,10 @@ export function useWorkbench(
             scheduleRefreshSessions();
             break;
           }
+          case 'host_changed': {
+            scheduleRefreshHost();
+            break;
+          }
           case 'error': {
             const errSid = msg.session_id ?? null;
             const targetsCurrent =
@@ -1334,6 +1361,10 @@ export function useWorkbench(
         window.clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
+      if (hostRefreshTimerRef.current !== null) {
+        window.clearTimeout(hostRefreshTimerRef.current);
+        hostRefreshTimerRef.current = null;
+      }
       const cur = wsRef.current;
       if (cur) {
         cur.onopen = null;
@@ -1353,6 +1384,7 @@ export function useWorkbench(
     queuePatches,
     refreshSessions,
     scheduleRefreshSessions,
+    scheduleRefreshHost,
     getSnapshotCache,
     putSnapshotCache,
     armRevalidateWatchdog,
@@ -1386,6 +1418,7 @@ export function useWorkbench(
     createNewSession,
     removeSession,
     refreshSessions,
+    refreshHost,
     pushToast,
     dismissToast,
   };

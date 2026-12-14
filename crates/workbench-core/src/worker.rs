@@ -522,6 +522,7 @@ impl WorkerHandle {
             }
             if spec.is_delegated {
                 c.arg("--no-mcp");
+                c.arg("--no-elicitation");
                 c.env("ANIX_ACP_DEPTH", "1");
             }
             c

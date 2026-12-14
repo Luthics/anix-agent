@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import type { ClusterSessionEntry } from '../src/hooks/useClusterSessions';
 import {
   buildSidebarTree,
+  EMPTY_PROJECT_ORDER,
   MANAGED_WORKTREE_GROUP_KEY,
   partitionSubagents,
+  reorderProjects,
 } from '../src/lib/sidebarTree';
 
 function makeEntry(
@@ -136,6 +138,195 @@ describe('buildSidebarTree', () => {
     expect(tree.workspaceGroups[1].items.map((e) => e.session.id)).toEqual([
       'legacy-wt-1',
       'legacy-wt-2',
+    ]);
+  });
+
+  test('orders projects by max(created_at) desc by default so background activity never jumps folders', () => {
+    const entries = [
+      makeEntry('spark-old', {
+        cwd: '/Users/wenl/works/spark',
+        created_at: '2026-12-10T10:00:00Z',
+        updated_at: '2026-12-14T02:00:00Z', // very recent background activity!
+      }),
+      makeEntry('anix-newer', {
+        cwd: '/Users/wenl/works/anix',
+        created_at: '2026-12-13T08:00:00Z',
+        updated_at: '2026-12-13T09:00:00Z',
+      }),
+      makeEntry('h100-newest', {
+        cwd: '/Users/wenl/works/h100',
+        created_at: '2026-12-14T01:00:00Z',
+        updated_at: '2026-12-14T01:05:00Z',
+      }),
+    ];
+
+    const tree = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+
+    expect(tree.workspaceGroups.map((g) => g.name)).toEqual(['h100', 'anix', 'spark']);
+  });
+
+  test('supports manual project drag reordering across pinned and unpinned zones while floating brand-new projects', () => {
+    const entries = [
+      makeEntry('s-a', { cwd: '/proj/alpha', created_at: '2026-12-12T10:00:00Z' }),
+      makeEntry('s-b', { cwd: '/proj/beta', created_at: '2026-12-13T10:00:00Z' }),
+      makeEntry('s-c', { cwd: '/proj/gamma', created_at: '2026-12-14T10:00:00Z' }),
+    ];
+
+    // Default max(created_at) desc -> gamma, beta, alpha
+    const initial = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      projectOrder: EMPTY_PROJECT_ORDER,
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+    expect(initial.workspaceGroups.map((g) => g.name)).toEqual(['gamma', 'beta', 'alpha']);
+
+    // Drag alpha before gamma -> alpha, gamma, beta
+    const afterDrag = reorderProjects({
+      visibleGroups: initial.workspaceGroups,
+      pinnedProjects: [],
+      projectOrder: EMPTY_PROJECT_ORDER,
+      draggedPinKey: 'mac-local::/proj/alpha',
+      targetPinKey: 'mac-local::/proj/gamma',
+      position: 'before',
+      nowIso: '2026-12-14T10:00:00Z',
+    });
+    const reordered = buildSidebarTree({
+      entries,
+      pinnedProjects: afterDrag.pinnedProjects,
+      projectOrder: afterDrag.projectOrder,
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+    expect(reordered.workspaceGroups.map((g) => g.name)).toEqual(['alpha', 'gamma', 'beta']);
+
+    // Brand-new project created later floats above manually ordered unpinned projects
+    const withNew = buildSidebarTree({
+      entries: [
+        ...entries,
+        makeEntry('s-d', { cwd: '/proj/delta', created_at: '2026-12-15T00:00:00Z' }),
+      ],
+      pinnedProjects: afterDrag.pinnedProjects,
+      projectOrder: afterDrag.projectOrder,
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+    expect(withNew.workspaceGroups.map((g) => g.name)).toEqual(['delta', 'alpha', 'gamma', 'beta']);
+
+    // Drag unpinned beta before pinned gamma -> auto-pins beta in front of gamma
+    const withGammaPinned = buildSidebarTree({
+      entries,
+      pinnedProjects: ['mac-local::/proj/gamma'],
+      projectOrder: afterDrag.projectOrder,
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+    const crossZone = reorderProjects({
+      visibleGroups: withGammaPinned.workspaceGroups,
+      pinnedProjects: ['mac-local::/proj/gamma'],
+      projectOrder: afterDrag.projectOrder,
+      draggedPinKey: 'mac-local::/proj/beta',
+      targetPinKey: 'mac-local::/proj/gamma',
+      position: 'before',
+      nowIso: '2026-12-14T11:00:00Z',
+    });
+    expect(crossZone.pinnedProjects).toEqual([
+      'mac-local::/proj/beta',
+      'mac-local::/proj/gamma',
+    ]);
+  });
+
+  test('merges duplicate workspace groups differing only by trailing slash or backslash', () => {
+    const entries = [
+      makeEntry('s-1', { cwd: '/Users/wenl', created_at: '2026-12-10T00:00:00Z' }),
+      makeEntry('s-2', { cwd: '/Users/wenl/', created_at: '2026-12-11T00:00:00Z' }),
+      makeEntry('s-3', { cwd: 'D:\\luthics', created_at: '2026-12-10T00:00:00Z', nodeId: 'win-1' }),
+      makeEntry('s-4', { cwd: 'D:\\luthics\\', created_at: '2026-12-11T00:00:00Z', nodeId: 'win-1' }),
+    ];
+    const tree = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      isAllNodesScope: true,
+      activeNodeId: null,
+    });
+    expect(tree.workspaceGroups.length).toBe(2);
+    expect(tree.workspaceGroups.find((g) => g.cwd === '/Users/wenl')?.items.length).toBe(2);
+    expect(tree.workspaceGroups.find((g) => g.cwd === 'D:\\luthics')?.items.length).toBe(2);
+  });
+
+  test('orders sessions by latest updated_at inside each project with pinned sessions locked at the top', () => {
+    const entries = [
+      makeEntry('s-old-pinned', {
+        cwd: '/proj/spark',
+        created_at: '2026-12-10T00:00:00Z',
+        updated_at: '2026-12-10T01:00:00Z',
+      }),
+      makeEntry('s-recent', {
+        cwd: '/proj/spark',
+        created_at: '2026-12-12T00:00:00Z',
+        updated_at: '2026-12-14T02:00:00Z',
+      }),
+      makeEntry('s-mid', {
+        cwd: '/proj/spark',
+        created_at: '2026-12-13T00:00:00Z',
+        updated_at: '2026-12-13T12:00:00Z',
+      }),
+      makeEntry('s-pinned-2', {
+        cwd: '/proj/spark',
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T01:00:00Z',
+      }),
+    ];
+
+    const tree = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      pinnedSessions: ['mac-local:s-old-pinned', 'mac-local:s-pinned-2'],
+      isAllNodesScope: false,
+      activeNodeId: null,
+    });
+
+    expect(tree.workspaceGroups[0].items.map((e) => e.session.id)).toEqual([
+      's-old-pinned',
+      's-pinned-2',
+      's-recent',
+      's-mid',
+    ]);
+  });
+
+  test('keeps concurrent running subagents stable by sorting equal-priority children by created_at desc', () => {
+    const entries = [
+      makeEntry('root', { created_at: '2026-12-14T00:00:00Z', updated_at: '2026-12-14T01:00:00Z' }),
+      makeEntry('sub-older', {
+        parent_session_id: 'root',
+        is_busy: true,
+        created_at: '2026-12-14T00:01:00Z',
+        updated_at: '2026-12-14T01:05:00Z', // ticked later than sub-newer
+      }),
+      makeEntry('sub-newer', {
+        parent_session_id: 'root',
+        is_busy: true,
+        created_at: '2026-12-14T00:02:00Z',
+        updated_at: '2026-12-14T01:04:00Z',
+      }),
+    ];
+
+    const tree = buildSidebarTree({
+      entries,
+      pinnedProjects: [],
+      isAllNodesScope: false,
+      activeNodeId: null,
+    });
+
+    expect(tree.childrenByRoot.get('mac-local:root')?.map((e) => e.session.id)).toEqual([
+      'sub-newer',
+      'sub-older',
     ]);
   });
 });

@@ -313,6 +313,49 @@ pub fn is_light_iot_peer(
         .any(|c| c == &desc_cap || c == &tool_cap)
 }
 
+/// Returns `true` when a peer is an IoT / MCU / mobile edge device (e.g. ESP32-S3 or Android
+/// `anix-android`) that does NOT expose desktop `/_hive/topology`, `/api/fleet/*`,
+/// `/api/config/cluster/*`, or coding-agent `/api/sessions/delegate` endpoints.
+///
+/// Unlike [`is_light_iot_peer`], Android device nodes return `true` here even when they advertise
+/// `spawn.<node_id>` and `workbench_available=true` for WebUI chat/device-tools.
+pub fn is_edge_device_peer(
+    peer_id: &str,
+    capabilities: &[String],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if is_light_iot_peer(peer_id, capabilities, labels) {
+        return true;
+    }
+    if capabilities
+        .iter()
+        .any(|c| c == "spawn.agent" || c.starts_with("exec."))
+    {
+        return false;
+    }
+    if let Some(os) = labels.get("os")
+        && os.eq_ignore_ascii_case("android")
+    {
+        return true;
+    }
+    if let Some(rt) = labels.get("runtime")
+        && rt.to_ascii_lowercase().contains("android")
+    {
+        return true;
+    }
+    for key in ["node_kind", "kind"] {
+        if let Some(k) = labels.get(key)
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "iot" | "light" | "edge" | "device"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_measured_peer_latency(ewma_latency_ms: f64, successes: u64) -> bool {
     ewma_latency_ms > 0.0 && (successes > 0 || (ewma_latency_ms - 500.0).abs() > 0.5)
 }
@@ -434,23 +477,28 @@ fn ingest_topology(
 
         if is_mesh_peer {
             let is_light = is_light_iot_peer(&peer.id, &peer.capabilities, &peer.labels);
-            if is_relay_ep {
-                if !is_light {
+            let skip_crawl = is_edge_device_peer(&peer.id, &peer.capabilities, &peer.labels);
+            if !skip_crawl {
+                if is_relay_ep {
                     let relay_key = format!("anixr://{}", peer.id);
                     if local_node_id != Some(peer.id.as_str())
                         && visited_addrs.insert(relay_key.clone())
                     {
                         queue.push_back(relay_key);
                     }
+                } else if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
+                    && visited_addrs.insert(next_addr.clone())
+                {
+                    queue.push_back(next_addr);
                 }
-            } else if let Ok(next_addr) = normalize_host_port(&peer.endpoint)
-                && visited_addrs.insert(next_addr.clone())
-            {
-                queue.push_back(next_addr);
             }
             // Merge link metrics onto an already-discovered gateway or insert a placeholder.
             let peer_measured_lat = is_measured_peer_latency(peer.ewma_latency_ms, peer.successes)
                 .then_some(peer.ewma_latency_ms);
+            let label_wb = peer
+                .labels
+                .get("workbench_available")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
             if let Some(existing) = nodes.get_mut(&peer.id) {
                 if existing.ewma_latency_ms.is_none()
                     && let Some(lat) = peer_measured_lat
@@ -472,9 +520,13 @@ fn ingest_topology(
                     MeshNode {
                         id: peer.id.clone(),
                         kind: "gateway".into(),
-                        online: if is_relay_ep { peer.enabled } else { false },
+                        online: if is_relay_ep || skip_crawl {
+                            peer.enabled
+                        } else {
+                            false
+                        },
                         is_local: local_node_id == Some(peer.id.as_str()),
-                        workbench_available: is_relay_ep && peer.enabled && !is_light,
+                        workbench_available: !is_light && peer.enabled && (is_relay_ep || label_wb),
                         relay_connected: is_relay_ep,
                         legacy_health_only: false,
                         host_gateway: None,
@@ -1304,6 +1356,104 @@ mod tests {
             !queue.iter().any(|q| q == "anixr://esp32-s3"),
             "light IoT node should not be queued for HTTP /v1/topology crawl"
         );
+    }
+
+    #[test]
+    fn android_and_direct_iot_peers_are_never_queued_for_topology_crawl() {
+        let mut nodes = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        let mut android_labels = BTreeMap::new();
+        android_labels.insert("os".into(), "android".into());
+        android_labels.insert("arch".into(), "aarch64".into());
+        android_labels.insert("node_kind".into(), "device".into());
+        android_labels.insert("runtime".into(), "anix-android".into());
+        android_labels.insert("workbench_available".into(), "true".into());
+
+        let mut direct_iot_labels = BTreeMap::new();
+        direct_iot_labels.insert("os".into(), "espidf".into());
+        direct_iot_labels.insert("node_kind".into(), "iot".into());
+
+        ingest_topology(
+            RemoteTopology {
+                node_id: "luthicszhao-mb3".into(),
+                advertise: "100.64.0.1:19001".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                uptime_ms: 1000,
+                inflight: 0,
+                workbench_available: true,
+                relay_connected: true,
+                capabilities: vec!["spawn.agent".into()],
+                labels: BTreeMap::new(),
+                taints: Vec::new(),
+                peers: vec![
+                    RemotePeerView {
+                        id: "pixel-9".into(),
+                        endpoint: "anixr://pixel-9".into(),
+                        scheme: "anixr".into(),
+                        capabilities: vec![
+                            "android".into(),
+                            "device_info".into(),
+                            "spawn.pixel-9".into(),
+                            "describe.pixel-9".into(),
+                            "tool.pixel-9".into(),
+                        ],
+                        labels: android_labels,
+                        taints: Vec::new(),
+                        dynamic: true,
+                        enabled: true,
+                        cost_tier: 2,
+                        inflight: 0,
+                        ewma_latency_ms: 42.0,
+                        successes: 2,
+                        failures: 0,
+                        pheromones: BTreeMap::new(),
+                    },
+                    RemotePeerView {
+                        id: "esp-lan".into(),
+                        endpoint: "anixh://192.168.1.50:19001".into(),
+                        scheme: "anixh".into(),
+                        capabilities: vec!["describe.esp-lan".into(), "tool.esp-lan".into()],
+                        labels: direct_iot_labels,
+                        taints: Vec::new(),
+                        dynamic: true,
+                        enabled: true,
+                        cost_tier: 2,
+                        inflight: 0,
+                        ewma_latency_ms: 12.0,
+                        successes: 1,
+                        failures: 0,
+                        pheromones: BTreeMap::new(),
+                    },
+                ],
+                recent_events: Vec::new(),
+            },
+            Some("luthicszhao-mb3"),
+            None,
+            &mut nodes,
+            &mut edges,
+            &mut events,
+            &mut visited,
+            &mut queue,
+        );
+
+        assert!(
+            queue.is_empty(),
+            "neither Android nor direct-IP IoT peers should be queued for /_hive/topology crawl, got {queue:?}"
+        );
+        let android = nodes.get("pixel-9").expect("android node present");
+        assert!(android.online);
+        assert!(
+            android.workbench_available,
+            "android retains workbench_available for WebUI sidebar chat/tools"
+        );
+        let esp = nodes.get("esp-lan").expect("direct esp node present");
+        assert!(esp.online);
+        assert!(!esp.workbench_available);
     }
 
     #[test]

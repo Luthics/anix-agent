@@ -339,6 +339,10 @@ impl Workbench {
         };
         self.sync_model_picker_effort(&mut picker);
         self.overlay = Overlay::Models(picker);
+        if self.host.models_cache.providers.is_empty() && !self.host.configured_providers.is_empty()
+        {
+            self.start_models_refresh(None);
+        }
     }
 
     pub(super) fn start_models_refresh(&mut self, provider_filter: Option<&str>) {
@@ -432,13 +436,20 @@ impl Workbench {
             self.host.kernel_default_model = res.default_model;
         }
         let mut total_models = 0usize;
-        for (prov, models) in res.fetched {
-            total_models += models.len();
-            self.host.models_cache.providers.insert(prov, models);
-        }
         if res.ok_providers > 0 {
-            self.host.models_cache.fetched_at = now_rfc3339();
-            let _ = self.host.models_cache.save_default();
+            let mut merged_cache = ModelsCacheFile::load_default();
+            for (prov, models) in res.fetched {
+                total_models += models.len();
+                merged_cache.providers.insert(prov, models);
+            }
+            merged_cache.fetched_at = now_rfc3339();
+            let _ = merged_cache.save_default();
+            self.host.models_cache = merged_cache;
+        } else {
+            for (prov, models) in res.fetched {
+                total_models += models.len();
+                self.host.models_cache.providers.insert(prov, models);
+            }
         }
 
         let summary = if res.ok_providers > 0 && res.errors.is_empty() {
@@ -486,7 +497,12 @@ impl Workbench {
         let active_prov = self.focused_provider();
         let (active_model, _) = self.focused_model_and_effort();
         let (target_prov, target_model) =
-            parse_provider_model_spec(raw, &self.host.configured_providers, active_prov.as_deref());
+            workbench_core::session::parse_provider_model_spec_with_cache(
+                raw,
+                &self.host.configured_providers,
+                Some(&self.host.models_cache),
+                active_prov.as_deref(),
+            );
         if target_model.is_empty() {
             return Ok(());
         }

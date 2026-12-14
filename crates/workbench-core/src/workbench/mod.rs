@@ -415,6 +415,7 @@ mod tests {
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
+            parent_node: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,

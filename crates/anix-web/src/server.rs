@@ -1,6 +1,6 @@
 //! Axum HTTP + WebSocket server exposing `WorkbenchEngine` and the embedded WebUI frontend.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -78,10 +78,14 @@ pub struct AppState {
     pub internal_ipc_token: Option<Arc<String>>,
     pub dev_ui_dir: Option<PathBuf>,
     pub hive: Option<HiveWebState>,
-    pub host_cache: Arc<tokio::sync::RwLock<Option<(Instant, HostInfo)>>>,
+    pub host_cache: Arc<tokio::sync::RwLock<Option<(Instant, u64, HostInfo)>>>,
     /// Optional shutdown trigger wired ONLY on the host daemon's internal `host.web.sock`
     /// listener so `anix-agent daemon stop` can request graceful shutdown cross-platform.
     pub shutdown_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Count of active synchronous `/wait`, `/delegate`, or `/send?wait_s` callers per child session
+    /// so the reactive parent-wakeup watcher suppresses duplicate inbox messages while a parent is
+    /// already synchronously awaiting the same event.
+    pub active_waiters: Arc<StdMutex<HashMap<String, usize>>>,
 }
 
 /// Lenient boolean query-parameter deserializer so Axum `Query<T>` endpoints accept both
@@ -349,6 +353,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/status", get(api_session_status))
         .route("/api/sessions/{id}/wait", post(api_session_wait))
+        .route("/api/sessions/{id}/approve", post(api_session_approve))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
@@ -882,19 +887,22 @@ async fn api_host(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let current_gen = state.engine.host_generation();
     {
         let guard = state.host_cache.read().await;
-        if let Some((ts, ref cached)) = *guard
+        if let Some((ts, cached_gen, ref cached)) = *guard
+            && cached_gen == current_gen
             && ts.elapsed() < HOST_CACHE_TTL
         {
             return Json(cached.clone()).into_response();
         }
     }
     let engine = state.engine.clone();
-    match tokio::task::spawn_blocking(move || engine.host_info()).await {
-        Ok(info) => {
+    match tokio::task::spawn_blocking(move || (engine.host_generation(), engine.host_info())).await
+    {
+        Ok((gen_after, info)) => {
             let mut guard = state.host_cache.write().await;
-            *guard = Some((Instant::now(), info.clone()));
+            *guard = Some((Instant::now(), gen_after, info.clone()));
             Json(info).into_response()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
@@ -2857,17 +2865,67 @@ async fn api_external_sessions(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionsListQuery {
+    token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
+    include_archived: Option<bool>,
+}
+
+fn etag_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let cand = part.trim();
+        cand == "*" || cand == expected || cand.strip_prefix("W/") == Some(expected)
+    })
+}
+
 async fn api_list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<SessionsListQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let include_archived = q.include_archived.unwrap_or(false);
+    let sess_gen = state.engine.sessions_generation();
+    let etag = if include_archived {
+        format!("\"sg-{sess_gen}-all\"")
+    } else {
+        // Include a 15-minute bucket so finished subagents transition cleanly to cold even on idle hosts.
+        let bucket = (workbench_core::models::now_unix_secs().max(0) as u64) / 900;
+        format!("\"sg-{sess_gen}-hot-{bucket}\"")
+    };
+    if etag_matches(&headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "no-cache".to_owned()),
+            ],
+        )
+            .into_response();
+    }
     let engine = state.engine.clone();
-    match tokio::task::spawn_blocking(move || engine.list_sessions()).await {
-        Ok(list) => Json(list).into_response(),
+    match tokio::task::spawn_blocking(move || engine.list_sessions_filtered(include_archived)).await
+    {
+        Ok(list) => {
+            let mut resp = Json(list).into_response();
+            if let Ok(val) = header::HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
@@ -3184,6 +3242,7 @@ async fn api_send_session_message(
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
         Ok(Ok(_)) => {
             if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
+                let _waiter = WaiterGuard::enter(&state.active_waiters, &target_sid);
                 match wait_for_session_turn_end(
                     &state.engine,
                     &target_sid,
@@ -3309,6 +3368,8 @@ struct DelegateSessionApiRequest {
     #[serde(default)]
     parent_session_id: Option<String>,
     #[serde(default)]
+    parent_node: Option<String>,
+    #[serde(default)]
     delegated_by: Option<String>,
     #[serde(default)]
     workspace: Option<String>,
@@ -3330,6 +3391,55 @@ struct DelegateSessionApiRequest {
 struct WaitSessionApiRequest {
     #[serde(default)]
     timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveSessionApiRequest {
+    approval_id: String,
+    action: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    cmd: Option<String>,
+}
+
+struct WaiterGuard {
+    map: Arc<StdMutex<HashMap<String, usize>>>,
+    session_id: String,
+}
+
+impl WaiterGuard {
+    fn enter(map: &Arc<StdMutex<HashMap<String, usize>>>, session_id: &str) -> Self {
+        if let Ok(mut g) = map.lock() {
+            *g.entry(session_id.to_owned()).or_insert(0) += 1;
+        }
+        Self {
+            map: Arc::clone(map),
+            session_id: session_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock()
+            && let Some(cnt) = g.get_mut(&self.session_id)
+        {
+            if *cnt <= 1 {
+                g.remove(&self.session_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+fn has_active_waiter(map: &Arc<StdMutex<HashMap<String, usize>>>, session_id: &str) -> bool {
+    map.lock()
+        .ok()
+        .and_then(|g| g.get(session_id).copied())
+        .unwrap_or(0)
+        > 0
 }
 
 fn create_managed_worktree(
@@ -3426,16 +3536,24 @@ fn build_delegated_prompt(
     policy: workbench_proto::ApprovalPolicy,
     cwd: &std::path::Path,
     parent_session_id: Option<&str>,
+    parent_node: Option<&str>,
     context_files: &[String],
 ) -> String {
     let mut out = String::new();
     out.push_str("[Anix Delegated Subagent]\n");
     if let Some(pid) = parent_session_id {
-        out.push_str(&format!("- parent_session: {pid}\n"));
+        if let Some(pnode) = parent_node {
+            out.push_str(&format!("- parent_session: {pnode}:{pid}\n"));
+        } else {
+            out.push_str(&format!("- parent_session: {pid}\n"));
+        }
     }
     out.push_str(&format!("- workspace_mode: {workspace_mode}\n"));
     out.push_str(&format!("- permission_policy: {}\n", policy.as_str()));
     out.push_str(&format!("- cwd: {}\n", cwd.display()));
+    out.push_str(
+        "- owner_protocol: You were spawned by an orchestrator agent, not a human user. If you hit ambiguity or need clarification, DO NOT wait for human UI input — end your turn and ask your orchestrator clearly in your reply so it can answer via follow-up.\n",
+    );
     if workspace_mode == "worktree" {
         out.push_str(
             "- constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n",
@@ -3476,6 +3594,15 @@ async fn wait_for_session_turn_end(
         let snap = tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid))
             .await
             .map_err(|e| e.to_string())??;
+        let has_pending_approval = snap
+            .get("has_pending_approval")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if has_pending_approval {
+            // Immediately return pending approvals to the waiting parent agent so the
+            // orchestrator can inspect & resolve them via `anix.approve` without deadlocking.
+            return Ok(snap);
+        }
         let is_busy = snap
             .get("status")
             .and_then(serde_json::Value::as_str)
@@ -3650,6 +3777,17 @@ async fn api_delegate_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
+    let parent_node = req
+        .parent_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("local")
+                && local_node_id.as_deref() != Some(*s)
+        })
+        .map(str::to_owned);
     let explicit_cwd = req
         .cwd
         .as_deref()
@@ -3658,17 +3796,23 @@ async fn api_delegate_session(
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
 
-    // Resolve parent strictly to a non-delegated root session (never chain sibling subagents).
-    let all_sessions = state.engine.list_sessions();
-    let parent_sid = resolve_delegated_parent_session_id(
-        explicit_parent.as_deref(),
-        explicit_cwd.as_deref(),
-        &all_sessions,
-    );
-
-    let parent_info = parent_sid
-        .as_deref()
-        .and_then(|pid| state.engine.session_cwd_and_policy(pid));
+    // For local parents, resolve strictly to a non-delegated local root session (never chain
+    // sibling subagents). For cross-node parents, preserve the remote `(parent_node, parent_sid)`
+    // verbatim so approvals & completions wake the remote parent orchestrator.
+    let (parent_sid, parent_info) = if parent_node.is_some() {
+        (explicit_parent.clone(), None)
+    } else {
+        let all_sessions = state.engine.list_sessions();
+        let resolved = resolve_delegated_parent_session_id(
+            explicit_parent.as_deref(),
+            explicit_cwd.as_deref(),
+            &all_sessions,
+        );
+        let info = resolved
+            .as_deref()
+            .and_then(|pid| state.engine.session_cwd_and_policy(pid));
+        (resolved, info)
+    };
 
     let base_cwd = explicit_cwd
         .or_else(|| parent_info.as_ref().map(|(c, _)| c.clone()))
@@ -3726,6 +3870,7 @@ async fn api_delegate_session(
         acp_mode: explicit_acp_mode,
         title: Some(short_title),
         parent_session_id: parent_sid.clone(),
+        parent_node: parent_node.clone(),
         delegated_by: Some(
             req.delegated_by
                 .clone()
@@ -3760,6 +3905,7 @@ async fn api_delegate_session(
         policy,
         &exec_cwd,
         parent_sid.as_deref(),
+        parent_node.as_deref(),
         &req.context_files,
     );
     let eng_send = state.engine.clone();
@@ -3788,6 +3934,7 @@ async fn api_delegate_session(
     }
 
     let wait_s = req.wait_s.unwrap_or(45).clamp(1, 120);
+    let _waiter = WaiterGuard::enter(&state.active_waiters, &sid);
     match wait_for_session_turn_end(
         &state.engine,
         &sid,
@@ -3855,6 +4002,7 @@ async fn api_session_wait(
     };
     let timeout_s = req.timeout_s.unwrap_or(45).clamp(1, 120);
     let mut rx = state.engine.subscribe_events();
+    let _waiter = WaiterGuard::enter(&state.active_waiters, &id);
     match wait_for_session_turn_end(
         &state.engine,
         &id,
@@ -3876,6 +4024,390 @@ async fn api_session_wait(
             Json(serde_json::json!({ "ok": false, "error": err })),
         )
             .into_response(),
+    }
+}
+
+fn parse_approval_decision(
+    req: &ApproveSessionApiRequest,
+) -> Result<workbench_proto::ApprovalDecision, String> {
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match req.action.trim().to_ascii_lowercase().as_str() {
+        "allow_once" | "allow" | "approve" => Ok(workbench_proto::ApprovalDecision::AllowOnce),
+        "allow_always_session" | "allow_session" => {
+            Ok(workbench_proto::ApprovalDecision::AllowAlwaysSession)
+        }
+        "allow_always_persistent" | "allow_always" => {
+            Ok(workbench_proto::ApprovalDecision::AllowAlwaysPersistent)
+        }
+        "deny" | "reject" => Ok(workbench_proto::ApprovalDecision::Deny { reason }),
+        "abort" => Ok(workbench_proto::ApprovalDecision::Abort { reason }),
+        "edit" => {
+            let cmd = req
+                .cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`cmd` is required when `action` is `edit`".to_owned())?;
+            Ok(workbench_proto::ApprovalDecision::Edit {
+                cmd: cmd.to_owned(),
+            })
+        }
+        other => Err(format!(
+            "unknown approval action `{other}` (expected allow_once|allow_always_session|allow_always_persistent|deny|edit|abort)"
+        )),
+    }
+}
+
+async fn api_session_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<ApproveSessionApiRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let approval_id = req.approval_id.trim().to_owned();
+    if approval_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "`approval_id` must not be empty" })),
+        )
+            .into_response();
+    }
+    let decision = match parse_approval_decision(&req) {
+        Ok(d) => d,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let eng = state.engine.clone();
+    let sid = id.clone();
+    let apr_id = approval_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.execute_command(ClientCommand::ResolveApproval {
+            session_id: sid,
+            approval_id: apr_id,
+            decision,
+        })
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+
+    let eng2 = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng2.session_delegation_status(&id)).await {
+        Ok(Ok(mut snap)) => {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::json!(true));
+                obj.insert(
+                    "resolved_approval_id".to_owned(),
+                    serde_json::json!(approval_id),
+                );
+            }
+            Json(snap).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+fn format_parent_approval_wakeup(
+    child_ref: &str,
+    title: &str,
+    approval: &workbench_proto::ApprovalSummary,
+) -> String {
+    format!(
+        "[Subagent Approval Required]\n\
+         - child_id: {child_ref}\n\
+         - title: {title}\n\
+         - approval_id: {}\n\
+         - cwd: {}\n\
+         - command: {}\n\n\
+         Review this command against your delegated task scope. Call `anix` MCP `approve(id=\"{child_ref}\", approval_id=\"{}\", action=\"allow_once\"|\"allow_always_session\"|\"deny\", reason=...)` to resolve it, or ask the user in your own reply if human confirmation is needed.",
+        approval.approval_id, approval.cwd, approval.cmd, approval.approval_id
+    )
+}
+
+fn format_parent_completion_wakeup(child_ref: &str, snap: &serde_json::Value) -> String {
+    let title = snap
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(child_ref);
+    let status = snap
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("done");
+    let turns = snap
+        .get("turns")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut msg = format!(
+        "[Subagent Turn Completed]\n\
+         - child_id: {child_ref}\n\
+         - title: {title}\n\
+         - status: {status}\n\
+         - turns: {turns}\n"
+    );
+    if let Some(branch) = snap
+        .get("branch")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        msg.push_str(&format!("- branch: {branch}\n"));
+    }
+    if let Some(diffstat) = snap
+        .get("diffstat")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        msg.push_str(&format!("- diffstat:\n{diffstat}\n"));
+    }
+    if let Some(summary) = snap
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        msg.push_str(&format!("\nLatest reply:\n{summary}\n"));
+    }
+    msg.push_str(&format!(
+        "\n(If the subagent asked a clarifying question or needs follow-up, answer it via `anix` MCP `send(id=\"{child_ref}\", message=\"...\")`.)"
+    ));
+    msg
+}
+
+async fn deliver_parent_wakeup(
+    state: AppState,
+    parent_node: Option<String>,
+    parent_session_id: String,
+    child_ref: String,
+    text: String,
+) {
+    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
+    let remote_target = parent_node.as_deref().map(str::trim).filter(|n| {
+        !n.is_empty() && !n.eq_ignore_ascii_case("local") && local_node_id.as_deref() != Some(*n)
+    });
+
+    if let Some(remote_node) = remote_target {
+        let Some(ref hive) = state.hive else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "text": text,
+            "from_session": child_ref,
+            "hop": 1,
+            "delivery": "queue",
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let api_path = format!("api/sessions/{parent_session_id}/send");
+            let _ = call_internal_json_on_remote_node(hive, remote_node, "POST", &api_path, &bytes)
+                .await;
+        }
+        return;
+    }
+
+    let eng = state.engine.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        eng.execute_command(ClientCommand::SendPrompt {
+            session_id: parent_session_id,
+            worker_id: None,
+            text,
+            media_ids: Vec::new(),
+            local_media: Vec::new(),
+            delivery: workbench_proto::PromptDelivery::Queue,
+        })
+    })
+    .await;
+}
+
+/// Daemon background watcher implementing reactive parent ownership ("whoever spawns a subagent
+/// owns it"): automatically wakes up the parent session (local or remote Hive node) whenever a
+/// delegated child requests approval or finishes a turn, unless the parent is already synchronously
+/// blocking inside `/wait` / `/delegate` / `/send?wait_s`.
+pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicBool>) {
+    let mut rx = state.engine.subscribe_events();
+    let mut was_busy: HashMap<String, bool> = state
+        .engine
+        .list_sessions()
+        .into_iter()
+        .map(|s| (s.id, s.is_busy))
+        .collect();
+    let mut notified_approvals: HashSet<String> = HashSet::new();
+    let mut last_notified_turn: HashMap<String, (u64, String)> = HashMap::new();
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let ev = match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Ok((_, ev))) => ev,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Err(_) => continue,
+        };
+
+        match ev {
+            ServerEvent::Snapshot { snapshot } => {
+                let busy = snapshot.workers.iter().any(|w| w.busy);
+                was_busy.insert(snapshot.session_id.clone(), busy);
+            }
+            ServerEvent::ApprovalResolved { approval_id, .. } => {
+                notified_approvals.remove(&approval_id);
+            }
+            ServerEvent::ApprovalRequested {
+                session_id,
+                approval,
+                ..
+            } => {
+                if notified_approvals.len() > 2048 {
+                    notified_approvals.clear();
+                }
+                if !notified_approvals.insert(approval.approval_id.clone()) {
+                    continue;
+                }
+                let eng = state.engine.clone();
+                let sid = session_id.clone();
+                let Ok(Ok(snap)) =
+                    tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid)).await
+                else {
+                    continue;
+                };
+                if has_active_waiter(&state.active_waiters, &session_id) {
+                    continue;
+                }
+                let Some(parent_sid) = snap
+                    .get("parent_session_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let parent_node = snap
+                    .get("parent_node")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let title = snap
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&session_id);
+                let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
+                let child_ref = match (&parent_node, local_node) {
+                    (Some(_), Some(ln)) => format!("{ln}:{session_id}"),
+                    _ => session_id.clone(),
+                };
+                let msg = format_parent_approval_wakeup(&child_ref, title, &approval);
+                let st_send = state.clone();
+                tokio::spawn(async move {
+                    deliver_parent_wakeup(st_send, parent_node, parent_sid, child_ref, msg).await;
+                });
+            }
+            ServerEvent::WorkersUpdated {
+                session_id,
+                workers,
+                ..
+            } => {
+                let now_busy = workers.iter().any(|w| w.busy);
+                let prev_busy = was_busy
+                    .insert(session_id.clone(), now_busy)
+                    .unwrap_or(false);
+                if !(prev_busy && !now_busy) {
+                    continue;
+                }
+                let eng = state.engine.clone();
+                let sid = session_id.clone();
+                let Ok(Ok(snap)) =
+                    tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid)).await
+                else {
+                    continue;
+                };
+                if has_active_waiter(&state.active_waiters, &session_id) {
+                    continue;
+                }
+                if snap
+                    .get("has_pending_approval")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(parent_sid) = snap
+                    .get("parent_session_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let turns = snap
+                    .get("turns")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let summary_str = snap
+                    .get("summary")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                if turns == 0 && summary_str.is_empty() {
+                    // Ignore initial ACP process boot idle transition before any turn ran.
+                    continue;
+                }
+                let dedup_key = (turns, summary_str);
+                if last_notified_turn.get(&session_id) == Some(&dedup_key) {
+                    continue;
+                }
+                if last_notified_turn.len() > 2048 {
+                    last_notified_turn.clear();
+                }
+                last_notified_turn.insert(session_id.clone(), dedup_key);
+                let parent_node = snap
+                    .get("parent_node")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
+                let child_ref = match (&parent_node, local_node) {
+                    (Some(_), Some(ln)) => format!("{ln}:{session_id}"),
+                    _ => session_id.clone(),
+                };
+                let msg = format_parent_completion_wakeup(&child_ref, &snap);
+                let st_send = state.clone();
+                tokio::spawn(async move {
+                    deliver_parent_wakeup(st_send, parent_node, parent_sid, child_ref, msg).await;
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -4484,6 +5016,7 @@ async fn handle_ws_client(socket: WebSocket, engine: WorkbenchEngine, init: WsIn
                     Ok((seq, ev)) => {
                         let should_send = match &ev {
                             ServerEvent::SessionsChanged
+                            | ServerEvent::HostChanged
                             | ServerEvent::ApprovalRequested { .. }
                             | ServerEvent::ApprovalResolved { .. }
                             | ServerEvent::ElicitationRequested { .. }
@@ -4775,6 +5308,7 @@ async fn api_config_update_providers(
         let summary = update_anix_config(&paths.anix_config, &req)?;
         append_config_audit(&caller, "providers", &summary);
         let _ = st.engine.reload_anix_providers(false);
+        st.engine.spawn_models_refresh();
         let snap = build_node_config_snapshot(&st)?;
         Ok::<_, String>((summary, snap))
     })
@@ -5222,6 +5756,7 @@ async fn api_config_update_anix(
         };
         append_config_audit(&caller, "anix", &summary);
         st.engine.reload_local_configs_from_disk();
+        st.engine.spawn_models_refresh();
         let snap = build_node_config_snapshot(&st)?;
         Ok::<_, String>((summary, snap))
     })
@@ -5774,7 +6309,8 @@ async fn api_config_cluster_promote(
                 .peers
                 .into_iter()
                 .filter(|p| {
-                    p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://")
+                    (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
+                        && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
                 })
                 .map(|p| p.id)
                 .collect()
@@ -6082,7 +6618,7 @@ async fn pull_fresher_cluster_baseline_from_peers(
         .into_iter()
         .filter(|p| {
             (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                && !anix_hive::is_light_iot_peer(&p.id, &p.capabilities, &p.labels)
+                && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
         })
         .map(|p| p.id)
         .collect();
@@ -6950,7 +7486,7 @@ async fn api_fleet_matrix(
             .filter(|p| {
                 p.id != local_node_id
                     && (p.endpoint.starts_with("anixh://") || p.endpoint.starts_with("anixr://"))
-                    && !anix_hive::is_light_iot_peer(&p.id, &p.capabilities, &p.labels)
+                    && !anix_hive::is_edge_device_peer(&p.id, &p.capabilities, &p.labels)
             })
             .collect();
 
@@ -7931,6 +8467,7 @@ mod light_node_tests {
                     title: id.to_owned(),
                     cwd: cwd.to_owned(),
                     is_current_project: false,
+                    created_at: "2026-12-13T00:00:00Z".to_owned(),
                     updated_at: "2026-12-13T00:00:00Z".to_owned(),
                     model: None,
                     provider: None,
@@ -7938,6 +8475,7 @@ mod light_node_tests {
                     acp_session_id: None,
                     import_source: None,
                     parent_session_id: parent.map(str::to_owned),
+                    parent_node: None,
                     delegated_by: delegated_by.map(str::to_owned),
                     workspace_mode: None,
                     worktree_branch: None,
@@ -8032,5 +8570,92 @@ mod light_node_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn delegated_parent_wakeup_helpers_approval_parsing_and_waiter_guard() {
+        let req_allow = ApproveSessionApiRequest {
+            approval_id: "apr-1".into(),
+            action: "allow_always_session".into(),
+            reason: None,
+            cmd: None,
+        };
+        assert_eq!(
+            parse_approval_decision(&req_allow).unwrap(),
+            workbench_proto::ApprovalDecision::AllowAlwaysSession
+        );
+
+        let req_deny = ApproveSessionApiRequest {
+            approval_id: "apr-2".into(),
+            action: "deny".into(),
+            reason: Some("do not touch Disk 0".into()),
+            cmd: None,
+        };
+        assert_eq!(
+            parse_approval_decision(&req_deny).unwrap(),
+            workbench_proto::ApprovalDecision::Deny {
+                reason: Some("do not touch Disk 0".into()),
+            }
+        );
+
+        let req_bad_edit = ApproveSessionApiRequest {
+            approval_id: "apr-3".into(),
+            action: "edit".into(),
+            reason: None,
+            cmd: None,
+        };
+        assert!(parse_approval_decision(&req_bad_edit).is_err());
+
+        let prompt = build_delegated_prompt(
+            "Build VM",
+            "readonly",
+            workbench_proto::ApprovalPolicy::Auto,
+            std::path::Path::new("/tmp/vms"),
+            Some("s-parent"),
+            Some("luthicszhao-mb3"),
+            &[],
+        );
+        assert!(prompt.contains("parent_session: luthicszhao-mb3:s-parent"));
+        assert!(prompt.contains("orchestrator agent, not a human user"));
+
+        let apr = workbench_proto::ApprovalSummary {
+            approval_id: "apr-42".into(),
+            session_id: "s-child".into(),
+            worker_id: "main".into(),
+            cmd: "rm -rf /tmp/foo".into(),
+            cwd: "/tmp".into(),
+            always_allow_bin: None,
+            remote: false,
+        };
+        let apr_msg = format_parent_approval_wakeup("luthics-yii:s-child", "Phase 1", &apr);
+        assert!(apr_msg.contains("approval_id: apr-42"));
+        assert!(apr_msg.contains("approve(id=\"luthics-yii:s-child\", approval_id=\"apr-42\""));
+
+        let done_msg = format_parent_completion_wakeup(
+            "luthics-yii:s-child",
+            &serde_json::json!({
+                "title": "Phase 1",
+                "status": "done",
+                "turns": 3,
+                "summary": "Can I write VM files under D:\\VMs?",
+            }),
+        );
+        assert!(done_msg.contains("child_id: luthics-yii:s-child"));
+        assert!(done_msg.contains("Can I write VM files under D:\\VMs?"));
+        assert!(done_msg.contains("send(id=\"luthics-yii:s-child\""));
+
+        let waiters: Arc<StdMutex<HashMap<String, usize>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        assert!(!has_active_waiter(&waiters, "s-child"));
+        {
+            let _g1 = WaiterGuard::enter(&waiters, "s-child");
+            assert!(has_active_waiter(&waiters, "s-child"));
+            {
+                let _g2 = WaiterGuard::enter(&waiters, "s-child");
+                assert!(has_active_waiter(&waiters, "s-child"));
+            }
+            assert!(has_active_waiter(&waiters, "s-child"));
+        }
+        assert!(!has_active_waiter(&waiters, "s-child"));
     }
 }

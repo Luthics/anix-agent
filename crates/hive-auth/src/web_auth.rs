@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -109,15 +109,25 @@ struct PendingOneTime {
     expires_at: u64,
 }
 
+const LAST_USED_PERSIST_INTERVAL_SECS: u64 = 300;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SessionsDisk {
     version: u8,
     sessions: Vec<WebSessionRecord>,
 }
 
+type FileStamp = (Option<std::time::SystemTime>, u64);
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = fs::metadata(path).ok()?;
+    Some((md.modified().ok(), md.len()))
+}
+
 #[derive(Debug)]
 struct InnerState {
     sessions: Vec<WebSessionRecord>,
+    sessions_stamp: Option<FileStamp>,
     sessions_digest: Option<[u8; 32]>,
     pairings: HashMap<String, PendingPairing>,
     one_time: Vec<PendingOneTime>,
@@ -134,11 +144,13 @@ impl WebAuthManager {
     /// Load persisted browser sessions from `sessions_path` (if provided).
     pub fn open(sessions_path: Option<PathBuf>) -> Self {
         let mut sessions = Vec::new();
+        let mut sessions_stamp = None;
         let mut sessions_digest = None;
         if let Some(ref p) = sessions_path
             && p.is_file()
             && let Ok(raw) = fs::read(p)
         {
+            sessions_stamp = read_file_stamp(p);
             sessions_digest = Some(crate::crypto::sha256(&raw));
             if let Ok(disk) = serde_json::from_slice::<SessionsDisk>(&raw) {
                 let now = now_unix_secs();
@@ -153,6 +165,7 @@ impl WebAuthManager {
             sessions_path,
             inner: Mutex::new(InnerState {
                 sessions,
+                sessions_stamp,
                 sessions_digest,
                 pairings: HashMap::new(),
                 one_time: Vec::new(),
@@ -170,10 +183,15 @@ impl WebAuthManager {
         let Some(ref p) = self.sessions_path else {
             return;
         };
+        let stamp = read_file_stamp(p);
+        if stamp.is_some() && state.sessions_stamp == stamp {
+            return;
+        }
         let Ok(raw) = fs::read(p) else {
             return;
         };
         let digest = crate::crypto::sha256(&raw);
+        state.sessions_stamp = stamp;
         if state.sessions_digest == Some(digest) {
             return;
         }
@@ -199,12 +217,19 @@ impl WebAuthManager {
         let mut guard = self.inner.lock().ok()?;
         self.reload_if_modified_locked(&mut guard);
         let mut matched_id = None;
+        let mut should_persist = false;
         for rec in &mut guard.sessions {
             if rec.expires_at > now && ct_eq(rec.secret_hash.as_bytes(), hash.as_bytes()) {
-                rec.last_used_at = now;
+                if now.saturating_sub(rec.last_used_at) >= LAST_USED_PERSIST_INTERVAL_SECS {
+                    rec.last_used_at = now;
+                    should_persist = true;
+                }
                 matched_id = Some(rec.session_id.clone());
                 break;
             }
+        }
+        if should_persist {
+            let _ = self.persist_locked(&mut guard);
         }
         matched_id
     }
@@ -463,6 +488,7 @@ impl WebAuthManager {
         let json = serde_json::to_vec_pretty(&disk)
             .map_err(|e| AuthError::Storage(format!("encode web sessions: {e}")))?;
         write_atomic(path, &json, true)?;
+        state.sessions_stamp = read_file_stamp(path);
         state.sessions_digest = Some(crate::crypto::sha256(&json));
         Ok(())
     }

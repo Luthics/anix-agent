@@ -69,6 +69,16 @@ function fromEditable(e: EditableRule): AclRuleDto {
   };
 }
 
+function parseDeviceOs(ua?: string | null): string | null {
+  if (!ua) return null;
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'iOS';
+  if (/Android/i.test(ua)) return 'Android';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'macOS';
+  if (/Windows/i.test(ua)) return 'Windows';
+  if (/Linux|X11/i.test(ua)) return 'Linux';
+  return null;
+}
+
 function fmtDate(sec: number): string {
   if (!sec) return '-';
   try {
@@ -861,16 +871,33 @@ export function SecurityModal({
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>{s.label}</span>
+                      <span style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span>{s.label}</span>
+                        {parseDeviceOs(s.user_agent) && (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 500,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              background: 'var(--dsw-alias-bg-layer-2)',
+                              color: 'var(--dsw-alias-label-secondary)',
+                            }}
+                          >
+                            {parseDeviceOs(s.user_agent)}
+                          </span>
+                        )}
+                      </span>
                       <span
                         style={{
                           fontFamily: 'var(--ds-font-family-code)',
                           fontSize: 11,
                           color: 'var(--dsw-alias-label-tertiary)',
                         }}
+                        title={s.user_agent || undefined}
                       >
-                        {s.session_id} · created {fmtDate(s.created_at)} · expires{' '}
-                        {fmtDate(s.expires_at)}
+                        {s.session_id} · active {fmtDate(s.last_used_at || s.created_at)} · created{' '}
+                        {fmtDate(s.created_at)} · expires {fmtDate(s.expires_at)}
                       </span>
                     </div>
                     <button

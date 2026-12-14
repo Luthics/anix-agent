@@ -1837,7 +1837,7 @@ fn spawn_relay_slot_worker(
                                                 handle.publish_merged_directory();
                                             }
                                             RelayFrame::RekeyRequest { from_node, .. } => {
-                                                handle.e2e_cache.invalidate_peer(&from_node);
+                                                handle.e2e_cache.invalidate_outbound_peer(&from_node);
                                             }
                                             RelayFrame::SealedDeliver { from_node, sealed, .. } => {
                                                 let Some(ref pq) = handle.pq_config else { continue };

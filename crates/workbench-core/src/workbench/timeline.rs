@@ -50,6 +50,11 @@ pub enum JournalWriteOp {
         line: String,
         threshold_bytes: u64,
     },
+    /// Drop any cached file handle for `path` (e.g. after session eviction, deletion, or
+    /// synchronous journal compaction during hydration) so appends never target an unlinked inode.
+    Close {
+        path: PathBuf,
+    },
 }
 
 /// In-memory canonical timeline projection for one session.
@@ -92,6 +97,9 @@ impl TimelineProjection {
 
     /// Offload all subsequent `timeline.jsonl` appends/resets to an asynchronous disk writer.
     pub fn set_journal_sink(&mut self, sink: mpsc::Sender<JournalWriteOp>) {
+        if let Some(ref path) = self.journal_path {
+            let _ = sink.send(JournalWriteOp::Close { path: path.clone() });
+        }
         self.journal_sink = Some(sink);
     }
 
@@ -663,113 +671,193 @@ impl TimelineProjection {
         patch
     }
 
-    /// Append only genuinely newer turns from ACP `session/load` onto an already-hydrated local
-    /// `timeline.jsonl` (for example, when the user added turns in a standalone CLI outside
-    /// `anix-agent`), without disturbing existing local tool calls, reasoning, or interrupted turns.
+    /// Merge only genuinely newer turns from ACP `session/load` onto an already-hydrated local
+    /// `timeline.jsonl` (for example, when turns were added outside `anix-agent` or before a cold
+    /// journal reopen), without disturbing existing local tool calls, reasoning, or interrupted
+    /// turns.
     ///
-    /// Uses trailing user-message overlap matching (rather than raw local turn count) so bounded
-    /// 80-turn journal compaction never re-appends already-present turns onto the tail.
+    /// Critical ordering invariant: when a newly submitted live user prompt woke up a slept ACP
+    /// worker before `session/load` finished, that unanswered live prompt already sits at the tail
+    /// of `self.items` while `session/load` only contains history strictly *before* it. We strip
+    /// the unanswered live tail for anchor matching, splice the older replayed turns *before* the
+    /// live tail, shift active stream/tool indices, and emit a `Reset` patch so every UI and
+    /// journal stays in exact chronological order.
     pub fn merge_acp_replay_tail(
         &mut self,
         worker_id: &str,
         messages: &[(String, String)],
     ) -> Vec<TimelinePatch> {
-        let local_users: Vec<&str> = self
+        let local_users: Vec<(usize, String)> = self
             .items
             .iter()
-            .filter_map(|it| match &it.kind {
+            .enumerate()
+            .filter_map(|(idx, it)| match &it.kind {
                 TimelineItemKind::UserMessage {
                     worker_id: wid,
                     text,
                     ..
-                } if wid == worker_id => Some(text.trim()),
+                } if wid == worker_id => Some((idx, normalize_replay_user_text(text))),
                 _ => None,
             })
             .collect();
-        let replay_users: Vec<(usize, &str)> = messages
+        let replay_users: Vec<(usize, String)> = messages
             .iter()
             .enumerate()
-            .filter_map(|(i, (role, text))| (role == "user").then_some((i, text.trim())))
+            .filter(|(_, (role, _))| role == "user")
+            .map(|(i, (_, text))| (i, normalize_replay_user_text(text)))
             .collect();
-        if local_users.is_empty() || replay_users.is_empty() {
+        if replay_users.is_empty() {
             return Vec::new();
         }
 
-        // Try matching the trailing 3 -> 1 local user messages against the rightmost position in
-        // the ACP replay so compacted local histories (e.g. local turns 21..=100 vs replay 1..=100)
-        // align cleanly on the actual overlap boundary.
-        let mut matched_end: Option<usize> = None;
-        for anchor_len in [3usize, 2, 1] {
-            if local_users.len() < anchor_len || replay_users.len() < anchor_len {
-                continue;
-            }
-            let needle = &local_users[local_users.len() - anchor_len..];
-            for end in (anchor_len..=replay_users.len()).rev() {
-                let window = &replay_users[end - anchor_len..end];
-                if window.iter().zip(needle.iter()).all(|((_, r), l)| r == l) {
-                    matched_end = Some(end);
-                    break;
-                }
-            }
-            if matched_end.is_some() {
-                break;
-            }
-        }
+        let replay_texts: Vec<&str> = replay_users.iter().map(|(_, t)| t.as_str()).collect();
+        let full_local_texts: Vec<&str> = local_users.iter().map(|(_, t)| t.as_str()).collect();
 
-        let start_user_idx = match matched_end {
-            Some(end) if end < replay_users.len() => end,
-            Some(_) => return Vec::new(),
-            None => {
-                // Only fall back to index count when local history has not hit the compaction cap;
-                // otherwise refuse to blindly duplicate compacted turns.
-                if local_users.len() < MAX_JOURNAL_TURNS && replay_users.len() > local_users.len() {
-                    local_users.len()
+        // Pass 1: if the entire local user history (including the very last local prompt) already
+        // aligns with `replay_users`, there is no unsent live prompt at the tail — simply append
+        // any newer turns after `matched_end`.
+        let mut insert_idx = self.items.len();
+        let start_user_idx: usize = if !full_local_texts.is_empty()
+            && let Some(end) = match_trailing_user_anchor(&full_local_texts, &replay_texts)
+        {
+            if end < replay_users.len() {
+                end
+            } else {
+                return Vec::new();
+            }
+        } else {
+            // Pass 2: detect any unanswered live prompt(s) sitting strictly after the last settled
+            // response (`AssistantMessage`/`Reasoning`/`ToolCall`/`Compact`) for `worker_id`.
+            let last_settled_idx = self.items.iter().rposition(|it| match &it.kind {
+                TimelineItemKind::AssistantMessage { worker_id: wid, .. }
+                | TimelineItemKind::Reasoning { worker_id: wid, .. }
+                | TimelineItemKind::ToolCall { worker_id: wid, .. }
+                | TimelineItemKind::Compact { worker_id: wid, .. } => wid == worker_id,
+                _ => false,
+            });
+            let tail_search_from = last_settled_idx.map_or(0, |i| i + 1);
+            let first_unanswered_user_idx = self.items[tail_search_from..]
+                .iter()
+                .position(|it| {
+                    matches!(
+                        &it.kind,
+                        TimelineItemKind::UserMessage { worker_id: wid, .. } if wid == worker_id
+                    )
+                })
+                .map(|rel| tail_search_from + rel);
+
+            let split_idx = match first_unanswered_user_idx {
+                Some(u_idx) => {
+                    // Keep any custom-command / skill notice immediately preceding the live prompt
+                    // attached to the live prompt tail.
+                    if u_idx > tail_search_from
+                        && matches!(
+                            &self.items[u_idx - 1].kind,
+                            TimelineItemKind::Notice {
+                                severity: NoticeSeverity::Info,
+                                worker_id: Some(wid),
+                                text,
+                            } if wid == worker_id
+                                && (text.starts_with("running custom command ")
+                                    || text.starts_with("invoking skill "))
+                        )
+                    {
+                        u_idx - 1
+                    } else {
+                        u_idx
+                    }
+                }
+                None => self.items.len(),
+            };
+            insert_idx = split_idx;
+
+            let settled_local_texts: Vec<&str> = local_users
+                .iter()
+                .filter(|(idx, _)| *idx < split_idx)
+                .map(|(_, t)| t.as_str())
+                .collect();
+
+            if settled_local_texts.is_empty() {
+                0
+            } else if let Some(end) =
+                match_trailing_user_anchor(&settled_local_texts, &replay_texts)
+            {
+                if end < replay_users.len() {
+                    end
                 } else {
                     return Vec::new();
                 }
+            } else if let Some(end) =
+                match_settled_anchor_with_walkback(&settled_local_texts, &replay_texts)
+            {
+                if end < replay_users.len() {
+                    end
+                } else {
+                    return Vec::new();
+                }
+            } else if settled_local_texts.len() < MAX_JOURNAL_TURNS
+                && replay_users.len() > settled_local_texts.len()
+            {
+                settled_local_texts.len()
+            } else {
+                return Vec::new();
             }
         };
 
-        let start_idx = replay_users[start_user_idx].0;
-        let mut patches = Vec::new();
-        for (role, text) in &messages[start_idx..] {
-            let (prefix, kind) = match role.as_str() {
-                "user" => (
-                    "msg",
-                    TimelineItemKind::UserMessage {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        steering: false,
-                        media: Vec::new(),
-                    },
-                ),
-                "reasoning" => (
-                    "reason",
-                    TimelineItemKind::Reasoning {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        streaming: false,
-                        omitted_bytes: None,
-                    },
-                ),
-                _ => (
-                    "msg",
-                    TimelineItemKind::AssistantMessage {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        streaming: false,
-                        model: None,
-                        provider: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                    },
-                ),
-            };
-            let id = self.next_id(prefix);
-            let (_, patch) = self.append_item(id, kind);
-            patches.push(patch);
+        if start_user_idx >= replay_users.len() {
+            return Vec::new();
         }
-        patches
+        let start_idx = replay_users[start_user_idx].0;
+        let to_insert = &messages[start_idx..];
+        if to_insert.is_empty() {
+            return Vec::new();
+        }
+
+        if insert_idx >= self.items.len() {
+            let mut patches = Vec::new();
+            for (role, text) in to_insert {
+                let (prefix, kind) = build_replay_item_kind(worker_id, role, text);
+                let id = self.next_id(prefix);
+                let (_, patch) = self.append_item(id, kind);
+                patches.push(patch);
+            }
+            return patches;
+        }
+
+        // Splice historical replay items *before* the trailing live prompt(s), shift active
+        // indices for any live items that moved right, and emit a single atomic `Reset`.
+        let trailing_live = self.items.split_off(insert_idx);
+        for (role, text) in to_insert {
+            let (prefix, kind) = build_replay_item_kind(worker_id, role, text);
+            let id = self.next_id(prefix);
+            self.append_item_inner(id, kind, false);
+        }
+        let inserted = self.items.len().saturating_sub(insert_idx);
+        self.items.extend(trailing_live);
+        if inserted > 0 {
+            for idx in self.active_reasoning.values_mut() {
+                if *idx >= insert_idx {
+                    *idx += inserted;
+                }
+            }
+            for idx in self.active_assistant.values_mut() {
+                if *idx >= insert_idx {
+                    *idx += inserted;
+                }
+            }
+            for idx in self.active_tools.values_mut() {
+                if *idx >= insert_idx {
+                    *idx += inserted;
+                }
+            }
+        }
+        let seq = self.bump_seq();
+        let patch = TimelinePatch::Reset {
+            seq,
+            items: self.items.clone(),
+        };
+        self.persist_patch(&patch);
+        vec![patch]
     }
 
     /// Attach per-turn model/token provenance recovered from an external transcript (e.g.
@@ -1802,6 +1890,86 @@ pub fn slim_timeline_item(item: &TimelineItem) -> TimelineItem {
     out
 }
 
+fn normalize_replay_user_text(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_owned()
+}
+
+fn match_trailing_user_anchor(local: &[&str], replay: &[&str]) -> Option<usize> {
+    for anchor_len in [3usize, 2, 1] {
+        if local.len() < anchor_len || replay.len() < anchor_len {
+            continue;
+        }
+        let needle = &local[local.len() - anchor_len..];
+        for end in (anchor_len..=replay.len()).rev() {
+            if &replay[end - anchor_len..end] == needle {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn match_settled_anchor_with_walkback(settled_local: &[&str], replay: &[&str]) -> Option<usize> {
+    let max_drop = 5usize.min(settled_local.len().saturating_sub(1));
+    for drop_tail in 1..=max_drop {
+        let prefix = &settled_local[..settled_local.len() - drop_tail];
+        if let Some(mut end) = match_trailing_user_anchor(prefix, replay) {
+            let skipped = &settled_local[settled_local.len() - drop_tail..];
+            for local_msg in skipped {
+                if let Some(replay_msg) = replay.get(end)
+                    && !local_msg.is_empty()
+                    && (replay_msg == local_msg
+                        || replay_msg.contains(local_msg)
+                        || local_msg.contains(replay_msg))
+                {
+                    end += 1;
+                }
+            }
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn build_replay_item_kind(
+    worker_id: &str,
+    role: &str,
+    text: &str,
+) -> (&'static str, TimelineItemKind) {
+    match role {
+        "user" => (
+            "msg",
+            TimelineItemKind::UserMessage {
+                worker_id: worker_id.to_owned(),
+                text: text.to_owned(),
+                steering: false,
+                media: Vec::new(),
+            },
+        ),
+        "reasoning" => (
+            "reason",
+            TimelineItemKind::Reasoning {
+                worker_id: worker_id.to_owned(),
+                text: text.to_owned(),
+                streaming: false,
+                omitted_bytes: None,
+            },
+        ),
+        _ => (
+            "msg",
+            TimelineItemKind::AssistantMessage {
+                worker_id: worker_id.to_owned(),
+                text: text.to_owned(),
+                streaming: false,
+                model: None,
+                provider: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2253,5 +2421,106 @@ mod tests {
         assert!(!page1.has_more);
         assert_eq!(page1.total_items, 16);
         assert_ne!(page1.items.last().unwrap().id, first_id);
+    }
+
+    #[test]
+    fn merge_acp_replay_tail_splices_missing_history_before_woken_live_user_prompt() {
+        let mut tl = TimelineProjection::new();
+        // Settled historical turns already in local timeline.jsonl.
+        tl.push_user_message("main", "turn 1", false);
+        tl.push_text_delta("main", "reply 1");
+        tl.finalize_assistant("main");
+        tl.push_user_message("main", "turn 2", false);
+        tl.push_text_delta("main", "reply 2");
+        tl.finalize_assistant("main");
+
+        // User wakes up the slept ACP worker with a brand-new live prompt BEFORE `session/load`
+        // finishes delivering 2 external/missed historical turns ("turn 3" and "turn 4").
+        tl.push_user_message("main", "new live prompt", false);
+
+        let replay = vec![
+            ("user".into(), "turn 1".into()),
+            ("assistant".into(), "reply 1".into()),
+            ("user".into(), "turn 2".into()),
+            ("assistant".into(), "reply 2".into()),
+            ("user".into(), "turn 3".into()),
+            ("reasoning".into(), "thinking 3".into()),
+            ("assistant".into(), "reply 3".into()),
+            ("user".into(), "turn 4".into()),
+            ("assistant".into(), "reply 4".into()),
+        ];
+
+        let patches = tl.merge_acp_replay_tail("main", &replay);
+        assert_eq!(patches.len(), 1);
+        assert!(
+            matches!(patches[0], TimelinePatch::Reset { .. }),
+            "splicing before a live tail must emit an atomic Reset patch"
+        );
+
+        let summary: Vec<(&str, &str)> = tl
+            .items()
+            .iter()
+            .map(|it| match &it.kind {
+                TimelineItemKind::UserMessage { text, .. } => ("user", text.as_str()),
+                TimelineItemKind::Reasoning { text, .. } => ("reasoning", text.as_str()),
+                TimelineItemKind::AssistantMessage { text, .. } => ("assistant", text.as_str()),
+                _ => ("other", ""),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("user", "turn 1"),
+                ("assistant", "reply 1"),
+                ("user", "turn 2"),
+                ("assistant", "reply 2"),
+                ("user", "turn 3"),
+                ("reasoning", "thinking 3"),
+                ("assistant", "reply 3"),
+                ("user", "turn 4"),
+                ("assistant", "reply 4"),
+                ("user", "new live prompt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_acp_replay_tail_does_not_duplicate_when_only_live_prompt_is_new() {
+        let mut tl = TimelineProjection::new();
+        tl.push_user_message("main", "turn 1", false);
+        tl.push_text_delta("main", "reply 1");
+        tl.finalize_assistant("main");
+        tl.push_user_message("main", "new live prompt", false);
+
+        // Backend has no extra turns beyond turn 1.
+        let replay = vec![
+            ("user".into(), "turn 1".into()),
+            ("assistant".into(), "reply 1".into()),
+        ];
+        let patches = tl.merge_acp_replay_tail("main", &replay);
+        assert!(patches.is_empty());
+        assert_eq!(tl.items().len(), 3);
+    }
+
+    #[test]
+    fn merge_acp_replay_tail_appends_when_no_live_prompt_pending() {
+        let mut tl = TimelineProjection::new();
+        tl.push_user_message("main", "turn 1", false);
+        tl.push_text_delta("main", "reply 1");
+        tl.finalize_assistant("main");
+
+        let replay = vec![
+            ("user".into(), "turn 1".into()),
+            ("assistant".into(), "reply 1".into()),
+            ("user".into(), "turn 2".into()),
+            ("assistant".into(), "reply 2".into()),
+        ];
+        let patches = tl.merge_acp_replay_tail("main", &replay);
+        assert_eq!(patches.len(), 2);
+        assert!(
+            patches
+                .iter()
+                .all(|p| matches!(p, TimelinePatch::Append { .. }))
+        );
     }
 }

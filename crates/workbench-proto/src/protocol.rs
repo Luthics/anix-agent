@@ -7,7 +7,7 @@ use anix_proto::provider::TokenUsage;
 use anix_proto::trace::ContextWatermark;
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::BackendCapabilities;
+use crate::capabilities::{BackendCapabilities, ModelOptionInfo};
 use crate::timeline::{TimelinePatch, TimelineSnapshot};
 use crate::{
     ApprovalDecision, ApprovalPolicy, ApprovalSummary, ElicitationDecision, ElicitationSummary,
@@ -119,6 +119,8 @@ pub struct SessionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mode: Option<String>,
@@ -138,6 +140,8 @@ pub struct SessionListItem {
     pub title: String,
     pub cwd: String,
     pub is_current_project: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
     pub updated_at: String,
     pub model: Option<String>,
     pub provider: Option<String>,
@@ -147,6 +151,8 @@ pub struct SessionListItem {
     pub import_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +204,10 @@ pub struct HostInfo {
     #[serde(default)]
     pub model_efforts: BTreeMap<String, String>,
     pub configured_providers: Vec<String>,
+    /// Cached model catalogs per ACP profile (e.g. `agy`, `codex`, `claude`, `dsh`) for
+    /// cold sessions and the New Session modal before an ACP worker is spawned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_models: BTreeMap<String, Vec<ModelOptionInfo>>,
     #[serde(default)]
     pub custom_commands: Vec<CustomSlashCommandDto>,
 }
@@ -226,6 +236,8 @@ pub struct CreateSessionRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub parent_node: Option<String>,
     #[serde(default)]
     pub delegated_by: Option<String>,
     #[serde(default)]
@@ -534,6 +546,8 @@ pub enum ServerEvent {
     },
     /// The list of sessions changed (created, renamed, deleted, or busy state flipped).
     SessionsChanged,
+    /// Host metadata changed (provider catalog refreshed, ACP profile models cached, or MRU updated).
+    HostChanged,
     /// Non-fatal command or runtime error message for toast display.
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]

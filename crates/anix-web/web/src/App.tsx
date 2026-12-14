@@ -23,6 +23,7 @@ import {
   deleteHiveNotification,
   deleteSession,
   fetchHiveNotifications,
+  testNodeProviders,
   type NotificationRecordDto,
 } from './api';
 import { useClusterSessions } from './hooks/useClusterSessions';
@@ -120,6 +121,7 @@ export function App() {
   });
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [refreshingModels, setRefreshingModels] = useState(false);
 
   const {
     host,
@@ -146,6 +148,7 @@ export function App() {
     hydrateTimelineItem,
     createNewSession,
     removeSession,
+    refreshHost,
     pushToast,
     dismissToast,
   } = useWorkbench(activeNodeId, initialRoute.view === 'chat' ? initialRoute.sessionId : null);
@@ -183,6 +186,26 @@ export function App() {
       // ignore storage quota errors
     }
   }, []);
+
+  const handleRefreshModels = useCallback(async () => {
+    if (refreshingModels) return;
+    setRefreshingModels(true);
+    try {
+      const res = await testNodeProviders(activeNodeId);
+      await refreshHost();
+      pushToast(
+        `Synced ${res.model_count} model${res.model_count === 1 ? '' : 's'} from ${res.provider_count} provider${res.provider_count === 1 ? '' : 's'}`,
+        res.model_count > 0 ? 'success' : 'info',
+      );
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Failed to refresh models',
+        'error',
+      );
+    } finally {
+      setRefreshingModels(false);
+    }
+  }, [activeNodeId, refreshingModels, refreshHost, pushToast]);
 
   const handleDeleteClusterSession = useCallback(
     (hostNodeId: string | null, sessionId: string) => {
@@ -746,10 +769,14 @@ export function App() {
         }
         case '/model': {
           if (!rest) {
-            pushToast('Usage: /model <model> [effort] or /model effort <level>', 'info');
+            pushToast('Usage: /model <model> [effort] | /model effort <level> | /model refresh', 'info');
             return true;
           }
           const parts = rest.split(/\s+/);
+          if (parts[0].toLowerCase() === 'refresh') {
+            void handleRefreshModels();
+            return true;
+          }
           if (parts[0].toLowerCase() === 'effort') {
             const lvl = parts[1];
             if (!lvl) {
@@ -895,7 +922,7 @@ export function App() {
           return false;
       }
     },
-    [snapshot, activeSessionMeta?.model, createNewSession, sendCommand, pushToast],
+    [snapshot, activeSessionMeta?.model, createNewSession, sendCommand, pushToast, handleRefreshModels],
   );
 
   const compactModeOn = isCompactModeEnabled(displayPrefs);
@@ -970,6 +997,8 @@ export function App() {
           effort,
         });
       }}
+      onRefreshModels={handleRefreshModels}
+      refreshingModels={refreshingModels}
       onSetPolicy={(policy, mode) => {
         if (!snapshot) return;
         sendCommand({
@@ -1480,6 +1509,7 @@ export function App() {
         onChangeTheme={setThemePref}
         onClose={() => setSettingsModalOpen(false)}
         onConfigChanged={() => {
+          void refreshHost();
           void hiveMesh.refresh();
         }}
         onToast={pushToast}

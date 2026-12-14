@@ -721,7 +721,14 @@ fn mcp_thin_proxy_delegates_through_supervisor_uds_and_emits_subagent_trace() {
         .collect();
     assert_eq!(
         names,
-        vec!["list_agents", "delegate", "send", "wait", "cancel"]
+        vec![
+            "list_agents",
+            "delegate",
+            "send",
+            "wait",
+            "approve",
+            "cancel"
+        ]
     );
 
     let listed = call_mcp(serde_json::json!({
@@ -1956,6 +1963,948 @@ for raw in sys.stdin:
     );
 
     pool.shutdown();
+}
+
+/// Verifies cross-pool `agy` <-> `agy-yolo` handoff with strict single-owner write-handle locking:
+/// `AcpMuxPool::release_session` must synchronously emit `session/close` so the old mux releases
+/// its lock before the target `--dangerously-skip-permissions` mux calls `session/load`.
+#[cfg(unix)]
+#[test]
+fn mux_pool_cross_pool_handoff_releases_session_close_lock() {
+    use anix_acp::mux::AcpMuxPool;
+
+    let tmp = TempDir::new("mux-handoff-lock");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let script = tmp.path().join("mock_lock_agy.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+store_dir = sys.argv[1]
+skip_perms = "--dangerously-skip-permissions" in sys.argv[2:]
+pid = os.getpid()
+seq = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def lock_path(sid):
+    return os.path.join(store_dir, f"{sid}.lock")
+
+def acquire_lock(sid):
+    lp = lock_path(sid)
+    if os.path.exists(lp):
+        try:
+            owner = int(open(lp).read().strip())
+        except Exception:
+            owner = None
+        if owner and owner != pid:
+            try:
+                os.kill(owner, 0)
+                return False, owner
+            except OSError:
+                pass
+    with open(lp, "w") as f:
+        f.write(str(pid))
+    return True, pid
+
+def release_lock(sid):
+    lp = lock_path(sid)
+    if os.path.exists(lp):
+        try:
+            owner = int(open(lp).read().strip())
+        except Exception:
+            owner = None
+        if owner == pid:
+            try:
+                os.remove(lp)
+            except OSError:
+                pass
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"load": {}, "close": {}},
+                },
+            },
+        })
+    elif method == "session/new":
+        seq += 1
+        sid = f"lock-sess-{pid}-{seq}"
+        ok, owner = acquire_lock(sid)
+        if not ok:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": f"session already owned by an active write handle (pid={owner})"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        ok, owner = acquire_lock(sid)
+        if not ok:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": f"session already owned by an active write handle (pid={owner})"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/close":
+        sid = params.get("sessionId")
+        release_lock(sid)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        text = "".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"SKIP={skip_perms}|PID={pid}|SID={sid}|TEXT={text.strip()}"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .expect("write lock mock");
+
+    let pool = AcpMuxPool::new(tmp.path().join("mux-rt"), tmp.path().to_path_buf());
+    let std_sock = pool
+        .ensure_mux_for_command(
+            "agy",
+            "python3",
+            vec![
+                "-u".into(),
+                script.display().to_string(),
+                store_dir.display().to_string(),
+            ],
+            tmp.path(),
+            None,
+        )
+        .expect("start agy std mux");
+    let yolo_sock = pool
+        .ensure_mux_for_command(
+            "agy-yolo",
+            "python3",
+            vec![
+                "-u".into(),
+                script.display().to_string(),
+                store_dir.display().to_string(),
+                "--dangerously-skip-permissions".into(),
+            ],
+            tmp.path(),
+            None,
+        )
+        .expect("start agy-yolo mux");
+
+    let bin = env!("CARGO_BIN_EXE_anix-agent");
+
+    // 1. Run turn 1 on standard `agy` mux.
+    let inbox1 = tmp.path().join("inbox-1");
+    let reply1 = tmp.path().join("reply-1");
+    let log1 = tmp.path().join("log-1.jsonl");
+    let mut b1 = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "agy",
+            "--mux-sock",
+            &std_sock.display().to_string(),
+            "--inbox",
+            &inbox1.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--log",
+            &log1.display().to_string(),
+            "--permission",
+            "allow",
+            "--no-mcp",
+            "--poll-ms",
+            "20",
+            "--max-cycles",
+            "1",
+            "--",
+            "unused",
+        ])
+        .spawn()
+        .expect("spawn bridge 1");
+    deliver_maildir(
+        &inbox1,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("h-1".into()),
+                reply_to: Some(reply1.display().to_string()),
+                ..Default::default()
+            },
+            body: "TURN_STD_1".into(),
+        },
+    );
+    let r1 = wait_for_maildir_envelope(&reply1, Duration::from_secs(15));
+    assert!(b1.wait().expect("wait b1").success());
+    let pid_std = pool.upstream_pid("agy").expect("agy pid");
+    let sid = fs::read_to_string(&log1)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| {
+            v.get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .expect("session_id in log1");
+    assert_eq!(
+        r1.body,
+        format!("SKIP=False|PID={pid_std}|SID={sid}|TEXT=TURN_STD_1")
+    );
+
+    // 2. Synchronously release `sid` via `session/close` and hand off to `agy-yolo` pool.
+    pool.release_session(&sid);
+    assert!(
+        !store_dir.join(format!("{sid}.lock")).exists(),
+        "session/close must release the filesystem write handle lock"
+    );
+
+    let inbox2 = tmp.path().join("inbox-2");
+    let reply2 = tmp.path().join("reply-2");
+    let mut b2 = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "agy",
+            "--mux-sock",
+            &yolo_sock.display().to_string(),
+            "--resume-session",
+            &sid,
+            "--inbox",
+            &inbox2.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--permission",
+            "allow",
+            "--no-mcp",
+            "--poll-ms",
+            "20",
+            "--max-cycles",
+            "1",
+            "--",
+            "unused",
+        ])
+        .spawn()
+        .expect("spawn bridge 2");
+    deliver_maildir(
+        &inbox2,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("h-2".into()),
+                reply_to: Some(reply2.display().to_string()),
+                ..Default::default()
+            },
+            body: "TURN_YOLO_2".into(),
+        },
+    );
+    let r2 = wait_for_maildir_envelope(&reply2, Duration::from_secs(15));
+    assert!(b2.wait().expect("wait b2").success());
+    let pid_yolo = pool.upstream_pid("agy-yolo").expect("agy-yolo pid");
+    assert_ne!(
+        pid_std, pid_yolo,
+        "agy and agy-yolo must run isolated server PIDs"
+    );
+    assert_eq!(
+        r2.body,
+        format!("SKIP=True|PID={pid_yolo}|SID={sid}|TEXT=TURN_YOLO_2")
+    );
+
+    // 3. Hand back from `agy-yolo` -> standard `agy` pool, verifying clean round-trip on same std PID.
+    pool.release_session(&sid);
+    let inbox3 = tmp.path().join("inbox-3");
+    let reply3 = tmp.path().join("reply-3");
+    let mut b3 = Command::new(bin)
+        .args([
+            "acp",
+            "bridge",
+            "--name",
+            "agy",
+            "--mux-sock",
+            &std_sock.display().to_string(),
+            "--resume-session",
+            &sid,
+            "--inbox",
+            &inbox3.display().to_string(),
+            "--cwd",
+            &tmp.path().display().to_string(),
+            "--permission",
+            "allow",
+            "--no-mcp",
+            "--poll-ms",
+            "20",
+            "--max-cycles",
+            "1",
+            "--",
+            "unused",
+        ])
+        .spawn()
+        .expect("spawn bridge 3");
+    deliver_maildir(
+        &inbox3,
+        &MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("h-3".into()),
+                reply_to: Some(reply3.display().to_string()),
+                ..Default::default()
+            },
+            body: "TURN_STD_3".into(),
+        },
+    );
+    let r3 = wait_for_maildir_envelope(&reply3, Duration::from_secs(15));
+    assert!(b3.wait().expect("wait b3").success());
+    assert_eq!(
+        r3.body,
+        format!("SKIP=False|PID={pid_std}|SID={sid}|TEXT=TURN_STD_3")
+    );
+
+    pool.shutdown();
+}
+
+/// Full real-daemon end-to-end test covering:
+/// 1. `agy` `Turbo (No review)` (`bypassPermissions`) mode option advertisement.
+/// 2. Live cross-pool `agy` <-> `agy-yolo` switching via `ClientCommand::SetPolicy` with strict
+///    `session/close` write-handle lock enforcement.
+/// 3. Journal writer surviving external atomic `rename` compaction (no silent writes to unlinked inode).
+/// 4. Cold-session wakeup race (the exact `s-95af8bd4fa` scenario): user sends a live prompt before
+///    `session/load` finishes replaying missed historical turns -> missed turns splice strictly
+///    *before* the live prompt in both live `SessionSnapshot` and persisted `timeline.jsonl`.
+#[cfg(unix)]
+#[test]
+fn daemon_e2e_journal_inode_compaction_replay_splice_and_agy_yolo_pool_switch() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use workbench_client::ThinHostClient;
+    use workbench_proto::{ApprovalPolicy, ClientCommand, PromptDelivery};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn uds_http_json(sock: &Path, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
+        let mut stream = UnixStream::connect(sock).expect("connect host.web.sock");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let payload = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).expect("write http req");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read http resp");
+        let (head, rest) = raw.split_once("\r\n\r\n").expect("http header split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("http status code");
+        let parsed: Value = serde_json::from_str(rest.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON ({status}): {e}: {rest}"));
+        (status, parsed)
+    }
+
+    fn wait_for_sock(sock: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if UnixStream::connect(sock).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        panic!("timed out waiting for socket {}", sock.display());
+    }
+
+    fn wait_until_idle_with_text(
+        web_sock: &Path,
+        sid: &str,
+        needle: &str,
+        timeout: Duration,
+    ) -> Value {
+        let deadline = Instant::now() + timeout;
+        let mut last = Value::Null;
+        while Instant::now() < deadline {
+            let (st, snap) = uds_http_json(
+                web_sock,
+                "GET",
+                &format!("/api/sessions/{sid}?slim=false&limit_turns=100"),
+                None,
+            );
+            if st == 200 {
+                let busy = snap["workers"]
+                    .as_array()
+                    .map(|ws| ws.iter().any(|w| w["busy"].as_bool().unwrap_or(false)))
+                    .unwrap_or(true);
+                let has_text = snap["timeline"]["items"]
+                    .as_array()
+                    .map(|items| {
+                        items.iter().any(|it| {
+                            it["kind"].as_str() == Some("assistant_message")
+                                && it["text"].as_str().is_some_and(|t| t.contains(needle))
+                        })
+                    })
+                    .unwrap_or(false);
+                last = snap;
+                if !busy && has_text {
+                    return last;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for idle assistant text `{needle}`; last={last}");
+    }
+
+    fn spawn_daemon(bin: &str, home: &Path, ws: &Path, host_sock: &Path) -> ChildGuard {
+        let data_dir = home.join(".local/share");
+        let state_dir = home.join(".local/state");
+        let config_dir = home.join(".config");
+        let child = Command::new(bin)
+            .args([
+                "daemon",
+                "--cwd",
+                &ws.display().to_string(),
+                "--socket",
+                &host_sock.display().to_string(),
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("ANIX_HIVE_DISABLE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn isolated anix-agent daemon");
+        wait_for_sock(host_sock, Duration::from_secs(15));
+        let web_sock = workbench_client::ThinHostClient::web_socket_path(host_sock);
+        wait_for_sock(&web_sock, Duration::from_secs(15));
+        ChildGuard(child)
+    }
+
+    // Use a short `/tmp` root so macOS 104-byte Unix socket path limits never trip `host.sock` / `host.web.sock`.
+    struct ShortDir(PathBuf);
+    impl Drop for ShortDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let short_root = PathBuf::from(format!(
+        "/tmp/ax-e2e-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    fs::create_dir_all(&short_root).unwrap();
+    let _short_guard = ShortDir(short_root.clone());
+    let home = short_root.join("h");
+    let ws = short_root.join("ws");
+    let store_dir = short_root.join("st");
+    let profiles_dir = home.join(".config/anix-agent/profiles");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::create_dir_all(&profiles_dir).unwrap();
+
+    // Stateful mock `agy acp` server that persists turns, enforces single-PID locks,
+    // supports `session/close` + `session/load` replay, and advertises real `agy` modes.
+    let mock_py = short_root.join("mock_agy_daemon.py");
+    fs::write(
+        &mock_py,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+store_dir = sys.argv[1]
+skip_perms = "--dangerously-skip-permissions" in sys.argv[2:]
+pid = os.getpid()
+seq = 0
+current_mode = "auto"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def hist_path(sid):
+    return os.path.join(store_dir, f"{sid}.hist.json")
+
+def load_hist(sid):
+    p = hist_path(sid)
+    if os.path.exists(p):
+        return json.load(open(p))
+    return []
+
+def save_hist(sid, items):
+    with open(hist_path(sid), "w") as f:
+        json.dump(items, f, ensure_ascii=False)
+
+def lock_path(sid):
+    return os.path.join(store_dir, f"{sid}.lock")
+
+def acquire_lock(sid):
+    lp = lock_path(sid)
+    if os.path.exists(lp):
+        try:
+            owner = int(open(lp).read().strip())
+        except Exception:
+            owner = None
+        if owner and owner != pid:
+            try:
+                os.kill(owner, 0)
+                return False, owner
+            except OSError:
+                pass
+    with open(lp, "w") as f:
+        f.write(str(pid))
+    return True, pid
+
+def release_lock(sid):
+    lp = lock_path(sid)
+    if os.path.exists(lp):
+        try:
+            owner = int(open(lp).read().strip())
+        except Exception:
+            owner = None
+        if owner == pid:
+            try:
+                os.remove(lp)
+            except OSError:
+                pass
+
+def config_options():
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "mock-agy-model",
+            "options": [{"value": "mock-agy-model", "name": "Mock AGY"}],
+        },
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current_mode,
+            "options": [
+                {"value": "default", "name": "Default", "description": "Ask before edits"},
+                {"value": "accept-edits", "name": "Accept edits", "description": "Approve edits"},
+                {"value": "auto", "name": "Auto", "description": "Approve safe commands"},
+                {"value": "plan", "name": "Plan", "description": "Plan first"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"load": {}, "close": {}},
+                },
+            },
+        })
+    elif method == "session/new":
+        seq += 1
+        sid = f"agy-e2e-{pid}-{seq}"
+        ok, owner = acquire_lock(sid)
+        if not ok:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": f"already owned by an active write handle (pid={owner})"}})
+            continue
+        save_hist(sid, [])
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid, "configOptions": config_options()}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        ok, owner = acquire_lock(sid)
+        if not ok:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": f"already owned by an active write handle (pid={owner})"}})
+            continue
+        delay_file = os.path.join(store_dir, "load_delay_ms")
+        if os.path.exists(delay_file):
+            ms = int(open(delay_file).read().strip() or "0")
+            if ms > 0:
+                time.sleep(ms / 1000.0)
+        for role, text in load_hist(sid):
+            upd = "user_message_chunk" if role == "user" else "agent_message_chunk"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": upd, "content": {"type": "text", "text": text}},
+                },
+            })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid, "configOptions": config_options()}})
+    elif method == "session/close":
+        release_lock(params.get("sessionId"))
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "mode":
+            val = params.get("value")
+            if val not in ("default", "accept-edits", "auto", "plan"):
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"invalid mode: {val}"}})
+                continue
+            current_mode = val
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        text = "".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict)).strip()
+        reply = f"SKIP={skip_perms}|PID={pid}|{text}"
+        hist = load_hist(sid)
+        hist.append(["user", text])
+        hist.append(["assistant", reply])
+        save_hist(sid, hist)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .expect("write mock_agy_daemon.py");
+
+    // Override `agy` profile inside isolated HOME so `anix-agent daemon` multiplexes our mock.
+    fs::write(
+        profiles_dir.join("agy.toml"),
+        format!(
+            "name = \"agy\"\ncommand = \"python3\"\nargs = [\"-u\", {:?}, {:?}]\ndefault_permission = \"allow\"\nmultiplex = true\n",
+            mock_py.display().to_string(),
+            store_dir.display().to_string(),
+        ),
+    )
+    .expect("write agy.toml override");
+
+    let bin = env!("CARGO_BIN_EXE_anix-agent");
+    let host_sock = short_root.join("h.sock");
+    let web_sock = ThinHostClient::web_socket_path(&host_sock);
+
+    let daemon1 = spawn_daemon(bin, &home, &ws, &host_sock);
+
+    // 1. Create `agy` session and verify `Turbo (No review)` (`bypassPermissions`) is advertised.
+    let (st, created) = uds_http_json(
+        &web_sock,
+        "POST",
+        "/api/sessions",
+        Some(
+            &serde_json::json!({
+                "acp_profile": "agy",
+                "cwd": ws.display().to_string(),
+                "policy": "auto"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(st, 201, "create agy session: {created}");
+    let session_id = created["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    let client = ThinHostClient::connect(&host_sock).expect("connect ThinHostClient");
+    client
+        .send(&ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            worker_id: None,
+            text: "turn 1".into(),
+            media_ids: vec![],
+            local_media: vec![],
+            delivery: PromptDelivery::Queue,
+        })
+        .expect("send turn 1");
+
+    let snap1 = wait_until_idle_with_text(
+        &web_sock,
+        &session_id,
+        "SKIP=False|",
+        Duration::from_secs(20),
+    );
+    let mode_ids: Vec<&str> = snap1["capabilities"]["mode"]["options"]
+        .as_array()
+        .expect("mode options")
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .collect();
+    assert_eq!(
+        mode_ids,
+        vec![
+            "default",
+            "accept-edits",
+            "auto",
+            "bypassPermissions",
+            "plan"
+        ],
+        "agy must advertise Turbo (No review) right after Auto"
+    );
+
+    // Locate persisted `timeline.jsonl` and verify turn 1 landed on disk.
+    let sessions_root = home.join(".local/share/anix/sessions");
+    let session_dir = fs::read_dir(&sessions_root)
+        .expect("read sessions_root")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join(&session_id))
+        .find(|p| p.is_dir())
+        .expect("find session_dir on disk");
+    let journal_path = session_dir.join("timeline.jsonl");
+    let wait_journal_contains = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(&journal_path)
+                && raw.contains(needle)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let raw = fs::read_to_string(&journal_path).unwrap_or_default();
+        panic!("timeline.jsonl missing `{needle}`: {raw}");
+    };
+    wait_journal_contains("turn 1");
+
+    // 2. Simulate Bug #1: externally replace `timeline.jsonl` via atomic `fs::rename` (new inode!),
+    // then send turn 2 and prove daemon's journal writer reopens the new inode instead of writing
+    // into the old unlinked FD.
+    let existing_journal = fs::read_to_string(&journal_path).expect("read journal");
+    let tmp_journal = journal_path.with_extension("jsonl.tmp");
+    fs::write(&tmp_journal, &existing_journal).expect("write tmp journal");
+    fs::rename(&tmp_journal, &journal_path).expect("atomic rename to fresh inode");
+
+    client
+        .send(&ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            worker_id: None,
+            text: "turn 2".into(),
+            media_ids: vec![],
+            local_media: vec![],
+            delivery: PromptDelivery::Queue,
+        })
+        .expect("send turn 2");
+    let _snap2 =
+        wait_until_idle_with_text(&web_sock, &session_id, "|turn 2", Duration::from_secs(20));
+    wait_journal_contains("turn 2");
+
+    // 3. Switch live to `bypassPermissions` (`agy-yolo` pool) -> verify `SKIP=True`, no lock error,
+    // and `active_mode == "bypassPermissions"`.
+    client
+        .send(&ClientCommand::SetPolicy {
+            session_id: session_id.clone(),
+            policy: ApprovalPolicy::Auto,
+            mode: Some(workbench_proto::AGY_BYPASS_MODE_ID.into()),
+        })
+        .expect("switch to bypassPermissions");
+    // Give live pool switch a moment to respawn onto `agy-yolo` (or send immediately after idle).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let (_, s) = uds_http_json(
+            &web_sock,
+            "GET",
+            &format!("/api/sessions/{session_id}"),
+            None,
+        );
+        if s["capabilities"]["mode"]["current"].as_str() == Some("bypassPermissions")
+            && s["workers"]
+                .as_array()
+                .is_some_and(|ws| ws.iter().any(|w| w["alive"].as_bool() == Some(true)))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    client
+        .send(&ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            worker_id: None,
+            text: "turn 3 yolo".into(),
+            media_ids: vec![],
+            local_media: vec![],
+            delivery: PromptDelivery::Queue,
+        })
+        .expect("send turn 3 yolo");
+    let snap3 = wait_until_idle_with_text(
+        &web_sock,
+        &session_id,
+        "SKIP=True|",
+        Duration::from_secs(20),
+    );
+    assert_eq!(
+        snap3["capabilities"]["mode"]["current"].as_str(),
+        Some("bypassPermissions")
+    );
+
+    // Switch back from `agy-yolo` -> standard `agy` pool (`auto`), verify `SKIP=False`.
+    client
+        .send(&ClientCommand::SetPolicy {
+            session_id: session_id.clone(),
+            policy: ApprovalPolicy::Auto,
+            mode: Some("auto".into()),
+        })
+        .expect("switch back to auto");
+    client
+        .send(&ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            worker_id: None,
+            text: "turn 4 back".into(),
+            media_ids: vec![],
+            local_media: vec![],
+            delivery: PromptDelivery::Queue,
+        })
+        .expect("send turn 4");
+    let snap4 = wait_until_idle_with_text(
+        &web_sock,
+        &session_id,
+        "|turn 4 back",
+        Duration::from_secs(20),
+    );
+    let reply4 = snap4["timeline"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|it| it["kind"].as_str() == Some("assistant_message"))
+        .and_then(|it| it["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        reply4.starts_with("SKIP=False|"),
+        "returning to `auto` must run on standard agy pool without --dangerously-skip-permissions: {reply4}"
+    );
+
+    // 4. Simulate exact `s-95af8bd4fa` cold-session wakeup race:
+    // Stop daemon, inject 2 external turns directly into mock `agy`'s history (not in local
+    // `timeline.jsonl`), add a 250ms `session/load` delay so `SendPrompt` pushes `"live wakeup 5"`
+    // strictly BEFORE `SessionReplay` arrives, then restart daemon and verify exact chronological order!
+    drop(client);
+    drop(daemon1);
+    thread::sleep(Duration::from_millis(150));
+
+    let meta_raw = fs::read_to_string(session_dir.join("meta.json")).expect("read meta.json");
+    let meta_val: Value = serde_json::from_str(&meta_raw).expect("parse meta.json");
+    let acp_sid = meta_val["acp_session_id"]
+        .as_str()
+        .expect("acp_session_id in meta.json")
+        .to_owned();
+    let hist_file = store_dir.join(format!("{acp_sid}.hist.json"));
+    let mut hist: Vec<Vec<String>> =
+        serde_json::from_str(&fs::read_to_string(&hist_file).unwrap()).unwrap();
+    hist.push(vec!["user".into(), "missed external A".into()]);
+    hist.push(vec!["assistant".into(), "EXT_REPLY_A".into()]);
+    hist.push(vec!["user".into(), "missed external B".into()]);
+    hist.push(vec!["assistant".into(), "EXT_REPLY_B".into()]);
+    fs::write(&hist_file, serde_json::to_string(&hist).unwrap()).unwrap();
+    fs::write(store_dir.join("load_delay_ms"), "250").unwrap();
+
+    let daemon2 = spawn_daemon(bin, &home, &ws, &host_sock);
+    // Open cold session (hydrates local timeline.jsonl without the 2 external turns), then
+    // IMMEDIATELY submit `"live wakeup 5"` before delayed `session/load` finishes!
+    let (st_open, _) = uds_http_json(
+        &web_sock,
+        "GET",
+        &format!("/api/sessions/{session_id}"),
+        None,
+    );
+    assert_eq!(st_open, 200);
+    let client2 = ThinHostClient::connect(&host_sock).expect("reconnect ThinHostClient");
+    client2
+        .send(&ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            worker_id: None,
+            text: "live wakeup 5".into(),
+            media_ids: vec![],
+            local_media: vec![],
+            delivery: PromptDelivery::Queue,
+        })
+        .expect("send live wakeup 5");
+
+    let snap5 = wait_until_idle_with_text(
+        &web_sock,
+        &session_id,
+        "|live wakeup 5",
+        Duration::from_secs(20),
+    );
+    let user_and_asst: Vec<(&str, &str)> = snap5["timeline"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| match it["kind"].as_str()? {
+            "user_message" => Some(("user", it["text"].as_str()?)),
+            "assistant_message" => Some(("assistant", it["text"].as_str()?)),
+            _ => None,
+        })
+        .collect();
+
+    // Verify exact tail ordering: missed external A/B MUST appear strictly BEFORE `live wakeup 5`!
+    let tail: Vec<(&str, String)> = user_and_asst
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(|(k, t)| {
+            let norm = if t.contains("|live wakeup 5") {
+                "REPLY_LIVE_5".to_owned()
+            } else {
+                (*t).to_owned()
+            };
+            (*k, norm)
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            ("user", "missed external A".to_owned()),
+            ("assistant", "EXT_REPLY_A".to_owned()),
+            ("user", "missed external B".to_owned()),
+            ("assistant", "EXT_REPLY_B".to_owned()),
+            ("user", "live wakeup 5".to_owned()),
+            ("assistant", "REPLY_LIVE_5".to_owned()),
+        ],
+        "missed replay turns must splice strictly BEFORE the woken live prompt; full={user_and_asst:?}"
+    );
+
+    // Also verify persisted `timeline.jsonl` contains the repaired Reset order on disk.
+    wait_journal_contains("EXT_REPLY_B");
+    wait_journal_contains("live wakeup 5");
+
+    drop(client2);
+    drop(daemon2);
 }
 
 /// Live end-to-end smoke test against real local `agy` and `codex` CLIs via `AcpMuxPool`.

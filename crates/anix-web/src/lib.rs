@@ -1663,6 +1663,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Warm up `/models` catalog asynchronously so fresh installations populate known_models
+    // without blocking daemon startup.
+    engine.spawn_models_refresh();
+    // Run daily throttled retention sweep (clean worktrees, regenerable caches, stale debug logs).
+    engine.spawn_retention_sweep(false);
 
     let sock = match attach::serve(engine.clone(), &path) {
         Ok(sock) => sock,
@@ -1774,7 +1779,16 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 hive: daemon_hive_for_web,
                 host_cache: Arc::new(tokio::sync::RwLock::new(None)),
                 shutdown_notify: Some(internal_shutdown),
+                active_waiters: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             };
+            {
+                let wakeup_state = internal_state.clone();
+                let wakeup_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_delegated_parent_wakeup_loop(wakeup_state, wakeup_stop)
+                        .await;
+                });
+            }
             if internal_state.hive.is_some() {
                 let sync_state = internal_state.clone();
                 let sync_stop = Arc::clone(&hive_shutdown_for_sync);

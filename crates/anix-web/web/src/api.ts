@@ -275,8 +275,70 @@ export function fetchHost(nodeId: string | null = activeApiNodeId): Promise<Host
   return requestJson<HostInfo>(`${nodePrefix(nodeId)}/api/host`);
 }
 
-export function fetchSessions(nodeId: string | null = activeApiNodeId): Promise<SessionListItem[]> {
-  return requestJson<SessionListItem[]>(`${nodePrefix(nodeId)}/api/sessions`);
+const sessionsEtagCache = new Map<string, { etag: string; data: SessionListItem[] }>();
+
+export async function fetchSessions(
+  nodeId: string | null = activeApiNodeId,
+  opts?: { includeArchived?: boolean },
+): Promise<SessionListItem[]> {
+  const includeArchived = Boolean(opts?.includeArchived);
+  const cacheKey = `${nodeId ?? '__local__'}|${includeArchived ? 'all' : 'hot'}`;
+  const cached = sessionsEtagCache.get(cacheKey);
+  const url = `${nodePrefix(nodeId)}/api/sessions${includeArchived ? '?include_archived=true' : ''}`;
+  const headers: Record<string, string> = {};
+  if (cached?.etag) {
+    headers['If-None-Match'] = cached.etag;
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timer: number | null = null;
+  if (controller) {
+    timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 25_000);
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers,
+      signal: controller?.signal,
+      credentials: 'same-origin',
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError('Request timed out (slow or unreachable network)', 408);
+    }
+    throw new ApiError(err instanceof Error ? err.message : 'Network error', 0);
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+
+  if (res.status === 304 && cached) {
+    return cached.data;
+  }
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    let authMode: string | undefined;
+    const rawText = await res.text().catch(() => '');
+    if (rawText) {
+      try {
+        const body = JSON.parse(rawText) as { error?: string; auth_mode?: string };
+        msg = body.error || rawText.trim();
+        authMode = body.auth_mode;
+      } catch {
+        msg = rawText.trim();
+      }
+    }
+    throw new ApiError(msg, res.status, authMode);
+  }
+  const data = (await res.json()) as SessionListItem[];
+  const etag = res.headers.get('etag');
+  if (etag) {
+    sessionsEtagCache.set(cacheKey, { etag, data });
+  }
+  return data;
 }
 
 export function fetchExternalSessions(
@@ -577,8 +639,10 @@ export interface HivePolicyResponseDto {
 export interface WebSessionRecordDto {
   session_id: string;
   label: string;
+  user_agent?: string;
   created_at: number;
   expires_at: number;
+  last_used_at?: number;
 }
 
 export interface AuthSessionsResponseDto {

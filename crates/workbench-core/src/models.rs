@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use anix_proto::provider::TokenUsage;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workbench_proto::ModelOptionInfo;
 
 use crate::config::{
     EffortMappingTarget, ResolvedEffortProfile, builtin_effort_profile, effort_sort_rank,
@@ -349,6 +350,17 @@ pub struct CachedModel {
     pub pricing: Option<CachedModelPricing>,
 }
 
+/// Cached model & thought-level catalog discovered from an ACP backend handshake (`run_start`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAcpProfileCatalog {
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_options: Vec<ModelOptionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_thought_levels: Vec<String>,
+}
+
 /// Regenerable `/models` discovery cache (`$XDG_CACHE_HOME/anix-agent/models-cache.json`).
 /// Never stores user overrides from `models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -358,6 +370,8 @@ pub struct ModelsCacheFile {
     pub fetched_at: String,
     #[serde(default)]
     pub providers: BTreeMap<String, Vec<CachedModel>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_profiles: BTreeMap<String, CachedAcpProfileCatalog>,
 }
 
 impl Default for ModelsCacheFile {
@@ -366,6 +380,7 @@ impl Default for ModelsCacheFile {
             schema: MODELS_CACHE_SCHEMA,
             fetched_at: String::new(),
             providers: BTreeMap::new(),
+            acp_profiles: BTreeMap::new(),
         }
     }
 }
@@ -431,6 +446,60 @@ impl ModelsCacheFile {
                 .map(|(_, v)| v)
         })?;
         list.iter().find(|m| m.id == model_id)
+    }
+
+    /// Look up cached ACP model options for a profile (case-insensitive).
+    pub fn acp_profile(&self, profile: &str) -> Option<&CachedAcpProfileCatalog> {
+        let key = profile.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.acp_profiles.get(key).or_else(|| {
+            self.acp_profiles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Update the cached ACP model catalog for `profile`, returning `true` if the cache changed.
+    pub fn record_acp_profile(
+        &mut self,
+        profile: &str,
+        available_models: &[String],
+        model_options: &[ModelOptionInfo],
+        available_thought_levels: &[String],
+    ) -> bool {
+        let key = profile.trim().to_ascii_lowercase();
+        if key.is_empty() || (available_models.is_empty() && model_options.is_empty()) {
+            return false;
+        }
+        let mut entry = self.acp_profiles.get(&key).cloned().unwrap_or_default();
+        if !available_models.is_empty() {
+            entry.available_models = available_models.to_vec();
+        } else if entry.available_models.is_empty() {
+            entry.available_models = model_options.iter().map(|o| o.id.clone()).collect();
+        }
+        if !model_options.is_empty() {
+            entry.model_options = model_options.to_vec();
+        } else if entry.model_options.is_empty() {
+            entry.model_options = available_models
+                .iter()
+                .map(|id| ModelOptionInfo {
+                    id: id.clone(),
+                    label: workbench_proto::tool_norm::format_model_display_label(id),
+                    group: None,
+                })
+                .collect();
+        }
+        if !available_thought_levels.is_empty() {
+            entry.available_thought_levels = available_thought_levels.to_vec();
+        }
+        if self.acp_profiles.get(&key) == Some(&entry) {
+            return false;
+        }
+        self.acp_profiles.insert(key, entry);
+        true
     }
 }
 
@@ -1520,5 +1589,54 @@ output = 32.0
         assert_eq!(cat.default_provider.as_deref(), Some("openai-responses"));
         assert_eq!(cat.default_model.as_deref(), Some("gpt-5.4"));
         assert_eq!(cat.routes.get("fast").map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn models_cache_persists_acp_profiles_alongside_native_providers() {
+        let dir =
+            env::temp_dir().join(format!("anix-models-cache-acp-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models-cache.json");
+
+        let mut cache = ModelsCacheFile::default();
+        cache.providers.insert(
+            "openai-responses".into(),
+            vec![CachedModel {
+                id: "gpt-6.2-sol".into(),
+                context_length: Some(256_000),
+                pricing: None,
+            }],
+        );
+        let opts = vec![ModelOptionInfo {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            group: Some("Google".into()),
+        }];
+        assert!(cache.record_acp_profile(
+            "AGY",
+            &["gemini-4-neon".into()],
+            &opts,
+            &["low".into(), "high".into()],
+        ));
+        // Second identical record is a no-op.
+        assert!(!cache.record_acp_profile(
+            "agy",
+            &["gemini-4-neon".into()],
+            &opts,
+            &["low".into(), "high".into()],
+        ));
+        cache.save_to(&path).unwrap();
+
+        let reloaded = ModelsCacheFile::load_at(&path);
+        assert_eq!(reloaded.providers.len(), 1);
+        let agy = reloaded.acp_profile("AGY").expect("acp profile cached");
+        assert_eq!(agy.available_models, vec!["gemini-4-neon".to_owned()]);
+        assert_eq!(agy.model_options, opts);
+        assert_eq!(
+            agy.available_thought_levels,
+            vec!["low".to_owned(), "high".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

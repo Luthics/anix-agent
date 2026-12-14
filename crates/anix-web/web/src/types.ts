@@ -321,6 +321,7 @@ export interface SessionSnapshot {
   draft_effort?: string | null;
   import_source?: string | null;
   parent_session_id?: string | null;
+  parent_node?: string | null;
   delegated_by?: string | null;
   workspace_mode?: string | null;
   worktree_branch?: string | null;
@@ -335,6 +336,7 @@ export interface SessionListItem {
   title: string;
   cwd: string;
   is_current_project: boolean;
+  created_at?: string;
   updated_at: string;
   model?: string | null;
   provider?: string | null;
@@ -342,6 +344,7 @@ export interface SessionListItem {
   acp_session_id?: string | null;
   import_source?: string | null;
   parent_session_id?: string | null;
+  parent_node?: string | null;
   delegated_by?: string | null;
   workspace_mode?: string | null;
   worktree_branch?: string | null;
@@ -375,6 +378,7 @@ export interface HostInfo {
   recent_models?: string[];
   model_efforts?: Record<string, string>;
   configured_providers: string[];
+  acp_models?: Record<string, ModelOptionInfo[]>;
   custom_commands?: CustomSlashCommandDto[];
 }
 
@@ -383,6 +387,7 @@ export interface CreateSessionRequest {
   provider?: string;
   acp_profile?: string;
   acp_resume_session?: string;
+  acp_mode?: string;
   cwd?: string;
   policy?: ApprovalPolicy;
   title?: string;
@@ -536,6 +541,7 @@ export type ServerEvent = (
       remaining_count: number;
     }
   | { type: 'sessions_changed' }
+  | { type: 'host_changed' }
   | { type: 'error'; session_id?: string | null; message: string }
 ) & { _seq?: number };
 

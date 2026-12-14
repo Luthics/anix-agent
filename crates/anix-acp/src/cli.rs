@@ -155,6 +155,10 @@ pub struct BridgeCliArgs {
     /// Disable automatic injection of the built-in `anix` orchestrator MCP server.
     #[arg(long = "no-mcp")]
     no_mcp: bool,
+    /// Disable interactive human `elicitation/create` capability (used for delegated subagents so
+    /// clarifying questions return to the orchestrator agent instead of blocking on human UI).
+    #[arg(long = "no-elicitation")]
+    no_elicitation: bool,
     /// Optional shared ACP multiplexer socket hosted by `anix-agent daemon`.
     #[arg(long = "mux-sock", env = "ANIX_ACP_MUX_SOCK", hide = true)]
     mux_sock: Option<PathBuf>,
@@ -363,6 +367,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 max_cycles,
                 show_stderr,
                 no_mcp,
+                no_elicitation,
                 mux_sock,
                 raw_trace,
                 cmd,
@@ -380,6 +385,18 @@ pub fn run(command: AcpCommand) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let resolved_name = name.unwrap_or(default_name);
+            let mut agy_skip_permissions =
+                args.iter().any(|a| a == "--dangerously-skip-permissions");
+            if let Some(prof) = profile.as_deref()
+                && workbench_proto::is_agy_bypass_mode(prof, mode.as_deref())
+            {
+                agy_skip_permissions = true;
+                if mux_sock.is_none() && !args.iter().any(|a| a == "--dangerously-skip-permissions")
+                {
+                    args.push("--dangerously-skip-permissions".to_owned());
+                }
+            }
             if mux_sock.is_none()
                 && let Some(prof) = profile.as_deref()
                 && let Some(app_dir) = crate::profiles::detect_agy_app_data_dir_override(
@@ -406,7 +423,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
             let cwd = cwd
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             match run_bridge(&BridgeOptions {
-                name: name.unwrap_or(default_name),
+                name: resolved_name,
                 command,
                 args,
                 inbox,
@@ -419,12 +436,14 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 model,
                 effort,
                 mode,
+                agy_skip_permissions,
                 resume_session,
                 permission: perm,
                 advertise_fs: mediate_fs,
                 advertise_terminal: mediate_terminal,
                 mcp_servers: Vec::new(),
                 enable_orchestrator_mcp: !no_mcp,
+                disable_elicitation: no_elicitation,
                 turn_timeout_sec: timeout_sec,
                 poll_interval_ms: poll_ms,
                 max_cycles,

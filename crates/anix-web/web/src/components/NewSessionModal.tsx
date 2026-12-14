@@ -20,6 +20,7 @@ interface NewSessionModalProps {
 
 type ModalTab = 'new' | 'external';
 type EngineChoice = 'native' | 'agy' | 'claude' | 'codex' | 'gemini' | 'dsh';
+type PolicyChoice = ApprovalPolicy | 'turbo';
 
 const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: boolean }> = [
   { id: 'native', title: 'Native Anix', subtitle: 'WAL · Fork · Worktrees' },
@@ -40,7 +41,9 @@ export function NewSessionModal({
 }: NewSessionModalProps) {
   const [tab, setTab] = useState<ModalTab>(initialTab);
   const [engine, setEngine] = useState<EngineChoice>('native');
-  const [policy, setPolicy] = useState<ApprovalPolicy>('ask');
+  const [policy, setPolicy] = useState<PolicyChoice>('ask');
+  const [model, setModel] = useState('');
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [cwd, setCwd] = useState('');
   const [resumeId, setResumeId] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -57,6 +60,8 @@ export function NewSessionModal({
     setError(null);
     setSubmitting(false);
     setResumeId('');
+    setModel('');
+    setCustomModelMode(false);
     setCwd(initialCwd || host?.cwd || '');
   }, [open, initialTab, initialCwd, host?.cwd]);
 
@@ -79,6 +84,22 @@ export function NewSessionModal({
     };
   }, [open, tab]);
 
+  const engineModelChoices = useMemo<Array<{ id: string; label: string }>>(() => {
+    if (!host) return [];
+    if (engine === 'native') {
+      return (host.known_models ?? []).map((m) => ({ id: m, label: m }));
+    }
+    const map = host.acp_models ?? {};
+    const opts =
+      map[engine] ??
+      Object.entries(map).find(([k]) => k.toLowerCase() === engine)?.[1] ??
+      [];
+    return opts.map((o) => ({
+      id: o.id,
+      label: o.group ? `${o.label} · ${o.group}` : o.label,
+    }));
+  }, [host, engine]);
+
   const filteredExternal = useMemo(() => {
     const q = extQuery.trim().toLowerCase();
     return extSessions.filter((s) => {
@@ -98,12 +119,18 @@ export function NewSessionModal({
     setSubmitting(true);
     setError(null);
     try {
+      const isAgyTurbo = engine === 'agy' && policy === 'turbo';
+      const effectivePolicy: ApprovalPolicy = policy === 'turbo' ? 'auto' : policy;
       const req: CreateSessionRequest = {
-        policy,
+        policy: effectivePolicy,
         cwd: cwd.trim() || undefined,
+        model: model.trim() || undefined,
       };
       if (engine !== 'native') {
         req.acp_profile = engine;
+        if (isAgyTurbo) {
+          req.acp_mode = 'bypassPermissions';
+        }
         if (resumeId.trim()) {
           req.acp_resume_session = resumeId.trim();
         }
@@ -121,12 +148,14 @@ export function NewSessionModal({
     setSubmitting(true);
     setError(null);
     try {
+      const isAgyTurbo = ext.acp_profile === 'agy' && policy === 'turbo';
       await onCreate({
         acp_profile: ext.acp_profile,
         acp_resume_session: ext.id,
+        acp_mode: isAgyTurbo ? 'bypassPermissions' : undefined,
         cwd: ext.cwd || undefined,
         title: `[acp:${ext.acp_profile}] ${ext.title}`,
-        policy,
+        policy: policy === 'turbo' ? 'auto' : policy,
       });
       onClose();
     } catch (e) {
@@ -191,7 +220,14 @@ export function NewSessionModal({
                         disabled={disabled}
                         className={`anix-engine-card${engine === eng.id ? ' active' : ''}`}
                         style={{ opacity: disabled ? 0.45 : 1 }}
-                        onClick={() => setEngine(eng.id)}
+                        onClick={() => {
+                          setEngine(eng.id);
+                          setModel('');
+                          setCustomModelMode(false);
+                          if (eng.id !== 'agy' && policy === 'turbo') {
+                            setPolicy('auto');
+                          }
+                        }}
                       >
                         <span style={{ fontWeight: 500, fontSize: 13 }}>{eng.title}</span>
                         <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
@@ -201,6 +237,61 @@ export function NewSessionModal({
                     );
                   })}
                 </div>
+              </div>
+
+              <div>
+                <label className="anix-field-label">Model (optional)</label>
+                {engineModelChoices.length > 0 && !customModelMode ? (
+                  <select
+                    className="anix-modal-input"
+                    style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
+                    value={model}
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setModel('');
+                        setCustomModelMode(true);
+                      } else {
+                        setModel(e.target.value);
+                      }
+                    }}
+                  >
+                    <option value="">Default (auto)</option>
+                    {engineModelChoices.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom model ID…</option>
+                  </select>
+                ) : (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      type="text"
+                      className="anix-modal-input"
+                      style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5, flex: 1 }}
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder={
+                        engine === 'native'
+                          ? 'Default (or provider/model)'
+                          : `Default (${engine})`
+                      }
+                    />
+                    {engineModelChoices.length > 0 && (
+                      <button
+                        type="button"
+                        className="anix-btn-ghost"
+                        style={{ flexShrink: 0, padding: '0 10px', fontSize: 12 }}
+                        onClick={() => {
+                          setModel('');
+                          setCustomModelMode(false);
+                        }}
+                      >
+                        List
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -232,11 +323,19 @@ export function NewSessionModal({
               <div>
                 <label className="anix-field-label">Approval Policy</label>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  {(['ask', 'auto', 'plan'] as const).map((p) => (
+                  {(engine === 'agy'
+                    ? (['ask', 'auto', 'turbo', 'plan'] as const)
+                    : (['ask', 'auto', 'plan'] as const)
+                  ).map((p) => (
                     <button
                       key={p}
                       type="button"
                       className="anix-btn-ghost"
+                      title={
+                        p === 'turbo'
+                          ? 'No review or sandbox (--dangerously-skip-permissions)'
+                          : undefined
+                      }
                       style={{
                         flex: 1,
                         borderColor:
@@ -248,7 +347,13 @@ export function NewSessionModal({
                       }}
                       onClick={() => setPolicy(p)}
                     >
-                      {p === 'ask' ? 'Ask' : p === 'auto' ? 'Auto' : 'Plan'}
+                      {p === 'ask'
+                        ? 'Ask'
+                        : p === 'auto'
+                          ? 'Auto'
+                          : p === 'turbo'
+                            ? 'Turbo'
+                            : 'Plan'}
                     </button>
                   ))}
                 </div>

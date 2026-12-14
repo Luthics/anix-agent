@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -107,12 +107,17 @@ pub struct BridgeOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<String>,
+    /// True when this bridge targets an Antigravity (`agy`) server launched with
+    /// `--dangerously-skip-permissions` (`agy-yolo` mux pool or direct flag).
+    pub agy_skip_permissions: bool,
     pub resume_session: Option<String>,
     pub permission: PermissionPolicy,
     pub advertise_fs: bool,
     pub advertise_terminal: bool,
     pub mcp_servers: Vec<McpServerSpec>,
     pub enable_orchestrator_mcp: bool,
+    /// Suppress interactive human `elicitation/create` capability (true for delegated subagents).
+    pub disable_elicitation: bool,
     pub turn_timeout_sec: u64,
     pub poll_interval_ms: u64,
     pub max_cycles: Option<usize>,
@@ -397,10 +402,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         },
         terminal: opts.advertise_terminal && opts.permission == PermissionPolicy::AllowAll,
         // Q6: Only advertise interactive `elicitation/create` when an interactive host UI
-        // broker (`approve_ipc` + attached trace fd) is present; headless Hive/subagent runs
-        // omit this capability so ACP agents never hang waiting for human form input.
-        elicitation: (opts.approve_ipc.is_some() && trace.is_attached())
-            .then(ElicitationCapabilities::form_and_url),
+        // broker (`approve_ipc` + attached trace fd) is present AND this session is NOT a
+        // delegated subagent (`disable_elicitation`). Delegated subagents return questions
+        // directly to their orchestrator agent instead of blocking on human form UI.
+        elicitation: (!opts.disable_elicitation
+            && opts.approve_ipc.is_some()
+            && trace.is_attached())
+        .then(ElicitationCapabilities::form_and_url),
     };
 
     let init = proc.initialize(caps, boot_timeout)?;
@@ -596,10 +604,13 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     };
 
     let mut session_opts = extract_session_options(&session.raw, &opts.name);
+    reconcile_agy_bypass_mode(&opts.name, opts.agy_skip_permissions, &mut session_opts);
 
     apply_session_config(
         &mut proc,
         &session.session_id,
+        &opts.name,
+        opts.agy_skip_permissions,
         &mut session_opts,
         opts.model.as_deref(),
         opts.effort.as_deref(),
@@ -754,6 +765,8 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                         let _changed = apply_session_config(
                             &mut proc,
                             &session.session_id,
+                            &opts.name,
+                            opts.agy_skip_permissions,
                             &mut session_opts,
                             req_model,
                             req_effort,
@@ -953,7 +966,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let log_path = opts.log_path.as_deref();
         let peer_name = &opts.name;
         let mut turn_started_tools: HashSet<String> = HashSet::new();
-        let pending_tool_count = AtomicUsize::new(pending_tools.len());
         let inbox_for_steer = opts.inbox.clone();
         let trace_attached = trace.is_attached();
         type ReplyTarget = (PathBuf, Option<String>);
@@ -1110,7 +1122,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 }
                                 _ => {}
                             }
-                            pending_tool_count.store(pending_tools.len(), Ordering::Release);
                             append_log(
                                 log_path,
                                 &json!({
@@ -1257,7 +1268,6 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 }
                                 _ => {}
                             }
-                            pending_tool_count.store(pending_tools.len(), Ordering::Release);
                         }
                         SessionUpdate::Plan { entries } => {
                             let steps = normalize_plan_entries(entries);
@@ -1296,9 +1306,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 }
             },
             || {
-                if pending_tool_count.load(Ordering::Acquire) > 0
-                    || !maildir::has_immediate_steer_signal(&inbox_for_steer)
-                {
+                if !maildir::has_immediate_steer_signal(&inbox_for_steer) {
                     return None;
                 }
                 let Ok(envs) = maildir::drain_immediate_steers(&inbox_for_steer) else {
@@ -1587,6 +1595,8 @@ pub(crate) struct SessionModelOptions {
 fn apply_session_config(
     proc: &mut AcpProcess,
     session_id: &str,
+    peer_name: &str,
+    agy_skip_permissions: bool,
     session_opts: &mut SessionModelOptions,
     requested_model: Option<&str>,
     requested_effort: Option<&str>,
@@ -1726,10 +1736,25 @@ fn apply_session_config(
         && !raw_mode.trim().is_empty()
     {
         let requested = raw_mode.trim();
-        // Only send `session/set_config_option` for mode when the ACP server actually advertises
-        // a `mode` config option (`mode_config_id` or `available_modes`). Backends without a mode
-        // config option (such as `agy`) enforce Ask/Auto/Plan via Host's `ApprovalQueue` instead.
-        if session_opts.mode_config_id.is_some() || !session_opts.available_modes.is_empty() {
+        let req_agy_bypass = workbench_proto::is_agy_bypass_mode(peer_name, Some(requested));
+        if req_agy_bypass {
+            if agy_skip_permissions {
+                session_opts.active_mode = Some(workbench_proto::AGY_BYPASS_MODE_ID.to_owned());
+            } else {
+                trace.emit(
+                    "warning",
+                    json!({ "message": "ACP mode `bypassPermissions` requires switching to the `agy-yolo` pool" }),
+                );
+            }
+        } else if agy_skip_permissions && peer_name.eq_ignore_ascii_case("agy") {
+            trace.emit(
+                "warning",
+                json!({ "message": format!("ACP mode `{requested}` requires returning from `agy-yolo` to the standard `agy` pool") }),
+            );
+        } else if session_opts.mode_config_id.is_some() || !session_opts.available_modes.is_empty()
+        {
+            // Only send `session/set_config_option` for mode when the ACP server actually advertises
+            // a `mode` config option (`mode_config_id` or `available_modes`).
             let resolved_mode = resolve_acp_mode_value(requested, &session_opts.available_modes);
             if let Some(target) = resolved_mode.or_else(|| {
                 session_opts
@@ -1767,7 +1792,42 @@ fn apply_session_config(
         }
     }
 
+    reconcile_agy_bypass_mode(peer_name, agy_skip_permissions, session_opts);
+
     changed
+}
+
+/// Inject Antigravity's synthetic process-level `bypassPermissions` ("Turbo (No review)") choice
+/// into `mode_options` (without polluting server-side `available_modes`), and lock `active_mode`
+/// to `bypassPermissions` whenever this bridge is attached to an `--dangerously-skip-permissions`
+/// server process.
+fn reconcile_agy_bypass_mode(
+    peer_name: &str,
+    agy_skip_permissions: bool,
+    session_opts: &mut SessionModelOptions,
+) {
+    if !peer_name.eq_ignore_ascii_case("agy") {
+        return;
+    }
+    if !session_opts.mode_options.is_empty()
+        && !session_opts.mode_options.iter().any(|opt| {
+            opt.id
+                .eq_ignore_ascii_case(workbench_proto::AGY_BYPASS_MODE_ID)
+        })
+    {
+        let insert_idx = session_opts
+            .mode_options
+            .iter()
+            .position(|opt| opt.id.eq_ignore_ascii_case("auto"))
+            .map(|i| i + 1)
+            .unwrap_or(session_opts.mode_options.len());
+        session_opts
+            .mode_options
+            .insert(insert_idx, workbench_proto::agy_bypass_mode_option());
+    }
+    if agy_skip_permissions {
+        session_opts.active_mode = Some(workbench_proto::AGY_BYPASS_MODE_ID.to_owned());
+    }
 }
 
 fn is_method_not_found_error(err: &str) -> bool {
@@ -2861,12 +2921,32 @@ fn deliver_replies(
     }
 }
 
+const MAX_ACP_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const KEEP_ACP_LOG_TAIL_BYTES: usize = 512 * 1024;
+
 fn append_log(path: Option<&Path>, entry: &Value) {
     let Some(p) = path else {
         return;
     };
     if ensure_parent(p).is_err() {
         return;
+    }
+    if let Ok(md) = fs::metadata(p)
+        && md.len() >= MAX_ACP_LOG_BYTES
+        && let Ok(bytes) = fs::read(p)
+    {
+        let start = bytes.len().saturating_sub(KEEP_ACP_LOG_TAIL_BYTES);
+        let aligned = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|off| start + off + 1)
+            .unwrap_or(start);
+        let tmp = p.with_extension("jsonl.rot");
+        if fs::write(&tmp, &bytes[aligned..]).is_ok() {
+            let _ = fs::rename(&tmp, p);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(p)
         && let Ok(line) = serde_json::to_string(entry)
@@ -3324,6 +3404,56 @@ mod tests {
             extracted.mode_options[4].group.as_deref(),
             Some("Permission Profiles")
         );
+    }
+
+    #[test]
+    fn reconcile_agy_bypass_mode_injects_turbo_option_and_locks_active_mode() {
+        let agy_resp = json!({
+            "configOptions": [{
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "auto",
+                "options": [
+                    { "value": "default", "name": "Default", "description": "Ask before edits" },
+                    { "value": "accept-edits", "name": "Accept edits", "description": "Approve edits" },
+                    { "value": "auto", "name": "Auto", "description": "Approve safe commands" },
+                    { "value": "plan", "name": "Plan", "description": "Plan first" }
+                ]
+            }]
+        });
+
+        let mut std_opts = extract_session_options(&agy_resp, "agy");
+        reconcile_agy_bypass_mode("agy", false, &mut std_opts);
+        assert_eq!(std_opts.active_mode.as_deref(), Some("auto"));
+        let ids: Vec<&str> = std_opts
+            .mode_options
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "accept-edits",
+                "auto",
+                "bypassPermissions",
+                "plan"
+            ]
+        );
+        // Server-side `available_modes` must stay strictly native so `set_config_option` never sends synthetic IDs.
+        assert!(
+            !std_opts
+                .available_modes
+                .iter()
+                .any(|m| m == "bypassPermissions")
+        );
+
+        let mut yolo_opts = extract_session_options(&agy_resp, "agy");
+        reconcile_agy_bypass_mode("agy", true, &mut yolo_opts);
+        assert_eq!(yolo_opts.active_mode.as_deref(), Some("bypassPermissions"));
+        assert_eq!(yolo_opts.mode_options.len(), 5);
     }
 
     #[test]

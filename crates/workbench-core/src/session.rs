@@ -78,6 +78,9 @@ pub struct SessionMeta {
     /// Parent Workbench session ID when this session was delegated as a child subagent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Hive node ID hosting the parent session when delegated across machines (`None` = local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node: Option<String>,
     /// Originator label (e.g. `"mcp:anix"` or `"cli:session"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
@@ -392,6 +395,34 @@ impl ConfiguredProvider {
     }
 }
 
+/// Strip redundant trailing path separators (`/` or `\`) while preserving filesystem roots
+/// (`"/"`, `"C:\\"`, `"\\\\server\\share\\"`). Prevents `/Users/wenl` and `/Users/wenl/`
+/// (or `D:\luthics` and `D:\luthics\`) from splitting into duplicate sidebar projects.
+pub fn normalize_cwd_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let normalized = normalize_cwd_str(&raw);
+    PathBuf::from(normalized)
+}
+
+/// Normalize a workspace path string by stripping redundant trailing slashes/backslashes.
+pub fn normalize_cwd_str(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && (bytes[end - 1] == b'/' || bytes[end - 1] == b'\\') {
+        // Preserve Windows drive root `C:\` or `C:/`.
+        if end == 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            break;
+        }
+        // Preserve UNC share root `\\server\share` (only trim beyond root).
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 /// Format canonical `provider/model` display & config key (avoiding double-prefixing).
 pub fn format_provider_model(provider: Option<&str>, model: &str) -> String {
     let m = model.trim();
@@ -420,6 +451,17 @@ pub fn format_provider_model(provider: Option<&str>, model: &str) -> String {
 pub fn parse_provider_model_spec(
     raw: &str,
     configured: &[ConfiguredProvider],
+    active_provider: Option<&str>,
+) -> (Option<String>, String) {
+    parse_provider_model_spec_with_cache(raw, configured, None, active_provider)
+}
+
+/// Like [`parse_provider_model_spec`], also consulting cached `/models` catalogs when routing
+/// a bare model ID to its configured provider.
+pub fn parse_provider_model_spec_with_cache(
+    raw: &str,
+    configured: &[ConfiguredProvider],
+    models_cache: Option<&crate::models::ModelsCacheFile>,
     active_provider: Option<&str>,
 ) -> (Option<String>, String) {
     let trimmed = raw.trim();
@@ -454,18 +496,23 @@ pub fn parse_provider_model_spec(
         }
     }
 
+    let provider_has_model = |p: &ConfiguredProvider| -> bool {
+        p.models.iter().any(|m| m == trimmed)
+            || models_cache.is_some_and(|c| c.find_model(Some(&p.name), trimmed).is_some())
+    };
+
     // Bare model ID: if active provider lists it, stay on active; else if uniquely listed under
     // one configured provider, auto-route to that provider!
     if let Some(ref act) = active_clean
         && configured
             .iter()
-            .any(|p| p.name == *act && p.models.iter().any(|m| m == trimmed))
+            .any(|p| p.name == *act && provider_has_model(p))
     {
         return (Some(act.clone()), trimmed.to_owned());
     }
     let owners: Vec<&ConfiguredProvider> = configured
         .iter()
-        .filter(|p| p.models.iter().any(|m| m == trimmed))
+        .filter(|p| provider_has_model(p))
         .collect();
     if owners.len() == 1 {
         return (Some(owners[0].name.clone()), trimmed.to_owned());
@@ -551,7 +598,7 @@ impl SessionStore {
         ensure_dir_0700(&data_dir)?;
         ensure_dir_0700(&runtime_dir)?;
 
-        let canonical_cwd = crate::platform::canonicalize_display(cwd);
+        let canonical_cwd = normalize_cwd_path(&crate::platform::canonicalize_display(cwd));
         let project_slug = compute_project_slug(&canonical_cwd);
 
         Ok(Self {
@@ -704,6 +751,7 @@ impl SessionStore {
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
+            parent_node: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,
@@ -1058,7 +1106,12 @@ impl SessionStore {
 pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<()> {
     let dest = session_dir.join("meta.json");
     let tmp = session_dir.join(format!(".meta_{}.tmp", Uuid::new_v4().simple()));
-    let json = serde_json::to_string_pretty(meta)
+    let mut normalized = meta.clone();
+    normalized.cwd = normalize_cwd_path(&normalized.cwd);
+    if let Some(ref rr) = normalized.worktree_repo_root {
+        normalized.worktree_repo_root = Some(normalize_cwd_path(rr));
+    }
+    let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1173,7 +1226,12 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 
 fn read_session_meta_only(session_dir: &Path) -> Option<SessionMeta> {
     let raw = fs::read_to_string(session_dir.join("meta.json")).ok()?;
-    serde_json::from_str::<SessionMeta>(&raw).ok()
+    let mut meta = serde_json::from_str::<SessionMeta>(&raw).ok()?;
+    meta.cwd = normalize_cwd_path(&meta.cwd);
+    if let Some(ref rr) = meta.worktree_repo_root {
+        meta.worktree_repo_root = Some(normalize_cwd_path(rr));
+    }
+    Some(meta)
 }
 
 fn find_meta_in_project_dir<F>(project_dir: &Path, predicate: F) -> Option<(PathBuf, SessionMeta)>
@@ -1261,6 +1319,10 @@ fn read_sessions_in_dir(
         let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) else {
             continue;
         };
+        meta.cwd = normalize_cwd_path(&meta.cwd);
+        if let Some(ref rr) = meta.worktree_repo_root {
+            meta.worktree_repo_root = Some(normalize_cwd_path(rr));
+        }
         let wal_stamp = file_stamp(&meta.active_wal);
         let bridge_stamp = if meta.acp_profile.is_some() {
             file_stamp(&dir.join("acp-bridge.jsonl"))
@@ -2211,6 +2273,32 @@ mod tests {
             format_provider_model(Some("ds"), "ds/deepseek-v4.1"),
             "ds/deepseek-v4.1"
         );
+
+        // Bare model discovered only in `models_cache` auto-routes to its unique configured provider.
+        let mut cache = crate::models::ModelsCacheFile::default();
+        cache.providers.insert(
+            "my-claude".into(),
+            vec![crate::models::CachedModel {
+                id: "claude-cached-only".into(),
+                context_length: None,
+                pricing: None,
+            }],
+        );
+        assert_eq!(
+            parse_provider_model_spec_with_cache(
+                "claude-cached-only",
+                &providers,
+                Some(&cache),
+                Some("ds")
+            ),
+            (Some("my-claude".into()), "claude-cached-only".into())
+        );
+
+        assert_eq!(normalize_cwd_str("/Users/wenl/"), "/Users/wenl");
+        assert_eq!(normalize_cwd_str("/Users/wenl///"), "/Users/wenl");
+        assert_eq!(normalize_cwd_str("/"), "/");
+        assert_eq!(normalize_cwd_str(r"D:\luthics\"), r"D:\luthics");
+        assert_eq!(normalize_cwd_str(r"C:\"), r"C:\");
     }
 
     #[test]
@@ -2241,6 +2329,7 @@ mod tests {
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
+            parent_node: None,
             delegated_by: None,
             workspace_mode: None,
             worktree_branch: None,

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,8 +28,9 @@ use workbench_core::node_config::{
 };
 use workbench_core::session::{
     CustomSlashKind, SessionMeta, SessionStore, effective_import_source, format_provider_model,
-    inspect_acp_session_telemetry, now_rfc3339, parse_provider_model_spec, resolve_anix_acp_bin,
-    resolve_anix_bin, save_session_meta,
+    inspect_acp_session_telemetry, normalize_cwd_path, now_rfc3339,
+    parse_provider_model_spec_with_cache, resolve_anix_acp_bin, resolve_anix_bin,
+    save_session_meta,
 };
 use workbench_core::usage_stats::NodeUsageStats;
 use workbench_core::wal_view::{
@@ -146,8 +147,52 @@ struct UsageCacheState {
     refreshing: HashSet<UsageCacheKey>,
 }
 
+struct CachedJournalHandle {
+    file: std::fs::File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CachedJournalHandle {
+    fn open_append(path: &Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path)
+                .map(|m| m.dev() == self.dev && m.ino() == self.ino)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            path.exists()
+        }
+    }
+}
+
 fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
-    let mut handles: HashMap<PathBuf, std::fs::File> = HashMap::new();
+    let mut handles: HashMap<PathBuf, CachedJournalHandle> = HashMap::new();
     while let Ok(op) = rx.recv() {
         match op {
             JournalWriteOp::Append { path, line } => {
@@ -156,19 +201,20 @@ fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
                     handles.remove(&path);
                     continue;
                 }
+                // Drop stale handles if `timeline.jsonl` was atomically replaced (new inode) by
+                // hydration compaction or another process so appends never land in an unlinked FD.
+                if handles.get(&path).is_some_and(|h| !h.matches_path(&path)) {
+                    handles.remove(&path);
+                }
                 if handles.len() >= MAX_CACHED_JOURNAL_HANDLES && !handles.contains_key(&path) {
                     handles.clear();
                 }
-                let ok = if let Some(f) = handles.get_mut(&path) {
-                    f.write_all(line.as_bytes()).is_ok()
-                } else if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
-                    let res = f.write_all(line.as_bytes()).is_ok();
+                let ok = if let Some(h) = handles.get_mut(&path) {
+                    h.file.write_all(line.as_bytes()).is_ok()
+                } else if let Ok(mut h) = CachedJournalHandle::open_append(&path) {
+                    let res = h.file.write_all(line.as_bytes()).is_ok();
                     if res {
-                        handles.insert(path.clone(), f);
+                        handles.insert(path.clone(), h);
                     }
                     res
                 } else {
@@ -207,6 +253,9 @@ fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
                         let _ = std::fs::rename(&tmp, &path);
                     }
                 }
+            }
+            JournalWriteOp::Close { path } => {
+                handles.remove(&path);
             }
         }
     }
@@ -281,6 +330,16 @@ pub struct WorkbenchEngine {
     list_sessions_sf: Arc<(Mutex<ListSessionsFlight>, Condvar)>,
     /// Stale-while-revalidate + single-flight cache for `/api/usage/stats`.
     usage_cache: Arc<(Mutex<UsageCacheState>, Condvar)>,
+    /// Monotonic generation bumped whenever `HostInfo` changes (model catalog, ACP cache, MRU).
+    host_gen: Arc<AtomicU64>,
+    /// Monotonic generation bumped on every `ServerEvent::SessionsChanged` for `/api/sessions` ETag.
+    sessions_gen: Arc<AtomicU64>,
+    /// Single-flight guard coalescing concurrent background `anix models --json` refreshes.
+    models_refresh_in_flight: Arc<AtomicBool>,
+    /// Single-flight guard coalescing periodic background retention sweeps.
+    retention_in_flight: Arc<AtomicBool>,
+    /// Last Unix timestamp when the periodic retention sweep check ran (avoids per-second stat I/O).
+    retention_last_check_unix: Arc<AtomicU64>,
 }
 
 impl WorkbenchEngine {
@@ -416,6 +475,7 @@ impl WorkbenchEngine {
         initial_session
             .timeline
             .set_journal_sink(journal_tx.clone());
+        seed_acp_capabilities_from_cache(&mut initial_session, &models_cache);
         if let Some(tel) = initial_acp_tel {
             initial_session.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context);
         }
@@ -470,6 +530,7 @@ impl WorkbenchEngine {
                         && let Ok(Some(sock)) = req.acp_mux_pool.ensure_mux_socket_for_session(
                             prof,
                             req.spec.acp_resume_session.as_deref(),
+                            req.spec.acp_mode.as_deref(),
                         )
                     {
                         req.spec.acp_mux_sock = Some(sock);
@@ -500,6 +561,11 @@ impl WorkbenchEngine {
             meta_flusher,
             list_sessions_sf: Arc::new((Mutex::new(ListSessionsFlight::default()), Condvar::new())),
             usage_cache: Arc::new((Mutex::new(UsageCacheState::default()), Condvar::new())),
+            host_gen: Arc::new(AtomicU64::new(1)),
+            sessions_gen: Arc::new(AtomicU64::new(1)),
+            models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            retention_in_flight: Arc::new(AtomicBool::new(false)),
+            retention_last_check_unix: Arc::new(AtomicU64::new(0)),
         };
         let pump_engine = engine.clone();
         thread::Builder::new()
@@ -507,6 +573,132 @@ impl WorkbenchEngine {
             .spawn(move || pump_engine.run_pump_loop(pump_rx))?;
 
         Ok(engine)
+    }
+
+    /// Monotonic host-info generation used by HTTP caches to stay fresh across async refreshes.
+    pub fn host_generation(&self) -> u64 {
+        self.host_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic sessions-list generation used for `ETag` / `304 Not Modified` on `GET /api/sessions`.
+    pub fn sessions_generation(&self) -> u64 {
+        self.sessions_gen.load(Ordering::Acquire)
+    }
+
+    /// Spawn a non-blocking, single-flight online `anix models --json` refresh in the background.
+    ///
+    /// Safe to invoke on daemon startup and after provider config edits; concurrent calls coalesce
+    /// and never block request handling or startup latency.
+    pub fn spawn_models_refresh(&self) {
+        if self
+            .models_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let eng = self.clone();
+        let spawned = thread::Builder::new()
+            .name("anix-models-refresh".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(Arc::clone(&eng.models_refresh_in_flight));
+                let _ = eng.reload_anix_providers(true);
+            });
+        if spawned.is_err() {
+            self.models_refresh_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Spawn a non-blocking, single-flight retention sweep (clean worktrees, regenerable build
+    /// caches, stale debug logs, expired delegated subagents) throttled by `.last-cleanup`.
+    pub fn spawn_retention_sweep(&self, force: bool) {
+        let now_unix = workbench_core::models::now_unix_secs().max(0) as u64;
+        let stamp_path = workbench_core::models::xdg_state_dir()
+            .map(|d| d.join(".last-cleanup"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("anix-last-cleanup"));
+        self.retention_last_check_unix
+            .store(now_unix, Ordering::Release);
+        if !force
+            && !workbench_core::retention::should_run_sweep(
+                &stamp_path,
+                workbench_core::retention::DEFAULT_SWEEP_INTERVAL_SECS,
+                now_unix,
+            )
+        {
+            return;
+        }
+        if self
+            .retention_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let cfg = {
+            let Ok(guard) = self.inner.lock() else {
+                self.retention_in_flight.store(false, Ordering::Release);
+                return;
+            };
+            let sessions_dir = guard.host.store.sessions_dir.clone();
+            let worktrees_dir = sessions_dir
+                .parent()
+                .map(|p| p.join("worktrees"))
+                .unwrap_or_else(|| {
+                    guard
+                        .host
+                        .store
+                        .home_dir
+                        .join(".local/share/anix/worktrees")
+                });
+            let media_dir = guard.media_dir.clone();
+            let retention_days = guard.host.agent_config.retention_days;
+            let worktree_cleanup_hours = guard.host.agent_config.worktree_cleanup_hours;
+            let mut active_session_ids = HashSet::new();
+            let mut active_worktree_dirs = HashSet::new();
+            for sid in guard.host.open_session_ids() {
+                active_session_ids.insert(sid.to_owned());
+                if let Some(sess) = guard.host.session(sid) {
+                    active_worktree_dirs.insert(normalize_cwd_path(&sess.meta.cwd));
+                }
+            }
+            workbench_core::retention::RetentionConfig {
+                sessions_dir,
+                worktrees_dir,
+                media_dir,
+                stamp_path,
+                retention_days,
+                worktree_cleanup_hours,
+                debug_log_days: workbench_core::retention::DEFAULT_DEBUG_LOG_DAYS,
+                active_session_ids,
+                active_worktree_dirs,
+            }
+        };
+        let eng = self.clone();
+        let spawned = thread::Builder::new()
+            .name("anix-retention-sweep".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(Arc::clone(&eng.retention_in_flight));
+                let report = workbench_core::retention::run_retention_sweep(&cfg);
+                if report.subagent_sessions_pruned > 0 {
+                    eng.emit(ServerEvent::SessionsChanged);
+                }
+            });
+        if spawned.is_err() {
+            self.retention_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(u64, ServerEvent)> {
@@ -664,6 +856,9 @@ impl WorkbenchEngine {
     }
 
     fn emit(&self, ev: ServerEvent) -> u64 {
+        if matches!(ev, ServerEvent::SessionsChanged) {
+            self.sessions_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut ring) = self.event_ring.lock() {
             if ring.len() >= MAX_EVENT_RING {
@@ -804,6 +999,8 @@ impl WorkbenchEngine {
         let mut deferred_meta: Vec<(PathBuf, SessionMeta)> = Vec::new();
         let mut buffered_only = false;
         let mut sessions_changed;
+        let mut host_changed = false;
+        let mut cache_to_save: Option<ModelsCacheFile> = None;
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return (false, false);
@@ -859,6 +1056,58 @@ impl WorkbenchEngine {
                                 st.record_recent_model(&canonical);
                             });
                             sessions_changed = true;
+                            host_changed = true;
+                        }
+                    }
+                    RuntimeEffect::CacheAcpProfileModels {
+                        profile,
+                        available_models,
+                        model_options,
+                        available_thought_levels,
+                    } => {
+                        let changed = guard.host.models_cache.record_acp_profile(
+                            &profile,
+                            &available_models,
+                            &model_options,
+                            &available_thought_levels,
+                        );
+                        if changed {
+                            cache_to_save = Some(guard.host.models_cache.clone());
+                            host_changed = true;
+                        }
+                        // Backfill any other currently open cold ACP sessions of the same profile.
+                        let open_ids: Vec<String> = guard
+                            .host
+                            .open_session_ids()
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                        for sid in open_ids {
+                            if sid == session_id {
+                                continue;
+                            }
+                            if let Some(other) = guard.host.session_mut(&sid)
+                                && other
+                                    .meta
+                                    .acp_profile
+                                    .as_deref()
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(&profile))
+                                && other.capabilities.available_models.is_empty()
+                            {
+                                other.capabilities.apply_cached_acp_models(
+                                    &available_models,
+                                    &model_options,
+                                    &available_thought_levels,
+                                );
+                                to_emit.push(ServerEvent::WorkersUpdated {
+                                    session_id: sid,
+                                    focused_worker: other.focused_worker.clone(),
+                                    policy: other.approvals.policy,
+                                    capabilities: other.capabilities.clone(),
+                                    acp_replay_pending: other.acp_replay_pending,
+                                    workers: other.workers_snapshot(now),
+                                });
+                            }
                         }
                     }
                     RuntimeEffect::PersistMeta => {
@@ -946,6 +1195,40 @@ impl WorkbenchEngine {
                     _ => {}
                 }
             }
+            if wid_for_delta == "main" {
+                let deferred_pool_switch = guard.host.session(session_id).is_some_and(|sess| {
+                    sess.workers.get("main").is_some_and(|st| {
+                        st.handle.alive
+                            && !st.handle.busy
+                            && !st.awaiting_user_cycle
+                            && st.queued_prompts.is_empty()
+                            && workbench_proto::acp_mode_requires_pool_switch(
+                                sess.meta.acp_profile.as_deref(),
+                                st.handle.spec.acp_mode.as_deref(),
+                                sess.meta.acp_mode.as_deref(),
+                            )
+                    })
+                });
+                if deferred_pool_switch {
+                    if let Err(err) = respawn_worker_locked(
+                        &mut guard, session_id, "main", None, None, None, None, None,
+                    ) {
+                        if let Some(sess) = guard.host.session_mut(session_id) {
+                            let patch = sess.timeline.push_notice(
+                                NoticeSeverity::Warning,
+                                Some("main"),
+                                format!("Failed switching ACP permission pool: {err}"),
+                            );
+                            to_emit.push(ServerEvent::TimelinePatches {
+                                session_id: session_id.to_owned(),
+                                patches: vec![patch],
+                            });
+                        }
+                    } else {
+                        sessions_changed = true;
+                    }
+                }
+            }
             if let Some(sess) = guard.host.session(session_id) {
                 let reasoning_flipped = sess
                     .workers
@@ -965,6 +1248,17 @@ impl WorkbenchEngine {
                     });
                 }
             }
+        }
+        if let Some(cache) = cache_to_save {
+            let _ = thread::Builder::new()
+                .name("anix-models-cache-save".into())
+                .spawn(move || {
+                    let _ = cache.save_default();
+                });
+        }
+        if host_changed {
+            self.host_gen.fetch_add(1, Ordering::AcqRel);
+            to_emit.push(ServerEvent::HostChanged);
         }
         for (dir, meta) in deferred_meta {
             self.schedule_meta_persist(dir, meta);
@@ -1230,6 +1524,11 @@ impl WorkbenchEngine {
                         if closed.take_meta_dirty() && closed.persisted {
                             deferred_meta.push((closed.session_dir.clone(), closed.meta.clone()));
                         }
+                        let _ = guard.journal_tx.send(JournalWriteOp::Close {
+                            path: closed
+                                .session_dir
+                                .join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE),
+                        });
                         closed.shutdown_all_workers();
                         any_sessions_changed = true;
                     }
@@ -1245,6 +1544,17 @@ impl WorkbenchEngine {
         }
         for ev in to_emit {
             self.emit(ev);
+        }
+        // Periodic background retention check (only if enabled by startup sweep; checks at most
+        // once every 6 hours via an in-memory atomic timestamp so 1s ticks do zero disk I/O).
+        let last_chk = self.retention_last_check_unix.load(Ordering::Acquire);
+        if last_chk > 0 {
+            let now_unix = workbench_core::models::now_unix_secs().max(0) as u64;
+            if now_unix.saturating_sub(last_chk)
+                >= workbench_core::retention::DEFAULT_SWEEP_INTERVAL_SECS
+            {
+                self.spawn_retention_sweep(false);
+            }
         }
     }
 
@@ -1265,11 +1575,36 @@ impl WorkbenchEngine {
             recent_models,
             model_efforts,
             configured_providers,
+            acp_models,
             acp_available,
             open_sessions,
             active_session_id,
         ) = {
             let guard = self.inner.lock().unwrap();
+            let acp_models = guard
+                .host
+                .models_cache
+                .acp_profiles
+                .iter()
+                .filter_map(|(prof, cat)| {
+                    let opts: Vec<workbench_proto::ModelOptionInfo> = if !cat
+                        .model_options
+                        .is_empty()
+                    {
+                        cat.model_options.clone()
+                    } else {
+                        cat.available_models
+                            .iter()
+                            .map(|id| workbench_proto::ModelOptionInfo {
+                                id: id.clone(),
+                                label: workbench_proto::tool_norm::format_model_display_label(id),
+                                group: None,
+                            })
+                            .collect()
+                    };
+                    (!opts.is_empty()).then(|| (prof.clone(), opts))
+                })
+                .collect();
             (
                 guard.host.store.clone(),
                 guard.host.store.cwd.clone(),
@@ -1282,6 +1617,7 @@ impl WorkbenchEngine {
                     .iter()
                     .map(|p| p.name.clone())
                     .collect(),
+                acp_models,
                 guard.host.acp_bin.is_some(),
                 guard
                     .host
@@ -1315,6 +1651,7 @@ impl WorkbenchEngine {
             recent_models,
             model_efforts,
             configured_providers,
+            acp_models,
             custom_commands,
         }
     }
@@ -1465,6 +1802,12 @@ impl WorkbenchEngine {
             guard.host.kernel_default_model = default_model.clone();
             if probe_network {
                 let mut cache = ModelsCacheFile::load_default();
+                for (prof, entry) in &guard.host.models_cache.acp_profiles {
+                    cache
+                        .acp_profiles
+                        .entry(prof.clone())
+                        .or_insert_with(|| entry.clone());
+                }
                 let mut updated = false;
                 for p in &cat.providers {
                     if p.ok && !p.models.is_empty() {
@@ -1482,6 +1825,7 @@ impl WorkbenchEngine {
                     }
                 }
                 if updated {
+                    cache.fetched_at = now_rfc3339();
                     let _ = cache.save_default();
                 }
                 guard.host.models_cache = cache;
@@ -1489,6 +1833,8 @@ impl WorkbenchEngine {
             guard.host.refresh_active_draft_defaults();
             collect_known_models(&guard.host)
         };
+        self.host_gen.fetch_add(1, Ordering::AcqRel);
+        self.emit(ServerEvent::HostChanged);
         Ok(ProviderReloadSummary {
             provider_count,
             known_models,
@@ -1568,6 +1914,23 @@ impl WorkbenchEngine {
         (*result_arc).clone()
     }
 
+    /// List sessions for HTTP/WebUI surfaces.
+    ///
+    /// When `include_archived == false` (default), keeps ALL root conversations plus any open,
+    /// busy, unread, pending-approval, or recently active (< 24h) subagent/worktree runs, while
+    /// omitting older finished subagent runs so sidebar/Hive polling stays O(active) forever.
+    pub fn list_sessions_filtered(&self, include_archived: bool) -> Vec<SessionListItem> {
+        let all = self.list_sessions();
+        if include_archived {
+            return all;
+        }
+        let now_unix = workbench_core::models::now_unix_secs().max(0) as u64;
+        let cutoff = now_unix.saturating_sub(24 * 3600);
+        all.into_iter()
+            .filter(|item| !is_cold_subagent_item(item, cutoff))
+            .collect()
+    }
+
     fn compute_list_sessions(&self) -> Vec<SessionListItem> {
         // Build every open session directly from live in-memory state so `list_sessions()` never
         // re-parses actively growing `acp-bridge.jsonl` or WAL files for running agents.
@@ -1582,6 +1945,11 @@ impl WorkbenchEngine {
                     let is_busy = sess.any_worker_busy();
                     let has_apr = !sess.approvals.is_empty();
                     let has_elc = !sess.elicitations.is_empty();
+                    // Never expose unpersisted 0-turn memory drafts in `/api/sessions` (matches
+                    // Claude Code / Codex / AGY: empty hosts show 0 sessions until a real prompt).
+                    if !sess.persisted && !is_busy && !has_apr && !has_elc {
+                        continue;
+                    }
                     let has_unread = sess.meta.has_unread();
                     let active_activity = sess.live_activity_summary();
                     let is_current_project = !sess.persisted
@@ -1614,6 +1982,7 @@ impl WorkbenchEngine {
                         title: sess.meta.title.clone(),
                         cwd: sess.meta.cwd.display().to_string(),
                         is_current_project,
+                        created_at: sess.meta.created_at.clone(),
                         updated_at: sess.meta.updated_at.clone(),
                         model,
                         provider,
@@ -1621,6 +1990,7 @@ impl WorkbenchEngine {
                         acp_session_id: sess.meta.acp_session_id.clone(),
                         import_source: effective_import_source(&sess.meta),
                         parent_session_id: sess.meta.parent_session_id.clone(),
+                        parent_node: sess.meta.parent_node.clone(),
                         delegated_by: sess.meta.delegated_by.clone(),
                         workspace_mode: sess.meta.workspace_mode.clone(),
                         worktree_branch: sess.meta.worktree_branch.clone(),
@@ -1658,6 +2028,7 @@ impl WorkbenchEngine {
                 title: item.meta.title,
                 cwd: item.meta.cwd.display().to_string(),
                 is_current_project: item.is_current_project,
+                created_at: item.meta.created_at,
                 updated_at: item.meta.updated_at,
                 model: item.meta.model,
                 provider: item.meta.provider,
@@ -1665,6 +2036,7 @@ impl WorkbenchEngine {
                 acp_session_id: item.meta.acp_session_id,
                 import_source,
                 parent_session_id: item.meta.parent_session_id,
+                parent_node: item.meta.parent_node,
                 delegated_by: item.meta.delegated_by,
                 workspace_mode: item.meta.workspace_mode,
                 worktree_branch: item.meta.worktree_branch,
@@ -2066,6 +2438,7 @@ impl WorkbenchEngine {
             return Ok(guard.host.active_session().snapshot_with_options(now, opts));
         }
         sess.timeline.set_journal_sink(guard.journal_tx.clone());
+        seed_acp_capabilities_from_cache(&mut sess, &guard.host.models_cache);
         let id = guard.host.open_session(sess, true);
         if guard
             .host
@@ -2169,23 +2542,31 @@ impl WorkbenchEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let policy = req
-            .policy
-            .or_else(|| {
-                acp_mode
+            .map(|raw| {
+                if req
+                    .acp_profile
                     .as_deref()
-                    .map(workbench_proto::policy_for_acp_mode)
-            })
+                    .is_some_and(|prof| workbench_proto::is_agy_bypass_mode(prof, Some(raw)))
+                {
+                    workbench_proto::AGY_BYPASS_MODE_ID.to_owned()
+                } else {
+                    raw.to_owned()
+                }
+            });
+        let policy = acp_mode
+            .as_deref()
+            .map(workbench_proto::policy_for_acp_mode)
+            .or(req.policy)
             .unwrap_or(guard.host.agent_config.default_mode);
         let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
 
         let (provider, model) = if let Some(ref prof) = req.acp_profile {
             (Some(format!("acp:{prof}")), req.model.clone())
         } else if let Some(ref raw_model) = req.model {
-            let (p, m) = parse_provider_model_spec(
+            let (p, m) = parse_provider_model_spec_with_cache(
                 raw_model,
                 &guard.host.configured_providers,
+                Some(&guard.host.models_cache),
                 req.provider.as_deref(),
             );
             (p.or(req.provider.clone()), Some(m))
@@ -2194,8 +2575,13 @@ impl WorkbenchEngine {
         };
 
         let is_acp = req.acp_profile.is_some();
+        let is_resuming_external = req
+            .acp_resume_session
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let is_delegated = req.parent_session_id.is_some() || req.delegated_by.is_some();
-        let (dir, mut meta, persisted) = if is_acp || is_delegated {
+        let should_materialize = is_resuming_external || is_delegated;
+        let (dir, mut meta, persisted) = if should_materialize {
             let (d, m) = guard
                 .host
                 .store
@@ -2210,7 +2596,7 @@ impl WorkbenchEngine {
             (d, m, false)
         };
         if let Some(ref cwd_str) = req.cwd {
-            let p = PathBuf::from(cwd_str);
+            let p = normalize_cwd_path(&PathBuf::from(cwd_str));
             if p.is_dir() {
                 meta.cwd = p;
             }
@@ -2225,6 +2611,12 @@ impl WorkbenchEngine {
         }
         meta.parent_session_id = req
             .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.parent_node = req
+            .parent_node
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2348,6 +2740,7 @@ impl WorkbenchEngine {
             acp_replay_pending,
         );
         sess.timeline.set_journal_sink(guard.journal_tx.clone());
+        seed_acp_capabilities_from_cache(&mut sess, &guard.host.models_cache);
         if let Some(ref tel) = acp_telemetry {
             sess.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context);
         }
@@ -2366,7 +2759,7 @@ impl WorkbenchEngine {
                 s.draft_model = prof.clone();
             }
             s.draft_max_tokens = s.meta.last_context_max_tokens.unwrap_or(0);
-            if let Err(err) = spawn_main_worker_locked(&mut guard, &id) {
+            if should_materialize && let Err(err) = spawn_main_worker_locked(&mut guard, &id) {
                 if let Some(ref prev) = prev_active_id {
                     guard.host.focus_session(prev);
                 }
@@ -2378,7 +2771,9 @@ impl WorkbenchEngine {
         }
         let snap = guard.host.session(&id).unwrap().snapshot(Instant::now());
         drop(guard);
-        self.emit(ServerEvent::SessionsChanged);
+        if persisted {
+            self.emit(ServerEvent::SessionsChanged);
+        }
         Ok(snap)
     }
 
@@ -2422,9 +2817,17 @@ impl WorkbenchEngine {
             return Err("cannot delete the currently active session".into());
         }
         if let Some(mut closed) = guard.host.close_session(session_id) {
+            let _ = guard.journal_tx.send(JournalWriteOp::Close {
+                path: closed
+                    .session_dir
+                    .join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE),
+            });
             closed.shutdown_all_workers();
         }
         if let Some((dir, meta)) = guard.host.store.find_session(session_id) {
+            let _ = guard.journal_tx.send(JournalWriteOp::Close {
+                path: dir.join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE),
+            });
             self.cancel_meta_persist(&dir);
             if meta.worktree_branch.is_some()
                 && let Some(ref repo_root) = meta.worktree_repo_root
@@ -2540,12 +2943,16 @@ impl WorkbenchEngine {
             "session_id": snap.session_id,
             "acp_session_id": snap.capabilities.external_session_id,
             "parent_session_id": snap.parent_session_id,
+            "parent_node": snap.parent_node,
+            "delegated_by": snap.delegated_by,
+            "title": snap.title,
             "cwd": snap.cwd.display().to_string(),
             "branch": snap.worktree_branch,
             "model": model,
             "summary": summary,
             "diffstat": diffstat,
             "has_pending_approval": !snap.pending_approvals.is_empty(),
+            "pending_approvals": snap.pending_approvals,
             "has_pending_elicitation": !snap.pending_elicitations.is_empty(),
             "usage": main_w.map(|w| w.session_usage),
         }))
@@ -3065,6 +3472,8 @@ impl WorkbenchEngine {
                             .unwrap_or_else(|| "main".into())
                     });
 
+                    let was_persisted =
+                        guard.host.session(&session_id).is_some_and(|s| s.persisted);
                     let mut title_updated = false;
                     {
                         let sess = guard.host.session_mut(&session_id).unwrap();
@@ -3156,7 +3565,7 @@ impl WorkbenchEngine {
                         acp_replay_pending: sess.acp_replay_pending,
                         workers: sess.workers_snapshot(Instant::now()),
                     });
-                    if title_updated {
+                    if title_updated || !was_persisted {
                         to_emit.push(ServerEvent::SessionsChanged);
                     }
                 }
@@ -3435,11 +3844,20 @@ impl WorkbenchEngine {
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
+                    let acp_profile = sess.meta.acp_profile.clone();
                     let requested_mode = mode
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                        .map(|raw| {
+                            if acp_profile.as_deref().is_some_and(|prof| {
+                                workbench_proto::is_agy_bypass_mode(prof, Some(raw))
+                            }) {
+                                workbench_proto::AGY_BYPASS_MODE_ID.to_owned()
+                            } else {
+                                raw.to_owned()
+                            }
+                        });
                     let effective_policy = if let Some(ref raw_mode) = requested_mode {
                         workbench_proto::policy_for_acp_mode(raw_mode)
                     } else {
@@ -3447,7 +3865,10 @@ impl WorkbenchEngine {
                     };
                     sess.approvals.policy = effective_policy;
                     sess.meta.approval_policy = effective_policy;
-                    if sess.meta.acp_profile.is_some() {
+                    let wire_mode = requested_mode
+                        .clone()
+                        .unwrap_or_else(|| acp_mode_for_policy(effective_policy).to_owned());
+                    if acp_profile.is_some() {
                         sess.meta.acp_mode = requested_mode.clone();
                         if let Some(ref mut mode_spec) = sess.capabilities.mode {
                             if let Some(ref raw_mode) = requested_mode {
@@ -3461,19 +3882,53 @@ impl WorkbenchEngine {
                     let drained = sess.approvals.drain_auto_decidable_front_ids();
                     let remaining = sess.approvals.len();
                     sess.persist_meta_if_materialized();
+
+                    let mut respawn_now = false;
                     // Sync explicit backend mode (or logical policy) live to any running ACP worker.
-                    if sess.meta.acp_profile.is_some()
+                    if let Some(ref prof) = acp_profile
                         && let Some(w) = sess.workers.get("main")
                         && w.handle.alive
                     {
-                        let wire_mode = requested_mode
-                            .as_deref()
-                            .unwrap_or_else(|| acp_mode_for_policy(effective_policy));
-                        let body = serde_json::json!({
-                            "mode": wire_mode,
-                        })
-                        .to_string();
-                        let _ = w.handle.send_control("set_config", &body);
+                        let needs_pool_switch = workbench_proto::acp_mode_requires_pool_switch(
+                            Some(prof.as_str()),
+                            w.handle.spec.acp_mode.as_deref(),
+                            Some(wire_mode.as_str()),
+                        );
+                        if needs_pool_switch {
+                            let target_bypass = workbench_proto::is_agy_bypass_mode(
+                                prof.as_str(),
+                                Some(wire_mode.as_str()),
+                            );
+                            if !w.handle.busy
+                                && !w.awaiting_user_cycle
+                                && w.queued_prompts.is_empty()
+                            {
+                                respawn_now = true;
+                            } else {
+                                let msg = if target_bypass {
+                                    "Switched to Turbo (No review) — will move to the no-review agy-yolo pool once the current turn finishes.".to_owned()
+                                } else {
+                                    format!(
+                                        "Switched to `{wire_mode}` — will return to the standard agy pool once the current turn finishes."
+                                    )
+                                };
+                                let patch = sess.timeline.push_notice(
+                                    NoticeSeverity::Muted,
+                                    Some("main"),
+                                    msg,
+                                );
+                                to_emit.push(ServerEvent::TimelinePatches {
+                                    session_id: session_id.clone(),
+                                    patches: vec![patch],
+                                });
+                            }
+                        } else {
+                            let body = serde_json::json!({
+                                "mode": wire_mode,
+                            })
+                            .to_string();
+                            let _ = w.handle.send_control("set_config", &body);
+                        }
                     }
                     for approval_id in drained {
                         to_emit.push(ServerEvent::ApprovalResolved {
@@ -3482,14 +3937,48 @@ impl WorkbenchEngine {
                             remaining_count: remaining,
                         });
                     }
-                    to_emit.push(ServerEvent::WorkersUpdated {
-                        session_id,
-                        focused_worker: sess.focused_worker.clone(),
-                        policy: sess.approvals.policy,
-                        capabilities: sess.capabilities.clone(),
-                        acp_replay_pending: sess.acp_replay_pending,
-                        workers: sess.workers_snapshot(Instant::now()),
-                    });
+                    if respawn_now {
+                        respawn_worker_locked(
+                            &mut guard,
+                            &session_id,
+                            "main",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let target_bypass = acp_profile.as_deref().is_some_and(|prof| {
+                            workbench_proto::is_agy_bypass_mode(prof, Some(wire_mode.as_str()))
+                        });
+                        if let Some(sess) = guard.host.session_mut(&session_id) {
+                            let msg = if target_bypass {
+                                "Switched to Turbo (No review) — moved session to agy-yolo pool (--dangerously-skip-permissions).".to_owned()
+                            } else {
+                                format!(
+                                    "Switched to `{wire_mode}` — returned session to standard agy pool."
+                                )
+                            };
+                            let patch =
+                                sess.timeline
+                                    .push_notice(NoticeSeverity::Muted, Some("main"), msg);
+                            to_emit.push(ServerEvent::TimelinePatches {
+                                session_id: session_id.clone(),
+                                patches: vec![patch],
+                            });
+                        }
+                    }
+                    if let Some(sess) = guard.host.session(&session_id) {
+                        to_emit.push(ServerEvent::WorkersUpdated {
+                            session_id,
+                            focused_worker: sess.focused_worker.clone(),
+                            policy: sess.approvals.policy,
+                            capabilities: sess.capabilities.clone(),
+                            acp_replay_pending: sess.acp_replay_pending,
+                            workers: sess.workers_snapshot(Instant::now()),
+                        });
+                    }
                     to_emit.push(ServerEvent::SessionsChanged);
                 }
                 for ev in to_emit {
@@ -3553,9 +4042,10 @@ impl WorkbenchEngine {
                                 })
                                 .or_else(|| s.meta.provider.clone())
                         });
-                        parse_provider_model_spec(
+                        parse_provider_model_spec_with_cache(
                             &model,
                             &guard.host.configured_providers,
+                            Some(&guard.host.models_cache),
                             active_prov.as_deref(),
                         )
                     };
@@ -3599,6 +4089,8 @@ impl WorkbenchEngine {
                                 }
                             }
                         });
+                        self.host_gen.fetch_add(1, Ordering::AcqRel);
+                        to_emit.push(ServerEvent::HostChanged);
                     }
                     let is_alive_acp = acp_profile.is_some()
                         && guard
@@ -3671,8 +4163,11 @@ impl WorkbenchEngine {
                         let sess = guard.host.session_mut(&session_id).unwrap();
                         sess.meta.provider = target_prov;
                         sess.meta.model = Some(target_model);
-                        if let Some(eff) = effort {
-                            sess.meta.reasoning_effort = Some(eff);
+                        if let Some(ref eff) = effort {
+                            let clean = eff.trim();
+                            sess.meta.reasoning_effort = (!clean.is_empty()
+                                && !clean.eq_ignore_ascii_case("default"))
+                            .then(|| clean.to_owned());
                         }
                         sess.meta.updated_at = now_rfc3339();
                         sess.persist_meta_if_materialized();
@@ -4177,15 +4672,28 @@ fn ensure_main_worker_ready_locked(guard: &mut EngineInner, session_id: &str) ->
         guard.host.store.materialize_session(&dir, &meta)?;
         guard.host.session_mut(session_id).unwrap().persisted = true;
     }
-    let needs_spawn = guard
-        .host
-        .session(session_id)
-        .unwrap()
-        .workers
-        .get("main")
-        .is_none_or(|st| !st.handle.alive);
+    let (needs_spawn, needs_pool_respawn) = {
+        let sess = guard.host.session(session_id).unwrap();
+        match sess.workers.get("main") {
+            None => (true, false),
+            Some(st) if !st.handle.alive => (true, false),
+            Some(st) => {
+                let switch = !st.handle.busy
+                    && !st.awaiting_user_cycle
+                    && st.queued_prompts.is_empty()
+                    && workbench_proto::acp_mode_requires_pool_switch(
+                        sess.meta.acp_profile.as_deref(),
+                        st.handle.spec.acp_mode.as_deref(),
+                        sess.meta.acp_mode.as_deref(),
+                    );
+                (false, switch)
+            }
+        }
+    };
     if needs_spawn {
         spawn_main_worker_locked(guard, session_id)?;
+    } else if needs_pool_respawn {
+        respawn_worker_locked(guard, session_id, "main", None, None, None, None, None)?;
     }
     Ok(())
 }
@@ -4243,7 +4751,7 @@ fn event_matches_session(ev: &ServerEvent, session_id: &str) -> bool {
         | ServerEvent::ElicitationResolved {
             session_id: sid, ..
         } => sid == session_id,
-        ServerEvent::SessionsChanged => true,
+        ServerEvent::SessionsChanged | ServerEvent::HostChanged => true,
         ServerEvent::Error {
             session_id: sid, ..
         } => sid.as_deref().is_none_or(|s| s == session_id),
@@ -4394,10 +4902,13 @@ fn respawn_worker_locked(
         }
         return Ok(());
     };
-    let prev_plan = if keep_plan {
-        std::mem::take(&mut old.plan_steps)
+    let (prev_plan, prev_plan_untouched_cycles) = if keep_plan {
+        (
+            std::mem::take(&mut old.plan_steps),
+            old.plan_untouched_cycles,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let prev_turn_log = if keep_plan {
         std::mem::take(&mut old.turn_usage_log)
@@ -4418,6 +4929,15 @@ fn respawn_worker_locked(
     let prev_turns = if keep_plan { old.total_turns } else { 0 };
     old.handle
         .stop(workbench_core::platform::StopSignal::Terminate);
+    if worker_id == "main"
+        && old.handle.spec.acp_mux_sock.is_some()
+        && let Some(ref sid) = guard
+            .host
+            .session(session_id)
+            .and_then(|s| s.meta.acp_session_id.clone())
+    {
+        guard.acp_mux_pool.release_session(sid);
+    }
 
     let mut spec = old.handle.spec.clone();
     if let Some(w) = new_wal {
@@ -4501,6 +5021,7 @@ fn respawn_worker_locked(
     )?;
     let mut runtime = WorkerRuntime::new(handle);
     runtime.plan_steps = prev_plan;
+    runtime.plan_untouched_cycles = prev_plan_untouched_cycles;
     if !prev_turn_log.is_empty() {
         runtime.turn_usage_log = prev_turn_log;
     }
@@ -4525,6 +5046,51 @@ fn respawn_worker_locked(
     Ok(())
 }
 
+fn is_managed_worktree_cwd_str(cwd: &str) -> bool {
+    let norm = cwd.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    let Some(pos) = trimmed.rfind("/anix/worktrees/") else {
+        return false;
+    };
+    let tail = &trimmed[pos + "/anix/worktrees/".len()..];
+    tail.starts_with("sub-") && !tail.contains('/')
+}
+
+fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) -> bool {
+    let is_subagent = item.parent_session_id.is_some()
+        || item.delegated_by.is_some()
+        || is_managed_worktree_cwd_str(&item.cwd);
+    if !is_subagent {
+        return false;
+    }
+    if item.is_open
+        || item.is_busy
+        || item.has_unread
+        || item.has_pending_approval
+        || item.has_pending_elicitation
+    {
+        return false;
+    }
+    match workbench_core::models::parse_rfc3339_unix(&item.updated_at)
+        .and_then(|t| u64::try_from(t).ok())
+    {
+        Some(ts) => ts < cutoff_unix,
+        None => false,
+    }
+}
+
+fn seed_acp_capabilities_from_cache(sess: &mut SessionRuntime, cache: &ModelsCacheFile) {
+    if let Some(prof) = sess.meta.acp_profile.as_deref()
+        && let Some(entry) = cache.acp_profile(prof)
+    {
+        sess.capabilities.apply_cached_acp_models(
+            &entry.available_models,
+            &entry.model_options,
+            &entry.available_thought_levels,
+        );
+    }
+}
+
 fn collect_known_models(host: &WorkbenchHost) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -4533,6 +5099,15 @@ fn collect_known_models(host: &WorkbenchHost) -> Vec<String> {
             out.push(s);
         }
     };
+    if let Some(ref dm) = host.kernel_default_model {
+        let m = dm.trim();
+        if !m.is_empty() && m != "default" {
+            push(format_provider_model(
+                host.kernel_default_provider.as_deref(),
+                m,
+            ));
+        }
+    }
     for cp in &host.configured_providers {
         for m in &cp.models {
             push(format_provider_model(Some(&cp.name), m));
@@ -4744,3 +5319,70 @@ fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
 
 #[cfg(all(unix, test))]
 mod hitl_e2e;
+
+#[cfg(test)]
+mod journal_writer_tests {
+    use super::*;
+
+    #[test]
+    fn journal_writer_reopens_after_external_atomic_rename() {
+        let dir = std::env::temp_dir().join(format!(
+            "anix-journal-inode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timeline.jsonl");
+
+        let (tx, rx) = mpsc::channel::<JournalWriteOp>();
+        let writer = thread::spawn(move || run_journal_writer_loop(rx));
+
+        // First append opens and caches inode A.
+        tx.send(JournalWriteOp::Append {
+            path: path.clone(),
+            line: "{\"op\":\"append\",\"seq\":1}\n".to_owned(),
+        })
+        .unwrap();
+        // Wait briefly for the writer thread to materialize inode A.
+        for _ in 0..50 {
+            if std::fs::read_to_string(&path)
+                .map(|s| s.contains("\"seq\":1"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Simulate synchronous compaction during `hydrate_from_journal` atomically replacing
+        // `timeline.jsonl` with a brand-new inode B behind the writer thread's back.
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, "{\"op\":\"reset\",\"seq\":10,\"items\":[]}\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        // Subsequent append MUST detect the inode change, reopen inode B, and persist there
+        // instead of writing silently into unlinked inode A.
+        tx.send(JournalWriteOp::Append {
+            path: path.clone(),
+            line: "{\"op\":\"append\",\"seq\":11}\n".to_owned(),
+        })
+        .unwrap();
+        drop(tx);
+        writer.join().unwrap();
+
+        let final_contents = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            final_contents.contains("\"seq\":10"),
+            "compacted reset must stay on disk: {final_contents}"
+        );
+        assert!(
+            final_contents.contains("\"seq\":11"),
+            "append after external rename must land in the new inode, not the unlinked FD: {final_contents}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

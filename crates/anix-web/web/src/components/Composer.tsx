@@ -17,6 +17,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   Shield,
   Terminal,
   Trash2,
@@ -25,6 +26,14 @@ import {
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { PlanChecklist, summarizePlanSteps } from './PlanChecklist';
+import {
+  INITIAL_PLAN_DRAWER_STATE,
+  buildPlanDrawerScopeKey,
+  dismissPlanDrawer,
+  isPlanDrawerVisible,
+  planStepsSignature,
+  reconcilePlanDrawer,
+} from '../lib/planDrawer';
 import {
   computeSlashCandidates,
   detectAtMention,
@@ -67,6 +76,8 @@ interface ComposerProps {
   onSlashCommand: (rawLine: string) => boolean;
   onInterrupt: () => void;
   onSetModel: (model: string, effort?: string) => void;
+  onRefreshModels?: () => Promise<void> | void;
+  refreshingModels?: boolean;
   onSetPolicy: (policy: ApprovalPolicy, mode?: string) => void;
   onCompact: () => void;
   onError: (msg: string) => void;
@@ -156,6 +167,8 @@ export function Composer({
   onSlashCommand,
   onInterrupt,
   onSetModel,
+  onRefreshModels,
+  refreshingModels = false,
   onSetPolicy,
   onCompact,
   onError,
@@ -167,6 +180,7 @@ export function Composer({
   const [busyQueueIds, setBusyQueueIds] = useState<Record<string, boolean>>({});
   const [openQueueMenuId, setOpenQueueMenuId] = useState<string | null>(null);
   const [planExpanded, setPlanExpanded] = useState(false);
+  const [planDrawerState, setPlanDrawerState] = useState(INITIAL_PLAN_DRAWER_STATE);
   const [openMenu, setOpenMenu] = useState<
     'model' | 'effort' | 'policy' | 'activity' | 'usage' | 'context' | 'device' | 'folder' | 'more' | null
   >(null);
@@ -280,11 +294,29 @@ export function Composer({
   const hasQueuedMessages = queuedItems.length > 0;
 
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
+  // For cold/dormant ACP sessions whose worker has not booted yet, fall back to cached
+  // per-profile options discovered from previous handshakes on this host.
+  const cachedAcpOptions = useMemo(() => {
+    if (!isAcp || !acpProfile || !host?.acp_models) return [];
+    const exact = host.acp_models[acpProfile];
+    if (exact && exact.length > 0) return exact;
+    const lower = acpProfile.toLowerCase();
+    for (const [k, v] of Object.entries(host.acp_models)) {
+      if (k.toLowerCase() === lower && v.length > 0) return v;
+    }
+    return [];
+  }, [isAcp, acpProfile, host?.acp_models]);
+
   const selectableModels = useMemo(() => {
     if (!snapshot) return [];
-    if (isAcp) return snapshot.capabilities.available_models;
+    if (isAcp) {
+      if (snapshot.capabilities.available_models.length > 0) {
+        return snapshot.capabilities.available_models;
+      }
+      return cachedAcpOptions.map((o) => o.id);
+    }
     return host?.known_models ?? [];
-  }, [snapshot, isAcp, host?.known_models]);
+  }, [snapshot, isAcp, cachedAcpOptions, host?.known_models]);
 
   const recentSelectableModels = useMemo(() => {
     const rawRecent = host?.recent_models ?? [];
@@ -321,11 +353,30 @@ export function Composer({
 
   const modelOptionById = useMemo(() => {
     const map = new Map<string, { label: string; group?: string | null }>();
-    for (const opt of snapshot?.capabilities.model_options ?? []) {
+    const liveOpts = snapshot?.capabilities.model_options ?? [];
+    const sourceOpts = liveOpts.length > 0 ? liveOpts : cachedAcpOptions;
+    for (const opt of sourceOpts) {
       map.set(opt.id, { label: opt.label, group: opt.group });
     }
+    if (!isAcp) {
+      const providers = host?.configured_providers ?? [];
+      for (const raw of host?.known_models ?? []) {
+        if (map.has(raw)) continue;
+        const slash = raw.indexOf('/');
+        if (slash > 0) {
+          const head = raw.slice(0, slash);
+          const tail = raw.slice(slash + 1);
+          if (
+            tail &&
+            providers.some((p) => p.toLowerCase() === head.toLowerCase())
+          ) {
+            map.set(raw, { label: tail, group: head });
+          }
+        }
+      }
+    }
     return map;
-  }, [snapshot?.capabilities.model_options]);
+  }, [snapshot?.capabilities.model_options, cachedAcpOptions, isAcp, host?.configured_providers, host?.known_models]);
 
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -702,6 +753,42 @@ export function Composer({
     () => (planSteps.length > 0 ? summarizePlanSteps(planSteps) : null),
     [planSteps],
   );
+  const planScopeKey = buildPlanDrawerScopeKey(activeNodeId, sessionId, focusedWorker?.worker_id);
+  const planSig = useMemo(() => planStepsSignature(planSteps), [planSteps]);
+  const planAllDone = Boolean(planSummary?.allDone);
+  const effectivePlanDrawerState = useMemo(
+    () =>
+      reconcilePlanDrawer(planDrawerState, {
+        scopeKey: planScopeKey,
+        planSig,
+        allDone: planAllDone,
+        isBusy,
+      }),
+    [planDrawerState, planScopeKey, planSig, planAllDone, isBusy],
+  );
+  useEffect(() => {
+    if (effectivePlanDrawerState !== planDrawerState) {
+      setPlanDrawerState(effectivePlanDrawerState);
+    }
+  }, [effectivePlanDrawerState, planDrawerState]);
+  const showPlanDrawer = Boolean(
+    planSummary && isPlanDrawerVisible(effectivePlanDrawerState, planScopeKey, planSig),
+  );
+  const handleDismissPlan = () => {
+    setPlanExpanded(false);
+    setPlanDrawerState((prev) =>
+      dismissPlanDrawer(
+        reconcilePlanDrawer(prev, {
+          scopeKey: planScopeKey,
+          planSig,
+          allDone: planAllDone,
+          isBusy,
+        }),
+        planScopeKey,
+        planSig,
+      ),
+    );
+  };
 
   const activeCwd = snapshot?.cwd || host?.cwd || '';
   const folderName = useMemo(() => {
@@ -717,49 +804,60 @@ export function Composer({
     <div ref={rootRef} className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
       {/* Unified tucked top shelf: optional Plan Drawer + Queue Drawer + Device/Folder bar */}
       <div
-        className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${planSummary ? ' has-plan' : ''}`}
+        className={`anix-composer-tray${hasQueuedMessages ? ' has-queue' : ''}${showPlanDrawer ? ' has-plan' : ''}`}
       >
-        {planSummary && (
+        {showPlanDrawer && planSummary && (
           <div className={`anix-plan-drawer${planExpanded ? ' expanded' : ''}`}>
-            <button
-              type="button"
-              className="anix-plan-header"
-              aria-expanded={planExpanded}
-              onClick={() => setPlanExpanded((v) => !v)}
-            >
-              <span
-                className={`anix-plan-status-icon${
-                  planSummary.allDone
-                    ? ' is-done'
-                    : planSummary.failedCount > 0
-                      ? ' is-failed'
-                      : planSummary.activeStep
-                        ? ' is-active'
-                        : ''
-                }`}
-                aria-hidden="true"
+            <div className="anix-plan-header-row">
+              <button
+                type="button"
+                className="anix-plan-header"
+                aria-expanded={planExpanded}
+                onClick={() => setPlanExpanded((v) => !v)}
               >
-                {planSummary.allDone ? (
-                  <CheckCircle2 size={14} />
-                ) : planSummary.failedCount > 0 ? (
-                  <AlertCircle size={14} />
-                ) : (
-                  <ListChecks size={14} />
-                )}
-              </span>
-              <span className="anix-plan-count">
-                {planSummary.doneCount}/{planSteps.length}
-              </span>
-              <span className="anix-plan-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="anix-plan-summary" title={planSummary.headline}>
-                {planSummary.headline}
-              </span>
-              <span className="anix-plan-chevron" aria-hidden="true">
-                {planExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              </span>
-            </button>
+                <span
+                  className={`anix-plan-status-icon${
+                    planSummary.allDone
+                      ? ' is-done'
+                      : planSummary.failedCount > 0
+                        ? ' is-failed'
+                        : planSummary.activeStep
+                          ? ' is-active'
+                          : ''
+                  }`}
+                  aria-hidden="true"
+                >
+                  {planSummary.allDone ? (
+                    <CheckCircle2 size={14} />
+                  ) : planSummary.failedCount > 0 ? (
+                    <AlertCircle size={14} />
+                  ) : (
+                    <ListChecks size={14} />
+                  )}
+                </span>
+                <span className="anix-plan-count">
+                  {planSummary.doneCount}/{planSteps.length}
+                </span>
+                <span className="anix-plan-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="anix-plan-summary" title={planSummary.headline}>
+                  {planSummary.headline}
+                </span>
+                <span className="anix-plan-chevron" aria-hidden="true">
+                  {planExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="anix-plan-dismiss"
+                title="隐藏步骤条"
+                aria-label="Hide plan"
+                onClick={handleDismissPlan}
+              >
+                <X size={13} />
+              </button>
+            </div>
             {planExpanded && <PlanChecklist steps={planSteps} />}
           </div>
         )}
@@ -1492,7 +1590,7 @@ export function Composer({
               <button
                 type="button"
                 className="anix-ghost-trigger"
-                disabled={!snapshot || selectableModels.length === 0}
+                disabled={!snapshot}
                 aria-expanded={openMenu === 'model'}
                 onClick={() => {
                   setModelSearch('');
@@ -1508,91 +1606,129 @@ export function Composer({
                   />
                 )}
                 <span className="anix-ghost-trigger-label">{currentModelDisplay}</span>
-                {selectableModels.length > 0 && (
+                {snapshot && !isBootingAcp && (
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 )}
               </button>
-              {openMenu === 'model' && selectableModels.length > 0 && (
-                <div className="anix-menu-surface">
-                  {selectableModels.length > 7 && (
-                    <div className="anix-menu-search">
+              {openMenu === 'model' && snapshot && (() => {
+                const typedQuery = modelSearch.trim();
+                const exactMatch =
+                  typedQuery.length > 0 &&
+                  selectableModels.some((m) => m.toLowerCase() === typedQuery.toLowerCase());
+                const selectModelEntry = (m: string) => {
+                  const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                  const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                  const targetEffort =
+                    rememberedEffort ||
+                    (currentEffort === 'default' ? undefined : currentEffort);
+                  onSetModel(m, targetEffort);
+                  setOpenMenu(null);
+                  setModelSearch('');
+                };
+                const isModelActive = (m: string, hasOpt: boolean) => {
+                  if (m === currentModelRaw) return true;
+                  if (currentProvider && m === `${currentProvider}/${currentModelRaw}`) return true;
+                  if (!currentProvider && !hasOpt && shortModelLabel('', m) === currentModelRaw) {
+                    return true;
+                  }
+                  return false;
+                };
+                return (
+                  <div className="anix-menu-surface">
+                    <div
+                      className="anix-menu-search"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    >
                       <input
                         type="text"
                         className="anix-search-input"
-                        style={{ paddingLeft: 10 }}
-                        placeholder="Search models…"
+                        style={{ paddingLeft: 10, flex: 1, minWidth: 0 }}
+                        placeholder={
+                          isAcp ? 'Search or enter model ID…' : 'Search or enter provider/model…'
+                        }
                         autoFocus
                         value={modelSearch}
                         onChange={(e) => setModelSearch(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && typedQuery) {
+                            e.preventDefault();
+                            if (filteredModels.length > 0 && exactMatch) {
+                              selectModelEntry(filteredModels[0]);
+                            } else if (filteredModels.length === 1) {
+                              selectModelEntry(filteredModels[0]);
+                            } else {
+                              selectModelEntry(typedQuery);
+                            }
+                          }
+                        }}
                       />
+                      {!isAcp && onRefreshModels && (
+                        <button
+                          type="button"
+                          className="anix-icon-btn"
+                          style={{ width: 28, height: 28, flexShrink: 0 }}
+                          disabled={refreshingModels}
+                          title="Refresh models from configured providers"
+                          onClick={() => void onRefreshModels()}
+                        >
+                          <RefreshCw size={13} className={refreshingModels ? 'anix-spin' : undefined} />
+                        </button>
+                      )}
                     </div>
-                  )}
-                  <div className="anix-menu-list">
-                    {!modelSearch.trim() && recentSelectableModels.length > 0 && (
-                      <>
-                        <div className="anix-menu-section-label">Recent</div>
-                        {recentSelectableModels.map((m) => {
-                          const opt = modelOptionById.get(m);
-                          const displayLabel = opt?.label ?? m;
-                          const active =
-                            m === currentModelRaw ||
-                            m === `${currentProvider}/${currentModelRaw}` ||
-                            (!opt && shortModelLabel('', m) === currentModelRaw);
-                          const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
-                          const rememberedEffort = host?.model_efforts?.[canonicalKey];
-                          return (
-                            <button
-                              key={`recent:${m}`}
-                              type="button"
-                              className={`anix-menu-item${active ? ' active' : ''}`}
-                              onClick={() => {
-                                const targetEffort =
-                                  rememberedEffort ||
-                                  (currentEffort === 'default' ? undefined : currentEffort);
-                                onSetModel(m, targetEffort);
-                                setOpenMenu(null);
-                              }}
-                            >
-                              <span
-                                style={{
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                  fontFamily: 'var(--ds-font-family-code)',
-                                  fontSize: 12,
-                                }}
-                                title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
+                    <div className="anix-menu-list">
+                      {!typedQuery && recentSelectableModels.length > 0 && (
+                        <>
+                          <div className="anix-menu-section-label">Recent</div>
+                          {recentSelectableModels.map((m) => {
+                            const opt = modelOptionById.get(m);
+                            const displayLabel = opt?.label ?? m;
+                            const active = isModelActive(m, Boolean(opt));
+                            const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
+                            const rememberedEffort = host?.model_efforts?.[canonicalKey];
+                            return (
+                              <button
+                                key={`recent:${m}`}
+                                type="button"
+                                className={`anix-menu-item${active ? ' active' : ''}`}
+                                onClick={() => selectModelEntry(m)}
                               >
-                                {displayLabel}
-                              </span>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                                {opt?.group && (
-                                  <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
-                                    {opt.group}
-                                  </span>
-                                )}
-                                {rememberedEffort && (
-                                  <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
-                                    {rememberedEffort}
-                                  </span>
-                                )}
-                                {active && <Check size={14} />}
-                              </span>
-                            </button>
-                          );
-                        })}
-                        <div className="anix-menu-section-label" style={{ marginTop: 4 }}>
-                          All Models
-                        </div>
-                      </>
-                    )}
-                    {filteredModels.map((m) => {
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    fontFamily: 'var(--ds-font-family-code)',
+                                    fontSize: 12,
+                                  }}
+                                  title={opt?.group ? `${displayLabel} · ${opt.group}` : displayLabel}
+                                >
+                                  {displayLabel}
+                                </span>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                  {opt?.group && (
+                                    <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                      {opt.group}
+                                    </span>
+                                  )}
+                                  {rememberedEffort && (
+                                    <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)' }}>
+                                      {rememberedEffort}
+                                    </span>
+                                  )}
+                                  {active && <Check size={14} />}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          <div className="anix-menu-section-label" style={{ marginTop: 4 }}>
+                            All Models
+                          </div>
+                        </>
+                      )}
+                      {filteredModels.map((m) => {
                         const opt = modelOptionById.get(m);
                         const displayLabel = opt?.label ?? m;
-                        const active =
-                          m === currentModelRaw ||
-                          m === `${currentProvider}/${currentModelRaw}` ||
-                          (!opt && shortModelLabel('', m) === currentModelRaw);
+                        const active = isModelActive(m, Boolean(opt));
                         const canonicalKey = isAcp && acpProfile ? `acp:${acpProfile}/${m}` : m;
                         const rememberedEffort = host?.model_efforts?.[canonicalKey];
                         return (
@@ -1600,13 +1736,7 @@ export function Composer({
                             key={m}
                             type="button"
                             className={`anix-menu-item${active ? ' active' : ''}`}
-                            onClick={() => {
-                              const targetEffort =
-                                rememberedEffort ||
-                                (currentEffort === 'default' ? undefined : currentEffort);
-                              onSetModel(m, targetEffort);
-                              setOpenMenu(null);
-                            }}
+                            onClick={() => selectModelEntry(m)}
                           >
                             <span
                               style={{
@@ -1636,9 +1766,62 @@ export function Composer({
                           </button>
                         );
                       })}
+                      {typedQuery && !exactMatch && (
+                        <button
+                          type="button"
+                          className="anix-menu-item"
+                          onClick={() => selectModelEntry(typedQuery)}
+                        >
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              fontFamily: 'var(--ds-font-family-code)',
+                              fontSize: 12,
+                            }}
+                          >
+                            Use “{typedQuery}”
+                          </span>
+                          <span style={{ fontSize: 10.5, color: 'var(--dsw-alias-label-caption)', flexShrink: 0 }}>
+                            Enter
+                          </span>
+                        </button>
+                      )}
+                      {selectableModels.length === 0 && !typedQuery && (
+                        <div
+                          style={{
+                            padding: '10px 10px 8px',
+                            fontSize: 12,
+                            color: 'var(--dsw-alias-label-tertiary)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <span>
+                            {isAcp
+                              ? `No cached models for ${acpProfile} yet. Send a message to wake backend, or type a model ID above.`
+                              : 'No cached models yet. Fetch from configured providers or type provider/model above.'}
+                          </span>
+                          {!isAcp && onRefreshModels && (
+                            <button
+                              type="button"
+                              className="anix-btn-ghost"
+                              style={{ alignSelf: 'flex-start', padding: '4px 10px', fontSize: 12 }}
+                              disabled={refreshingModels}
+                              onClick={() => void onRefreshModels()}
+                            >
+                              <RefreshCw size={12} className={refreshingModels ? 'anix-spin' : undefined} />
+                              <span>{refreshingModels ? 'Fetching…' : 'Fetch models'}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
 
             {isBusy && !isBootingAcp && (

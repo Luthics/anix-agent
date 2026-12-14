@@ -19,6 +19,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RotateCcw,
   Search,
   Server,
   SquarePen,
@@ -37,7 +38,14 @@ import type { ThemePref } from '../hooks/useTheme';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
-import { buildSidebarTree, partitionSubagents } from '../lib/sidebarTree';
+import {
+  buildSidebarTree,
+  EMPTY_PROJECT_ORDER,
+  partitionSubagents,
+  type ProjectOrderState,
+  reorderProjects,
+  sessionCompositeId,
+} from '../lib/sidebarTree';
 import type { GlobalMeshNode, HostInfo } from '../types';
 
 export type SidebarViewMode = 'projects' | 'priority';
@@ -79,15 +87,41 @@ interface SidebarProps {
 }
 
 const PINNED_PROJECTS_KEY = 'anix.sidebar.pinnedProjects';
+const PROJECT_ORDER_KEY = 'anix.sidebar.projectOrder';
+const PINNED_SESSIONS_KEY = 'anix.sidebar.pinnedSessions';
 
-function loadPinnedProjects(): string[] {
+function loadStringList(key: string): string[] {
   try {
-    const raw = window.localStorage.getItem(PINNED_PROJECTS_KEY);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];
+  }
+}
+
+function loadProjectOrder(): ProjectOrderState {
+  try {
+    const raw = window.localStorage.getItem(PROJECT_ORDER_KEY);
+    if (!raw) return EMPTY_PROJECT_ORDER;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return EMPTY_PROJECT_ORDER;
+    const order = Array.isArray(parsed.order)
+      ? parsed.order.filter((x: unknown): x is string => typeof x === 'string')
+      : [];
+    const anchoredAt = typeof parsed.anchoredAt === 'string' ? parsed.anchoredAt : '';
+    return { order, anchoredAt };
+  } catch {
+    return EMPTY_PROJECT_ORDER;
+  }
+}
+
+function saveStorageJson(key: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
   }
 }
 
@@ -191,7 +225,18 @@ export function Sidebar({
   const [parentExpandOverrides, setParentExpandOverrides] = useState<Record<string, boolean>>({});
   const [expandedIdleParents, setExpandedIdleParents] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
-  const [pinnedProjects, setPinnedProjects] = useState<string[]>(() => loadPinnedProjects());
+  const [pinnedProjects, setPinnedProjects] = useState<string[]>(() =>
+    loadStringList(PINNED_PROJECTS_KEY),
+  );
+  const [projectOrder, setProjectOrder] = useState<ProjectOrderState>(() => loadProjectOrder());
+  const [pinnedSessions, setPinnedSessions] = useState<string[]>(() =>
+    loadStringList(PINNED_SESSIONS_KEY),
+  );
+  const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    pinKey: string;
+    position: 'before' | 'after';
+  } | null>(null);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -220,14 +265,27 @@ export function Sidebar({
       const next = hasAny
         ? prev.filter((x) => x !== pinKey && x !== legacyCwd)
         : [pinKey, ...prev];
-      try {
-        window.localStorage.setItem(PINNED_PROJECTS_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage quota errors
-      }
+      saveStorageJson(PINNED_PROJECTS_KEY, next);
       return next;
     });
   };
+
+  const resetProjectOrder = () => {
+    setProjectOrder(EMPTY_PROJECT_ORDER);
+    saveStorageJson(PROJECT_ORDER_KEY, EMPTY_PROJECT_ORDER);
+  };
+
+  const togglePinSession = (compositeId: string) => {
+    setPinnedSessions((prev) => {
+      const next = prev.includes(compositeId)
+        ? prev.filter((x) => x !== compositeId)
+        : [compositeId, ...prev];
+      saveStorageJson(PINNED_SESSIONS_KEY, next);
+      return next;
+    });
+  };
+
+  const pinnedSessionSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
 
   // Online workbench-capable gateways available for the top node scope switcher.
   const workbenchGateways = useMemo(() => {
@@ -321,17 +379,27 @@ export function Sidebar({
     [scopedEntries],
   );
 
-  // Project Tree grouping (1-level flattened subagents + orphan worktrees bucketed cleanly).
+  // Project Tree grouping (projects by max(created_at) + manual drag order; sessions by updated_at + pin).
   const { workspaceGroups, childrenByRoot } = useMemo(
     () =>
       buildSidebarTree({
         entries: filteredEntries,
         pinnedProjects,
+        projectOrder,
+        pinnedSessions,
         isAllNodesScope,
         activeNodeId,
         localFallbackCwd: host?.cwd,
       }),
-    [filteredEntries, host?.cwd, pinnedProjects, isAllNodesScope, activeNodeId],
+    [
+      filteredEntries,
+      host?.cwd,
+      pinnedProjects,
+      projectOrder,
+      pinnedSessions,
+      isAllNodesScope,
+      activeNodeId,
+    ],
   );
 
   // Freeze each Priority session's intra-tier sort timestamp while it remains in the same
@@ -438,6 +506,7 @@ export function Sidebar({
 
     const isSelected = isEntryActive(entry);
     const isUnread = Boolean(s.has_unread) && !s.is_busy;
+    const isPinnedSession = !isChild && pinnedSessionSet.has(compositeId);
     const isDelegated = isChild || Boolean(s.parent_session_id || s.delegated_by);
     const showSubBadge =
       s.workspace_mode === 'worktree' || (!isChild && isDelegated);
@@ -475,7 +544,7 @@ export function Sidebar({
         className={isChild ? 'anix-session-tree-node child' : 'anix-session-tree-node'}
       >
         <div
-          className={`anix-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${isChild ? ' child' : ''}${hasChildren ? ' has-children' : ''}`}
+          className={`anix-session-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}${isPinnedSession ? ' pinned' : ''}${isChild ? ' child' : ''}${hasChildren ? ' has-children' : ''}`}
           onClick={() => {
             onSelectClusterSession(entry.hostNodeId, s.id);
             if (isMobile) onCloseMobile();
@@ -578,25 +647,48 @@ export function Sidebar({
               </span>
             ) : null)}
 
+          {isPinnedSession && (
+            <Pin
+              size={10.5}
+              className="anix-session-pin-icon"
+              aria-label="Pinned session"
+            />
+          )}
+
           {displayPrefs.sidebarShowTimestamps && (
             <span className="anix-session-time">{fmtRelativeTime(s.updated_at)}</span>
           )}
 
-          {!isSelected && (
+          {(!isChild || !isSelected) && (
             <span className="anix-session-actions">
-              <button
-                type="button"
-                className="anix-row-action-btn danger"
-                title="Delete session"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (window.confirm(`Delete session "${cleanTitle}" on ${entry.nodeId}?`)) {
-                    onDeleteClusterSession(entry.hostNodeId, s.id);
-                  }
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
+              {!isChild && (
+                <button
+                  type="button"
+                  className={`anix-row-action-btn${isPinnedSession ? ' active-pin' : ''}`}
+                  title={isPinnedSession ? 'Unpin session' : 'Pin session to top of folder'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePinSession(compositeId);
+                  }}
+                >
+                  {isPinnedSession ? <PinOff size={12.5} /> : <Pin size={12.5} />}
+                </button>
+              )}
+              {!isSelected && (
+                <button
+                  type="button"
+                  className="anix-row-action-btn danger"
+                  title="Delete session"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (window.confirm(`Delete session "${cleanTitle}" on ${entry.nodeId}?`)) {
+                      onDeleteClusterSession(entry.hostNodeId, s.id);
+                    }
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
             </span>
           )}
         </div>
@@ -1116,14 +1208,20 @@ export function Sidebar({
                 const head = grp.items.slice(0, perFolderLimit);
                 const extras: ClusterSessionEntry[] = [];
                 for (const it of grp.items.slice(perFolderLimit)) {
-                  const kids = childrenByRoot.get(`${it.nodeId}:${it.session.id}`) ?? [];
+                  const cid = sessionCompositeId(it);
+                  const kids = childrenByRoot.get(cid) ?? [];
                   const hasActiveOrUnreadChild = kids.some(
                     (c) =>
                       isEntryActive(c) ||
                       (Boolean(c.session.has_unread) && !c.session.is_busy) ||
                       c.session.is_busy,
                   );
-                  if (isEntryActive(it) || it.session.has_unread || hasActiveOrUnreadChild) {
+                  if (
+                    pinnedSessionSet.has(cid) ||
+                    isEntryActive(it) ||
+                    it.session.has_unread ||
+                    hasActiveOrUnreadChild
+                  ) {
                     extras.push(it);
                   }
                 }
@@ -1144,17 +1242,90 @@ export function Sidebar({
               });
               const hiddenCount = grp.items.length - visibleItems.length;
               const deletableItems = grp.items.filter((it) => !isEntryActive(it));
+              const canDragProject =
+                !hasQuery &&
+                !grp.isWorktreeFallback &&
+                workspaceGroups.filter((g) => !g.isWorktreeFallback).length > 1;
+              const isDraggingThis = draggingProjectKey === grp.pinKey;
+              const isDropBefore =
+                dropTarget?.pinKey === grp.pinKey &&
+                dropTarget.position === 'before' &&
+                draggingProjectKey !== grp.pinKey;
+              const isDropAfter =
+                dropTarget?.pinKey === grp.pinKey &&
+                dropTarget.position === 'after' &&
+                draggingProjectKey !== grp.pinKey;
 
               return (
                 <div
                   key={grp.groupKey}
-                  className={`anix-project-group${menuOpen ? ' has-open-menu' : ''}`}
+                  className={`anix-project-group${menuOpen ? ' has-open-menu' : ''}${
+                    isDraggingThis ? ' is-dragging' : ''
+                  }${isDropBefore ? ' is-drop-before' : ''}${isDropAfter ? ' is-drop-after' : ''}`}
                   ref={menuOpen ? menuContainerRef : undefined}
+                  onDragOver={(e) => {
+                    if (!canDragProject || !draggingProjectKey || draggingProjectKey === grp.pinKey) {
+                      return;
+                    }
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const position: 'before' | 'after' =
+                      e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    setDropTarget((prev) =>
+                      prev && prev.pinKey === grp.pinKey && prev.position === position
+                        ? prev
+                        : { pinKey: grp.pinKey, position },
+                    );
+                  }}
+                  onDragLeave={(e) => {
+                    if (
+                      dropTarget?.pinKey === grp.pinKey &&
+                      !e.currentTarget.contains(e.relatedTarget as Node | null)
+                    ) {
+                      setDropTarget(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canDragProject) return;
+                    e.preventDefault();
+                    const draggedKey =
+                      draggingProjectKey || e.dataTransfer.getData('text/plain');
+                    const pos =
+                      dropTarget?.pinKey === grp.pinKey ? dropTarget.position : 'before';
+                    setDraggingProjectKey(null);
+                    setDropTarget(null);
+                    if (!draggedKey || draggedKey === grp.pinKey) return;
+                    const res = reorderProjects({
+                      visibleGroups: workspaceGroups,
+                      pinnedProjects,
+                      projectOrder,
+                      draggedPinKey: draggedKey,
+                      targetPinKey: grp.pinKey,
+                      position: pos,
+                    });
+                    setPinnedProjects(res.pinnedProjects);
+                    setProjectOrder(res.projectOrder);
+                    saveStorageJson(PINNED_PROJECTS_KEY, res.pinnedProjects);
+                    saveStorageJson(PROJECT_ORDER_KEY, res.projectOrder);
+                  }}
                 >
                   <div
                     className={`anix-project-row${menuOpen ? ' menu-open' : ''}${
                       hasActiveSession ? ' has-active' : ''
-                    }`}
+                    }${canDragProject ? ' draggable' : ''}`}
+                    draggable={canDragProject}
+                    onDragStart={(e) => {
+                      if (!canDragProject) return;
+                      setOpenMenuKey(null);
+                      setDraggingProjectKey(grp.pinKey);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', grp.pinKey);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingProjectKey(null);
+                      setDropTarget(null);
+                    }}
                     title={
                       grp.isWorktreeFallback
                         ? `${grp.nodeId}: Orphan delegated worktrees`
@@ -1280,6 +1451,20 @@ export function Sidebar({
                         <Copy size={13} />
                         <span>Copy path</span>
                       </button>
+                      {projectOrder.order.length > 0 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="anix-project-menu-item"
+                          onClick={() => {
+                            resetProjectOrder();
+                            setOpenMenuKey(null);
+                          }}
+                        >
+                          <RotateCcw size={13} />
+                          <span>Reset project order</span>
+                        </button>
+                      )}
                       {deletableItems.length > 0 && (
                         <>
                           <div className="anix-project-menu-sep" />

@@ -346,7 +346,14 @@ fn select_reject(req: &PermissionRequest) -> PermissionOutcome {
 }
 
 fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
-    const TOOLS: &[&str] = &["list_agents", "delegate", "send", "wait", "cancel"];
+    const TOOLS: &[&str] = &[
+        "list_agents",
+        "delegate",
+        "send",
+        "wait",
+        "approve",
+        "cancel",
+    ];
     let tc = &req.tool_call;
     let matches_anix_tool = |s: &str| -> bool {
         let low = s.to_ascii_lowercase();

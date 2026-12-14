@@ -89,6 +89,11 @@ pub struct AgentConfig {
     /// (`None` defers to `~/.config/anix/config.toml` `defaults.max_turns`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Days to retain expired delegated subagent sessions, non-Git CoW copies, and temp media
+    /// (`0` disables automatic deletion while still cleaning debug logs and clean worktrees).
+    pub retention_days: u32,
+    /// Hours of inactivity before sweeping clean managed worktrees and regenerable build caches.
+    pub worktree_cleanup_hours: u32,
     /// DIY status bar template rendered dynamically with `{var}` placeholders (see `/statusbar vars`).
     pub status_bar: String,
 }
@@ -118,6 +123,8 @@ impl Default for AgentConfig {
             currency: crate::pricing::DISPLAY_CURRENCY_NATIVE.to_owned(),
             fx_rates: BTreeMap::new(),
             max_turns: None,
+            retention_days: 30,
+            worktree_cleanup_hours: 24,
             status_bar: DEFAULT_STATUS_BAR.to_owned(),
         }
     }
