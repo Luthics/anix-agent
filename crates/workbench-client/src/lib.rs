@@ -13,26 +13,10 @@ use std::time::{Duration, Instant};
 
 use workbench_proto::{ClientCommand, HostFrame, PROTOCOL_VERSION, ServerEvent};
 
-pub use workbench_proto::{ENV_HOST_SOCKET, read_loopback_descriptor};
+pub use workbench_proto::{ENV_HOST_SOCKET, LocalStream as AttachStream, read_loopback_descriptor};
 
-#[cfg(unix)]
-type AttachStream = std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
-type AttachStream = std::net::TcpStream;
-
-#[cfg(unix)]
 fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
-    std::os::unix::net::UnixStream::connect(path)
-}
-
-#[cfg(not(unix))]
-fn connect_attach_stream(path: &Path) -> io::Result<AttachStream> {
-    let (addr, token) = read_loopback_descriptor(path)?;
-    let mut stream = std::net::TcpStream::connect(&addr)?;
-    let _ = stream.set_nodelay(true);
-    writeln!(stream, "AUTH {token}")?;
-    stream.flush()?;
-    Ok(stream)
+    workbench_proto::connect_authenticated_local_stream(path)
 }
 
 /// Optional wakeup callback invoked from the background socket reader thread whenever a frame

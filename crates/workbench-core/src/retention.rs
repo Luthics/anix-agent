@@ -109,13 +109,7 @@ pub fn run_retention_sweep_at(cfg: &RetentionConfig, now_unix: u64) -> Retention
 }
 
 fn is_managed_worktree_path(cwd: &Path) -> bool {
-    let raw = cwd.to_string_lossy().replace('\\', "/");
-    let trimmed = raw.trim_end_matches('/');
-    let Some(pos) = trimmed.rfind("/anix/worktrees/") else {
-        return false;
-    };
-    let tail = &trimmed[pos + "/anix/worktrees/".len()..];
-    tail.starts_with("sub-") && !tail.contains('/')
+    crate::worktree::is_managed_worktree_path(cwd)
 }
 
 fn file_mtime_unix(path: &Path) -> Option<u64> {

@@ -7,7 +7,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::paths::discover_home_dir;
+use crate::paths::xdg_state_root;
+
+/// Platform-native local IPC stream (`UnixStream` on Unix, authenticated `TcpStream` on Windows).
+#[cfg(unix)]
+pub type LocalStream = std::os::unix::net::UnixStream;
+/// Platform-native local IPC stream (`UnixStream` on Unix, authenticated `TcpStream` on Windows).
+#[cfg(not(unix))]
+pub type LocalStream = std::net::TcpStream;
 
 /// Environment variable overriding the default host daemon socket path.
 pub const ENV_HOST_SOCKET: &str = "ANIX_AGENT_SOCKET";
@@ -46,12 +53,7 @@ pub fn default_host_socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os(ENV_HOST_SOCKET).filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    let state_root = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => discover_home_dir()
-            .map(|h| h.join(".local").join("state"))
-            .unwrap_or_else(std::env::temp_dir),
-    };
+    let state_root = xdg_state_root().unwrap_or_else(std::env::temp_dir);
     state_root.join("anix-agent").join("host.sock")
 }
 
@@ -83,6 +85,64 @@ pub fn read_loopback_descriptor(path: &Path) -> io::Result<(String, String)> {
         )
     })?;
     Ok((addr.to_owned(), token.to_owned()))
+}
+
+/// Connect to a local line-oriented IPC server (Unix domain socket on Unix, or Windows loopback
+/// descriptor followed by an `AUTH <token>\n` handshake line).
+pub fn connect_authenticated_local_stream(path: &Path) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let (addr, token) = read_loopback_descriptor(path)?;
+        let mut stream = std::net::TcpStream::connect(&addr)?;
+        let _ = stream.set_nodelay(true);
+        writeln!(stream, "AUTH {token}")?;
+        stream.flush()?;
+        Ok(stream)
+    }
+}
+
+/// Read strictly up to `\n` one byte at a time (max 256 bytes, never over-reading pipelined
+/// frames) and verify an `AUTH <expected_token>` loopback handshake line.
+pub fn verify_loopback_auth_line<R: Read>(reader: &mut R, expected_token: &str) -> bool {
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while line.len() < 256 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&line) else {
+        return false;
+    };
+    text.trim().strip_prefix("AUTH ") == Some(expected_token)
+}
+
+/// Append a `key=value` query parameter to a path-and-query string unless already present.
+pub fn append_query_param(path_and_query: &str, key: &str, value: &str) -> String {
+    if value.is_empty() {
+        return path_and_query.to_owned();
+    }
+    let marker = format!("{key}=");
+    if let Some((_, q)) = path_and_query.split_once('?')
+        && q.split('&').any(|part| part.starts_with(&marker))
+    {
+        return path_and_query.to_owned();
+    }
+    if path_and_query.contains('?') {
+        format!("{path_and_query}&{key}={value}")
+    } else {
+        format!("{path_and_query}?{key}={value}")
+    }
 }
 
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body directly on bytes so multi-byte UTF-8
@@ -237,5 +297,41 @@ mod tests {
         assert!(read_loopback_descriptor(&bad_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_loopback_auth_line_does_not_overread_pipelined_frames() {
+        let mut cursor = io::Cursor::new(b"AUTH secret-123\r\n{\"jsonrpc\":\"2.0\"}\n".to_vec());
+        assert!(verify_loopback_auth_line(&mut cursor, "secret-123"));
+        let mut rest = String::new();
+        cursor.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "{\"jsonrpc\":\"2.0\"}\n");
+
+        let mut wrong = io::Cursor::new(b"AUTH nope\n".to_vec());
+        assert!(!verify_loopback_auth_line(&mut wrong, "secret-123"));
+
+        let mut eof = io::Cursor::new(Vec::<u8>::new());
+        assert!(!verify_loopback_auth_line(&mut eof, "secret-123"));
+    }
+
+    #[test]
+    fn append_query_param_avoids_duplicates() {
+        assert_eq!(append_query_param("/ws", "token", "abc"), "/ws?token=abc");
+        assert_eq!(
+            append_query_param("/ws?a=1", "token", "abc"),
+            "/ws?a=1&token=abc"
+        );
+        assert_eq!(
+            append_query_param("/ws?token=existing&a=1", "token", "abc"),
+            "/ws?token=existing&a=1"
+        );
+        assert_eq!(append_query_param("/ws", "token", ""), "/ws");
+    }
+
+    #[test]
+    fn decode_chunked_handles_malformed_and_truncated_gracefully() {
+        assert_eq!(decode_chunked_body("zzzz\r\nhello\r\n"), "");
+        assert_eq!(decode_chunked_body("10\r\nshort"), "");
+        assert_eq!(decode_chunked_body("0\r\n\r\n"), "");
     }
 }

@@ -204,23 +204,14 @@ impl NotificationStore {
         let Some(ref p) = self.path else {
             return;
         };
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let disk = DiskState {
             notifications: state.records.clone(),
         };
         let Ok(bytes) = serde_json::to_vec_pretty(&disk) else {
             return;
         };
-        let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
-        if fs::write(&tmp, &bytes).is_ok() {
-            let _ = fs::remove_file(p);
-            if fs::rename(&tmp, p).is_ok() {
-                state.digest = Some(sha256(&bytes));
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+        if workbench_proto::write_file_atomic_0600(p, &bytes).is_ok() {
+            state.digest = Some(sha256(&bytes));
         }
     }
 

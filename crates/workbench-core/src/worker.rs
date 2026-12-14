@@ -1,14 +1,13 @@
 //! Layer 3 supervisor driving `anix` v0.4.0 worker processes strictly through external POSIX
 //! protocols: `--inbox`, `--trace-fd`, `-c`/`--leaf`, `anix fork`, `--notify`, and Maildir envelopes.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 static NEXT_WORKER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -1123,27 +1122,7 @@ pub fn deliver_maildir_atomic(dir: &Path, envelope: &MaildirEnvelope) -> io::Res
 }
 
 fn deliver_maildir_raw(dir: &Path, encoded: &str) -> io::Result<String> {
-    ensure_maildir(dir)?;
-    let ts_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let rand = &Uuid::new_v4().simple().to_string()[..12];
-    let filename = format!("{ts_ns:020}-{pid}-{rand}.msg");
-    let tmp_path = dir.join("tmp").join(&filename);
-    let new_path = dir.join("new").join(&filename);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let mut f = platform::open_private_file(&mut opts, &tmp_path)?;
-    f.write_all(encoded.as_bytes())?;
-    f.sync_data()?;
-    drop(f);
-    fs::rename(&tmp_path, &new_path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp_path);
-    })?;
-    Ok(filename)
+    workbench_proto::deliver_maildir_bytes(dir, "msg", encoded.as_bytes())
 }
 
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {

@@ -740,9 +740,7 @@ fn write_peer_card_file(path: &Path, card: &PeerCard) -> Result<(), String> {
 }
 
 fn default_agents_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    let p = PathBuf::from(home)
-        .join(".config")
+    let p = workbench_proto::xdg_config_root()?
         .join("anix")
         .join("agents");
     p.is_dir().then_some(p)

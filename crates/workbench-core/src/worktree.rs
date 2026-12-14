@@ -71,6 +71,54 @@ pub enum IsolationExitStatus {
     },
 }
 
+/// Return `true` when `cwd` points to an Anix-managed delegated subagent worktree
+/// (`.../anix/worktrees/sub-<id>`).
+pub fn is_managed_worktree_path(cwd: &Path) -> bool {
+    let raw = cwd.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    let Some(pos) = trimmed.rfind("/anix/worktrees/") else {
+        return false;
+    };
+    let tail = &trimmed[pos + "/anix/worktrees/".len()..];
+    tail.starts_with("sub-") && !tail.contains('/')
+}
+
+/// Synthesize a unified diff view for an untracked (`??`) file (binary-safe and line-capped).
+pub fn synthesize_untracked_diff(full_path: &Path, rel_path: &str, max_lines: usize) -> String {
+    let Ok(bytes) = fs::read(full_path) else {
+        return String::new();
+    };
+    if bytes.is_empty() {
+        return format!(
+            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n"
+        );
+    }
+    if bytes.iter().take(4096).any(|&b| b == 0) {
+        return format!(
+            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file ({} bytes)\n",
+            bytes.len()
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let all_lines: Vec<&str> = text.lines().collect();
+    let shown = all_lines.len().min(max_lines);
+    let mut out = format!(
+        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{shown} @@\n"
+    );
+    for l in &all_lines[..shown] {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    if all_lines.len() > shown {
+        out.push_str(&format!(
+            "  … +{} more lines omitted\n",
+            all_lines.len() - shown
+        ));
+    }
+    out
+}
+
 /// Lightweight, zero-subprocess Git branch reader walking upward from `cwd` to `.git/HEAD`.
 /// Handles standard repositories, linked worktrees, and submodules (`gitdir: ...`).
 pub fn detect_git_branch(cwd: &Path) -> Option<String> {
@@ -514,6 +562,42 @@ mod tests {
                 path: copy_dir.clone()
             }
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn managed_worktree_path_and_untracked_diff_handle_edge_cases() {
+        assert!(is_managed_worktree_path(Path::new(
+            "/Users/me/.local/share/anix/worktrees/sub-abcd1234"
+        )));
+        assert!(is_managed_worktree_path(Path::new(
+            r"C:\Users\me\.local\share\anix\worktrees\sub-abcd1234\"
+        )));
+        assert!(!is_managed_worktree_path(Path::new(
+            "/Users/me/.local/share/anix/worktrees/sub-abcd1234/nested"
+        )));
+        assert!(!is_managed_worktree_path(Path::new("/Users/me/proj")));
+
+        let base = std::env::temp_dir().join(format!(
+            "ax-synth-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        let empty = base.join("empty.txt");
+        fs::write(&empty, b"").unwrap();
+        assert!(synthesize_untracked_diff(&empty, "empty.txt", 200).contains("new file mode"));
+
+        let bin = base.join("img.bin");
+        fs::write(&bin, b"\x89PNG\x00\x01\x02").unwrap();
+        assert!(synthesize_untracked_diff(&bin, "img.bin", 200).contains("Binary file (7 bytes)"));
+
+        let long = base.join("long.txt");
+        fs::write(&long, "a\nb\nc\nd\n").unwrap();
+        let diff = synthesize_untracked_diff(&long, "long.txt", 2);
+        assert!(diff.contains("+a\n+b\n"));
+        assert!(diff.contains("+2 more lines omitted"));
 
         let _ = fs::remove_dir_all(&base);
     }

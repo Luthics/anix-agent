@@ -640,11 +640,7 @@ pub(super) fn has_active_waiter(
 pub(super) fn create_managed_worktree(
     base_cwd: &std::path::Path,
 ) -> Result<(PathBuf, String, PathBuf), String> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| workbench_proto::discover_home_dir().map(|h| h.join(".local").join("share")))
-        .unwrap_or_else(std::env::temp_dir);
+    let data_home = workbench_proto::xdg_data_root().unwrap_or_else(std::env::temp_dir);
     let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let wt_dir = data_home
         .join("anix")

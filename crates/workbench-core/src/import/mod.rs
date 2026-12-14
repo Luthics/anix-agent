@@ -567,17 +567,7 @@ pub(crate) fn coalesce_turns(raw: Vec<ImportedTurn>) -> Vec<ImportedTurn> {
 }
 
 pub(crate) fn single_line_truncate(raw: &str, max_chars: usize) -> String {
-    let single = raw.replace(['\r', '\n'], " ");
-    let trimmed = single.trim();
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    workbench_proto::truncate_single_line(raw, max_chars)
 }
 
 pub(crate) fn normalize_title(raw: &str, fallback: &str) -> String {
@@ -729,28 +719,11 @@ pub(crate) fn file_mtime_epoch_and_rfc3339(path: &Path) -> (i64, String) {
 }
 
 pub(crate) fn parse_rfc3339_epoch(ts: &str) -> Option<i64> {
-    let s = ts.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let m: i64 = s.get(5..7)?.parse().ok()?;
-    let d: i64 = s.get(8..10)?.parse().ok()?;
-    let hh: i64 = s.get(11..13)?.parse().ok()?;
-    let mm: i64 = s.get(14..16)?.parse().ok()?;
-    let ss: i64 = s.get(17..19)?.parse().ok()?;
-    let days = crate::pricing::days_from_civil(y, m as u32, d as u32);
-    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    workbench_proto::parse_rfc3339_unix(ts)
 }
 
 pub(crate) fn epoch_to_rfc3339(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    let (year, m, d) = crate::pricing::civil_from_days(days);
-    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    workbench_proto::unix_secs_to_rfc3339(secs)
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ pub mod capabilities;
 pub mod local_ipc;
 pub mod paths;
 pub mod protocol;
+pub mod time;
 pub mod timeline;
 pub mod tool_norm;
 
@@ -17,13 +18,18 @@ pub use capabilities::{
     agy_bypass_mode_option, is_agy_bypass_mode, policy_for_acp_mode,
 };
 pub use local_ipc::{
-    ENV_HOST_SOCKET, LocalIpcError, decode_chunked_body, decode_chunked_bytes,
+    ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,
+    connect_authenticated_local_stream, decode_chunked_body, decode_chunked_bytes,
     default_host_socket_path, host_web_socket_path, local_http_ipc_json, read_loopback_descriptor,
+    verify_loopback_auth_line,
 };
 pub use paths::{
-    decode_file_uri, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
+    anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, decode_file_uri,
+    deliver_maildir_bytes, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
     is_executable_file, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
     resolve_exe_candidate, scan_workspace_files, shell_quote, strip_frontmatter,
+    truncate_single_line, write_file_atomic_0600, xdg_cache_root, xdg_config_root, xdg_data_root,
+    xdg_state_root,
 };
 pub use protocol::{
     ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,
@@ -31,6 +37,10 @@ pub use protocol::{
     HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, QueuedPromptSnapshot,
     ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
     WalTreeResponse, WorkerSnapshot,
+};
+pub use time::{
+    civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_rfc3339_unix,
+    unix_secs_to_date, unix_secs_to_rfc3339,
 };
 pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,

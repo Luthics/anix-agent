@@ -199,14 +199,9 @@ fn resolve_prefix(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn resolve_config_dir() -> Result<PathBuf, String> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("anix"));
-    }
-    let home = crate::platform::discover_home_dir()
-        .ok_or_else(|| "home directory is not set".to_owned())?;
-    Ok(home.join(".config").join("anix"))
+    let root =
+        workbench_proto::xdg_config_root().ok_or_else(|| "home directory is not set".to_owned())?;
+    Ok(root.join("anix"))
 }
 
 pub fn normalize_tag(raw: &str) -> String {

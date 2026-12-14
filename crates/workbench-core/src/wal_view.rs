@@ -1448,17 +1448,7 @@ pub fn unwrap_maildir_input(raw: &str) -> String {
 }
 
 fn truncate_one_line(raw: &str, max_chars: usize) -> String {
-    let single = raw.replace(['\r', '\n'], " ");
-    let trimmed = single.trim();
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    workbench_proto::truncate_single_line(raw, max_chars)
 }
 
 #[cfg(test)]

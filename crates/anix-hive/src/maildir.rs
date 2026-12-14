@@ -1,9 +1,8 @@
 //! Atomic POSIX Maildir primitives compatible with `anix-core` RFC §4.3.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hive_router::{MaildirEnvelope, MaildirHeaders};
 use uuid::Uuid;
@@ -15,35 +14,7 @@ pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
 
 /// Atomically deliver an envelope into `<dir>/new/` (`tmp` -> `sync_data` -> `rename`).
 pub fn deliver_maildir(dir: &Path, envelope: &MaildirEnvelope) -> io::Result<String> {
-    ensure_maildir(dir)?;
-    let ts_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let rand = &Uuid::new_v4().simple().to_string()[..12];
-    let filename = format!("{ts_ns:020}-{pid}-{rand}.msg");
-    let tmp_path = dir.join("tmp").join(&filename);
-    let new_path = dir.join("new").join(&filename);
-
-    let encoded = envelope.format();
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp_path)?;
-    f.write_all(encoded.as_bytes())?;
-    f.sync_data()?;
-    drop(f);
-
-    if let Err(err) = fs::rename(&tmp_path, &new_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(filename)
+    workbench_proto::deliver_maildir_bytes(dir, "msg", envelope.format().as_bytes())
 }
 
 /// Claimed inbound Maildir message moved atomically from `new/` to `cur/`.

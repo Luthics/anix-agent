@@ -29,8 +29,6 @@ use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
 use anix_proto::provider::TokenUsage;
 use anix_proto::trace::{ContextWatermark, TraceEnvelope};
 use serde_json::{Map, Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use workbench_proto::tool_norm::{
     compact_value_preview, extract_mcp_call, extract_plan_steps_from_tool,
@@ -2879,9 +2877,7 @@ fn append_log(path: Option<&Path>, entry: &Value) {
 }
 
 fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+    workbench_proto::now_rfc3339()
 }
 
 const MAX_ACP_IMAGE_BYTES: u64 = 20 * 1024 * 1024;

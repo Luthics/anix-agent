@@ -3,7 +3,6 @@
 //! and cost calculation precedence chain.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -37,44 +36,17 @@ fn default_models_version() -> u32 {
 
 /// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_config_dir() -> io::Result<PathBuf> {
-    let root = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = crate::platform::discover_home_dir().ok_or_else(|| {
-                io::Error::other("home directory environment variable is not set")
-            })?;
-            home.join(".config")
-        }
-    };
-    Ok(root.join("anix-agent"))
+    workbench_proto::anix_agent_config_dir()
 }
 
 /// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_cache_dir() -> io::Result<PathBuf> {
-    let root = match env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = crate::platform::discover_home_dir().ok_or_else(|| {
-                io::Error::other("home directory environment variable is not set")
-            })?;
-            home.join(".cache")
-        }
-    };
-    Ok(root.join("anix-agent"))
+    workbench_proto::anix_agent_cache_dir()
 }
 
 /// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent` (strict XDG, even on macOS).
 pub fn xdg_state_dir() -> io::Result<PathBuf> {
-    let root = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = crate::platform::discover_home_dir().ok_or_else(|| {
-                io::Error::other("home directory environment variable is not set")
-            })?;
-            home.join(".local").join("state")
-        }
-    };
-    Ok(root.join("anix-agent"))
+    workbench_proto::anix_agent_state_dir()
 }
 
 /// Optional provider-level pricing defaults declared under `[providers.<name>]` in `models.toml`.
@@ -1205,6 +1177,7 @@ fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn parses_strict_models_toml_and_rejects_typos() {

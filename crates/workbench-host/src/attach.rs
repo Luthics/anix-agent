@@ -132,27 +132,10 @@ pub fn serve(engine: WorkbenchEngine, path: &Path) -> io::Result<HostSocket> {
 
 #[cfg(not(unix))]
 fn verify_loopback_auth(stream: &mut std::net::TcpStream, expected_token: &str) -> bool {
-    use std::io::Read;
-
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut line = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    while line.len() < 128 {
-        match stream.read(&mut byte) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                line.push(byte[0]);
-            }
-        }
-    }
+    let ok = workbench_proto::verify_loopback_auth_line(stream, expected_token);
     let _ = stream.set_read_timeout(None);
-    let Ok(text) = std::str::from_utf8(&line) else {
-        return false;
-    };
-    text.trim().strip_prefix("AUTH ") == Some(expected_token)
+    ok
 }
 
 #[cfg(not(unix))]

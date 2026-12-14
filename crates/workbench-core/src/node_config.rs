@@ -12,20 +12,18 @@
 //!   schema, write atomically with `0600` permissions on Unix, and append a secret-free audit log.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
-use uuid::Uuid;
 use workbench_proto::ApprovalPolicy;
 
 use crate::cluster_config::{
     AgentFileView, AnixCompactView, ClusterBaselineView, ConfigSnapshotSummary, NodeSyncState,
 };
 use crate::config::{AgentConfig, BangMode};
-use crate::session::{ensure_dir_0700, now_rfc3339};
+use crate::session::now_rfc3339;
 
 /// Well-known Layer 1 provider binaries offered as UI presets.
 pub const KNOWN_PROVIDER_BINS: &[(&str, &str)] = &[
@@ -935,37 +933,14 @@ pub fn read_recent_config_audit_at(path: &Path, limit: usize) -> Vec<ConfigAudit
 }
 
 pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir_0700(parent)
-            .map_err(|e| format!("failed creating config dir `{}`: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| format!("failed creating temp config `{}`: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("failed writing temp config: {e}"))?;
-    }
-    #[cfg(windows)]
-    let _ = fs::remove_file(path);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing `{}`: {e}", path.display())
-    })
+    workbench_proto::write_file_atomic_0600(path, bytes)
+        .map_err(|e| format!("failed atomically writing `{}`: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     fn temp_path(tag: &str) -> PathBuf {
         let dir =

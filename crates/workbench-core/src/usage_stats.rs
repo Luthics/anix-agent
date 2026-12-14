@@ -1886,37 +1886,15 @@ fn file_mtime_secs(path: &Path) -> i64 {
 }
 
 fn truncate_title(raw: &str) -> String {
-    let s = raw.replace(['\r', '\n'], " ");
-    let trimmed = s.trim();
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= 72 {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    workbench_proto::truncate_single_line(raw, 72)
 }
 
 fn unix_secs_to_date(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}")
+    workbench_proto::unix_secs_to_date(secs)
 }
 
 fn unix_secs_to_rfc3339(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    crate::pricing::civil_from_days(days)
+    workbench_proto::unix_secs_to_rfc3339(secs)
 }
 
 fn compute_streaks(active_days: &BTreeSet<i64>, today_day: i64) -> (u32, u32) {

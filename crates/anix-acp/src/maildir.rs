@@ -8,7 +8,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anix_proto::maildir::MaildirEnvelope;
-use uuid::Uuid;
 
 /// Ensure `<dir>/{tmp,new,cur,done}` exist (`0700` on Unix).
 pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
@@ -17,13 +16,8 @@ pub fn ensure_maildir(dir: &Path) -> io::Result<()> {
 
 /// Atomically deliver an [`MaildirEnvelope`] into `<dir>/new/` via `tmp/` rename.
 pub fn deliver(dir: &Path, env: &MaildirEnvelope) -> io::Result<PathBuf> {
-    ensure_maildir(dir)?;
-    let filename = format!("{}.anix", Uuid::new_v4().simple());
-    let tmp_path = dir.join("tmp").join(&filename);
-    let new_path = dir.join("new").join(&filename);
-    fs::write(&tmp_path, env.format().as_bytes())?;
-    fs::rename(&tmp_path, &new_path)?;
-    Ok(new_path)
+    let filename = workbench_proto::deliver_maildir_bytes(dir, "anix", env.format().as_bytes())?;
+    Ok(dir.join("new").join(filename))
 }
 
 /// Fast non-consuming check for whether at least one pending message exists in `<dir>/new/`.
@@ -225,6 +219,7 @@ pub fn drain_new(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
 mod tests {
     use super::*;
     use anix_proto::maildir::MaildirHeaders;
+    use uuid::Uuid;
 
     #[test]
     fn has_new_detects_only_non_hidden_pending_envelopes() {

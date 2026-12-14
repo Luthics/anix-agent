@@ -292,38 +292,7 @@ pub(super) fn scan_workspace_files(cwd: &std::path::Path) -> Vec<String> {
 
 /// Synthesize a unified diff view for an untracked (`??`) file in `/diff`.
 pub(super) fn synthesize_untracked_diff(full_path: &std::path::Path, rel_path: &str) -> String {
-    let Ok(bytes) = std::fs::read(full_path) else {
-        return String::new();
-    };
-    if bytes.is_empty() {
-        return format!(
-            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n"
-        );
-    }
-    if bytes.iter().take(4096).any(|&b| b == 0) {
-        return format!(
-            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file ({} bytes)\n",
-            bytes.len()
-        );
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let all_lines: Vec<&str> = text.lines().collect();
-    let shown = all_lines.len().min(400);
-    let mut out = format!(
-        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{shown} @@\n"
-    );
-    for l in &all_lines[..shown] {
-        out.push('+');
-        out.push_str(l);
-        out.push('\n');
-    }
-    if all_lines.len() > shown {
-        out.push_str(&format!(
-            "  … +{} more lines omitted\n",
-            all_lines.len() - shown
-        ));
-    }
-    out
+    workbench_core::worktree::synthesize_untracked_diff(full_path, rel_path, 400)
 }
 
 pub(super) fn fmt_k(n: u64) -> String {

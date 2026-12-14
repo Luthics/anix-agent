@@ -45,6 +45,7 @@ use workbench_core::worker::{
 };
 use workbench_core::worktree::{
     WorkerIsolation, create_git_worktree, detect_git_status, finalize_isolation,
+    is_managed_worktree_path, synthesize_untracked_diff,
 };
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
@@ -5062,20 +5063,10 @@ fn respawn_worker_locked(
     Ok(())
 }
 
-fn is_managed_worktree_cwd_str(cwd: &str) -> bool {
-    let norm = cwd.replace('\\', "/");
-    let trimmed = norm.trim_end_matches('/');
-    let Some(pos) = trimmed.rfind("/anix/worktrees/") else {
-        return false;
-    };
-    let tail = &trimmed[pos + "/anix/worktrees/".len()..];
-    tail.starts_with("sub-") && !tail.contains('/')
-}
-
 fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) -> bool {
     let is_subagent = item.parent_session_id.is_some()
         || item.delegated_by.is_some()
-        || is_managed_worktree_cwd_str(&item.cwd);
+        || is_managed_worktree_path(Path::new(&item.cwd));
     if !is_subagent {
         return false;
     }
@@ -5187,18 +5178,7 @@ fn collect_git_diff(cwd: &Path) -> DiffResponse {
         let file_diff = if let Some(d) = diff_by_path.remove(&path) {
             d
         } else if code == "??" {
-            let full = cwd.join(&path);
-            if let Ok(content) = std::fs::read_to_string(&full) {
-                let mut synth = format!("--- /dev/null\n+++ b/{path}\n");
-                for l in content.lines().take(200) {
-                    synth.push('+');
-                    synth.push_str(l);
-                    synth.push('\n');
-                }
-                synth
-            } else {
-                String::new()
-            }
+            synthesize_untracked_diff(&cwd.join(&path), &path, 200)
         } else {
             String::new()
         };

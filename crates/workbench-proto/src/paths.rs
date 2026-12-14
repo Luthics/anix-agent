@@ -4,9 +4,13 @@
 //! `workbench-core`, `anix-acp`, `anix-hive`, `anix-web`, and the root CLI.
 
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Discover the user's home directory across Unix (`HOME`) and Windows
 /// (`HOME` > `USERPROFILE` > `HOMEDRIVE` + `HOMEPATH`).
@@ -28,6 +32,151 @@ pub fn discover_home_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Resolve `${XDG_CONFIG_HOME:-~/.config}` (strict XDG across Unix & Windows).
+pub fn xdg_config_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    discover_home_dir().map(|h| h.join(".config"))
+}
+
+/// Resolve `${XDG_STATE_HOME:-~/.local/state}` (strict XDG across Unix & Windows).
+pub fn xdg_state_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    discover_home_dir().map(|h| h.join(".local").join("state"))
+}
+
+/// Resolve `${XDG_CACHE_HOME:-~/.cache}` (strict XDG across Unix & Windows).
+pub fn xdg_cache_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    discover_home_dir().map(|h| h.join(".cache"))
+}
+
+/// Resolve `${XDG_DATA_HOME:-~/.local/share}` (strict XDG across Unix & Windows).
+pub fn xdg_data_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    discover_home_dir().map(|h| h.join(".local").join("share"))
+}
+
+/// Resolve `${XDG_CONFIG_HOME:-~/.config}/anix-agent`.
+pub fn anix_agent_config_dir() -> io::Result<PathBuf> {
+    xdg_config_root()
+        .map(|r| r.join("anix-agent"))
+        .ok_or_else(|| io::Error::other("home directory environment variable is not set"))
+}
+
+/// Resolve `${XDG_STATE_HOME:-~/.local/state}/anix-agent`.
+pub fn anix_agent_state_dir() -> io::Result<PathBuf> {
+    xdg_state_root()
+        .map(|r| r.join("anix-agent"))
+        .ok_or_else(|| io::Error::other("home directory environment variable is not set"))
+}
+
+/// Resolve `${XDG_CACHE_HOME:-~/.cache}/anix-agent`.
+pub fn anix_agent_cache_dir() -> io::Result<PathBuf> {
+    xdg_cache_root()
+        .map(|r| r.join("anix-agent"))
+        .ok_or_else(|| io::Error::other("home directory environment variable is not set"))
+}
+
+/// Collapse CR/LF into spaces, trim, and truncate to `max_chars` scalar values with `'…'`.
+pub fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let single = raw.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Atomically write `bytes` to `path` via a sibling `0600` temp file (`create_new` + `sync_all` +
+/// `rename`), ensuring the parent directory exists (`0700` on Unix) and cleaning up on failure.
+pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_dir_0700(parent)?;
+    }
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{ts_ns:x}.{seq}",
+        std::process::id()
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(f);
+
+    #[cfg(windows)]
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Atomically deliver `bytes` into POSIX Maildir `<dir>/new/` (`tmp/` -> `0600` + `sync_data` ->
+/// `rename`), returning the delivered filename.
+pub fn deliver_maildir_bytes(dir: &Path, ext: &str, bytes: &[u8]) -> io::Result<String> {
+    ensure_maildir(dir)?;
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let clean_ext = ext.trim_start_matches('.');
+    let filename = format!("{ts_ns:020}-{pid}-{seq:08x}.{clean_ext}");
+    let tmp_path = dir.join("tmp").join(&filename);
+    let new_path = dir.join("new").join(&filename);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_data()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(f);
+
+    fs::rename(&tmp_path, &new_path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })?;
+    Ok(filename)
 }
 
 /// Return `true` when `path` points to an existing executable file.
@@ -311,5 +460,126 @@ fn walk_workspace_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Strin
                 rel_s
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_file_uri_handles_unix_windows_percent_and_invalid() {
+        assert_eq!(
+            decode_file_uri("file:///Users/me/my%20doc%231.md").as_deref(),
+            Some("/Users/me/my doc#1.md")
+        );
+        assert_eq!(
+            decode_file_uri("file://localhost/tmp/a%2Fb.txt").as_deref(),
+            Some("/tmp/a/b.txt")
+        );
+        assert_eq!(
+            decode_file_uri("file:///C:/Users/dev/file.rs").as_deref(),
+            Some("C:/Users/dev/file.rs")
+        );
+        // Literal invalid percent sequence is preserved verbatim rather than panicking.
+        assert_eq!(
+            decode_file_uri("file:///tmp/100%done.txt").as_deref(),
+            Some("/tmp/100%done.txt")
+        );
+        assert_eq!(decode_file_uri("https://example.com/a.png"), None);
+        assert_eq!(decode_file_uri("file://"), None);
+    }
+
+    #[test]
+    fn shell_quote_quotes_unsafe_and_escapes_single_quotes() {
+        assert_eq!(shell_quote("simple/path-1.txt"), "simple/path-1.txt");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("hello world"), "'hello world'");
+        assert_eq!(shell_quote("it's ok"), "'it'\\''s ok'");
+        assert_eq!(shell_quote("a=b"), "'a=b'");
+        assert_eq!(shell_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+    }
+
+    #[test]
+    fn expand_tilde_and_strip_frontmatter_handle_edge_cases() {
+        let home = Path::new("/home/alice");
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/alice"));
+        assert_eq!(
+            expand_tilde("~/proj/src", home),
+            PathBuf::from("/home/alice/proj/src")
+        );
+        assert_eq!(expand_tilde("~bob/dir", home), PathBuf::from("~bob/dir"));
+        assert_eq!(expand_tilde("/abs/path", home), PathBuf::from("/abs/path"));
+
+        assert_eq!(
+            strip_frontmatter("\u{feff}---\ntitle: Test\n---\nbody\n"),
+            "body\n"
+        );
+        assert_eq!(
+            strip_frontmatter("---\r\ntitle: Win\r\n---\r\nline1"),
+            "line1"
+        );
+        assert_eq!(strip_frontmatter("plain markdown"), "plain markdown");
+    }
+
+    #[test]
+    fn truncate_single_line_handles_cjk_and_newlines() {
+        assert_eq!(
+            truncate_single_line("  hello\r\nworld  ", 20),
+            "hello  world"
+        );
+        assert_eq!(truncate_single_line("你好世界测试", 4), "你好世界…");
+        assert_eq!(truncate_single_line("short", 5), "short");
+    }
+
+    #[test]
+    fn atomic_write_and_maildir_delivery_are_private_and_lossless() {
+        let base = env::temp_dir().join(format!("ax-proto-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("nested/secret.json");
+        write_file_atomic_0600(&target, b"{\"k\":\"v\"}").expect("atomic write");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"k\":\"v\"}");
+        // Overwrite existing file cleanly.
+        write_file_atomic_0600(&target, b"{\"k\":\"v2\"}").expect("atomic overwrite");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"k\":\"v2\"}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let maildir = base.join("inbox");
+        let name = deliver_maildir_bytes(&maildir, "msg", b"From: test\n\nhello")
+            .expect("deliver maildir");
+        assert!(name.ends_with(".msg"));
+        assert!(maildir.join("new").join(&name).is_file());
+        assert_eq!(
+            fs::read_to_string(maildir.join("new").join(&name)).unwrap(),
+            "From: test\n\nhello"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn walk_workspace_dir_skips_ignored_dirs_and_respects_depth() {
+        let base = env::temp_dir().join(format!("ax-proto-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(base.join(".git")).unwrap();
+        fs::create_dir_all(base.join("target/debug")).unwrap();
+        fs::write(base.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(base.join("node_modules/pkg/index.js"), "").unwrap();
+        fs::write(base.join(".git/HEAD"), "").unwrap();
+        fs::write(base.join("target/debug/bin"), "").unwrap();
+
+        let mut files = Vec::new();
+        walk_workspace_dir(&base, &base, 0, &mut files);
+        assert_eq!(files, vec!["src/main.rs".to_owned()]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

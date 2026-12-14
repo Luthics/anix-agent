@@ -11,8 +11,6 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use workbench_proto::ApprovalPolicy;
@@ -1105,7 +1103,6 @@ impl SessionStore {
 
 pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<()> {
     let dest = session_dir.join("meta.json");
-    let tmp = session_dir.join(format!(".meta_{}.tmp", Uuid::new_v4().simple()));
     let mut normalized = meta.clone();
     normalized.cwd = normalize_cwd_path(&normalized.cwd);
     if let Some(ref rr) = normalized.worktree_repo_root {
@@ -1113,15 +1110,7 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
     }
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let mut f = crate::platform::open_private_file(&mut opts, &tmp)?;
-    f.write_all(json.as_bytes())?;
-    f.flush()?;
-    drop(f);
-    fs::rename(&tmp, &dest).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    workbench_proto::write_file_atomic_0600(&dest, json.as_bytes())
 }
 
 /// Resolve the Layer 1 `anix` executable path (`--anix-bin` > `$ANIX_BIN` > `$PATH` > `~/.local/bin/anix` > sibling).
@@ -1152,18 +1141,16 @@ pub fn resolve_anix_acp_bin(explicit: Option<&Path>) -> io::Result<PathBuf> {
 }
 
 pub fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    workbench_proto::now_rfc3339()
 }
 
 /// Format an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS...Z`) into a crisp relative label
 /// (`just now`, `5m ago`, `3h ago`, `2d ago`).
 pub fn format_relative_time(rfc3339: &str) -> String {
-    let Some(ts_secs) = parse_rfc3339_utc_secs(rfc3339) else {
+    let Some(ts_secs) = workbench_proto::parse_rfc3339_unix(rfc3339) else {
         return rfc3339.chars().take(10).collect();
     };
-    let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+    let now_secs = workbench_proto::now_unix_secs();
     let diff = now_secs.saturating_sub(ts_secs);
     if diff < 60 {
         "just now".into()
@@ -1176,22 +1163,6 @@ pub fn format_relative_time(rfc3339: &str) -> String {
     } else {
         rfc3339.chars().take(10).collect()
     }
-}
-
-fn parse_rfc3339_utc_secs(s: &str) -> Option<i64> {
-    if s.len() < 19 {
-        return None;
-    }
-    let y: i32 = s.get(0..4)?.parse().ok()?;
-    let mo: u8 = s.get(5..7)?.parse().ok()?;
-    let d: u8 = s.get(8..10)?.parse().ok()?;
-    let h: u8 = s.get(11..13)?.parse().ok()?;
-    let mi: u8 = s.get(14..16)?.parse().ok()?;
-    let sec: u8 = s.get(17..19)?.parse().ok()?;
-    let month = time::Month::try_from(mo).ok()?;
-    let date = time::Date::from_calendar_date(y, month, d).ok()?;
-    let t = time::Time::from_hms(h, mi, sec).ok()?;
-    Some(date.with_time(t).assume_utc().unix_timestamp())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

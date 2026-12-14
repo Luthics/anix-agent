@@ -150,31 +150,10 @@ pub struct ApprovalBroker {
     pub worker_id: String,
 }
 
-#[cfg(unix)]
-type BrokerStream = std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
-type BrokerStream = std::net::TcpStream;
+type BrokerStream = workbench_proto::LocalStream;
 
-#[cfg(unix)]
 fn connect_broker_stream(ipc_path: &Path) -> io::Result<BrokerStream> {
-    std::os::unix::net::UnixStream::connect(ipc_path)
-}
-
-#[cfg(not(unix))]
-fn connect_broker_stream(ipc_path: &Path) -> io::Result<BrokerStream> {
-    let raw = std::fs::read_to_string(ipc_path)?;
-    let mut parts = raw.split_whitespace();
-    let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed broker loopback descriptor",
-        ));
-    };
-    let mut stream = std::net::TcpStream::connect(addr)?;
-    let _ = stream.set_nodelay(true);
-    writeln!(stream, "AUTH {token}")?;
-    stream.flush()?;
-    Ok(stream)
+    workbench_proto::connect_authenticated_local_stream(ipc_path)
 }
 
 impl ApprovalBroker {

@@ -177,12 +177,10 @@ fn validate_archive_filename(filename: &str) -> Result<&str, String> {
 }
 
 pub fn release_cache_root() -> PathBuf {
-    let cache_home = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| workbench_proto::discover_home_dir().map(|h| h.join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    cache_home.join("anix-agent").join("releases")
+    workbench_proto::xdg_cache_root()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("anix-agent")
+        .join("releases")
 }
 
 pub fn list_cached_tags() -> Vec<String> {

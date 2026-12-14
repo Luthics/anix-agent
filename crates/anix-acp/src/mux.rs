@@ -54,27 +54,8 @@ enum MuxListener {
 }
 
 /// Connect an `anix-acp bridge` client to a running [`AcpMuxPool`] endpoint.
-#[cfg(unix)]
 pub(crate) fn connect_mux_stream(ipc_path: &Path) -> io::Result<MuxStream> {
-    std::os::unix::net::UnixStream::connect(ipc_path)
-}
-
-/// Connect an `anix-acp bridge` client to a running [`AcpMuxPool`] loopback endpoint on Windows.
-#[cfg(not(unix))]
-pub(crate) fn connect_mux_stream(ipc_path: &Path) -> io::Result<MuxStream> {
-    let raw = fs::read_to_string(ipc_path)?;
-    let mut parts = raw.split_whitespace();
-    let (Some(addr), Some(token)) = (parts.next(), parts.next()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed ACP mux loopback descriptor",
-        ));
-    };
-    let mut stream = std::net::TcpStream::connect(addr)?;
-    let _ = stream.set_nodelay(true);
-    writeln!(stream, "AUTH {token}")?;
-    stream.flush()?;
-    Ok(stream)
+    workbench_proto::connect_authenticated_local_stream(ipc_path)
 }
 
 fn bind_mux_listener(endpoint: &Path) -> io::Result<MuxListener> {
@@ -119,32 +100,13 @@ fn accept_mux_stream(listener: &MuxListener) -> io::Result<Option<MuxStream>> {
     }
     #[cfg(not(unix))]
     {
-        use std::io::Read;
         let MuxListener::Tcp(l, expected_token) = listener;
         match l.accept() {
             Ok((mut stream, _)) => {
                 stream.set_nonblocking(false)?;
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                // Read strictly up to `\n` one byte at a time so pipelined JSON-RPC frames
-                // immediately following `AUTH <token>\n` are never consumed by BufReader ahead.
-                let mut auth_bytes = Vec::with_capacity(64);
-                let mut b = [0u8; 1];
-                while auth_bytes.len() < 256 {
-                    match stream.read(&mut b) {
-                        Ok(0) => return Ok(None),
-                        Ok(_) => {
-                            if b[0] == b'\n' {
-                                break;
-                            }
-                            auth_bytes.push(b[0]);
-                        }
-                        Err(_) => return Ok(None),
-                    }
-                }
-                let auth_line = String::from_utf8_lossy(&auth_bytes);
-                let expected = format!("AUTH {expected_token}");
-                if auth_line.trim() != expected {
+                if !workbench_proto::verify_loopback_auth_line(&mut stream, expected_token) {
                     return Ok(None);
                 }
                 let _ = stream.set_read_timeout(None);
