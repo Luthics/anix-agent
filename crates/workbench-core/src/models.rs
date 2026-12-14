@@ -18,7 +18,7 @@ use crate::config::{
     EffortMappingTarget, ResolvedEffortProfile, builtin_effort_profile, effort_sort_rank,
 };
 pub use crate::pricing::{
-    DISPLAY_CURRENCY_NATIVE, ModelPrice, ModelPriceHint, PriceSchedule, PriceTier, TurnUsageRecord,
+    DISPLAY_CURRENCY_NATIVE, ModelPrice, ModelPriceHint, PriceTier, TurnUsageRecord,
     convert_currency, currency_symbol, format_money, format_rate, normalize_currency,
     normalize_display_currency, now_unix_secs, parse_rfc3339_unix,
 };
@@ -702,28 +702,25 @@ pub fn resolve_model_price_hint(
         }
         let target = normalize_currency(display_currency);
         // Convert flat/tiered numeric hint rates to requested display currency when possible.
-        if p.expr.is_none()
-            && let (Some(ir), Some(or)) = (
-                p.input.or_else(|| p.tiers.first().and_then(|t| t.input)),
-                p.output.or_else(|| p.tiers.first().and_then(|t| t.output)),
-            )
-            && let (Some((ci, fb1)), Some((co, fb2))) = (
-                convert_currency(
-                    ir,
-                    &native_hint.currency,
-                    &target,
-                    &models_file.fx_rates,
-                    config_fx,
-                ),
-                convert_currency(
-                    or,
-                    &native_hint.currency,
-                    &target,
-                    &models_file.fx_rates,
-                    config_fx,
-                ),
-            )
-        {
+        if let (Some(ir), Some(or)) = (
+            p.input.or_else(|| p.tiers.first().and_then(|t| t.input)),
+            p.output.or_else(|| p.tiers.first().and_then(|t| t.output)),
+        ) && let (Some((ci, fb1)), Some((co, fb2))) = (
+            convert_currency(
+                ir,
+                &native_hint.currency,
+                &target,
+                &models_file.fx_rates,
+                config_fx,
+            ),
+            convert_currency(
+                or,
+                &native_hint.currency,
+                &target,
+                &models_file.fx_rates,
+                config_fx,
+            ),
+        ) {
             let plus = if p.tiers.len() > 1 { "+" } else { "" };
             return Some(ModelPriceHint {
                 display: format!(
@@ -1430,7 +1427,7 @@ price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
     }
 
     #[test]
-    fn evaluates_per_turn_cny_tiers_schedules_and_fx_conversion() {
+    fn evaluates_per_turn_cny_tiers_and_fx_conversion() {
         let toml_raw = r#"
 version = 1
 
@@ -1444,12 +1441,6 @@ currency = "CNY"
 input = 2.0
 output = 8.0
 cache_read = 0.2
-
-[[models.deepseek."deepseek-chat".price.schedules]]
-label = "off-peak"
-tz = "UTC"
-hours = "16:30-00:30"
-multiplier = 0.5
 
 [models.qwen."qwen-max".price]
 currency = "CNY"
@@ -1468,8 +1459,6 @@ output = 32.0
         let cache = ModelsCacheFile::default();
         let no_fx = BTreeMap::new();
 
-        // 10 turns of 30k input each on qwen-max:
-        // Total session input = 300k (>32k!), but EACH turn is <=32k so EVERY turn MUST use 2.4/9.6!
         let ts_day = parse_rfc3339_unix("2026-11-30T08:00:00Z").unwrap();
         let qwen_turns: Vec<TurnUsageRecord> = (0..10)
             .map(|_| TurnUsageRecord {
@@ -1499,7 +1488,6 @@ output = 32.0
             &no_fx,
         )
         .unwrap();
-        // Per turn: 0.03 * 2.4 + 0.001 * 9.6 = 0.072 + 0.0096 = 0.0816 -> 10 turns = 0.816 CNY
         assert_eq!(qwen_bd.currency, "CNY");
         assert!(!qwen_bd.estimated);
         assert!(
@@ -1508,38 +1496,20 @@ output = 32.0
             qwen_bd.total
         );
 
-        // Two turns on deepseek-chat: 1 peak (12:00 UTC) + 1 off-peak (20:00 UTC) -> inherits provider CNY!
-        let ds_turns = vec![
-            TurnUsageRecord {
-                ts_unix: parse_rfc3339_unix("2026-11-30T12:00:00Z").unwrap(),
-                provider: Some("deepseek".into()),
-                model: "deepseek-chat".into(),
-                usage: TokenUsage {
-                    input_tokens: 1_000_000,
-                    output_tokens: 0,
-                    cached_tokens: None,
-                    cache_write_tokens: None,
-                    reasoning_tokens: None,
-                    cost: None,
-                },
-                is_aggregate_baseline: false,
+        let ds_turns = vec![TurnUsageRecord {
+            ts_unix: parse_rfc3339_unix("2026-11-30T12:00:00Z").unwrap(),
+            provider: Some("deepseek".into()),
+            model: "deepseek-chat".into(),
+            usage: TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: None,
             },
-            TurnUsageRecord {
-                ts_unix: parse_rfc3339_unix("2026-11-30T20:00:00Z").unwrap(),
-                provider: Some("deepseek".into()),
-                model: "deepseek-chat".into(),
-                usage: TokenUsage {
-                    input_tokens: 1_000_000,
-                    output_tokens: 0,
-                    cached_tokens: None,
-                    cache_write_tokens: None,
-                    reasoning_tokens: None,
-                    cost: None,
-                },
-                is_aggregate_baseline: false,
-            },
-        ];
-        // Peak = 2.0 CNY + Off-peak = 1.0 CNY => 3.0 CNY
+            is_aggregate_baseline: false,
+        }];
         let ds_cny = evaluate_session_cost(
             &ds_turns,
             None,
@@ -1554,9 +1524,8 @@ output = 32.0
         .unwrap();
         assert_eq!(ds_cny.currency, "CNY");
         assert!(!ds_cny.estimated);
-        assert!((ds_cny.total - 3.0).abs() < 1e-6);
+        assert!((ds_cny.total - 2.0).abs() < 1e-6);
 
-        // Display in USD using models.toml fx_rates (CNY = 7.20): 3.0 / 7.20 = 0.416666... USD (exact!)
         let ds_usd = evaluate_session_cost(
             &ds_turns,
             None,
@@ -1571,7 +1540,7 @@ output = 32.0
         .unwrap();
         assert_eq!(ds_usd.currency, "USD");
         assert!(!ds_usd.estimated);
-        assert!((ds_usd.total - (3.0 / 7.20)).abs() < 1e-6);
+        assert!((ds_usd.total - (2.0 / 7.20)).abs() < 1e-6);
     }
 
     #[test]

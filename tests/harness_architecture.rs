@@ -132,8 +132,8 @@ fn monolith_file_size_ratchet_prevents_silent_rebloat() {
             2_950,
         ),
         ("crates/anix-web/web/src/components/Composer.tsx", 2_200),
-        ("crates/anix-web/src/service.rs", 2_500),
-        ("crates/workbench-core/src/pricing.rs", 1_760),
+        ("crates/anix-web/src/service.rs", 2_320),
+        ("crates/workbench-core/src/pricing.rs", 620),
         ("src/statusbar.rs", 990),
     ];
 

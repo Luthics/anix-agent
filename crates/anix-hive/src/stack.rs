@@ -1,22 +1,19 @@
-//! Single-config stack supervisor (`anix-hive up`) managing the local Hive `daemon`,
-//! optional in-process `spawner`, optional external `anix-hive-webui`, and optional generic
-//! Layer 4 sidecar `[[service]]` processes under one `SIGINT`/`SIGTERM` lifecycle.
+//! Hive configuration schema (`hive.toml`) and shutdown signal helper.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{DaemonConfig, HiveGateway};
+use crate::daemon::DaemonConfig;
 use crate::reconciler::DeploymentSpec;
-use crate::spawner::{AgentSpawner, SpawnerConfig};
+use crate::spawner::SpawnerConfig;
 
 #[cfg(unix)]
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -120,13 +117,9 @@ pub struct HiveStackConfig {
     pub verbose: bool,
     #[serde(default)]
     pub spawner: SpawnerSection,
-    #[serde(default)]
-    pub webui: WebUiSection,
     /// Declarative local agent deployments reconciled by `anix-agent daemon` (supports Scale-to-Zero).
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "deployment")]
     pub deployments: Vec<DeploymentSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "service")]
-    pub services: Vec<ServiceSection>,
 }
 
 /// Optional in-process Agent Spawner Peer section (`[spawner]`).
@@ -161,49 +154,6 @@ impl Default for SpawnerSection {
             poll_ms: None,
         }
     }
-}
-
-/// Optional external `anix-hive-webui` process section (`[webui]`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebUiSection {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_webui_listen")]
-    pub listen: String,
-    #[serde(default)]
-    pub entry: Option<String>,
-    #[serde(default = "default_webui_bin")]
-    pub bin: PathBuf,
-}
-
-impl Default for WebUiSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen: default_webui_listen(),
-            entry: None,
-            bin: default_webui_bin(),
-        }
-    }
-}
-
-/// Optional generic Layer 4 sidecar process (`[[service]]`), e.g. `anix-channel-feishu`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceSection {
-    pub name: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub cwd: Option<PathBuf>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub restart: bool,
 }
 
 fn default_node_id() -> String {
@@ -241,15 +191,6 @@ const fn default_timeout_ms() -> u64 {
 }
 const fn default_max_agents() -> usize {
     8
-}
-fn default_webui_listen() -> String {
-    "0.0.0.0:19080".into()
-}
-fn default_webui_bin() -> PathBuf {
-    PathBuf::from("anix-hive-webui")
-}
-const fn default_true() -> bool {
-    true
 }
 
 impl HiveStackConfig {
@@ -356,39 +297,6 @@ impl HiveStackConfig {
         }
         cfg
     }
-
-    /// Derive the default HTTP entry URL for `anix-hive-webui` from `webui.entry`, `advertise`, or `listen`.
-    pub fn resolved_webui_entry(&self, bound_addr: Option<&str>) -> Option<String> {
-        if let Some(ref e) = self.webui.entry {
-            let t = e.trim();
-            if !t.is_empty() {
-                return Some(t.to_owned());
-            }
-        }
-        let raw = self
-            .advertise
-            .as_deref()
-            .or(bound_addr)
-            .or(self.listen.as_deref())?;
-        Some(normalize_http_entry(raw))
-    }
-
-    fn template_vars(&self, bound_addr: Option<&str>) -> BTreeMap<&'static str, String> {
-        let mut vars = BTreeMap::new();
-        vars.insert("node_id", self.node_id.clone());
-        vars.insert("state_dir", self.resolved_state_dir().display().to_string());
-        vars.insert("inbox", self.resolved_inbox().display().to_string());
-        vars.insert("peers_dir", self.resolved_peers_dir().display().to_string());
-        vars.insert(
-            "listen",
-            bound_addr
-                .map(ToOwned::to_owned)
-                .or_else(|| self.listen.clone())
-                .unwrap_or_default(),
-        );
-        vars.insert("advertise", self.advertise.clone().unwrap_or_default());
-        vars
-    }
 }
 
 /// Locate the default `hive.toml` path (`$ANIX_HIVE_CONFIG`, `./hive.toml`, or
@@ -449,339 +357,6 @@ max_agents = 8
     )
 }
 
-#[derive(Debug)]
-struct ManagedExternal {
-    name: String,
-    program: PathBuf,
-    args: Vec<String>,
-    env: BTreeMap<String, String>,
-    cwd: Option<PathBuf>,
-    restart: bool,
-    child: Option<Child>,
-    next_restart_at: Option<Instant>,
-}
-
-impl ManagedExternal {
-    fn spawn(&mut self) -> Result<u32, String> {
-        let mut cmd = Command::new(&self.program);
-        cmd.args(&self.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        if let Some(ref dir) = self.cwd {
-            cmd.current_dir(dir);
-        }
-        for (k, v) in &self.env {
-            cmd.env(k, v);
-        }
-        let child = cmd.spawn().map_err(|e| {
-            format!(
-                "failed starting service `{}` (`{}`): {e}",
-                self.name,
-                self.program.display()
-            )
-        })?;
-        let pid = child.id();
-        self.child = Some(child);
-        self.next_restart_at = None;
-        Ok(pid)
-    }
-
-    fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            let pid = child.id() as libc::pid_t;
-            // SAFETY: Standard POSIX SIGTERM sent to a direct child PID owned by this supervisor.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = child.kill();
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Run the unified `anix-hive up` stack until `shutdown` becomes `true`.
-pub fn run_stack(cfg: HiveStackConfig, shutdown: Arc<AtomicBool>) -> Result<(), String> {
-    let peers_dir = cfg.resolved_peers_dir();
-    fs::create_dir_all(&peers_dir)
-        .map_err(|e| format!("failed creating peers_dir `{}`: {e}", peers_dir.display()))?;
-
-    // 1. Initialize optional in-process spawner BEFORE opening the gateway so the initial peer
-    //    registry immediately discovers `spawner-<node_id>.toml`.
-    let spawner = if cfg.spawner.enabled {
-        Some(AgentSpawner::open(cfg.to_spawner_config())?)
-    } else {
-        None
-    };
-
-    // 2. Open the local Hive gateway (and bind its optional Mesh HTTP server).
-    let gw = match HiveGateway::open(cfg.to_daemon_config()) {
-        Ok(g) => g,
-        Err(err) => {
-            if let Some(mut sp) = spawner {
-                sp.stop_all();
-            }
-            return Err(err);
-        }
-    };
-
-    let bound_addr_str = gw.mesh_local_addr().map(|a| a.to_string());
-    let advertise_str = gw.mesh_advertise();
-
-    // 3. Prepare external child specs (`[webui]` + enabled `[[service]]`).
-    let mut externals: Vec<ManagedExternal> = Vec::new();
-    let shared_env = build_shared_child_env(&cfg);
-
-    if cfg.webui.enabled {
-        let Some(entry_url) = cfg.resolved_webui_entry(bound_addr_str.as_deref()) else {
-            if let Some(mut sp) = spawner {
-                sp.stop_all();
-            }
-            return Err(
-                "[webui] is enabled but neither `webui.entry`, `advertise`, nor `listen` is configured"
-                    .into(),
-            );
-        };
-        let webui_bin = resolve_external_bin(&cfg.webui.bin).ok_or_else(|| {
-            format!(
-                "[webui] binary `{}` not found on PATH, ~/.local/bin, or beside anix-hive",
-                cfg.webui.bin.display()
-            )
-        })?;
-        externals.push(ManagedExternal {
-            name: "webui".into(),
-            program: webui_bin,
-            args: vec![
-                "--listen".into(),
-                cfg.webui.listen.clone(),
-                "--entry".into(),
-                entry_url,
-                "--gateway".into(),
-                cfg.resolved_inbox().display().to_string(),
-            ],
-            env: shared_env.clone(),
-            cwd: None,
-            restart: false,
-            child: None,
-            next_restart_at: None,
-        });
-    }
-
-    let tpl_vars = cfg.template_vars(bound_addr_str.as_deref());
-    for svc in &cfg.services {
-        if !svc.enabled {
-            continue;
-        }
-        let cmd_expanded = expand_tilde(Path::new(&render_template(&svc.command, &tpl_vars)));
-        let resolved_bin = resolve_external_bin(&cmd_expanded).ok_or_else(|| {
-            format!(
-                "service `{}` binary `{}` not found on PATH, ~/.local/bin, or beside anix-hive",
-                svc.name,
-                cmd_expanded.display()
-            )
-        })?;
-        let args = svc
-            .args
-            .iter()
-            .map(|a| render_template(a, &tpl_vars))
-            .collect();
-        let mut env_map = shared_env.clone();
-        for (k, v) in &svc.env {
-            env_map.insert(k.clone(), render_template(v, &tpl_vars));
-        }
-        let cwd = svc.cwd.as_ref().map(|p| {
-            expand_tilde(Path::new(&render_template(
-                &p.display().to_string(),
-                &tpl_vars,
-            )))
-        });
-        externals.push(ManagedExternal {
-            name: svc.name.clone(),
-            program: resolved_bin,
-            args,
-            env: env_map,
-            cwd,
-            restart: svc.restart,
-            child: None,
-            next_restart_at: None,
-        });
-    }
-
-    // 4. Launch in-process daemon & spawner threads.
-    let spawner_handle: Option<JoinHandle<()>> = spawner.map(|mut sp| {
-        let stop = Arc::clone(&shutdown);
-        thread::spawn(move || sp.run_until(stop))
-    });
-
-    let daemon_handle: JoinHandle<()> = {
-        let mut gw = gw;
-        let stop = Arc::clone(&shutdown);
-        thread::spawn(move || gw.run_until(stop))
-    };
-
-    // 5. Spawn external children; on any spawn error, tear everything down cleanly.
-    let mut started_labels: Vec<String> = vec![format!(
-        "daemon(node={}, inbox={}{})",
-        cfg.node_id,
-        cfg.resolved_inbox().display(),
-        bound_addr_str
-            .as_deref()
-            .map(|a| format!(", listen={a}"))
-            .unwrap_or_default()
-    )];
-    if cfg.spawner.enabled {
-        started_labels.push(format!("spawner(max_agents={})", cfg.spawner.max_agents));
-    }
-
-    let mut spawn_err: Option<String> = None;
-    for ext in &mut externals {
-        match ext.spawn() {
-            Ok(pid) => {
-                if ext.name == "webui" {
-                    started_labels.push(format!("webui(listen={}, pid={pid})", cfg.webui.listen));
-                } else {
-                    started_labels.push(format!("service:{}(pid={pid})", ext.name));
-                }
-            }
-            Err(err) => {
-                spawn_err = Some(err);
-                break;
-            }
-        }
-    }
-
-    if let Some(err) = spawn_err {
-        shutdown.store(true, Ordering::Release);
-        for ext in &mut externals {
-            ext.stop();
-        }
-        if let Some(h) = spawner_handle {
-            let _ = h.join();
-        }
-        let _ = daemon_handle.join();
-        return Err(err);
-    }
-
-    eprintln!(
-        "anix-hive up ready: {}{}",
-        started_labels.join(" · "),
-        advertise_str
-            .as_deref()
-            .map(|a| format!(" [advertise={a}]"))
-            .unwrap_or_default()
-    );
-
-    // 6. Supervise external children until SIGINT/SIGTERM or shutdown flag flips.
-    while !shutdown.load(Ordering::Acquire) {
-        let now = Instant::now();
-        for ext in &mut externals {
-            if let Some(ref mut child) = ext.child {
-                if let Ok(Some(status)) = child.try_wait() {
-                    eprintln!("anix-hive up: `{}` exited ({status})", ext.name);
-                    ext.child = None;
-                    if ext.restart {
-                        ext.next_restart_at = Some(now + Duration::from_secs(2));
-                    }
-                }
-            } else if ext.restart
-                && ext.next_restart_at.is_some_and(|t| now >= t)
-                && !shutdown.load(Ordering::Acquire)
-            {
-                match ext.spawn() {
-                    Ok(pid) => eprintln!("anix-hive up: restarted `{}` (pid={pid})", ext.name),
-                    Err(err) => {
-                        eprintln!("anix-hive up: restart failed for `{}`: {err}", ext.name);
-                        ext.next_restart_at = Some(now + Duration::from_secs(5));
-                    }
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    // 7. Unified graceful shutdown: stop external sidecars, then spawner (stops resident agents),
-    //    then gateway daemon.
-    eprintln!("anix-hive up: shutting down...");
-    for ext in externals.iter_mut().rev() {
-        ext.stop();
-    }
-    if let Some(h) = spawner_handle {
-        let _ = h.join();
-    }
-    let _ = daemon_handle.join();
-    eprintln!("anix-hive up: stopped cleanly");
-    Ok(())
-}
-
-fn build_shared_child_env(cfg: &HiveStackConfig) -> BTreeMap<String, String> {
-    let mut env_map = BTreeMap::new();
-    env_map.insert(
-        "ANIX_HIVE".into(),
-        cfg.resolved_inbox().display().to_string(),
-    );
-    env_map.insert(
-        "ANIX_HIVE_PEERS_DIR".into(),
-        cfg.resolved_peers_dir().display().to_string(),
-    );
-    env_map.insert("ANIX_HIVE_NODE_ID".into(), cfg.node_id.clone());
-    if let Some(ref tok) = cfg.token
-        && !tok.trim().is_empty()
-    {
-        env_map.insert("ANIX_HIVE_TOKEN".into(), tok.clone());
-    }
-    env_map
-}
-
-fn normalize_http_entry(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("anixh://"))
-        .unwrap_or(trimmed);
-    let host_port = if let Some(port) = stripped.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{port}")
-    } else if let Some(port) = stripped.strip_prefix("[::]:") {
-        format!("127.0.0.1:{port}")
-    } else {
-        stripped.to_owned()
-    };
-    if trimmed.starts_with("https://") {
-        format!("https://{host_port}")
-    } else {
-        format!("http://{host_port}")
-    }
-}
-
-fn render_template(raw: &str, vars: &BTreeMap<&'static str, String>) -> String {
-    let mut out = raw.to_owned();
-    for (k, v) in vars {
-        let needle = format!("{{{k}}}");
-        if out.contains(&needle) {
-            out = out.replace(&needle, v);
-        }
-    }
-    out
-}
-
 fn expand_tilde(path: &Path) -> PathBuf {
     let Some(home) = workbench_proto::discover_home_dir() else {
         return path.to_path_buf();
@@ -793,56 +368,12 @@ fn home_dir() -> Option<PathBuf> {
     workbench_proto::discover_home_dir()
 }
 
-fn resolve_external_bin(spec: &Path) -> Option<PathBuf> {
-    let expanded = expand_tilde(spec);
-    if expanded.components().count() > 1 {
-        return expanded.is_file().then_some(expanded);
-    }
-    let name = expanded.file_name()?.to_string_lossy().into_owned();
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut names = vec![name.clone()];
-    #[cfg(windows)]
-    if !name.to_ascii_lowercase().ends_with(".exe") {
-        names.push(format!("{name}.exe"));
-    }
-
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            for candidate_name in &names {
-                let cand = dir.join(candidate_name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    if let Some(home) = home_dir() {
-        for candidate_name in &names {
-            let cand = home.join(".local/bin").join(candidate_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for candidate_name in &names {
-            let cand = dir.join(candidate_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_hive_toml_and_derives_defaults_and_templates() {
+    fn parses_hive_toml_and_derives_defaults() {
         let raw = r#"
 node_id = "mac-host"
 state_dir = "/tmp/hive-unit"
@@ -852,15 +383,6 @@ seeds = ["anixh://100.64.0.5:19001"]
 [spawner]
 enabled = true
 max_agents = 4
-
-[webui]
-enabled = true
-listen = "127.0.0.1:19080"
-
-[[service]]
-name = "feishu"
-command = "anix-channel-feishu"
-args = ["run", "--gateway", "{inbox}", "--peers-dir", "{peers_dir}", "--default-target", "peer://{node_id}"]
 "#;
         let cfg: HiveStackConfig = toml::from_str(raw).expect("parse hive.toml");
         assert_eq!(cfg.node_id, "mac-host");
@@ -876,37 +398,6 @@ args = ["run", "--gateway", "{inbox}", "--peers-dir", "{peers_dir}", "--default-
             cfg.resolved_spawner_state_dir(),
             PathBuf::from("/tmp/hive-unit/spawner")
         );
-        assert_eq!(
-            cfg.resolved_webui_entry(None).as_deref(),
-            Some("http://127.0.0.1:19001")
-        );
-        assert_eq!(cfg.services.len(), 1);
-        let vars = cfg.template_vars(Some("0.0.0.0:19001"));
-        let rendered: Vec<String> = cfg.services[0]
-            .args
-            .iter()
-            .map(|a| render_template(a, &vars))
-            .collect();
-        let expected_inbox = PathBuf::from("/tmp/hive-unit")
-            .join("gateway")
-            .display()
-            .to_string();
-        let expected_peers = PathBuf::from("/tmp/hive-unit")
-            .join("peers")
-            .display()
-            .to_string();
-        assert_eq!(
-            rendered,
-            vec![
-                "run",
-                "--gateway",
-                expected_inbox.as_str(),
-                "--peers-dir",
-                expected_peers.as_str(),
-                "--default-target",
-                "peer://mac-host",
-            ]
-        );
     }
 
     #[test]
@@ -915,7 +406,6 @@ args = ["run", "--gateway", "{inbox}", "--peers-dir", "{peers_dir}", "--default-
         let cfg: HiveStackConfig = toml::from_str(&toml_text).expect("starter config must parse");
         assert_eq!(cfg.node_id, "mac-host");
         assert!(cfg.spawner.enabled);
-        assert!(!cfg.webui.enabled);
     }
 
     #[test]

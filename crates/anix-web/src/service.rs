@@ -1034,110 +1034,6 @@ fn tokenize_launcher_args(raw: &str) -> Vec<String> {
     tokens
 }
 
-pub fn parse_legacy_web_launcher_text(raw: &str) -> WebServiceConfig {
-    let mut cfg = WebServiceConfig::default();
-    let tokens = tokenize_launcher_args(raw);
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "--bind" => {
-                if let Some(v) = tokens.get(i + 1)
-                    && v.parse::<std::net::SocketAddr>().is_ok()
-                {
-                    cfg.bind = v.clone();
-                    i += 1;
-                }
-            }
-            arg if arg.starts_with("--bind=") => {
-                let v = arg.trim_start_matches("--bind=");
-                if v.parse::<std::net::SocketAddr>().is_ok() {
-                    cfg.bind = v.to_owned();
-                }
-            }
-            "--no-auth" => {
-                cfg.no_auth = true;
-            }
-            "--dev-ui" => {
-                if let Some(v) = tokens.get(i + 1)
-                    && !v.trim().is_empty()
-                {
-                    cfg.dev_ui = Some(PathBuf::from(v));
-                    i += 1;
-                }
-            }
-            arg if arg.starts_with("--dev-ui=") => {
-                let v = arg.trim_start_matches("--dev-ui=").trim();
-                if !v.is_empty() {
-                    cfg.dev_ui = Some(PathBuf::from(v));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    cfg
-}
-
-pub fn parse_legacy_daemon_launcher_text(raw: &str) -> DaemonServiceConfig {
-    let mut cfg = DaemonServiceConfig::default();
-    let tokens = tokenize_launcher_args(raw);
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "--cwd" => {
-                if let Some(v) = tokens.get(i + 1)
-                    && !v.trim().is_empty()
-                {
-                    cfg.cwd = Some(PathBuf::from(v));
-                    i += 1;
-                }
-            }
-            arg if arg.starts_with("--cwd=") => {
-                let v = arg.trim_start_matches("--cwd=").trim();
-                if !v.is_empty() {
-                    cfg.cwd = Some(PathBuf::from(v));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if cfg.cwd.is_none() {
-        // Fallback: systemd `WorkingDirectory=...`, macOS `<key>WorkingDirectory</key>`, or VBS `shell.CurrentDirectory = "..."`.
-        if let Some(line) = raw
-            .lines()
-            .find(|l| l.trim_start().starts_with("WorkingDirectory="))
-        {
-            let v = line
-                .trim_start()
-                .trim_start_matches("WorkingDirectory=")
-                .trim();
-            if !v.is_empty() {
-                cfg.cwd = Some(PathBuf::from(v));
-            }
-        } else if let Some(idx) = raw.find("<key>WorkingDirectory</key>") {
-            let after = &raw[idx..];
-            if let Some(open) = after.find("<string>") {
-                let rest = &after[open + 8..];
-                if let Some(close) = rest.find("</string>") {
-                    let v = rest[..close].trim();
-                    if !v.is_empty() {
-                        cfg.cwd = Some(PathBuf::from(v));
-                    }
-                }
-            }
-        } else if let Some(line) = raw.lines().find(|l| l.contains("CurrentDirectory"))
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            let v = rhs.trim().trim_matches('"').replace("\"\"", "\"");
-            if !v.is_empty() {
-                cfg.cwd = Some(PathBuf::from(v));
-            }
-        }
-    }
-    cfg
-}
-
 /// Extract an explicit `--socket <path>` / `--socket=<path>` argument from an installed OS launcher.
 pub fn parse_launcher_socket(raw: &str) -> Option<PathBuf> {
     let tokens = tokenize_launcher_args(raw);
@@ -1329,9 +1225,6 @@ pub fn resolve_effective_web_spec(
 ) -> WebServiceSpec {
     let base = read_web_service_config(sock_path)
         .or_else(|| {
-            installed_web_launcher_text(sock_path).map(|raw| parse_legacy_web_launcher_text(&raw))
-        })
-        .or_else(|| {
             read_live_web_state(sock_path).map(|st| {
                 let parsed = st.bind.parse::<std::net::SocketAddr>().ok();
                 let is_loopback = parsed.is_some_and(|a| a.ip().is_loopback());
@@ -1366,12 +1259,7 @@ pub fn resolve_effective_daemon_cwd(
     if let Some(dir) = explicit_cwd {
         return Some(dir.to_path_buf());
     }
-    read_daemon_service_config(sock_path)
-        .and_then(|c| c.cwd)
-        .or_else(|| {
-            installed_daemon_launcher_text(sock_path)
-                .and_then(|raw| parse_legacy_daemon_launcher_text(&raw).cwd)
-        })
+    read_daemon_service_config(sock_path).and_then(|c| c.cwd)
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> Option<String> {
@@ -2379,24 +2267,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_launchers_and_detects_stale_scripts() {
+    fn detects_stale_launchers_and_parses_socket() {
         let exe = Path::new(r"C:\Users\lenovo\.local\bin\anix-agent.exe");
-        let legacy_win_vbs = "Set shell = CreateObject(\"WScript.Shell\")\r\n\
-             shell.CurrentDirectory = \"C:\\Users\\lenovo\"\r\n\
-             shell.Run \"\"\"C:\\Users\\lenovo\\.local\\bin\\anix-agent.exe\"\" \"\"web\"\" \"\"--proxy-only\"\" \"\"--bind\"\" \"\"0.0.0.0:3777\"\" \"\"--no-auth\"\" \"\"--socket\"\" \"\"C:\\Users\\lenovo\\state\\host.sock\"\"\", 0, False\r\n";
-        let cfg = parse_legacy_web_launcher_text(legacy_win_vbs);
-        assert_eq!(cfg.bind, "0.0.0.0:3777");
-        assert!(cfg.no_auth);
-        assert_eq!(
-            parse_launcher_socket(legacy_win_vbs),
-            Some(PathBuf::from(r"C:\Users\lenovo\state\host.sock"))
-        );
-        assert!(launcher_text_needs_refresh(
-            legacy_win_vbs,
-            exe,
-            Some("anix-service-v2")
-        ));
-
         let fresh_spec = WebServiceSpec {
             bind: "0.0.0.0:3777".parse().unwrap(),
             sock_path: PathBuf::from(r"C:\Users\lenovo\state\host.sock"),
@@ -2414,43 +2286,14 @@ mod tests {
             exe,
             Some("anix-service-v2")
         ));
-
-        let legacy_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Users/me/.local/bin/anix-agent</string>
-        <string>web</string>
-        <string>--proxy-only</string>
-        <string>--bind</string>
-        <string>0.0.0.0:3888</string>
-    </array>
-</dict></plist>"#;
-        let plist_cfg = parse_legacy_web_launcher_text(legacy_plist);
-        assert_eq!(plist_cfg.bind, "0.0.0.0:3888");
-        assert!(!plist_cfg.no_auth);
+        assert_eq!(
+            parse_launcher_socket(&fresh_vbs),
+            Some(PathBuf::from(r"C:\Users\lenovo\state\host.sock"))
+        );
         assert!(launcher_text_needs_refresh(
-            legacy_plist,
-            Path::new("/Users/me/.local/bin/anix-agent"),
+            "ExecStart=/usr/bin/anix-agent web --bind 0.0.0.0:3777",
+            Path::new("/usr/bin/anix-agent"),
             None
-        ));
-
-        let legacy_systemd = r#"[Service]
-ExecStart="/home/me/.local/bin/anix-agent" "web" "--proxy-only" "--bind" "0.0.0.0:3777" "--dev-ui" "/tmp/ui"
-"#;
-        let unit_cfg = parse_legacy_web_launcher_text(legacy_systemd);
-        assert_eq!(unit_cfg.bind, "0.0.0.0:3777");
-        assert_eq!(unit_cfg.dev_ui, Some(PathBuf::from("/tmp/ui")));
-
-        let legacy_daemon_vbs = "Set shell = CreateObject(\"WScript.Shell\")\r\n\
-             shell.CurrentDirectory = \"C:\\works\"\r\n\
-             shell.Run \"\"\"C:\\Users\\lenovo\\.local\\bin\\anix-agent.exe\"\" \"\"daemon\"\" \"\"--socket\"\" \"\"C:\\state\\host.sock\"\" \"\"--cwd\"\" \"\"C:\\works\"\"\", 0, False\r\n";
-        let daemon_cfg = parse_legacy_daemon_launcher_text(legacy_daemon_vbs);
-        assert_eq!(daemon_cfg.cwd, Some(PathBuf::from(r"C:\works")));
-        assert!(launcher_text_needs_refresh(
-            legacy_daemon_vbs,
-            exe,
-            Some("daemon.log")
         ));
     }
 }

@@ -1491,9 +1491,6 @@ async fn handle_envelope(
 /// Derive the P1 #4b [`Action`] required for a routed `MaildirEnvelope`.
 pub fn action_for_envelope(env: &MaildirEnvelope, local_node_id: &str) -> Option<Action> {
     let meta = hive_router::RoutingMeta::from_headers(&env.headers).ok()?;
-    if crate::egress::is_target(&meta.target, local_node_id, &env.body) {
-        return Some(Action::Capability(crate::egress::CAPABILITY.into()));
-    }
     match meta.target {
         hive_router::LogicalTarget::Capability(cap) => Some(Action::Capability(cap)),
         hive_router::LogicalTarget::Peer(peer) => {
