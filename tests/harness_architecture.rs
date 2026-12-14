@@ -1,0 +1,156 @@
+//! Architectural Fitness & File-Size Ratchet Tests ("Harness Engineering").
+//!
+//! Moves mechanical engineering invariants out of `AGENTS.md` prose into deterministic `cargo test`
+//! checks so context pressure can never silently regress them:
+//! 1. **Layer 3-4 Boundary**: Workspace crates must never embed external LLM HTTP clients
+//!    (`reqwest`, `ureq`, `surf`, `isahc`), and `workbench-proto` must stay pure (no `tokio`/`axum`).
+//! 2. **Single-Source Frontend ACP Profiles**: No duplicated hardcoded `['agy', 'claude', ...]`
+//!    arrays outside `crates/anix-web/web/src/lib/acpProfiles.ts`.
+//! 3. **No Catastrophic Full-Clear Eviction in Relay E2E**: Prevents regressing back to
+//!    `MAX_CACHED_SESSIONS -> .clear()` cluster-wide eviction storms.
+//! 4. **File-Size Ratchets**: Monolith files have explicit high-water ceilings that may only be
+//!    lowered as modules are split and slimmed.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn walk_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && matches!(name, "target" | "node_modules" | "dist" | ".git")
+        {
+            continue;
+        }
+        if p.is_dir() {
+            walk_files(&p, exts, out);
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| exts.contains(&e))
+        {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn layer3_4_forbids_embedded_llm_http_clients_and_keeps_proto_pure() {
+    let root = repo_root();
+    let mut manifests = vec![root.join("Cargo.toml")];
+    if let Ok(rd) = fs::read_dir(root.join("crates")) {
+        for e in rd.flatten() {
+            let m = e.path().join("Cargo.toml");
+            if m.is_file() {
+                manifests.push(m);
+            }
+        }
+    }
+
+    const FORBIDDEN_HTTP_CLIENTS: &[&str] = &["reqwest", "ureq", "isahc", "surf"];
+    for manifest in &manifests {
+        let raw = fs::read_to_string(manifest).expect("read Cargo.toml");
+        for dep in FORBIDDEN_HTTP_CLIENTS {
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.starts_with('#') {
+                    continue;
+                }
+                assert!(
+                    !t.starts_with(&format!("{dep} =")) && !t.starts_with(&format!("{dep}.")),
+                    "Layer 3-4 violation: `{}` must not depend on `{dep}` (all LLM HTTP belongs in Layer 1 `anix`)",
+                    manifest.display()
+                );
+            }
+        }
+    }
+
+    let proto_manifest = fs::read_to_string(root.join("crates/workbench-proto/Cargo.toml"))
+        .expect("read workbench-proto/Cargo.toml");
+    for forbidden in ["tokio", "axum", "hyper", "anix-hive", "anix-acp"] {
+        for line in proto_manifest.lines() {
+            let t = line.trim();
+            if t.starts_with('#') {
+                continue;
+            }
+            assert!(
+                !t.starts_with(&format!("{forbidden} =")),
+                "workbench-proto must remain pure wire/protocol DTOs without `{forbidden}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn webui_has_single_source_for_acp_profile_lists() {
+    let web_src = repo_root().join("crates/anix-web/web/src");
+    let mut files = Vec::new();
+    walk_files(&web_src, &["ts", "tsx"], &mut files);
+    assert!(!files.is_empty(), "expected WebUI source files");
+
+    for file in files {
+        let rel = file.strip_prefix(&web_src).unwrap().to_string_lossy();
+        if rel == "lib/acpProfiles.ts" {
+            continue;
+        }
+        let body = fs::read_to_string(&file).expect("read ts/tsx file");
+        assert!(
+            !body.contains("['agy', 'claude', 'codex'")
+                && !body.contains("[\"agy\", \"claude\", \"codex\""),
+            "Duplicated hardcoded ACP profile list in `web/src/{rel}` — import from `lib/acpProfiles.ts` instead"
+        );
+    }
+}
+
+#[test]
+fn relay_e2e_never_clears_entire_session_table_on_capacity() {
+    let path = repo_root().join("crates/hive-auth/src/relay_e2e.rs");
+    let body = fs::read_to_string(&path).expect("read relay_e2e.rs");
+    assert!(
+        !body.contains("guard.clear()"),
+        "relay_e2e.rs must use bounded LRU / per-peer eviction instead of catastrophic guard.clear()"
+    );
+}
+
+#[test]
+fn monolith_file_size_ratchet_prevents_silent_rebloat() {
+    let root = repo_root();
+    // High-water marks (lines). Lower these ceilings as modules are split/slimmed — never raise
+    // without an explicit architectural reason.
+    let ceilings: &[(&str, usize)] = &[
+        ("crates/anix-web/src/server.rs", 8_800),
+        ("crates/workbench-host/src/engine.rs", 5_500),
+        (
+            "crates/anix-web/web/src/components/SettingsModal.tsx",
+            2_950,
+        ),
+        ("crates/anix-web/web/src/components/Composer.tsx", 2_200),
+        ("crates/anix-web/src/service.rs", 2_500),
+        ("crates/workbench-core/src/pricing.rs", 1_760),
+        ("src/statusbar.rs", 990),
+    ];
+
+    for (rel, max_lines) in ceilings {
+        let path = root.join(rel);
+        if !path.is_file() {
+            // File was split into a submodule directory or removed — ratchet satisfied!
+            continue;
+        }
+        let lines = fs::read_to_string(&path)
+            .expect("read ratcheted file")
+            .lines()
+            .count();
+        assert!(
+            lines <= *max_lines,
+            "File-size ratchet exceeded for `{rel}`: {lines} lines > ceiling {max_lines}. \
+             Extract cohesive submodules instead of growing the monolith."
+        );
+    }
+}

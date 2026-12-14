@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Folder, Loader2, Search, X } from 'lucide-react';
 import { fetchExternalSessions } from '../api';
+import { KNOWN_ACP_PROFILES, type KnownAcpProfileId } from '../lib/acpProfiles';
 import { fmtRelativeTime, shortPath } from '../lib/format';
 import type {
   ApprovalPolicy,
@@ -19,16 +20,17 @@ interface NewSessionModalProps {
 }
 
 type ModalTab = 'new' | 'external';
-type EngineChoice = 'native' | 'agy' | 'claude' | 'codex' | 'gemini' | 'dsh';
+type EngineChoice = 'native' | KnownAcpProfileId;
 type PolicyChoice = ApprovalPolicy | 'turbo';
 
 const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: boolean }> = [
   { id: 'native', title: 'Native Anix', subtitle: 'WAL · Fork · Worktrees' },
-  { id: 'agy', title: 'Antigravity', subtitle: 'ACP · agy', acp: true },
-  { id: 'claude', title: 'Claude Code', subtitle: 'ACP · claude', acp: true },
-  { id: 'codex', title: 'Codex CLI', subtitle: 'ACP · codex', acp: true },
-  { id: 'gemini', title: 'Gemini CLI', subtitle: 'ACP · gemini', acp: true },
-  { id: 'dsh', title: 'DeepSeek Harness', subtitle: 'ACP · dsh', acp: true },
+  ...KNOWN_ACP_PROFILES.map((p) => ({
+    id: p.id,
+    title: p.title,
+    subtitle: `ACP · ${p.id}`,
+    acp: true,
+  })),
 ];
 
 export function NewSessionModal({
@@ -396,11 +398,10 @@ export function NewSessionModal({
                   {(
                     [
                       ['all', 'All'],
-                      ['agy', 'AGY'],
-                      ['claude', 'Claude'],
-                      ['codex', 'Codex'],
-                      ['dsh', 'DSH'],
-                    ] as const
+                      ...KNOWN_ACP_PROFILES.filter((p) => p.id !== 'gemini').map(
+                        (p) => [p.id, p.shortLabel] as const,
+                      ),
+                    ] as ReadonlyArray<readonly [string, string]>
                   ).map(([val, label]) => (
                     <button
                       key={val}

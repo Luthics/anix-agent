@@ -301,6 +301,7 @@ struct EngineInner {
     host: WorkbenchHost,
     media_dir: PathBuf,
     media_store: HashMap<String, StoredMedia>,
+    media_order: VecDeque<String>,
     pump_tx: mpsc::Sender<PumpEvent>,
     /// Dedicated long-lived OS thread for `Command::spawn` so child workers are never parented
     /// to transient Tokio `spawn_blocking` or per-connection `attach` threads (critical on Linux).
@@ -545,6 +546,7 @@ impl WorkbenchEngine {
             host,
             media_dir,
             media_store: HashMap::new(),
+            media_order: VecDeque::new(),
             pump_tx,
             spawn_tx,
             journal_tx,
@@ -3246,7 +3248,15 @@ impl WorkbenchEngine {
             filename: filename.clone(),
             path,
         };
+        const MAX_CACHED_MEDIA_ENTRIES: usize = 256;
+        while guard.media_store.len() >= MAX_CACHED_MEDIA_ENTRIES {
+            let Some(evict_id) = guard.media_order.pop_front() else {
+                break;
+            };
+            guard.media_store.remove(&evict_id);
+        }
         guard.media_store.insert(id.clone(), stored);
+        guard.media_order.push_back(id.clone());
         Ok(UploadedMediaDto {
             url: format!("/api/media/{id}"),
             id,

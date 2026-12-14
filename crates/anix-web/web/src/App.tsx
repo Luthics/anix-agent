@@ -37,6 +37,7 @@ import { useHiveMesh } from './hooks/useHiveMesh';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
+import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
 import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
@@ -817,7 +818,7 @@ export function App() {
             );
             return true;
           }
-          if (['agy', 'claude', 'codex', 'gemini'].includes(sub)) {
+          if (isKnownAcpProfile(sub)) {
             void createNewSession({
               acp_profile: sub,
               acp_resume_session: parts[1],
@@ -826,7 +827,7 @@ export function App() {
             }).catch((e: Error) => pushToast(e.message, 'error'));
             return true;
           }
-          pushToast('Usage: /acp <agy|claude|codex|gemini|load|off>', 'error');
+          pushToast(`Usage: /acp ${ACP_PROFILE_ARGS_HINT.replace('>', '|off>')}`, 'error');
           return true;
         }
         case '/import': {

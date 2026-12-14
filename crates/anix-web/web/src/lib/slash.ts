@@ -1,4 +1,5 @@
 import type { BackendCapabilities, CustomSlashCommandDto } from '../types';
+import { ACP_PROFILE_ARGS_HINT, KNOWN_ACP_PROFILES } from './acpProfiles';
 
 export interface SlashCommandDef {
   name: string;
@@ -50,7 +51,7 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     name: '/acp',
-    argsHint: '<agy|claude|codex|gemini|load>',
+    argsHint: ACP_PROFILE_ARGS_HINT,
     description: 'Start an ACP agent session or load an external session',
     executeOnEnter: false,
     acpRequired: true,
@@ -298,11 +299,7 @@ export function computeSlashCandidates(
 
   if (cmdName === '/acp' && acpAvailable) {
     const sub: Array<[string, string]> = [
-      ['agy', 'Start Antigravity ACP agent session'],
-      ['claude', 'Start Claude Code ACP agent session'],
-      ['codex', 'Start Codex CLI ACP agent session'],
-      ['gemini', 'Start Gemini CLI ACP agent session'],
-      ['dsh', 'Start DeepSeek Harness ACP agent session'],
+      ...KNOWN_ACP_PROFILES.map((p): [string, string] => [p.id, p.description]),
       ['load', 'Browse & load an external session via ACP session/load or session/resume'],
     ];
     return sub

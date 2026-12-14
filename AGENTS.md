@@ -1,46 +1,44 @@
-# AGENTS.md — anix-agent (Layer 3–4 Unified Workbench & Mesh) Engineering Guide
+# AGENTS.md — anix-agent (Layer 3–4 Unified Workbench & Mesh)
 
-## Architecture Boundary (Strict Layer 3–4)
+> Keep this file a concise architectural map. Mechanical rules belong in deterministic checks
+> ([scripts/harness-check.sh](scripts/harness-check.sh), [tests/harness_architecture.rs](tests/harness_architecture.rs),
+> [crates/anix-web/tests/harness_http.rs](crates/anix-web/tests/harness_http.rs), and [.agents/hooks.json](.agents/hooks.json)), not prose.
 
-* `anix-agent` is a Layer 3–4 human-facing workbench and multi-machine agent mesh built strictly on top of [Luthics/anix](https://github.com/Luthics/anix) (`anix-core` RFC v0.4.0).
-* **MUST NOT** embed LLM HTTP clients, reimplement WAL writing, or bypass `anix`'s external protocols.
-* **MUST** drive `anix` exclusively via POSIX subprocess contracts: `--inbox`, `--trace-fd`, `-c`/`--leaf`, `anix fork`/`fsck`/`log`, Maildir `Anix-*` envelopes, and the `--shell` wrapper chain (`anix-agent approve-wrap --ipc <sock> -- <shell>`).
-* Keep the binary self-contained and static-musl friendly across Linux, macOS, and Windows.
+## Architecture & Single Source of Truth
 
-## Workspace Layout
+* **Strict Layer 3–4 boundary**: Built on top of [Luthics/anix](https://github.com/Luthics/anix). All LLM HTTP belongs in Layer 1 (`anix`); never add LLM HTTP clients here.
+* **Daemon owns state; UIs render**: `workbench-host` + `workbench-core` are the single source of truth for sessions, normalization, models, plans, queues, and tool metadata. Do not duplicate business state or backend special-cases in `crates/anix-web/web`.
+* **0.0.x Breaking-Clean Rule**: Do NOT add backward-compatibility shims, legacy config/launcher parsers, or transition flags. Prefer clean, minimal breaking refactors directly.
+* **Branch Discipline**: Keep work on local feature/refactor branches; never push, merge into `main`, or tag a release unless explicitly asked.
 
-Root binary crate (`anix-agent`, `src/`) orchestrates 9 internal crates under `crates/`:
+## Workspace Map (Root + 11 Crates)
 
-| Crate | Responsibility |
+| Crate | Role |
 | :--- | :--- |
-| `crates/workbench-proto` | Shared attach protocol types, `PROTOCOL_VERSION`, and build-time `APP_VERSION` injection |
-| `crates/workbench-core` | Worker/session management, Tree WAL readers, pricing/models catalog, importers, platform IPC |
-| `crates/workbench-client` | Attach client for talking to a local or proxied `anix-agent daemon` |
-| `crates/workbench-host` | Multi-session `WorkbenchEngine`, host daemon, local Unix/named-pipe attach server |
-| `crates/acp-codec` | Agent Client Protocol (ACP) JSON-RPC wire codec |
-| `crates/anix-acp` | ACP peer bridge (`session/load`, elicitation, capability probe, orchestrator MCP) |
-| `crates/hive-router` | Decentralized Hive mesh routing, gossip, and identity primitives |
-| `crates/anix-hive` | Hive gateway, builtin agent spawner, federated topology crawler, remote Workbench proxy |
-| `crates/anix-web` | Embedded React/Vite WebUI (`crates/anix-web/web`) + HTTP/WS/SSE server |
+| `src/` (`anix-agent`) | CLI entrypoints + Ratatui inline TUI |
+| `crates/workbench-proto` | Pure wire/attach DTOs, `PROTOCOL_VERSION`, build-time `APP_VERSION` |
+| `crates/workbench-core` | Session store, Tree WAL reader, runtime/timeline projection, pricing, retention, platform IPC |
+| `crates/workbench-client` | Attach client for local/proxied `anix-agent daemon` |
+| `crates/workbench-host` | Multi-session `WorkbenchEngine`, host daemon, local attach server |
+| `crates/acp-codec` | Sans-I/O ACP JSON-RPC wire codec |
+| `crates/anix-acp` | ACP bridge (`session/load`, capability probe, `AcpMuxPool`) |
+| `crates/hive-router` | Decentralized Hive mesh routing & gossip |
+| `crates/hive-wire` | Shared Hive wire & device capability schemas |
+| `crates/hive-auth` | Post-quantum certificates, transport, Blind-E2E relay sessions, WebUI pairing auth |
+| `crates/anix-hive` | Hive gateway daemon, Blind-E2E Relay, HTTP mesh transport |
+| `crates/anix-web` | Embedded React/Vite WebUI (`crates/anix-web/web`) + Axum HTTP/WS server + Fleet push |
 
-## Versioning, Compatibility & Release Guards
+## Deterministic Verification Gates
 
-* **0.0.x Breaking-Clean Rule**: While on `0.0.x`, **DO NOT** preserve backward compatibility shims, legacy command aliases, or transition switches. Prefer clean, minimal breaking refactors directly.
-* **Branch / PR Discipline**: Do NOT automatically open PRs or merge into `main`; keep work on local feature/refactor branches until the user explicitly asks to open a PR or merge.
-* All workspace crates share `[workspace.package] version` in root `Cargo.toml`.
-* Development builds use `-dev` (e.g. `0.0.6-dev`); `crates/workbench-proto/build.rs` injects the 7-char git hash into `APP_VERSION` (`0.0.6-dev.<hash>`).
-* Release tags (`vX.Y.Z`) are blocked if `Cargo.toml` still has a `-dev` suffix or mismatches the tag via:
-  * [`scripts/check-release-version.sh`](scripts/check-release-version.sh)
-  * [`scripts/release-tag.sh`](scripts/release-tag.sh)
-  * `.githooks/pre-push` (enable locally with `git config core.hooksPath .githooks`)
-  * `.github/workflows/release.yml` CI verification step
+Run before finishing any code change:
 
-## Quality Gates
+```sh
+./scripts/harness-check.sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+(cd crates/anix-web/web && bun install --frozen-lockfile && bun test && bun run build)
+```
 
-Before committing:
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. When modifying `crates/anix-web/web`: `(cd crates/anix-web/web && bun install --frozen-lockfile && bun run build)` and commit the updated `crates/anix-web/web/dist/` assets.
-5. Verify shell scripts when modified: `sh -n install.sh && bash -n scripts/*.sh .githooks/pre-push`
-6. Use Conventional Commits (GPG-signed with `git commit -S` when configured).
+* Release tags (`vX.Y.Z`) are validated by `scripts/check-release-version.sh`, `scripts/release-tag.sh`, `.githooks/pre-push`, and `.github/workflows/release.yml`.
+* Use Conventional Commits (GPG-signed when configured).
