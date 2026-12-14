@@ -46,3 +46,28 @@ export function isLightNode(node: GlobalMeshNode | null | undefined): boolean {
     (c) => c === `describe.${node.id}` || c === `tool.${node.id}`,
   );
 }
+
+/**
+ * Single source of truth for whether a Hive mesh node is an online full desktop Workbench gateway
+ * (eligible for remote session listing, config management, and usage aggregation).
+ */
+export function isOnlineWorkbenchGateway(node: GlobalMeshNode | null | undefined): boolean {
+  return Boolean(node && node.online && node.workbench_available !== false && !isLightNode(node));
+}
+
+const INTERNAL_CAP_PREFIXES = ['ping.', 'describe.', 'tool.', 'spawn.', 'exec.'] as const;
+
+/**
+ * Strip internal Hive control/RPC capability names so UI surfaces only user-facing capabilities.
+ */
+export function filterUserCapabilities(
+  capabilities: readonly string[] | null | undefined,
+  opts?: { hideNotify?: boolean },
+): string[] {
+  if (!capabilities || capabilities.length === 0) return [];
+  return capabilities.filter((c) => {
+    if (INTERNAL_CAP_PREFIXES.some((p) => c.startsWith(p))) return false;
+    if (opts?.hideNotify && c.startsWith('notify.')) return false;
+    return true;
+  });
+}

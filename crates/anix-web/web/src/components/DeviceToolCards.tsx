@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Activity, Loader2, Play, RefreshCw, Sliders } from 'lucide-react';
 import { invokeHiveNodeTool, type HiveNodeToolResponseDto, type NodeCapabilityActionDto } from '../api';
 import { allowAutoQuery } from '../lib/deviceTools';
-import { fmtBytes } from '../lib/format';
+import { fmtBytes, fmtClock, fmtDurationCompact, fmtLatency } from '../lib/format';
+
+export { fmtClock, fmtLatency };
 
 interface JsonSchemaProperty {
   type?: string;
@@ -84,29 +86,6 @@ function coerceArgsForInvoke(
     }
   }
   return out;
-}
-
-export function fmtLatency(ms: number | undefined): string {
-  if (ms == null) return '';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(2)}s`;
-}
-
-export function fmtClock(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour12: false });
-}
-
-function fmtDurationCompact(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return String(ms);
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${(ms / 1000).toFixed(1)}s`;
-  const min = Math.floor(sec / 60);
-  const remS = sec % 60;
-  if (min < 60) return remS > 0 ? `${min}m ${remS}s` : `${min}m`;
-  const hr = Math.floor(min / 60);
-  const remM = min % 60;
-  return remM > 0 ? `${hr}h ${remM}m` : `${hr}h`;
 }
 
 function prettyMetricKey(raw: string): string {

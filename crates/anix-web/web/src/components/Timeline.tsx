@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
-import { copyTextToClipboard } from '../lib/clipboard';
+import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
 import { fmtBytes, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
@@ -1012,21 +1012,7 @@ export function Timeline({
     if (!rawEl) return;
 
     // 1. Copy code block button
-    const copyBtn = rawEl.closest<HTMLButtonElement>('button[data-copy-code]');
-    if (copyBtn) {
-      const encoded = copyBtn.getAttribute('data-copy-code');
-      if (!encoded) return;
-      const raw = decodeURIComponent(encoded);
-      void copyTextToClipboard(raw).then((ok) => {
-        if (!ok) return;
-        const prev = copyBtn.textContent;
-        copyBtn.textContent = 'Copied';
-        window.setTimeout(() => {
-          copyBtn.textContent = prev || 'Copy';
-        }, 1400);
-      });
-      return;
-    }
+    if (handleCopyCodeButtonClick(rawEl)) return;
 
     // 2. Local file / line chip (`file://` from AGY, `/Users/...:120` from Codex)
     const fileBtn = rawEl.closest<HTMLButtonElement>('button[data-file-path]');
@@ -1088,14 +1074,7 @@ export function Timeline({
     if (tableExpand) {
       const table = tableExpand.closest('.anix-table-wrap')?.querySelector('table');
       if (table) {
-        const tsv = Array.from(table.querySelectorAll('tr'))
-          .map((tr) =>
-            Array.from(tr.querySelectorAll('th, td'))
-              .map((cell) => (cell.textContent || '').replace(/\s+/g, ' ').trim())
-              .join('\t'),
-          )
-          .join('\n');
-        setLightbox({ kind: 'table', html: table.outerHTML, tsv });
+        setLightbox({ kind: 'table', html: table.outerHTML, tsv: tableToTsv(table) });
       }
       return;
     }
@@ -1105,13 +1084,7 @@ export function Timeline({
     if (tableCopy) {
       const table = tableCopy.closest('.anix-table-wrap')?.querySelector('table');
       if (table) {
-        const tsv = Array.from(table.querySelectorAll('tr'))
-          .map((tr) =>
-            Array.from(tr.querySelectorAll('th, td'))
-              .map((cell) => (cell.textContent || '').replace(/\s+/g, ' ').trim())
-              .join('\t'),
-          )
-          .join('\n');
+        const tsv = tableToTsv(table);
         void copyTextToClipboard(tsv).then((ok) => {
           if (!ok) return;
           const prev = tableCopy.textContent;

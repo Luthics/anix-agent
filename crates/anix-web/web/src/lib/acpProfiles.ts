@@ -1,3 +1,5 @@
+import type { HostInfo, ModelOptionInfo } from '../types';
+
 export type KnownAcpProfileId = 'agy' | 'claude' | 'codex' | 'gemini' | 'dsh';
 
 export interface AcpProfileMeta {
@@ -56,3 +58,34 @@ export function isKnownAcpProfile(value: string): value is KnownAcpProfileId {
 }
 
 export const ACP_PROFILE_ARGS_HINT = `<${KNOWN_ACP_PROFILE_IDS.join('|')}|load>`;
+
+export const BACKEND_DISPLAY_LABELS: Record<string, string> = {
+  anix: 'Native Anix',
+  ...Object.fromEntries(KNOWN_ACP_PROFILES.map((p) => [p.id, p.title])),
+};
+
+/**
+ * Case-insensitive lookup of cached per-profile ACP model options advertised by a host.
+ */
+export function getAcpModelOptions(
+  host: Pick<HostInfo, 'acp_models'> | null | undefined,
+  profile: string | null | undefined,
+): ModelOptionInfo[] {
+  if (!profile || !host?.acp_models) return [];
+  const exact = host.acp_models[profile];
+  if (exact && exact.length > 0) return exact;
+  const lower = profile.toLowerCase();
+  for (const [k, v] of Object.entries(host.acp_models)) {
+    if (k.toLowerCase() === lower && v.length > 0) return v;
+  }
+  return [];
+}
+
+/**
+ * Prefix a session title with `[acp:<profile>] ` when backed by an ACP profile.
+ */
+export function formatAcpSessionTitle(title: string, acpProfile?: string | null): string {
+  const clean = title.trim();
+  if (!acpProfile) return clean;
+  return clean ? `[acp:${acpProfile}] ${clean}` : `[acp:${acpProfile}]`;
+}

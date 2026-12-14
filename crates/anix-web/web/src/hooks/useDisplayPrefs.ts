@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { readStorageString, writeStorageJson } from '../lib/storage';
 
 export type HiveActiveWindow = '1h' | '6h' | '24h' | '7d' | 'all' | 'live';
 export type ChatWidthPreset = 'default' | 'wide' | 'full';
@@ -113,9 +114,8 @@ export function hiveWindowShortLabel(win: HiveActiveWindow): string {
   }
 }
 
-function loadPrefs(): DisplayPrefs {
+export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_DISPLAY_PREFS;
     const parsed = JSON.parse(raw) as Partial<DisplayPrefs>;
     if (!parsed || typeof parsed !== 'object') return DEFAULT_DISPLAY_PREFS;
@@ -197,15 +197,15 @@ function loadPrefs(): DisplayPrefs {
   }
 }
 
+function loadPrefs(): DisplayPrefs {
+  return parseDisplayPrefs(readStorageString(STORAGE_KEY));
+}
+
 export function useDisplayPrefs() {
   const [prefs, setPrefs] = useState<DisplayPrefs>(() => loadPrefs());
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-    } catch {
-      // ignore storage quota errors
-    }
+    writeStorageJson(STORAGE_KEY, prefs);
     const root = document.documentElement;
     root.style.setProperty('--anix-content-font-size', `${prefs.contentFontSize}px`);
     root.style.setProperty('--anix-content-font-size-secondary', `${prefs.contentFontSize - 1}px`);

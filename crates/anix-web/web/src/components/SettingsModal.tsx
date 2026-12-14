@@ -25,6 +25,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { fmtBytes, fmtDuration } from '../lib/format';
+import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import {
   applyClusterBaselineToNode,
   deleteNodeAgentFile,
@@ -237,7 +239,7 @@ export function SettingsModal({
   const [savingHive, setSavingHive] = useState(false);
 
   const remoteGateways = useMemo(
-    () => gateways.filter((g) => !g.is_local && g.online && g.workbench_available !== false),
+    () => gateways.filter((g) => !g.is_local && isOnlineWorkbenchGateway(g)),
     [gateways],
   );
 
@@ -716,12 +718,6 @@ export function SettingsModal({
   const isAgentPinned = (name: string) => syncPolicy.pinned_agents.includes(name);
 
   const normalizeVer = (v?: string | null) => (v ?? '').trim().replace(/^v/i, '');
-
-  const formatBytes = (b: number) => {
-    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-    if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
-    return `${b} B`;
-  };
 
   const toggleFleetNodeSelection = (nodeId: string) => {
     setFleetSelectedNodes((prev) =>
@@ -2610,7 +2606,7 @@ export function SettingsModal({
                             </span>
                             <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>
                               {r.ok
-                                ? `${formatBytes(r.bytes_pushed)} · ${(r.duration_ms / 1000).toFixed(1)}s${r.restart_scheduled ? ' · restarting' : ''}`
+                                ? `${fmtBytes(r.bytes_pushed)} · ${fmtDuration(r.duration_ms)}${r.restart_scheduled ? ' · restarting' : ''}`
                                 : r.error || 'failed'}
                             </span>
                           </div>

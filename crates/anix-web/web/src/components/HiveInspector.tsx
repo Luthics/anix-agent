@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Cpu, MessageSquare, Play, Send, Settings, Square, Terminal, X } from 'lucide-react';
 import { execHiveCommand, sendHiveMessage, type HiveExecResponseDto } from '../api';
+import { fmtClock as fmtTime, fmtUptime } from '../lib/format';
 import { isLightNode } from '../lib/lightNode';
 import type { GlobalMeshEvent, GlobalMeshNode, GlobalMeshView } from '../types';
 
@@ -19,22 +20,6 @@ interface HiveInspectorProps {
   onChatOnNode: (nodeId: string | null) => void;
   onConfigureNode: (nodeId: string | null) => void;
   onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
-}
-
-function fmtUptime(ms: number | null | undefined): string {
-  if (ms == null) return '-';
-  const secs = Math.floor(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ${secs % 60}s`;
-  const hrs = Math.floor(mins / 60);
-  return `${hrs}h ${mins % 60}m`;
-}
-
-function fmtTime(tsMs: number): string {
-  if (!tsMs) return '';
-  const d = new Date(tsMs);
-  return d.toLocaleTimeString([], { hour12: false });
 }
 
 export function HiveInspector({

@@ -52,7 +52,7 @@ function extractChoiceOptions(obj: Record<string, unknown>): ChoiceOption[] {
   return [];
 }
 
-function parseSchemaFields(summary: ElicitationSummary): ParsedField[] {
+export function parseSchemaFields(summary: ElicitationSummary): ParsedField[] {
   if (summary.mode === 'url' || !summary.requested_schema) return [];
   const props = summary.requested_schema.properties;
   if (!props || typeof props !== 'object') return [];

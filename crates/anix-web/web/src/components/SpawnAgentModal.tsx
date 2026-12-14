@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { sendHiveMessage } from '../api';
+import { KNOWN_ACP_PROFILE_IDS } from '../lib/acpProfiles';
+import { splitDelimitedList } from '../lib/format';
 
 interface SpawnAgentModalProps {
   open: boolean;
@@ -9,7 +11,7 @@ interface SpawnAgentModalProps {
   onSpawned: (agentId: string) => void;
 }
 
-const ACP_PROFILES = ['claude', 'codex', 'agy', 'gemini', 'dsh'];
+const ACP_PROFILES: readonly string[] = KNOWN_ACP_PROFILE_IDS;
 const ANIX_PRESETS = ['bash', 'review'];
 
 export function SpawnAgentModal({
@@ -60,10 +62,7 @@ export function SpawnAgentModal({
     setSubmitting(true);
     setError(null);
     try {
-      const capList = caps
-        .split(',')
-        .map((c) => c.trim())
-        .filter(Boolean);
+      const capList = splitDelimitedList(caps);
       const payload: Record<string, unknown> = {
         op: 'spawn',
         id: cleanId,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchSessions } from '../api';
 import { type HiveActiveWindow, hiveWindowToMs } from './useDisplayPrefs';
-import { isLightNode } from '../lib/lightNode';
+import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import type { GlobalMeshNode, SessionListItem } from '../types';
 
 export interface ClusterSessionEntry {
@@ -129,7 +129,7 @@ export function useClusterSessions(
   // Stable fingerprint of online workbench-capable gateways so effects don't thrash on every SSE tick.
   const targetKey = useMemo(() => {
     const targets = gateways
-      .filter((g) => g.online && g.workbench_available !== false && !isLightNode(g))
+      .filter((g) => isOnlineWorkbenchGateway(g))
       .map((g) => `${g.id}:${g.is_local ? '1' : '0'}`)
       .sort();
     return targets.join('|');
@@ -146,9 +146,7 @@ export function useClusterSessions(
     if (!force && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
       return;
     }
-    const onlineWb = gatewaysRef.current.filter(
-      (g) => g.online && g.workbench_available !== false && !isLightNode(g),
-    );
+    const onlineWb = gatewaysRef.current.filter((g) => isOnlineWorkbenchGateway(g));
     if (onlineWb.length === 0) return;
 
     const curActiveNodeId = activeNodeIdRef.current;
@@ -281,7 +279,7 @@ export function useClusterSessions(
     }
 
     for (const gw of gateways) {
-      if (!gw.online || gw.workbench_available === false || isLightNode(gw)) continue;
+      if (!isOnlineWorkbenchGateway(gw)) continue;
       if (seenNodes.has(gw.id)) continue;
       seenNodes.add(gw.id);
       const list = sessionsByNode[gw.id] ?? [];

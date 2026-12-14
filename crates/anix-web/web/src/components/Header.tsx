@@ -17,6 +17,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { WsStatus } from '../hooks/useWorkbench';
+import { formatAcpSessionTitle } from '../lib/acpProfiles';
 import { cleanSessionTitle, folderBaseName } from '../lib/format';
 import type { SessionSnapshot } from '../types';
 
@@ -87,7 +88,7 @@ export function Header({
     setEditing(false);
     const trimmed = draftTitle.trim();
     if (!trimmed || !snapshot || trimmed === cleanTitle) return;
-    const finalTitle = acpProfile ? `[acp:${acpProfile}] ${trimmed}` : trimmed;
+    const finalTitle = formatAcpSessionTitle(trimmed, acpProfile);
     onRenameSession(finalTitle);
   };
 

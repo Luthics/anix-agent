@@ -33,8 +33,13 @@ import {
 } from '../hooks/useClusterSessions';
 import type { TranscriptMode } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
-import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
-import { isLightNode } from '../lib/lightNode';
+import {
+  cleanPreviewText,
+  cleanSessionTitle,
+  fmtRelativeTime,
+  folderBaseName,
+} from '../lib/format';
+import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
 import type { GlobalMeshNode } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
@@ -93,7 +98,7 @@ interface PaletteItem {
  * (substring preferred, ordered character subsequence accepted as fallback).
  * Returns score >= 0 on match, or -1 if any token misses.
  */
-function scoreMatch(queryTokens: string[], titleLower: string, searchLower: string): number {
+export function scoreMatch(queryTokens: string[], titleLower: string, searchLower: string): number {
   if (queryTokens.length === 0) return 100;
   let score = 0;
   for (const tok of queryTokens) {
@@ -321,15 +326,7 @@ export function CommandPaletteModal({
           s.is_busy || s.has_pending_approval || s.has_pending_elicitation
             ? s.active_activity || null
             : null;
-        const cleanReply = s.last_preview
-          ? s.last_preview
-              .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-              .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-              .replace(/\*\*|__|~~|`/g, '')
-              .replace(/\s*\|\s*/g, ' · ')
-              .replace(/\s+/g, ' ')
-              .trim() || null
-          : null;
+        const cleanReply = cleanPreviewText(s.last_preview);
         const primarySnippet = liveSummary || cleanReply || null;
         const subtitlePieces = [primarySnippet || dir || s.cwd];
         if (primarySnippet && dir) subtitlePieces.unshift(dir);
@@ -390,15 +387,7 @@ export function CommandPaletteModal({
       for (const gw of sortedGws) {
         const light = isLightNode(gw);
         const counts = sessionCountByNode[gw.id];
-        const userCaps = (gw.capabilities ?? []).filter(
-          (c) =>
-            !c.startsWith('ping.') &&
-            !c.startsWith('describe.') &&
-            !c.startsWith('tool.') &&
-            !c.startsWith('spawn.') &&
-            !c.startsWith('exec.') &&
-            !c.startsWith('notify.'),
-        );
+        const userCaps = filterUserCapabilities(gw.capabilities, { hideNotify: true });
         const searchLower = [
           gw.id,
           gw.is_local ? 'local this computer' : 'remote',

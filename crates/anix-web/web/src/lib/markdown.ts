@@ -378,7 +378,7 @@ const ALERT_KINDS: Record<string, { label: string; cls: string }> = {
  * double-width full-blocks (`██`, `  `), and convert them into a crisp scannable vector SVG
  * (normalizing dark-terminal inverted polarity onto a clean white quiet zone).
  */
-function renderUnicodeQrSvg(raw: string): string | null {
+export function renderUnicodeQrSvg(raw: string): string | null {
   const allLines = raw.replace(/\r\n?/g, '\n').split('\n');
   let first = 0;
   while (first < allLines.length && allLines[first].trim() === '') first++;
@@ -522,7 +522,7 @@ function renderUnicodeQrSvg(raw: string): string | null {
   );
 }
 
-function isBlockArtCode(text: string): boolean {
+export function isBlockArtCode(text: string): boolean {
   const nonEmpty = text.split('\n').filter((l) => l.trim().length > 0);
   if (nonEmpty.length < 4) return false;
   let blockLines = 0;
@@ -723,7 +723,7 @@ markedInstance.use({
 /**
  * Lightweight GFM footnote preprocessor (`[^id]` + `[^id]: text`), skipping fenced code blocks.
  */
-function preprocessFootnotes(source: string): { body: string; footnotesHtml: string } {
+export function preprocessFootnotes(source: string): { body: string; footnotesHtml: string } {
   if (!source.includes('[^')) {
     return { body: source, footnotesHtml: '' };
   }

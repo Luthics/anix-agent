@@ -31,8 +31,10 @@ import {
 } from '../api';
 import { chatStorageKey, isDevice, pruneChatStorage } from '../lib/deviceTools';
 import { useNodeDescribe } from '../hooks/useNodeDescribe';
-import { DeviceToolCards, fmtClock, fmtLatency } from './DeviceToolCards';
-import { copyTextToClipboard } from '../lib/clipboard';
+import { DeviceToolCards } from './DeviceToolCards';
+import { copyTextToClipboard, handleCopyCodeButtonClick } from '../lib/clipboard';
+import { fmtClock, fmtLatency } from '../lib/format';
+import { filterUserCapabilities } from '../lib/lightNode';
 import { renderMarkdownHtml } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
 import type { GlobalMeshNode } from '../types';
@@ -482,20 +484,7 @@ function LightNodeView({
   };
 
   const handleStreamClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const copyBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
-      'button[data-copy-code]',
-    );
-    if (!copyBtn) return;
-    const encoded = copyBtn.getAttribute('data-copy-code');
-    if (!encoded) return;
-    void copyTextToClipboard(decodeURIComponent(encoded)).then((ok) => {
-      if (!ok) return;
-      const prev = copyBtn.textContent;
-      copyBtn.textContent = 'Copied';
-      window.setTimeout(() => {
-        copyBtn.textContent = prev || 'Copy';
-      }, 1400);
-    });
+    handleCopyCodeButtonClick(e.target);
   }, []);
 
   const handleApplyModel = async (
@@ -560,14 +549,7 @@ function LightNodeView({
   const actions = schema?.actions ?? [];
   const visibleCaps = useMemo(() => {
     const raw = schema?.capabilities?.length ? schema.capabilities : node.capabilities;
-    return raw.filter(
-      (c) =>
-        !c.startsWith('ping.') &&
-        !c.startsWith('describe.') &&
-        !c.startsWith('tool.') &&
-        !c.startsWith('spawn.') &&
-        !c.startsWith('exec.'),
-    );
+    return filterUserCapabilities(raw);
   }, [schema?.capabilities, node.capabilities]);
 
   const chipLabel = schema?.labels?.chip || node.labels?.chip;

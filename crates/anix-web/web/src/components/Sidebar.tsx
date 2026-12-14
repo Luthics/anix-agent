@@ -36,8 +36,13 @@ import {
 import type { DisplayPrefs } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { cleanSessionTitle, fmtRelativeTime, folderBaseName } from '../lib/format';
-import { isLightNode } from '../lib/lightNode';
+import {
+  cleanPreviewText,
+  cleanSessionTitle,
+  fmtRelativeTime,
+  folderBaseName,
+} from '../lib/format';
+import { isLightNode, isOnlineWorkbenchGateway } from '../lib/lightNode';
 import {
   buildSidebarTree,
   EMPTY_PROJECT_ORDER,
@@ -139,30 +144,6 @@ function AnixMark({ size = 20 }: { size?: number }) {
 
 function shortNodeTag(nodeId: string): string {
   return nodeId.length > 14 ? `${nodeId.slice(0, 13)}…` : nodeId;
-}
-
-/**
- * Defense-in-depth preview sanitizer so even older remote nodes (pre-v0.0.17) never leak raw
- * Markdown `[label](file://...)` URLs or table pipes into Priority Inbox cards.
- */
-function cleanPreviewText(raw?: string | null): string | null {
-  if (!raw) return null;
-  let text = raw
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/\*\*|__|~~|`/g, '');
-  // If a table starts mid-preview after existing prose, trim the noisy pipe fragment.
-  const tableStart = text.search(/\s\|\s[^|]+\s\|/);
-  if (tableStart > 20) {
-    text = `${text.slice(0, tableStart).trimEnd()}…`;
-  } else if (text.includes('|')) {
-    text = text
-      .replace(/\|[-:\s|]+\|/g, ' ')
-      .replace(/\s*\|\s*/g, ' · ')
-      .replace(/^·\s*|\s*·$/g, '');
-  }
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  return collapsed || null;
 }
 
 function timeBucketLabel(iso: string): string {
@@ -290,7 +271,7 @@ export function Sidebar({
   // Online workbench-capable gateways available for the top node scope switcher.
   const workbenchGateways = useMemo(() => {
     return gateways
-      .filter((g) => g.online && g.workbench_available !== false && !isLightNode(g))
+      .filter((g) => isOnlineWorkbenchGateway(g))
       .sort((a, b) => {
         if (a.is_local !== b.is_local) return a.is_local ? -1 : 1;
         return a.id.localeCompare(b.id);

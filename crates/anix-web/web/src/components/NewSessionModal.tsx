@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Folder, Loader2, Search, X } from 'lucide-react';
 import { fetchExternalSessions } from '../api';
-import { KNOWN_ACP_PROFILES, type KnownAcpProfileId } from '../lib/acpProfiles';
+import {
+  KNOWN_ACP_PROFILES,
+  formatAcpSessionTitle,
+  getAcpModelOptions,
+  type KnownAcpProfileId,
+} from '../lib/acpProfiles';
 import { fmtRelativeTime, shortPath } from '../lib/format';
 import type {
   ApprovalPolicy,
@@ -91,11 +96,7 @@ export function NewSessionModal({
     if (engine === 'native') {
       return (host.known_models ?? []).map((m) => ({ id: m, label: m }));
     }
-    const map = host.acp_models ?? {};
-    const opts =
-      map[engine] ??
-      Object.entries(map).find(([k]) => k.toLowerCase() === engine)?.[1] ??
-      [];
+    const opts = getAcpModelOptions(host, engine);
     return opts.map((o) => ({
       id: o.id,
       label: o.group ? `${o.label} · ${o.group}` : o.label,
@@ -156,7 +157,7 @@ export function NewSessionModal({
         acp_resume_session: ext.id,
         acp_mode: isAgyTurbo ? 'bypassPermissions' : undefined,
         cwd: ext.cwd || undefined,
-        title: `[acp:${ext.acp_profile}] ${ext.title}`,
+        title: formatAcpSessionTitle(ext.title, ext.acp_profile),
         policy: policy === 'turbo' ? 'auto' : policy,
       });
       onClose();

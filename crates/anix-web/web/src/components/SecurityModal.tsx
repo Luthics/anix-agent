@@ -28,6 +28,9 @@ import {
   type WebSessionRecordDto,
 } from '../api';
 
+import { copyTextToClipboard } from '../lib/clipboard';
+import { splitDelimitedList } from '../lib/format';
+
 export type SecurityTab = 'nodes' | 'policy' | 'sessions';
 
 interface SecurityModalProps {
@@ -54,10 +57,7 @@ function toEditable(r: AclRuleDto): EditableRule {
 }
 
 function splitCsv(s: string): string[] {
-  return s
-    .split(',')
-    .map((v) => v.trim())
-    .filter(Boolean);
+  return splitDelimitedList(s);
 }
 
 function fromEditable(e: EditableRule): AclRuleDto {
@@ -194,9 +194,11 @@ export function SecurityModal({
 
   const handleCopyTicket = () => {
     if (!minted?.join_cmd) return;
-    void navigator.clipboard?.writeText(minted.join_cmd);
-    setCopiedCmd(true);
-    window.setTimeout(() => setCopiedCmd(false), 1600);
+    void copyTextToClipboard(minted.join_cmd).then((ok) => {
+      if (!ok) return;
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 1600);
+    });
   };
 
   const handleRevokeNode = async (nodeId: string) => {

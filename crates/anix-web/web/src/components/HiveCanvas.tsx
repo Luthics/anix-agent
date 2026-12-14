@@ -98,7 +98,7 @@ function hexPoints(r: number): string {
   return pts.join(' ');
 }
 
-function isPublicAdvertise(adv?: string | null): boolean {
+export function isPublicAdvertise(adv?: string | null): boolean {
   if (!adv) return false;
   const host = adv.replace(/^[a-z]+:\/\//i, '').split(':')[0];
   if (!host || host === 'localhost') return false;
@@ -117,7 +117,7 @@ function isPublicAdvertise(adv?: string | null): boolean {
   return /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes('.');
 }
 
-function computeAutoLayout(mesh: GlobalMeshView, w: number, h: number): Record<string, Point> {
+export function computeAutoLayout(mesh: GlobalMeshView, w: number, h: number): Record<string, Point> {
   const cx = w / 2;
   const cy = h / 2;
   const next: Record<string, Point> = {};
@@ -192,7 +192,7 @@ function computeAutoLayout(mesh: GlobalMeshView, w: number, h: number): Record<s
   return next;
 }
 
-function isMeasuredLatency(edge: GlobalMeshEdge | undefined): boolean {
+export function isMeasuredLatency(edge: GlobalMeshEdge | undefined): boolean {
   if (!edge) return false;
   if (edge.ewma_latency_ms <= 0) return false;
   if (edge.successes > 0) return true;

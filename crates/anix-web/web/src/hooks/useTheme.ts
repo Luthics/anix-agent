@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { readStorageString, writeStorageString } from '../lib/storage';
 
 export type ThemePref = 'system' | 'dark' | 'light';
 
@@ -9,7 +10,7 @@ function resolveTheme(pref: ThemePref): 'dark' | 'light' {
 
 export function useTheme() {
   const [pref, setPrefState] = useState<ThemePref>(() => {
-    const saved = localStorage.getItem('anix.theme');
+    const saved = readStorageString('anix.theme');
     if (saved === 'dark' || saved === 'light' || saved === 'system') return saved;
     return 'system';
   });
@@ -35,7 +36,7 @@ export function useTheme() {
   }, [pref]);
 
   const setPref = useCallback((next: ThemePref) => {
-    localStorage.setItem('anix.theme', next);
+    writeStorageString('anix.theme', next);
     setPrefState(next);
   }, []);
 

@@ -8,8 +8,10 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { fetchNodeUsageStats } from '../api';
+import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { fmtRelativeTime } from '../lib/format';
-import { isLightNode } from '../lib/lightNode';
+import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import type {
   DailyUsagePointDto,
   GlobalMeshNode,
@@ -76,14 +78,7 @@ const SERIES_PALETTE = [
   '#64748b',
 ];
 
-const BACKEND_LABELS: Record<string, string> = {
-  agy: 'Antigravity',
-  codex: 'Codex',
-  claude: 'Claude Code',
-  dsh: 'DeepSeek Harness',
-  anix: 'Native Anix',
-  gemini: 'Gemini CLI',
-};
+const BACKEND_LABELS: Record<string, string> = BACKEND_DISPLAY_LABELS;
 
 function emptyBucket(): UsageBucketDto {
   return {
@@ -152,7 +147,7 @@ function colorForSeries(key: string, idx: number, groupBy: GroupByKey): string {
   return SERIES_PALETTE[idx % SERIES_PALETTE.length];
 }
 
-function computeStreaks(dates: Set<string>): { current: number; longest: number } {
+export function computeStreaks(dates: Set<string>): { current: number; longest: number } {
   if (dates.size === 0) return { current: 0, longest: 0 };
   const days = Array.from(dates)
     .map((d) => Math.floor(Date.parse(`${d}T00:00:00Z`) / 86_400_000))
@@ -194,7 +189,7 @@ function buildUtcDateList(days: number): string[] {
   return out;
 }
 
-function niceAxisCeiling(rawMax: number): number {
+export function niceAxisCeiling(rawMax: number): number {
   if (!Number.isFinite(rawMax) || rawMax <= 0) return 0;
   const exp = Math.pow(10, Math.floor(Math.log10(rawMax)));
   const frac = rawMax / exp;
@@ -252,8 +247,7 @@ export function UsageDashboard({
     });
     for (const g of gateways) {
       if (seen.has(g.id)) continue;
-      if (isLightNode(g)) continue;
-      if (!g.online) continue;
+      if (!isOnlineWorkbenchGateway(g)) continue;
       seen.add(g.id);
       list.push({
         nodeId: g.id,
@@ -777,9 +771,11 @@ export function UsageDashboard({
   );
 
   const handleCopyRestart = useCallback(() => {
-    void navigator.clipboard?.writeText('anix-agent daemon restart');
-    setCopiedRestart(true);
-    window.setTimeout(() => setCopiedRestart(false), 1800);
+    void copyTextToClipboard('anix-agent daemon restart').then((ok) => {
+      if (!ok) return;
+      setCopiedRestart(true);
+      window.setTimeout(() => setCopiedRestart(false), 1800);
+    });
   }, []);
 
   const yMax = chartMetric === 'spend' ? trendChart.maxSpend : trendChart.maxTokens;

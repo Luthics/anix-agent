@@ -24,7 +24,8 @@ import {
   X,
 } from 'lucide-react';
 import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
-import { fmtCost, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
+import { getAcpModelOptions } from '../lib/acpProfiles';
+import { fmtCost, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
 import { PlanChecklist, summarizePlanSteps } from './PlanChecklist';
 import {
   INITIAL_PLAN_DRAWER_STATE,
@@ -296,16 +297,10 @@ export function Composer({
   // Strictly capability-driven model catalog: never leak native models into ACP sessions!
   // For cold/dormant ACP sessions whose worker has not booted yet, fall back to cached
   // per-profile options discovered from previous handshakes on this host.
-  const cachedAcpOptions = useMemo(() => {
-    if (!isAcp || !acpProfile || !host?.acp_models) return [];
-    const exact = host.acp_models[acpProfile];
-    if (exact && exact.length > 0) return exact;
-    const lower = acpProfile.toLowerCase();
-    for (const [k, v] of Object.entries(host.acp_models)) {
-      if (k.toLowerCase() === lower && v.length > 0) return v;
-    }
-    return [];
-  }, [isAcp, acpProfile, host?.acp_models]);
+  const cachedAcpOptions = useMemo(
+    () => (isAcp ? getAcpModelOptions(host, acpProfile) : []),
+    [isAcp, acpProfile, host],
+  );
 
   const selectableModels = useMemo(() => {
     if (!snapshot) return [];
@@ -791,11 +786,7 @@ export function Composer({
   };
 
   const activeCwd = snapshot?.cwd || host?.cwd || '';
-  const folderName = useMemo(() => {
-    if (!activeCwd) return 'Workspace';
-    const parts = activeCwd.replace(/\/+$/, '').split('/').filter(Boolean);
-    return parts[parts.length - 1] || activeCwd;
-  }, [activeCwd]);
+  const folderName = useMemo(() => folderBaseName(activeCwd, 'Workspace'), [activeCwd]);
 
   const localGw = gateways.find((g) => g.is_local);
   const activeDeviceLabel = activeNodeId ? activeNodeId : '此计算机';
@@ -1159,8 +1150,7 @@ export function Composer({
                 <div className="anix-menu-list" style={{ maxHeight: 190 }}>
                   {recentDirs.map((dir) => {
                     const active = dir === activeCwd;
-                    const parts = dir.replace(/\/+$/, '').split('/').filter(Boolean);
-                    const base = parts[parts.length - 1] || dir;
+                    const base = folderBaseName(dir, dir);
                     return (
                       <button
                         key={dir}

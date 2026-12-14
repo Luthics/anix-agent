@@ -33,7 +33,7 @@ export interface ToastMessage {
 
 export type WsStatus = 'connecting' | 'connected' | 'reconnecting';
 
-function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): TimelineItem[] {
+export function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): TimelineItem[] {
   if (patches.length === 0) return items;
   let next = items.slice();
   const idxById = new Map<string, number>();
@@ -174,7 +174,7 @@ function snapshotCacheKey(nodeId: string | null, sessionId: string): string {
   return `${nodeId ?? '__local__'}:${sessionId}`;
 }
 
-async function decodeWsMessageData(data: unknown): Promise<string | null> {
+export async function decodeWsMessageData(data: unknown): Promise<string | null> {
   if (typeof data === 'string') return data;
   if (!SUPPORTS_WS_GZIP) return null;
   try {
@@ -199,7 +199,7 @@ async function decodeWsMessageData(data: unknown): Promise<string | null> {
 }
 
 /** Preserve already-hydrated full `tool_call` / `reasoning` items across slim reconnect snapshots. */
-function preserveHydratedItems(
+export function preserveHydratedItems(
   prevItems: TimelineItem[] | undefined,
   nextItems: TimelineItem[],
 ): TimelineItem[] {

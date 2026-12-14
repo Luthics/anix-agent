@@ -169,23 +169,22 @@ export async function pollDevicePairing(
   return (await res.json()) as { status: 'pending' | 'approved' | 'denied' | 'expired' };
 }
 
-async function requestJson<T>(
+async function fetchWithTimeout(
   url: string,
   init?: RequestInit & { timeoutMs?: number },
-): Promise<T> {
+): Promise<Response> {
   const timeoutMs = init?.timeoutMs ?? 25_000;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   let timedOut = false;
-  let timer: number | null = null;
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
   if (controller && timeoutMs > 0 && !init?.signal) {
-    timer = window.setTimeout(() => {
+    timer = globalThis.setTimeout(() => {
       timedOut = true;
       controller.abort();
     }, timeoutMs);
   }
-  let res: Response;
   try {
-    res = await fetch(url, {
+    return await fetch(url, {
       ...init,
       signal: init?.signal ?? controller?.signal,
       credentials: 'same-origin',
@@ -197,22 +196,33 @@ async function requestJson<T>(
     const msg = err instanceof Error ? err.message : 'Network error';
     throw new ApiError(msg, 0);
   } finally {
-    if (timer !== null) window.clearTimeout(timer);
+    if (timer !== null) globalThis.clearTimeout(timer);
   }
-  if (!res.ok) {
-    let msg = `${res.status} ${res.statusText}`;
-    let authMode: string | undefined;
-    const rawText = await res.text().catch(() => '');
-    if (rawText) {
-      try {
-        const body = JSON.parse(rawText) as { error?: string; auth_mode?: string };
-        msg = body.error || rawText.trim();
-        authMode = body.auth_mode;
-      } catch {
-        msg = rawText.trim();
-      }
+}
+
+async function parseApiErrorResponse(res: Response): Promise<ApiError> {
+  let msg = `${res.status} ${res.statusText}`;
+  let authMode: string | undefined;
+  const rawText = await res.text().catch(() => '');
+  if (rawText) {
+    try {
+      const body = JSON.parse(rawText) as { error?: string; auth_mode?: string };
+      msg = body.error || rawText.trim();
+      authMode = body.auth_mode;
+    } catch {
+      msg = rawText.trim();
     }
-    throw new ApiError(msg, res.status, authMode);
+  }
+  return new ApiError(msg, res.status, authMode);
+}
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const res = await fetchWithTimeout(url, init);
+  if (!res.ok) {
+    throw await parseApiErrorResponse(res);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -277,6 +287,10 @@ export function fetchHost(nodeId: string | null = activeApiNodeId): Promise<Host
 
 const sessionsEtagCache = new Map<string, { etag: string; data: SessionListItem[] }>();
 
+export function clearSessionsEtagCache(): void {
+  sessionsEtagCache.clear();
+}
+
 export async function fetchSessions(
   nodeId: string | null = activeApiNodeId,
   opts?: { includeArchived?: boolean },
@@ -290,48 +304,12 @@ export async function fetchSessions(
     headers['If-None-Match'] = cached.etag;
   }
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timedOut = false;
-  let timer: number | null = null;
-  if (controller) {
-    timer = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 25_000);
-  }
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      headers,
-      signal: controller?.signal,
-      credentials: 'same-origin',
-    });
-  } catch (err) {
-    if (timedOut) {
-      throw new ApiError('Request timed out (slow or unreachable network)', 408);
-    }
-    throw new ApiError(err instanceof Error ? err.message : 'Network error', 0);
-  } finally {
-    if (timer !== null) window.clearTimeout(timer);
-  }
-
+  const res = await fetchWithTimeout(url, { headers });
   if (res.status === 304 && cached) {
     return cached.data;
   }
   if (!res.ok) {
-    let msg = `${res.status} ${res.statusText}`;
-    let authMode: string | undefined;
-    const rawText = await res.text().catch(() => '');
-    if (rawText) {
-      try {
-        const body = JSON.parse(rawText) as { error?: string; auth_mode?: string };
-        msg = body.error || rawText.trim();
-        authMode = body.auth_mode;
-      } catch {
-        msg = rawText.trim();
-      }
-    }
-    throw new ApiError(msg, res.status, authMode);
+    throw await parseApiErrorResponse(res);
   }
   const data = (await res.json()) as SessionListItem[];
   const etag = res.headers.get('etag');

@@ -27,6 +27,8 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useClusterSessions } from './hooks/useClusterSessions';
+import { formatAcpSessionTitle } from './lib/acpProfiles';
+import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
 import {
   COMPACT_MODE_PATCH,
@@ -40,7 +42,7 @@ import { useTheme } from './hooks/useTheme';
 import { useWorkbench } from './hooks/useWorkbench';
 import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
 import { hasDeviceTools } from './lib/deviceTools';
-import { isLightNode } from './lib/lightNode';
+import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
 import type { GlobalMeshNode } from './types';
 
@@ -246,9 +248,7 @@ export function App() {
   // preventing the sidebar from getting bricked empty with no visible scope dropdown.
   useEffect(() => {
     if (sidebarNodeScope === '__all__') return;
-    const onlineWb = hiveMesh.gateways.filter(
-      (g) => g.online && g.workbench_available !== false && !isLightNode(g),
-    );
+    const onlineWb = hiveMesh.gateways.filter((g) => isOnlineWorkbenchGateway(g));
     if (onlineWb.length === 0) return;
     const scopeStillOnline = onlineWb.some((g) => g.id === sidebarNodeScope);
     if (!scopeStillOnline && sidebarNodeScope !== activeNodeId) {
@@ -894,7 +894,7 @@ export function App() {
           sendCommand({
             type: 'rename_session',
             session_id: snapshot.session_id,
-            title: acpProf ? `[acp:${acpProf}] ${rest}` : rest,
+            title: formatAcpSessionTitle(rest, acpProf),
           });
           return true;
         }
@@ -903,8 +903,11 @@ export function App() {
             .reverse()
             .find((it) => it.kind === 'assistant_message');
           if (lastAssistant && lastAssistant.kind === 'assistant_message') {
-            void navigator.clipboard.writeText(lastAssistant.text).then(() => {
-              pushToast('Copied last reply to clipboard', 'info');
+            void copyTextToClipboard(lastAssistant.text).then((ok) => {
+              pushToast(
+                ok ? 'Copied last reply to clipboard' : 'Clipboard copy failed',
+                ok ? 'info' : 'error',
+              );
             });
           } else {
             pushToast('No assistant reply to copy yet', 'error');
