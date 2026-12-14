@@ -2067,7 +2067,7 @@ impl Workbench {
             let dir = self.session().session_dir.clone();
             let meta = self.session().meta.clone();
             self.host.store.materialize_session(&dir, &meta)?;
-            self.session_mut().persisted = true;
+            self.session_mut().mark_persisted();
         }
         let needs_spawn = self
             .session()
@@ -2089,7 +2089,7 @@ impl Workbench {
             let dir = self.session().session_dir.clone();
             let meta = self.session().meta.clone();
             self.host.store.materialize_session(&dir, &meta)?;
-            self.session_mut().persisted = true;
+            self.session_mut().mark_persisted();
         }
         if let Some(mut old) = self.session_mut().workers.remove("main") {
             old.handle.stop(crate::platform::StopSignal::Terminate);

@@ -715,6 +715,16 @@ impl SessionRuntime {
         self.last_accessed_at = now;
     }
 
+    /// Mark an unpersisted draft session as materialized on disk and attach its ACP `timeline.jsonl`
+    /// journal so the very first turn and all subsequent turns persist immediately.
+    pub fn mark_persisted(&mut self) {
+        self.persisted = true;
+        if self.meta.acp_profile.is_some() {
+            let journal_path = self.session_dir.join(TIMELINE_JOURNAL_FILE);
+            self.timeline.attach_journal(journal_path);
+        }
+    }
+
     pub fn take_meta_dirty(&mut self) -> bool {
         std::mem::take(&mut self.meta_dirty)
     }

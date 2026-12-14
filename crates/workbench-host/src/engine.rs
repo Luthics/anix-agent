@@ -4680,7 +4680,7 @@ fn ensure_main_worker_ready_locked(guard: &mut EngineInner, session_id: &str) ->
             (s.session_dir.clone(), s.meta.clone())
         };
         guard.host.store.materialize_session(&dir, &meta)?;
-        guard.host.session_mut(session_id).unwrap().persisted = true;
+        guard.host.session_mut(session_id).unwrap().mark_persisted();
     }
     let (needs_spawn, needs_pool_respawn) = {
         let sess = guard.host.session(session_id).unwrap();
