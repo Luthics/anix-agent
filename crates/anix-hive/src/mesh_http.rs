@@ -1602,23 +1602,83 @@ pub(crate) async fn connect_local_workbench(
 }
 
 pub(crate) fn append_internal_token_query(path_and_query: &str, token: Option<&str>) -> String {
-    let Some(tok) = token else {
-        return path_and_query.to_owned();
+    workbench_proto::replace_query_param(path_and_query, "token", token)
+}
+
+/// Forward an already-authorized HTTP request to this node's local `anix-agent daemon` internal
+/// workbench socket, stripping hop-by-hop/auth headers and stamping `x-anix-verified-caller`.
+pub(crate) async fn forward_to_local_workbench(
+    web_sock: &std::path::Path,
+    method: axum::http::Method,
+    path_and_query: &str,
+    src_headers: Vec<(HeaderName, HeaderValue)>,
+    verified_caller_id: &str,
+    body: Body,
+) -> Result<hyper::Response<hyper::body::Incoming>, (StatusCode, String)> {
+    let (stream, upstream_token) = connect_local_workbench(web_sock).await.map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("local workbench socket unavailable: {err}"),
+        )
+    })?;
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench handshake failed: {err}"),
+            )
+        })?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let normalized_pq = if path_and_query.starts_with('/') {
+        path_and_query.to_owned()
+    } else {
+        format!("/{path_and_query}")
     };
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    let mut kept: Vec<&str> = query
-        .map(|q| {
-            q.split('&')
-                .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
-                .collect()
-        })
-        .unwrap_or_default();
-    let tok_pair = format!("token={tok}");
-    kept.push(&tok_pair);
-    format!("{path}?{}", kept.join("&"))
+    let authed_pq = append_internal_token_query(&normalized_pq, upstream_token.as_deref());
+    let upstream_uri = authed_pq
+        .parse::<Uri>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid workbench path".to_owned()))?;
+
+    let mut out_req = hyper::Request::builder().method(method).uri(upstream_uri);
+    if let Some(hdrs) = out_req.headers_mut() {
+        for (name, val) in src_headers {
+            if !is_hop_by_hop_header(&name)
+                && name != header::HOST
+                && name != header::AUTHORIZATION
+                && name.as_str() != "x-hive-token"
+                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+            {
+                hdrs.append(name, val);
+            }
+        }
+        if let Ok(val) = HeaderValue::from_str(verified_caller_id) {
+            hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
+        }
+        if let Some(ref tok) = upstream_token
+            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
+        {
+            hdrs.insert(header::AUTHORIZATION, val);
+        }
+        hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    let out_req = out_req.body(body).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy build failed".to_owned(),
+        )
+    })?;
+    sender.send_request(out_req).await.map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("local workbench request failed: {err}"),
+        )
+    })
 }
 
 async fn handle_workbench_http(
@@ -1648,89 +1708,39 @@ async fn handle_workbench_http(
         )
             .into_response();
     };
-    let (stream, upstream_token) = match connect_local_workbench(&web_sock).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("local workbench socket unavailable: {err}"),
-            )
-                .into_response();
-        }
-    };
-    let io = hyper_util::rt::TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("local workbench handshake failed: {err}"),
-            )
-                .into_response();
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
     let verified_caller_id = caller_ext
         .as_ref()
         .map(|c| c.display_id().to_owned())
         .unwrap_or_else(|| "local:admin".to_owned());
     let (parts, body) = req.into_parts();
-    let clean_rest = rest.trim_start_matches('/');
     let path_and_query = match parts.uri.query() {
         Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
         _ => format!("/{clean_rest}"),
     };
-    let authed_pq = append_internal_token_query(&path_and_query, upstream_token.as_deref());
-    let Ok(upstream_uri) = authed_pq.parse::<Uri>() else {
-        return (StatusCode::BAD_REQUEST, "invalid workbench path").into_response();
-    };
-
-    let mut out_req = hyper::Request::builder()
-        .method(parts.method)
-        .uri(upstream_uri);
-    if let Some(hdrs) = out_req.headers_mut() {
-        for (name, val) in &parts.headers {
-            if !is_hop_by_hop_header(name)
-                && name != header::HOST
-                && name != header::AUTHORIZATION
-                && name.as_str() != "x-hive-token"
-                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
-            {
-                hdrs.append(name.clone(), val.clone());
-            }
-        }
-        if let Ok(val) = HeaderValue::from_str(&verified_caller_id) {
-            hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
-        }
-        if let Some(ref tok) = upstream_token
-            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
-        {
-            hdrs.insert(header::AUTHORIZATION, val);
-        }
-        hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
-        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    }
-    let Ok(out_req) = out_req.body(body) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed").into_response();
-    };
-    let upstream_resp = match sender.send_request(out_req).await {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("local workbench request failed: {err}"),
-            )
-                .into_response();
-        }
-    };
-    let (mut resp_parts, resp_body) = upstream_resp.into_parts();
-    resp_parts
+    let src_headers: Vec<(HeaderName, HeaderValue)> = parts
         .headers
-        .retain(|name, _| !is_hop_by_hop_header(name));
-    Response::from_parts(resp_parts, Body::new(resp_body))
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    match forward_to_local_workbench(
+        &web_sock,
+        parts.method,
+        &path_and_query,
+        src_headers,
+        &verified_caller_id,
+        body,
+    )
+    .await
+    {
+        Ok(upstream_resp) => {
+            let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+            resp_parts
+                .headers
+                .retain(|name, _| !is_hop_by_hop_header(name));
+            Response::from_parts(resp_parts, Body::new(resp_body))
+        }
+        Err((status, msg)) => (status, msg).into_response(),
+    }
 }
 
 async fn handle_workbench_ws(
@@ -2216,6 +2226,51 @@ pub fn post_json_with_pq(
     one_shot.request_json(&host_port, "POST", path, body, cfg, timeout)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn post_typed_json_pq_ok<T: Serialize + ?Sized>(
+    endpoint: &str,
+    path: &str,
+    token: Option<&str>,
+    pq_cfg: Option<&PqServerConfig>,
+    pq_pool: Option<&PqClientPool>,
+    body: &T,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<(), String> {
+    let payload =
+        serde_json::to_vec(body).map_err(|e| format!("failed encoding {label} JSON: {e}"))?;
+    let (status, resp_body) =
+        post_json_with_pq(endpoint, path, token, pq_cfg, pq_pool, &payload, timeout_ms)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label} to `{endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ))
+    }
+}
+
+fn post_typed_json_expect<Req: Serialize, Resp: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    path: &str,
+    req: &Req,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<Resp, String> {
+    let payload =
+        serde_json::to_vec(req).map_err(|e| format!("failed encoding {label} JSON: {e}"))?;
+    let (status, resp_body) = post_json(endpoint, path, None, &payload, timeout_ms)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "{label} with `{endpoint}` failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ));
+    }
+    serde_json::from_slice::<Resp>(&resp_body)
+        .map_err(|e| format!("invalid {label} response from `{endpoint}`: {e}"))
+}
+
 /// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope` (PQ-aware).
 pub fn send_remote_envelope_pq(
     endpoint: &str,
@@ -2225,25 +2280,16 @@ pub fn send_remote_envelope_pq(
     envelope: &MaildirEnvelope,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let payload =
-        serde_json::to_vec(envelope).map_err(|e| format!("failed encoding envelope JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
+    post_typed_json_pq_ok(
         endpoint,
         "/v1/envelope",
         token,
         pq_cfg,
         pq_pool,
-        &payload,
+        envelope,
         timeout_ms,
-    )?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "remote gateway `{endpoint}` rejected envelope (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+        "envelope delivery",
+    )
 }
 
 /// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope`.
@@ -2265,25 +2311,16 @@ pub fn send_remote_reply_pq(
     reply: &MaildirEnvelope,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let payload =
-        serde_json::to_vec(reply).map_err(|e| format!("failed encoding reply JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
+    post_typed_json_pq_ok(
         endpoint,
         "/v1/reply",
         token,
         pq_cfg,
         pq_pool,
-        &payload,
+        reply,
         timeout_ms,
-    )?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "remote gateway `{endpoint}` rejected reply (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+        "reply delivery",
+    )
 }
 
 /// Deliver a correlated reply back to a remote Hive gateway via `POST /v1/reply`.
@@ -2353,17 +2390,7 @@ pub fn enroll_with_seed(
     req: &EnrollRequest,
     timeout_ms: u64,
 ) -> Result<hive_auth::EnrollResponse, String> {
-    let payload =
-        serde_json::to_vec(req).map_err(|e| format!("failed encoding EnrollRequest JSON: {e}"))?;
-    let (status, resp_body) = post_json(seed_endpoint, "/v1/enroll", None, &payload, timeout_ms)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "enrollment with `{seed_endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ));
-    }
-    serde_json::from_slice::<hive_auth::EnrollResponse>(&resp_body)
-        .map_err(|e| format!("invalid EnrollResponse from `{seed_endpoint}`: {e}"))
+    post_typed_json_expect(seed_endpoint, "/v1/enroll", req, timeout_ms, "enrollment")
 }
 
 /// Send an encrypted `EnrollRequest` through a Blind-E2E Relay Hub (`POST /v1/relay/enroll/{node_id}`)
@@ -2374,18 +2401,8 @@ pub fn enroll_via_relay(
     req: &EnrollRequest,
     timeout_ms: u64,
 ) -> Result<hive_auth::EnrollResponse, String> {
-    let payload =
-        serde_json::to_vec(req).map_err(|e| format!("failed encoding EnrollRequest JSON: {e}"))?;
     let path = format!("/v1/relay/enroll/{issuer_node_id}");
-    let (status, resp_body) = post_json(relay_url, &path, None, &payload, timeout_ms)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "relay enrollment via `{relay_url}` -> `{issuer_node_id}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ));
-    }
-    serde_json::from_slice::<hive_auth::EnrollResponse>(&resp_body)
-        .map_err(|e| format!("invalid EnrollResponse from relay `{relay_url}`: {e}"))
+    post_typed_json_expect(relay_url, &path, req, timeout_ms, "relay enrollment")
 }
 
 /// Push signed `SignedTrustRing` transitions to a peer (`POST /v1/trust`) over `APQT/1`.
@@ -2395,25 +2412,16 @@ pub fn push_trust_to_peer(
     pq_pool: Option<&PqClientPool>,
     updates: &[SignedTrustRing],
 ) -> Result<(), String> {
-    let payload = serde_json::to_vec(updates)
-        .map_err(|e| format!("failed encoding SignedTrustRing JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
+    post_typed_json_pq_ok(
         peer_endpoint,
         "/v1/trust",
         None,
         Some(pq_cfg),
         pq_pool,
-        &payload,
+        updates,
         5_000,
-    )?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "TrustRing push to `{peer_endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+        "TrustRing push",
+    )
 }
 
 /// Push a signed `SignedCrl` revocation update to a peer (`POST /v1/crl`) over `APQT/1`.
@@ -2423,24 +2431,16 @@ pub fn push_crl_to_peer(
     pq_pool: Option<&PqClientPool>,
     crl: &SignedCrl,
 ) -> Result<(), String> {
-    let payload = serde_json::to_vec(crl).map_err(|e| format!("failed encoding CRL JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
+    post_typed_json_pq_ok(
         peer_endpoint,
         "/v1/crl",
         None,
         Some(pq_cfg),
         pq_pool,
-        &payload,
+        crl,
         5_000,
-    )?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "CRL push to `{peer_endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+        "CRL push",
+    )
 }
 
 /// Push a CA-signed cluster `SignedPolicy` update to a peer (`POST /v1/policy`) over `APQT/1`.
@@ -2450,25 +2450,16 @@ pub fn push_policy_to_peer(
     pq_pool: Option<&PqClientPool>,
     policy: &SignedPolicy,
 ) -> Result<(), String> {
-    let payload = serde_json::to_vec(policy)
-        .map_err(|e| format!("failed encoding SignedPolicy JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
+    post_typed_json_pq_ok(
         peer_endpoint,
         "/v1/policy",
         None,
         Some(pq_cfg),
         pq_pool,
-        &payload,
+        policy,
         5_000,
-    )?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "policy push to `{peer_endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
+        "policy push",
+    )
 }
 
 /// Generate a ready-to-paste Markdown join guide for Windows/macOS/Linux peers.

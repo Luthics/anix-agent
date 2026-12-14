@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -32,7 +32,7 @@ use hive_auth::{
     SignedTrustRing, VerifiedCaller, ct_eq,
 };
 use hive_router::{Endpoint, MaildirEnvelope, PeerCard};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -2259,77 +2259,33 @@ async fn handle_incoming_tunnel_http(
         send_err(404, "workbench bridge not enabled on this node".into());
         return;
     };
-    let (stream, upstream_token) = match connect_local_workbench(&web_sock).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            send_err(502, format!("local workbench socket unavailable: {err}"));
-            return;
-        }
-    };
-    let io = hyper_util::rt::TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            send_err(502, format!("local workbench handshake failed: {err}"));
-            return;
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let normalized_pq = if path_and_query.starts_with('/') {
-        path_and_query
-    } else {
-        format!("/{path_and_query}")
-    };
-    let authed_pq = append_internal_token_query(&normalized_pq, upstream_token.as_deref());
-    let Ok(upstream_uri) = authed_pq.parse::<Uri>() else {
-        send_err(400, "invalid workbench path".into());
-        return;
-    };
     let Ok(http_method) = Method::from_bytes(method.as_bytes()) else {
         send_err(400, "invalid HTTP method".into());
         return;
     };
     let body_bytes = BASE64_STD.decode(&body_b64).unwrap_or_default();
-
-    let mut builder = hyper::Request::builder()
-        .method(http_method)
-        .uri(upstream_uri);
-    if let Some(hdrs) = builder.headers_mut() {
-        for (k, v) in headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) && !is_hop_by_hop_header(&hn)
-                && hn != header::HOST
-                && hn != header::AUTHORIZATION
-                && hn.as_str() != "x-hive-token"
-                && !hn.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
-            {
-                hdrs.append(hn, hv);
-            }
-        }
-        if let Ok(hv) = HeaderValue::from_str(caller.display_id()) {
-            hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), hv);
-        }
-        if let Some(ref tok) = upstream_token
-            && let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}"))
-        {
-            hdrs.insert(header::AUTHORIZATION, hv);
-        }
-        hdrs.insert(header::HOST, HeaderValue::from_static("localhost"));
-        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    }
-    let Ok(out_req) = builder.body(Full::new(Bytes::from(body_bytes))) else {
-        send_err(500, "failed building local workbench request".into());
-        return;
-    };
-    let upstream_resp = match sender.send_request(out_req).await {
+    let src_headers: Vec<(HeaderName, HeaderValue)> = headers
+        .into_iter()
+        .filter_map(|(k, v)| {
+            Some((
+                HeaderName::from_bytes(k.as_bytes()).ok()?,
+                HeaderValue::from_str(&v).ok()?,
+            ))
+        })
+        .collect();
+    let upstream_resp = match crate::mesh_http::forward_to_local_workbench(
+        &web_sock,
+        http_method,
+        &path_and_query,
+        src_headers,
+        caller.display_id(),
+        axum::body::Body::from(body_bytes),
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(err) => {
-            send_err(502, format!("local workbench request failed: {err}"));
+        Err((status, msg)) => {
+            send_err(status.as_u16(), msg);
             return;
         }
     };

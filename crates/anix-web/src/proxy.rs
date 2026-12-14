@@ -215,24 +215,7 @@ async fn proxy_ui_asset(
 }
 
 fn append_upstream_token_query(path_and_query: &str, upstream_token: Option<&str>) -> String {
-    let Some(tok) = upstream_token else {
-        return path_and_query.to_owned();
-    };
-    // Strip any outer proxy `token=` param so the upstream router sees the internal token.
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    let mut kept: Vec<&str> = query
-        .map(|q| {
-            q.split('&')
-                .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
-                .collect()
-        })
-        .unwrap_or_default();
-    let tok_pair = format!("token={tok}");
-    kept.push(&tok_pair);
-    format!("{path}?{}", kept.join("&"))
+    workbench_proto::replace_query_param(path_and_query, "token", upstream_token)
 }
 
 async fn ws_proxy_handler(

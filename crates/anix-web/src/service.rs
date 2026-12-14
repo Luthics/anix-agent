@@ -20,18 +20,46 @@ use serde::{Deserialize, Serialize};
 use workbench_core::hostclient::HostClient;
 use workbench_core::platform::{StopSignal, pid_is_alive, signal_pid};
 
-#[cfg(target_os = "macos")]
-const LAUNCHD_LABEL: &str = "dev.anix.agent";
-#[cfg(target_os = "macos")]
-const LAUNCHD_WEB_LABEL: &str = "dev.anix.agent.web";
+#[allow(dead_code)]
+struct OsServiceTarget {
+    launchd_label: &'static str,
+    systemd_user_unit: &'static str,
+    systemd_system_candidates: &'static [&'static str],
+    windows_task: &'static str,
+    vbs_filename: &'static str,
+    description: &'static str,
+    systemd_deps: &'static str,
+    label_kind: &'static str,
+    unix_mode_0600: bool,
+    restart_via_kickstart: bool,
+}
 
-#[cfg(target_os = "linux")]
-const SYSTEMD_UNIT: &str = "anix-agent.service";
-#[cfg(target_os = "linux")]
-const SYSTEMD_SYSTEM_DAEMON_CANDIDATES: &[&str] =
-    &["anix-agent-daemon.service", "anix-agent.service"];
-#[cfg(target_os = "linux")]
-const SYSTEMD_WEB_UNIT: &str = "anix-agent-web.service";
+const DAEMON_TARGET: OsServiceTarget = OsServiceTarget {
+    launchd_label: "dev.anix.agent",
+    systemd_user_unit: "anix-agent.service",
+    systemd_system_candidates: &["anix-agent-daemon.service", "anix-agent.service"],
+    windows_task: "AnixAgentDaemon",
+    vbs_filename: "launch-daemon.vbs",
+    description: "Anix Agent Unified Daemon (Workbench + Embedded Hive Mesh)",
+    systemd_deps: "network-online.target",
+    label_kind: "daemon",
+    unix_mode_0600: false,
+    restart_via_kickstart: true,
+};
+
+const WEB_TARGET: OsServiceTarget = OsServiceTarget {
+    launchd_label: "dev.anix.agent.web",
+    systemd_user_unit: "anix-agent-web.service",
+    systemd_system_candidates: &["anix-agent-web.service"],
+    windows_task: "AnixAgentWeb",
+    vbs_filename: "launch-web.vbs",
+    description: "Anix Agent WebUI Proxy Gateway",
+    systemd_deps: "network-online.target anix-agent.service",
+    label_kind: "web",
+    unix_mode_0600: true,
+    restart_via_kickstart: false,
+};
+
 #[cfg(target_os = "linux")]
 const SYSTEMD_SYSTEM_BACKEND: &str = "systemd (system)";
 
@@ -88,11 +116,6 @@ pub fn redirect_service_stdio_to_log(log_path: &Path) {
     }
 }
 
-#[cfg(target_os = "windows")]
-const WINDOWS_TASK: &str = "AnixAgentDaemon";
-#[cfg(target_os = "windows")]
-const WINDOWS_WEB_TASK: &str = "AnixAgentWeb";
-
 /// Summary of OS login-service registration state.
 #[derive(Debug, Clone)]
 pub struct ServiceInfo {
@@ -101,11 +124,10 @@ pub struct ServiceInfo {
     pub path: Option<PathBuf>,
 }
 
-/// Inspect whether `anix-agent daemon` is currently registered as a user-level OS service.
-pub fn service_info() -> ServiceInfo {
+fn os_service_info_for(target: &OsServiceTarget) -> ServiceInfo {
     #[cfg(target_os = "macos")]
     {
-        let p = macos_plist_path();
+        let p = macos_plist_path_for(target);
         let installed = p.as_ref().is_some_and(|path| path.is_file());
         ServiceInfo {
             installed,
@@ -115,7 +137,7 @@ pub fn service_info() -> ServiceInfo {
     }
     #[cfg(target_os = "linux")]
     {
-        let p = linux_unit_path();
+        let p = linux_unit_path_for(target);
         if p.as_ref().is_some_and(|path| path.is_file()) {
             return ServiceInfo {
                 installed: true,
@@ -123,7 +145,7 @@ pub fn service_info() -> ServiceInfo {
                 path: p,
             };
         }
-        if let Some((_, sys_path)) = linux_system_unit_path(SYSTEMD_SYSTEM_DAEMON_CANDIDATES) {
+        if let Some((_, sys_path)) = linux_system_unit_path(target.systemd_system_candidates) {
             return ServiceInfo {
                 installed: true,
                 backend: SYSTEMD_SYSTEM_BACKEND,
@@ -138,14 +160,14 @@ pub fn service_info() -> ServiceInfo {
     }
     #[cfg(target_os = "windows")]
     {
-        if schtask_exists(WINDOWS_TASK) {
+        if schtask_exists(target.windows_task) {
             return ServiceInfo {
                 installed: true,
                 backend: "Task Scheduler",
                 path: None,
             };
         }
-        let startup = windows_startup_vbs_path(WINDOWS_TASK);
+        let startup = windows_startup_vbs_path(target.windows_task);
         if startup.as_ref().is_some_and(|p| p.is_file()) {
             return ServiceInfo {
                 installed: true,
@@ -161,12 +183,18 @@ pub fn service_info() -> ServiceInfo {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = target;
         ServiceInfo {
             installed: false,
             backend: "unsupported",
             path: None,
         }
     }
+}
+
+/// Inspect whether `anix-agent daemon` is currently registered as a user-level OS service.
+pub fn service_info() -> ServiceInfo {
+    os_service_info_for(&DAEMON_TARGET)
 }
 
 #[cfg(windows)]
@@ -319,43 +347,33 @@ pub fn restart_os_service_if_installed(sock_path: &Path) -> Result<bool, String>
     Ok(true)
 }
 
-/// Install and start the user-level OS login service pointing to the current `anix-agent` binary.
-///
-/// When `cwd` is `Some(dir)`, the OS service starts `anix-agent daemon` with `--cwd <dir>` and
-/// sets its working directory to `dir` so remote sessions default to that workspace.
-pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<ServiceInfo, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate `anix-agent` executable: {e}"))?;
-    let state_dir = sock_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    fs::create_dir_all(&state_dir)
-        .map_err(|e| format!("cannot create state dir `{}`: {e}", state_dir.display()))?;
-
-    // Persist daemon service settings into `<state_dir>/daemon-service.json` so the OS launcher
-    // stays minimal (`anix-agent daemon --service --socket ...`) and never breaks on CLI changes.
-    write_daemon_service_config(
-        sock_path,
-        &DaemonServiceConfig {
-            cwd: cwd.map(Path::to_path_buf),
-        },
-    )?;
-
+fn install_os_service_unit(
+    target: &OsServiceTarget,
+    exe: &Path,
+    cli_args: &[String],
+    cwd: Option<&Path>,
+    log_path: &Path,
+    state_dir: &Path,
+    systemd_quote_args: bool,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let plist_path = macos_plist_path()
+        let _ = (state_dir, systemd_quote_args);
+        let plist_path = macos_plist_path_for(target)
             .ok_or_else(|| "cannot resolve `$HOME/Library/LaunchAgents`".to_owned())?;
         if let Some(parent) = plist_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
         }
-        let log_path = state_dir.join("daemon.log");
         let path_env = std::env::var("PATH")
             .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
-        let plist = render_macos_plist(&exe, sock_path, cwd, &log_path, &path_env);
+        let plist = render_macos_plist_for(target, exe, cli_args, cwd, log_path, &path_env);
         fs::write(&plist_path, plist)
             .map_err(|e| format!("failed writing `{}`: {e}", plist_path.display()))?;
+        if target.unix_mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o600));
+        }
 
         let domain = macos_gui_domain();
         let _ = Command::new("launchctl")
@@ -373,13 +391,13 @@ pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<Servic
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             return Err(format!("`launchctl bootstrap` failed: {stderr}"));
         }
-        wait_for_socket_ready(sock_path, Duration::from_secs(6))?;
-        Ok(service_info())
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     {
-        let unit_path = linux_unit_path()
+        let _ = (log_path, state_dir);
+        let unit_path = linux_unit_path_for(target)
             .ok_or_else(|| "cannot resolve `~/.config/systemd/user`".to_owned())?;
         if let Some(parent) = unit_path.parent() {
             fs::create_dir_all(parent)
@@ -387,30 +405,37 @@ pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<Servic
         }
         let path_env =
             std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-        let unit = render_linux_systemd_unit(&exe, sock_path, cwd, &path_env);
+        let unit = render_linux_systemd_unit_for(
+            target,
+            exe,
+            cli_args,
+            cwd,
+            &path_env,
+            systemd_quote_args,
+        );
         fs::write(&unit_path, unit)
             .map_err(|e| format!("failed writing `{}`: {e}", unit_path.display()))?;
+        if target.unix_mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o600));
+        }
 
         run_cmd("systemctl", &["--user", "daemon-reload"])?;
-        run_cmd("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT])?;
-        wait_for_socket_ready(sock_path, Duration::from_secs(6))?;
-        Ok(service_info())
+        run_cmd(
+            "systemctl",
+            &["--user", "enable", "--now", target.systemd_user_unit],
+        )
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = (log_path, systemd_quote_args);
         let work_dir = cwd
             .map(Path::to_path_buf)
             .or_else(workbench_core::platform::discover_home_dir)
-            .unwrap_or_else(|| state_dir.clone());
-        let args = vec![
-            "daemon".to_owned(),
-            "--service".to_owned(),
-            "--socket".to_owned(),
-            sock_path.display().to_string(),
-        ];
-        let vbs_path = state_dir.join("launch-daemon.vbs");
-        let vbs = build_windows_hidden_launcher_vbs(&exe, &args, &work_dir, None);
+            .unwrap_or_else(|| state_dir.to_path_buf());
+        let vbs_path = state_dir.join(target.vbs_filename);
+        let vbs = build_windows_hidden_launcher_vbs(exe, cli_args, &work_dir, None);
         let vbs_bytes = encode_utf16le_with_bom(&vbs);
         fs::write(&vbs_path, &vbs_bytes)
             .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
@@ -422,7 +447,7 @@ pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<Servic
                 "/SC",
                 "ONLOGON",
                 "/TN",
-                WINDOWS_TASK,
+                target.windows_task,
                 "/TR",
                 &tr,
                 "/F",
@@ -430,14 +455,12 @@ pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<Servic
         )
         .is_ok()
         {
-            if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK) {
+            if let Some(startup) = windows_startup_vbs_path(target.windows_task) {
                 let _ = fs::remove_file(startup);
             }
-            let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK]);
+            let _ = run_cmd("schtasks", &["/Run", "/TN", target.windows_task]);
         } else {
-            // Standard (non-admin) Windows users cannot create `/SC ONLOGON` scheduled tasks;
-            // fall back cleanly to the per-user Startup folder (no administrator rights needed).
-            let startup = windows_startup_vbs_path(WINDOWS_TASK)
+            let startup = windows_startup_vbs_path(target.windows_task)
                 .ok_or_else(|| "cannot resolve Windows Startup folder (`%APPDATA%`)".to_owned())?;
             if let Some(parent) = startup.parent() {
                 fs::create_dir_all(parent)
@@ -447,27 +470,36 @@ pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<Servic
                 .map_err(|e| format!("failed writing `{}`: {e}", startup.display()))?;
             launch_windows_vbs(&startup)?;
         }
-        wait_for_socket_ready(sock_path, Duration::from_secs(12))?;
-        Ok(service_info())
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (exe, state_dir);
+        let _ = (
+            target,
+            exe,
+            cli_args,
+            cwd,
+            log_path,
+            state_dir,
+            systemd_quote_args,
+        );
         Err("OS login service installation is not supported on this platform".into())
     }
 }
 
-/// Stop and uninstall the user-level OS login service.
-pub fn uninstall_os_service() -> Result<bool, String> {
-    let info = service_info();
-    if !info.installed {
+fn uninstall_os_service_unit(
+    target: &OsServiceTarget,
+    state_dir: Option<&Path>,
+) -> Result<bool, String> {
+    if !os_service_info_for(target).installed {
         return Ok(false);
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(plist_path) = macos_plist_path() {
+        let _ = state_dir;
+        if let Some(plist_path) = macos_plist_path_for(target) {
             let domain = macos_gui_domain();
             let _ = Command::new("launchctl")
                 .args(["bootout", &domain])
@@ -482,8 +514,12 @@ pub fn uninstall_os_service() -> Result<bool, String> {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = run_cmd("systemctl", &["--user", "disable", "--now", SYSTEMD_UNIT]);
-        if let Some(unit_path) = linux_unit_path() {
+        let _ = state_dir;
+        let _ = run_cmd(
+            "systemctl",
+            &["--user", "disable", "--now", target.systemd_user_unit],
+        );
+        if let Some(unit_path) = linux_unit_path_for(target) {
             let _ = fs::remove_file(unit_path);
         }
         let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
@@ -492,34 +528,35 @@ pub fn uninstall_os_service() -> Result<bool, String> {
 
     #[cfg(target_os = "windows")]
     {
-        if schtask_exists(WINDOWS_TASK) {
-            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
-            let _ = run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK, "/F"]);
+        if schtask_exists(target.windows_task) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", target.windows_task]);
+            let _ = run_cmd("schtasks", &["/Delete", "/TN", target.windows_task, "/F"]);
         }
-        if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK) {
+        if let Some(startup) = windows_startup_vbs_path(target.windows_task) {
             let _ = fs::remove_file(startup);
         }
-        if let Some(dir) = HostClient::default_socket_path().parent() {
-            let _ = fs::remove_file(dir.join("launch-daemon.vbs"));
+        if let Some(dir) = state_dir {
+            let _ = fs::remove_file(dir.join(target.vbs_filename));
         }
         Ok(true)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = state_dir;
         Ok(false)
     }
 }
 
-fn os_service_start() -> Result<(), String> {
+fn os_service_start_for(target: &OsServiceTarget) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let plist_path =
-            macos_plist_path().ok_or_else(|| "cannot resolve LaunchAgents path".to_owned())?;
+        let plist_path = macos_plist_path_for(target)
+            .ok_or_else(|| "cannot resolve LaunchAgents path".to_owned())?;
         let domain = macos_gui_domain();
-        let target = format!("{domain}/{LAUNCHD_LABEL}");
+        let svc_target = format!("{domain}/{}", target.launchd_label);
         let kick = Command::new("launchctl")
-            .args(["kickstart", &target])
+            .args(["kickstart", &svc_target])
             .output()
             .map_err(|e| format!("failed running `launchctl kickstart`: {e}"))?;
         if kick.status.success() {
@@ -541,35 +578,40 @@ fn os_service_start() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        if linux_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "start", SYSTEMD_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(SYSTEMD_SYSTEM_DAEMON_CANDIDATES) {
+        if linux_unit_path_for(target).is_some_and(|p| p.is_file()) {
+            run_cmd("systemctl", &["--user", "start", target.systemd_user_unit])
+        } else if let Some((unit, _)) = linux_system_unit_path(target.systemd_system_candidates) {
             run_cmd("systemctl", &["start", &unit])
         } else {
-            run_cmd("systemctl", &["--user", "start", SYSTEMD_UNIT])
+            run_cmd("systemctl", &["--user", "start", target.systemd_user_unit])
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if schtask_exists(WINDOWS_TASK) {
-            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
-        } else if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK).filter(|p| p.is_file())
+        if schtask_exists(target.windows_task) {
+            run_cmd("schtasks", &["/Run", "/TN", target.windows_task])
+        } else if let Some(startup) =
+            windows_startup_vbs_path(target.windows_task).filter(|p| p.is_file())
         {
             launch_windows_vbs(&startup)
         } else {
-            Err("Windows daemon login service is not installed".into())
+            Err(format!(
+                "Windows {} login service is not installed",
+                target.label_kind
+            ))
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = target;
         Err("OS service unsupported on this platform".into())
     }
 }
 
-fn os_service_stop() -> Result<(), String> {
+fn os_service_stop_for(target: &OsServiceTarget) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if let Some(plist_path) = macos_plist_path() {
+        if let Some(plist_path) = macos_plist_path_for(target) {
             let domain = macos_gui_domain();
             let _ = Command::new("launchctl")
                 .args(["bootout", &domain])
@@ -582,68 +624,146 @@ fn os_service_stop() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        if linux_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "stop", SYSTEMD_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(SYSTEMD_SYSTEM_DAEMON_CANDIDATES) {
+        if linux_unit_path_for(target).is_some_and(|p| p.is_file()) {
+            run_cmd("systemctl", &["--user", "stop", target.systemd_user_unit])
+        } else if let Some((unit, _)) = linux_system_unit_path(target.systemd_system_candidates) {
             run_cmd("systemctl", &["stop", &unit])
         } else {
-            run_cmd("systemctl", &["--user", "stop", SYSTEMD_UNIT])
+            run_cmd("systemctl", &["--user", "stop", target.systemd_user_unit])
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if schtask_exists(WINDOWS_TASK) {
-            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
+        if schtask_exists(target.windows_task) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", target.windows_task]);
         }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = target;
         Ok(())
     }
 }
 
-fn os_service_restart() -> Result<(), String> {
+fn os_service_restart_for(target: &OsServiceTarget) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let domain = macos_gui_domain();
-        let target = format!("{domain}/{LAUNCHD_LABEL}");
-        let kick = Command::new("launchctl")
-            .args(["kickstart", "-k", &target])
-            .output()
-            .map_err(|e| format!("failed running `launchctl kickstart -k`: {e}"))?;
-        if kick.status.success() {
-            return Ok(());
+        if target.restart_via_kickstart {
+            let domain = macos_gui_domain();
+            let svc_target = format!("{domain}/{}", target.launchd_label);
+            let kick = Command::new("launchctl")
+                .args(["kickstart", "-k", &svc_target])
+                .output()
+                .map_err(|e| format!("failed running `launchctl kickstart -k`: {e}"))?;
+            if kick.status.success() {
+                return Ok(());
+            }
         }
-        os_service_stop()?;
-        os_service_start()
+        let _ = os_service_stop_for(target);
+        os_service_start_for(target)
     }
     #[cfg(target_os = "linux")]
     {
-        if linux_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(SYSTEMD_SYSTEM_DAEMON_CANDIDATES) {
+        if linux_unit_path_for(target).is_some_and(|p| p.is_file()) {
+            run_cmd(
+                "systemctl",
+                &["--user", "restart", target.systemd_user_unit],
+            )
+        } else if let Some((unit, _)) = linux_system_unit_path(target.systemd_system_candidates) {
             run_cmd("systemctl", &["restart", &unit])
         } else {
-            run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT])
+            run_cmd(
+                "systemctl",
+                &["--user", "restart", target.systemd_user_unit],
+            )
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if schtask_exists(WINDOWS_TASK) {
-            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_TASK]);
-            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_TASK])
-        } else if let Some(startup) = windows_startup_vbs_path(WINDOWS_TASK).filter(|p| p.is_file())
+        if !target.restart_via_kickstart {
+            let _ = os_service_stop_for(target);
+            return os_service_start_for(target);
+        }
+        if schtask_exists(target.windows_task) {
+            let _ = run_cmd("schtasks", &["/End", "/TN", target.windows_task]);
+            run_cmd("schtasks", &["/Run", "/TN", target.windows_task])
+        } else if let Some(startup) =
+            windows_startup_vbs_path(target.windows_task).filter(|p| p.is_file())
         {
             launch_windows_vbs(&startup)
         } else {
-            Err("Windows daemon login service is not installed".into())
+            Err(format!(
+                "Windows {} login service is not installed",
+                target.label_kind
+            ))
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        let _ = target;
         Err("OS service unsupported on this platform".into())
     }
+}
+
+/// Install and start the user-level OS login service pointing to the current `anix-agent` binary.
+///
+/// When `cwd` is `Some(dir)`, the OS service starts `anix-agent daemon` with `--cwd <dir>` and
+/// sets its working directory to `dir` so remote sessions default to that workspace.
+pub fn install_os_service(sock_path: &Path, cwd: Option<&Path>) -> Result<ServiceInfo, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate `anix-agent` executable: {e}"))?;
+    let state_dir = sock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&state_dir)
+        .map_err(|e| format!("cannot create state dir `{}`: {e}", state_dir.display()))?;
+
+    write_daemon_service_config(
+        sock_path,
+        &DaemonServiceConfig {
+            cwd: cwd.map(Path::to_path_buf),
+        },
+    )?;
+
+    let cli_args = vec![
+        "daemon".to_owned(),
+        "--service".to_owned(),
+        "--socket".to_owned(),
+        sock_path.display().to_string(),
+    ];
+    let log_path = state_dir.join("daemon.log");
+    install_os_service_unit(
+        &DAEMON_TARGET,
+        &exe,
+        &cli_args,
+        cwd,
+        &log_path,
+        &state_dir,
+        false,
+    )?;
+    let wait_secs = if cfg!(target_os = "windows") { 12 } else { 6 };
+    wait_for_socket_ready(sock_path, Duration::from_secs(wait_secs))?;
+    Ok(service_info())
+}
+
+/// Stop and uninstall the user-level OS login service.
+pub fn uninstall_os_service() -> Result<bool, String> {
+    let default_sock = HostClient::default_socket_path();
+    uninstall_os_service_unit(&DAEMON_TARGET, default_sock.parent())
+}
+
+fn os_service_start() -> Result<(), String> {
+    os_service_start_for(&DAEMON_TARGET)
+}
+
+fn os_service_stop() -> Result<(), String> {
+    os_service_stop_for(&DAEMON_TARGET)
+}
+
+fn os_service_restart() -> Result<(), String> {
+    os_service_restart_for(&DAEMON_TARGET)
 }
 
 #[allow(dead_code)]
@@ -668,26 +788,22 @@ fn macos_gui_domain() -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_plist_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join("Library")
+fn macos_plist_path_for(target: &OsServiceTarget) -> Option<PathBuf> {
+    workbench_proto::discover_home_dir().map(|h| {
+        h.join("Library")
             .join("LaunchAgents")
-            .join(format!("{LAUNCHD_LABEL}.plist"))
+            .join(format!("{}.plist", target.launchd_label))
     })
 }
 
 #[cfg(target_os = "linux")]
-fn linux_unit_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("systemd").join("user").join(SYSTEMD_UNIT))
+fn linux_unit_path_for(target: &OsServiceTarget) -> Option<PathBuf> {
+    let base = workbench_proto::xdg_config_root()?;
+    Some(
+        base.join("systemd")
+            .join("user")
+            .join(target.systemd_user_unit),
+    )
 }
 
 #[allow(dead_code)]
@@ -699,38 +815,38 @@ fn xml_escape(s: &str) -> String {
 }
 
 #[allow(dead_code)]
-fn render_macos_plist(
+fn render_macos_plist_for(
+    target: &OsServiceTarget,
     exe: &Path,
-    sock_path: &Path,
+    cli_args: &[String],
     cwd: Option<&Path>,
     log_path: &Path,
     path_env: &str,
 ) -> String {
     let exe_s = xml_escape(&exe.display().to_string());
-    let sock_s = xml_escape(&sock_path.display().to_string());
     let log_s = xml_escape(&log_path.display().to_string());
     let path_s = xml_escape(path_env);
+    let mut arg_lines = format!("        <string>{exe_s}</string>\n");
+    for a in cli_args {
+        arg_lines.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+    }
     let cwd_entry = cwd
         .map(|dir| {
             let d = xml_escape(&dir.display().to_string());
             format!("\n    <key>WorkingDirectory</key>\n    <string>{d}</string>")
         })
         .unwrap_or_default();
+    let label = target.launchd_label;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.anix.agent</string>
+    <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{exe_s}</string>
-        <string>daemon</string>
-        <string>--service</string>
-        <string>--socket</string>
-        <string>{sock_s}</string>
-    </array>{cwd_entry}
+{arg_lines}    </array>{cwd_entry}
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -754,24 +870,45 @@ fn render_macos_plist(
 }
 
 #[allow(dead_code)]
-fn render_linux_systemd_unit(
+fn render_linux_systemd_unit_for(
+    target: &OsServiceTarget,
     exe: &Path,
-    sock_path: &Path,
+    cli_args: &[String],
     cwd: Option<&Path>,
     path_env: &str,
+    quote_all_args: bool,
 ) -> String {
     let workdir_line = cwd
         .map(|dir| format!("WorkingDirectory={}\n", dir.display()))
         .unwrap_or_default();
+    let rendered_args = if quote_all_args {
+        cli_args
+            .iter()
+            .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        cli_args
+            .iter()
+            .map(|a| {
+                if a.contains('/') || a.contains('\\') || a.contains(' ') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!(
         r#"[Unit]
-Description=Anix Agent Unified Daemon (Workbench + Embedded Hive Mesh)
-After=network-online.target
-Wants=network-online.target
+Description={}
+After={}
+Wants={}
 
 [Service]
 Type=simple
-{workdir_line}ExecStart="{}" daemon --service --socket "{}"
+{workdir_line}ExecStart="{}" {}
 Restart=on-failure
 RestartSec=2
 Environment="PATH={}"
@@ -779,10 +916,46 @@ Environment="PATH={}"
 [Install]
 WantedBy=default.target
 "#,
+        target.description,
+        target.systemd_deps,
+        target.systemd_deps,
         exe.display(),
-        sock_path.display(),
+        rendered_args,
         path_env
     )
+}
+
+#[allow(dead_code)]
+fn render_macos_plist(
+    exe: &Path,
+    sock_path: &Path,
+    cwd: Option<&Path>,
+    log_path: &Path,
+    path_env: &str,
+) -> String {
+    let args = vec![
+        "daemon".to_owned(),
+        "--service".to_owned(),
+        "--socket".to_owned(),
+        sock_path.display().to_string(),
+    ];
+    render_macos_plist_for(&DAEMON_TARGET, exe, &args, cwd, log_path, path_env)
+}
+
+#[allow(dead_code)]
+fn render_linux_systemd_unit(
+    exe: &Path,
+    sock_path: &Path,
+    cwd: Option<&Path>,
+    path_env: &str,
+) -> String {
+    let args = vec![
+        "daemon".to_owned(),
+        "--service".to_owned(),
+        "--socket".to_owned(),
+        sock_path.display().to_string(),
+    ];
+    render_linux_systemd_unit_for(&DAEMON_TARGET, exe, &args, cwd, path_env, false)
 }
 
 /// Persistent service configuration stored at `<state_dir>/daemon-service.json`.
@@ -914,45 +1087,51 @@ pub fn web_service_config_path(sock_path: &Path) -> PathBuf {
         .join("web-service.json")
 }
 
-pub fn read_daemon_service_config(sock_path: &Path) -> Option<DaemonServiceConfig> {
-    let raw = fs::read_to_string(daemon_service_config_path(sock_path)).ok()?;
+fn read_json_service_config<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn write_json_service_config<T: Serialize>(
+    path: &Path,
+    cfg: &T,
+    label: &str,
+    mode_0600: bool,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create state dir `{}`: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("failed serializing {label} service config: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = mode_0600;
+    Ok(())
+}
+
+pub fn read_daemon_service_config(sock_path: &Path) -> Option<DaemonServiceConfig> {
+    read_json_service_config(&daemon_service_config_path(sock_path))
 }
 
 pub fn write_daemon_service_config(
     sock_path: &Path,
     cfg: &DaemonServiceConfig,
 ) -> Result<(), String> {
-    let path = daemon_service_config_path(sock_path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create state dir `{}`: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("failed serializing daemon service config: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+    write_json_service_config(&daemon_service_config_path(sock_path), cfg, "daemon", false)
 }
 
 pub fn read_web_service_config(sock_path: &Path) -> Option<WebServiceConfig> {
-    let raw = fs::read_to_string(web_service_config_path(sock_path)).ok()?;
-    serde_json::from_str(&raw).ok()
+    read_json_service_config(&web_service_config_path(sock_path))
 }
 
 pub fn write_web_service_config(sock_path: &Path, cfg: &WebServiceConfig) -> Result<(), String> {
-    let path = web_service_config_path(sock_path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create state dir `{}`: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("failed serializing web service config: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_json_service_config(&web_service_config_path(sock_path), cfg, "web", true)
 }
 
 /// Tokenize a legacy OS launcher file (`.plist`, `.service`, or Windows `.vbs`) into an ordered
@@ -1100,67 +1279,44 @@ pub fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
     out
 }
 
-fn installed_web_launcher_text(sock_path: &Path) -> Option<String> {
+fn installed_launcher_text_for(target: &OsServiceTarget, sock_path: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let _ = sock_path;
-        fs::read_to_string(macos_web_plist_path()?).ok()
+        fs::read_to_string(macos_plist_path_for(target)?).ok()
     }
     #[cfg(target_os = "linux")]
     {
         let _ = sock_path;
-        if let Some(p) = linux_web_unit_path().filter(|p| p.is_file()) {
+        if let Some(p) = linux_unit_path_for(target).filter(|p| p.is_file()) {
             return fs::read_to_string(p).ok();
         }
-        linux_system_unit_path(&[SYSTEMD_WEB_UNIT]).and_then(|(_, p)| fs::read_to_string(p).ok())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(dir) = sock_path.parent() {
-            let vbs = dir.join("launch-web.vbs");
-            if let Ok(raw) = read_text_auto_encoding(&vbs) {
-                return Some(raw);
-            }
-        }
-        read_text_auto_encoding(&windows_startup_vbs_path(WINDOWS_WEB_TASK)?).ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = sock_path;
-        None
-    }
-}
-
-fn installed_daemon_launcher_text(sock_path: &Path) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = sock_path;
-        fs::read_to_string(macos_plist_path()?).ok()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = sock_path;
-        if let Some(p) = linux_unit_path().filter(|p| p.is_file()) {
-            return fs::read_to_string(p).ok();
-        }
-        linux_system_unit_path(SYSTEMD_SYSTEM_DAEMON_CANDIDATES)
+        linux_system_unit_path(target.systemd_system_candidates)
             .and_then(|(_, p)| fs::read_to_string(p).ok())
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(dir) = sock_path.parent() {
-            let vbs = dir.join("launch-daemon.vbs");
+            let vbs = dir.join(target.vbs_filename);
             if let Ok(raw) = read_text_auto_encoding(&vbs) {
                 return Some(raw);
             }
         }
-        read_text_auto_encoding(&windows_startup_vbs_path(WINDOWS_TASK)?).ok()
+        read_text_auto_encoding(&windows_startup_vbs_path(target.windows_task)?).ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = sock_path;
+        let _ = (target, sock_path);
         None
     }
+}
+
+fn installed_web_launcher_text(sock_path: &Path) -> Option<String> {
+    installed_launcher_text_for(&WEB_TARGET, sock_path)
+}
+
+fn installed_daemon_launcher_text(sock_path: &Path) -> Option<String> {
+    installed_launcher_text_for(&DAEMON_TARGET, sock_path)
 }
 
 pub fn launcher_text_needs_refresh(raw: &str, exe: &Path, log_marker: Option<&str>) -> bool {
@@ -1427,70 +1583,7 @@ pub fn read_live_web_state(sock_path: &Path) -> Option<WebRuntimeState> {
 
 /// Inspect whether `anix-agent web` is currently registered as a user-level OS service.
 pub fn web_service_info() -> ServiceInfo {
-    #[cfg(target_os = "macos")]
-    {
-        let p = macos_web_plist_path();
-        let installed = p.as_ref().is_some_and(|path| path.is_file());
-        ServiceInfo {
-            installed,
-            backend: "launchd",
-            path: p,
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let p = linux_web_unit_path();
-        if p.as_ref().is_some_and(|path| path.is_file()) {
-            return ServiceInfo {
-                installed: true,
-                backend: "systemd --user",
-                path: p,
-            };
-        }
-        if let Some((_, sys_path)) = linux_system_unit_path(&[SYSTEMD_WEB_UNIT]) {
-            return ServiceInfo {
-                installed: true,
-                backend: SYSTEMD_SYSTEM_BACKEND,
-                path: Some(sys_path),
-            };
-        }
-        ServiceInfo {
-            installed: false,
-            backend: "systemd --user",
-            path: p,
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if schtask_exists(WINDOWS_WEB_TASK) {
-            return ServiceInfo {
-                installed: true,
-                backend: "Task Scheduler",
-                path: None,
-            };
-        }
-        let startup = windows_startup_vbs_path(WINDOWS_WEB_TASK);
-        if startup.as_ref().is_some_and(|p| p.is_file()) {
-            return ServiceInfo {
-                installed: true,
-                backend: "Startup folder",
-                path: startup,
-            };
-        }
-        ServiceInfo {
-            installed: false,
-            backend: "Task Scheduler / Startup",
-            path: None,
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        ServiceInfo {
-            installed: false,
-            backend: "unsupported",
-            path: None,
-        }
-    }
+    os_service_info_for(&WEB_TARGET)
 }
 
 pub fn wait_for_web_ready(sock_path: &Path, timeout: Duration) -> Result<WebRuntimeState, String> {
@@ -1678,339 +1771,57 @@ pub fn install_web_os_service(
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate `anix-agent` executable: {e}"))?;
     let log_path = web_log_path(&spec.sock_path);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create state dir `{}`: {e}", parent.display()))?;
-    }
-    // Persist structured service config so the OS launcher only needs `web --service --socket ...`.
+    let state_dir = spec
+        .sock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&state_dir)
+        .map_err(|e| format!("cannot create state dir `{}`: {e}", state_dir.display()))?;
     write_web_service_config(&spec.sock_path, &spec.to_service_config())?;
-    // Stop any previously running detached `web` so port binding never collides.
     let _ = stop_web(&spec.sock_path);
+    #[cfg(target_os = "windows")]
+    let _ = start_daemon(&spec.sock_path);
 
     let cli_args = spec.service_cli_args();
-
-    #[cfg(target_os = "macos")]
-    {
-        let plist_path = macos_web_plist_path()
-            .ok_or_else(|| "cannot resolve `$HOME/Library/LaunchAgents`".to_owned())?;
-        if let Some(parent) = plist_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
-        }
-        let path_env = std::env::var("PATH")
-            .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
-        let plist = render_macos_web_plist(&exe, &cli_args, &log_path, &path_env);
-        fs::write(&plist_path, plist)
-            .map_err(|e| format!("failed writing `{}`: {e}", plist_path.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o600));
-        }
-
-        let domain = macos_gui_domain();
-        let _ = Command::new("launchctl")
-            .args(["bootout", &domain])
-            .arg(&plist_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let out = Command::new("launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist_path)
-            .output()
-            .map_err(|e| format!("failed running `launchctl bootstrap`: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(format!("`launchctl bootstrap` failed: {stderr}"));
-        }
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))?;
-        Ok((web_service_info(), st))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let unit_path = linux_web_unit_path()
-            .ok_or_else(|| "cannot resolve `~/.config/systemd/user`".to_owned())?;
-        if let Some(parent) = unit_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
-        }
-        let path_env =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-        let unit = render_linux_web_systemd_unit(&exe, &cli_args, &path_env);
-        fs::write(&unit_path, unit)
-            .map_err(|e| format!("failed writing `{}`: {e}", unit_path.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o600));
-        }
-
-        run_cmd("systemctl", &["--user", "daemon-reload"])?;
-        run_cmd(
-            "systemctl",
-            &["--user", "enable", "--now", SYSTEMD_WEB_UNIT],
-        )?;
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))?;
-        Ok((web_service_info(), st))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Ensure the host daemon is already listening before launching the web gateway
-        // so cold `web install` never races daemon startup.
-        let _ = start_daemon(&spec.sock_path);
-        let state_dir = spec
-            .sock_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        let home_dir =
-            workbench_core::platform::discover_home_dir().unwrap_or_else(|| state_dir.clone());
-        let vbs_path = state_dir.join("launch-web.vbs");
-        let vbs = build_windows_hidden_launcher_vbs(&exe, &cli_args, &home_dir, None);
-        let vbs_bytes = encode_utf16le_with_bom(&vbs);
-        fs::write(&vbs_path, &vbs_bytes)
-            .map_err(|e| format!("failed writing `{}`: {e}", vbs_path.display()))?;
-        let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs_path.display());
-        if run_cmd(
-            "schtasks",
-            &[
-                "/Create",
-                "/SC",
-                "ONLOGON",
-                "/TN",
-                WINDOWS_WEB_TASK,
-                "/TR",
-                &tr,
-                "/F",
-            ],
-        )
-        .is_ok()
-        {
-            if let Some(startup) = windows_startup_vbs_path(WINDOWS_WEB_TASK) {
-                let _ = fs::remove_file(startup);
-            }
-            let _ = run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK]);
-        } else {
-            // Standard (non-admin) Windows users cannot create `/SC ONLOGON` scheduled tasks;
-            // fall back cleanly to the per-user Startup folder (no administrator rights needed).
-            let startup = windows_startup_vbs_path(WINDOWS_WEB_TASK)
-                .ok_or_else(|| "cannot resolve Windows Startup folder (`%APPDATA%`)".to_owned())?;
-            if let Some(parent) = startup.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
-            }
-            fs::write(&startup, &vbs_bytes)
-                .map_err(|e| format!("failed writing `{}`: {e}", startup.display()))?;
-            launch_windows_vbs(&startup)?;
-        }
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(12))?;
-        Ok((web_service_info(), st))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (exe, cli_args);
-        Err("OS login service installation is not supported on this platform".into())
-    }
+    install_os_service_unit(
+        &WEB_TARGET,
+        &exe,
+        &cli_args,
+        None,
+        &log_path,
+        &state_dir,
+        true,
+    )?;
+    let wait_secs = if cfg!(target_os = "windows") { 12 } else { 6 };
+    let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(wait_secs))?;
+    Ok((web_service_info(), st))
 }
 
 /// Stop and uninstall the `anix-agent web` user-level OS login service.
 pub fn uninstall_web_os_service(sock_path: &Path) -> Result<bool, String> {
-    let info = web_service_info();
-    if !info.installed {
+    if !web_service_info().installed {
         return Ok(false);
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(plist_path) = macos_web_plist_path() {
-            let domain = macos_gui_domain();
-            let _ = Command::new("launchctl")
-                .args(["bootout", &domain])
-                .arg(&plist_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = fs::remove_file(&plist_path);
-        }
-        let _ = fs::remove_file(web_state_path(sock_path));
-        Ok(true)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = run_cmd(
-            "systemctl",
-            &["--user", "disable", "--now", SYSTEMD_WEB_UNIT],
-        );
-        if let Some(unit_path) = linux_web_unit_path() {
-            let _ = fs::remove_file(unit_path);
-        }
-        let _ = run_cmd("systemctl", &["--user", "daemon-reload"]);
-        let _ = fs::remove_file(web_state_path(sock_path));
-        Ok(true)
-    }
-
     #[cfg(target_os = "windows")]
-    {
-        // Stop the live `anix-agent.exe web` process FIRST (reading `web.json` before removing it),
-        // because `wscript.exe` exits immediately after spawning `anix-agent.exe` so `schtasks /End`
-        // alone does not terminate the running WebUI process!
-        let _ = stop_web(sock_path);
-        if schtask_exists(WINDOWS_WEB_TASK) {
-            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
-            let _ = run_cmd("schtasks", &["/Delete", "/TN", WINDOWS_WEB_TASK, "/F"]);
-        }
-        if let Some(startup) = windows_startup_vbs_path(WINDOWS_WEB_TASK) {
-            let _ = fs::remove_file(startup);
-        }
+    let _ = stop_web(sock_path);
+    let removed = uninstall_os_service_unit(&WEB_TARGET, sock_path.parent())?;
+    if removed {
         let _ = fs::remove_file(web_state_path(sock_path));
-        if let Some(dir) = sock_path.parent() {
-            let _ = fs::remove_file(dir.join("launch-web.vbs"));
-        }
-        Ok(true)
     }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = sock_path;
-        Ok(false)
-    }
+    Ok(removed)
 }
 
 fn os_web_service_start() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let plist_path =
-            macos_web_plist_path().ok_or_else(|| "cannot resolve LaunchAgents path".to_owned())?;
-        let domain = macos_gui_domain();
-        let target = format!("{domain}/{LAUNCHD_WEB_LABEL}");
-        let kick = Command::new("launchctl")
-            .args(["kickstart", &target])
-            .output()
-            .map_err(|e| format!("failed running `launchctl kickstart`: {e}"))?;
-        if kick.status.success() {
-            return Ok(());
-        }
-        let boot = Command::new("launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist_path)
-            .output()
-            .map_err(|e| format!("failed running `launchctl bootstrap`: {e}"))?;
-        if boot.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "`launchctl bootstrap` failed: {}",
-                String::from_utf8_lossy(&boot.stderr).trim()
-            ))
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if linux_web_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "start", SYSTEMD_WEB_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(&[SYSTEMD_WEB_UNIT]) {
-            run_cmd("systemctl", &["start", &unit])
-        } else {
-            run_cmd("systemctl", &["--user", "start", SYSTEMD_WEB_UNIT])
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if schtask_exists(WINDOWS_WEB_TASK) {
-            run_cmd("schtasks", &["/Run", "/TN", WINDOWS_WEB_TASK])
-        } else if let Some(startup) =
-            windows_startup_vbs_path(WINDOWS_WEB_TASK).filter(|p| p.is_file())
-        {
-            launch_windows_vbs(&startup)
-        } else {
-            Err("Windows web login service is not installed".into())
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Err("OS service unsupported on this platform".into())
-    }
+    os_service_start_for(&WEB_TARGET)
 }
 
 fn os_web_service_stop() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(plist_path) = macos_web_plist_path() {
-            let domain = macos_gui_domain();
-            let _ = Command::new("launchctl")
-                .args(["bootout", &domain])
-                .arg(&plist_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if linux_web_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "stop", SYSTEMD_WEB_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(&[SYSTEMD_WEB_UNIT]) {
-            run_cmd("systemctl", &["stop", &unit])
-        } else {
-            run_cmd("systemctl", &["--user", "stop", SYSTEMD_WEB_UNIT])
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if schtask_exists(WINDOWS_WEB_TASK) {
-            let _ = run_cmd("schtasks", &["/End", "/TN", WINDOWS_WEB_TASK]);
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Ok(())
-    }
+    os_service_stop_for(&WEB_TARGET)
 }
 
 fn os_web_service_restart() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        if linux_web_unit_path().is_some_and(|p| p.is_file()) {
-            run_cmd("systemctl", &["--user", "restart", SYSTEMD_WEB_UNIT])
-        } else if let Some((unit, _)) = linux_system_unit_path(&[SYSTEMD_WEB_UNIT]) {
-            run_cmd("systemctl", &["restart", &unit])
-        } else {
-            run_cmd("systemctl", &["--user", "restart", SYSTEMD_WEB_UNIT])
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = os_web_service_stop();
-        os_web_service_start()
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_web_plist_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{LAUNCHD_WEB_LABEL}.plist"))
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn linux_web_unit_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("systemd").join("user").join(SYSTEMD_WEB_UNIT))
+    os_service_restart_for(&WEB_TARGET)
 }
 
 #[allow(dead_code)]
@@ -2020,72 +1831,12 @@ fn render_macos_web_plist(
     log_path: &Path,
     path_env: &str,
 ) -> String {
-    let exe_s = xml_escape(&exe.display().to_string());
-    let log_s = xml_escape(&log_path.display().to_string());
-    let path_s = xml_escape(path_env);
-    let mut arg_lines = format!("        <string>{exe_s}</string>\n");
-    for a in cli_args {
-        arg_lines.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
-    }
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>dev.anix.agent.web</string>
-    <key>ProgramArguments</key>
-    <array>
-{arg_lines}    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>{path_s}</string>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>{log_s}</string>
-    <key>StandardErrorPath</key>
-    <string>{log_s}</string>
-</dict>
-</plist>
-"#
-    )
+    render_macos_plist_for(&WEB_TARGET, exe, cli_args, None, log_path, path_env)
 }
 
 #[allow(dead_code)]
 fn render_linux_web_systemd_unit(exe: &Path, cli_args: &[String], path_env: &str) -> String {
-    let quoted_args = cli_args
-        .iter()
-        .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        r#"[Unit]
-Description=Anix Agent WebUI Proxy Gateway
-After=network-online.target anix-agent.service
-Wants=network-online.target anix-agent.service
-
-[Service]
-Type=simple
-ExecStart="{}" {}
-Restart=on-failure
-RestartSec=2
-Environment="PATH={}"
-
-[Install]
-WantedBy=default.target
-"#,
-        exe.display(),
-        quoted_args,
-        path_env
-    )
+    render_linux_systemd_unit_for(&WEB_TARGET, exe, cli_args, None, path_env, true)
 }
 
 /// Convenience helper for checking whether `io::Error` indicates daemon is offline.

@@ -21,7 +21,7 @@ pub use local_ipc::{
     ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,
     connect_authenticated_local_stream, decode_chunked_body, decode_chunked_bytes,
     default_host_socket_path, host_web_socket_path, local_http_ipc_json, read_loopback_descriptor,
-    verify_loopback_auth_line,
+    replace_query_param, verify_loopback_auth_line,
 };
 pub use paths::{
     anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, decode_file_uri,

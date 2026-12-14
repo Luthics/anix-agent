@@ -490,6 +490,23 @@ pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Respon
     Response::from_parts(parts, Body::from(gz))
 }
 
+pub(super) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": msg.into() })),
+    )
+        .into_response()
+}
+
+pub(super) fn require_hive(state: &AppState) -> Result<&HiveWebState, Response> {
+    state.hive.as_ref().ok_or_else(|| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            "embedded Hive is not active on this node",
+        )
+    })
+}
+
 pub(crate) fn embedded_ui_build_id() -> &'static str {
     static BUILD_ID: OnceLock<String> = OnceLock::new();
     BUILD_ID.get_or_init(|| {

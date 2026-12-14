@@ -36,14 +36,46 @@ pub(super) fn require_daemon_peer_caller(
     {
         return Ok(raw.to_owned());
     }
-    Err((
+    Err(json_err(
         StatusCode::FORBIDDEN,
-        Json(serde_json::json!({
-            "ok": false,
-            "error": "daemon-to-daemon config bundle endpoints are restricted to authenticated Hive peers"
-        })),
-    )
-        .into_response())
+        "daemon-to-daemon config bundle endpoints are restricted to authenticated Hive peers",
+    ))
+}
+
+async fn run_config_mutation<F>(
+    state: AppState,
+    headers: &HeaderMap,
+    token: Option<&str>,
+    invalidate_host_cache: bool,
+    f: F,
+) -> Response
+where
+    F: FnOnce(AppState, String, bool) -> Result<String, String> + Send + 'static,
+{
+    if let Err(resp) = check_auth(&state, headers, token) {
+        return resp;
+    }
+    let (caller, is_remote) = verified_audit_caller(&state, headers);
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let summary = f(st.clone(), caller, is_remote)?;
+        let snap = build_node_config_snapshot(&st)?;
+        Ok::<_, String>((summary, snap))
+    })
+    .await;
+    if invalidate_host_cache {
+        *state.host_cache.write().await = None;
+    }
+    match res {
+        Ok(Ok((summary, snap))) => Json(serde_json::json!({
+            "ok": true,
+            "summary": summary,
+            "config": snap,
+        }))
+        .into_response(),
+        Ok(Err(err)) => json_err(StatusCode::BAD_REQUEST, err),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 pub(super) fn build_node_config_snapshot(state: &AppState) -> Result<NodeConfigSnapshot, String> {
@@ -119,42 +151,22 @@ pub(super) async fn api_config_update_providers(
     Query(q): Query<TokenQuery>,
     Json(req): Json<ProvidersUpdateRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let _ = capture_config_snapshot(&paths, "edit:providers", None);
-        let summary = update_anix_config(&paths.anix_config, &req)?;
-        append_config_audit(&caller, "providers", &summary);
-        let _ = st.engine.reload_anix_providers(false);
-        st.engine.spawn_models_refresh();
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-
-    *state.host_cache.write().await = None;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        true,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let _ = capture_config_snapshot(&paths, "edit:providers", None);
+            let summary = update_anix_config(&paths.anix_config, &req)?;
+            append_config_audit(&caller, "providers", &summary);
+            let _ = st.engine.reload_anix_providers(false);
+            st.engine.spawn_models_refresh();
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_test_providers(
@@ -229,73 +241,49 @@ pub(super) async fn call_internal_json_on_remote_node(
         } else {
             Duration::from_secs(6)
         };
-        if let Ok(Ok(tcp)) =
-            tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await
+        if let Ok(mut sender) = super::node_proxy::connect_direct_http_sender(
+            node_id,
+            addr,
+            timeout,
+            hive.mesh_shared.pq_config(),
+        )
+        .await
         {
-            let sender_opt = if let Some(pq_cfg) = hive.mesh_shared.pq_config() {
-                if let Ok(Ok(pq_stream)) =
-                    tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, &pq_cfg))
-                        .await
-                    && let Ok((s, conn)) = hyper::client::conn::http1::handshake(
-                        hyper_util::rt::TokioIo::new(pq_stream),
-                    )
-                    .await
-                {
-                    tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    Some(s)
-                } else {
-                    None
-                }
-            } else if let Ok((s, conn)) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await
-            {
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                Some(s)
-            } else {
-                None
-            };
-
-            if let Some(mut sender) = sender_opt {
-                let uri = format!("/v1/workbench/{clean_path}")
-                    .parse::<Uri>()
-                    .map_err(|e| format!("invalid URI: {e}"))?;
-                let mut builder = hyper::Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONNECTION, "close");
-                if let Ok(hv) = HeaderValue::from_str(addr) {
-                    builder = builder.header(header::HOST, hv);
-                }
-                if let Some(tok) = hive.mesh_shared.token() {
-                    if let Ok(hv) = HeaderValue::from_str(&tok) {
-                        builder = builder.header("x-hive-token", hv);
-                    }
-                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                        builder = builder.header(header::AUTHORIZATION, hv);
-                    }
-                }
-                let req = builder
-                    .body(Body::from(payload.to_vec()))
-                    .map_err(|e| format!("build request: {e}"))?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("request failed: {e}"))?;
-                let status = resp.status();
-                let body_bytes = axum::body::to_bytes(Body::new(resp.into_body()), 1024 * 1024)
-                    .await
-                    .unwrap_or_default();
-                if status.is_success() {
-                    return Ok(body_bytes.to_vec());
-                }
-                let msg = String::from_utf8_lossy(&body_bytes);
-                return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+            let uri = format!("/v1/workbench/{clean_path}")
+                .parse::<Uri>()
+                .map_err(|e| format!("invalid URI: {e}"))?;
+            let mut builder = hyper::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONNECTION, "close");
+            if let Ok(hv) = HeaderValue::from_str(addr) {
+                builder = builder.header(header::HOST, hv);
             }
+            if let Some(tok) = hive.mesh_shared.token() {
+                if let Ok(hv) = HeaderValue::from_str(&tok) {
+                    builder = builder.header("x-hive-token", hv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    builder = builder.header(header::AUTHORIZATION, hv);
+                }
+            }
+            let req = builder
+                .body(Body::from(payload.to_vec()))
+                .map_err(|e| format!("build request: {e}"))?;
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
+            let status = resp.status();
+            let body_bytes = axum::body::to_bytes(Body::new(resp.into_body()), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            if status.is_success() {
+                return Ok(body_bytes.to_vec());
+            }
+            let msg = String::from_utf8_lossy(&body_bytes);
+            return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
         }
     }
 
@@ -447,40 +435,20 @@ pub(super) async fn api_config_update_agent(
     Query(q): Query<TokenQuery>,
     Json(req): Json<AgentPrefsUpdateRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let _ = capture_config_snapshot(&paths, "edit:agent", None);
-        let summary = st.engine.update_agent_prefs(&req)?;
-        append_config_audit(&caller, "agent", &summary);
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-
-    *state.host_cache.write().await = None;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        true,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let _ = capture_config_snapshot(&paths, "edit:agent", None);
+            let summary = st.engine.update_agent_prefs(&req)?;
+            append_config_audit(&caller, "agent", &summary);
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_update_hive(
@@ -492,49 +460,27 @@ pub(super) async fn api_config_update_hive(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let Some(ref hive) = state.hive else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "embedded Hive is not active on this node"
-            })),
-        )
-            .into_response();
+    let hive = match require_hive(&state) {
+        Ok(h) => h,
+        Err(resp) => return resp,
     };
-    let (caller, is_remote) = verified_audit_caller(&state, &headers);
     let reconcile_tx = hive.reconcile_tx.clone();
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let hive_path = anix_hive::resolve_default_config_path();
-        let summary = update_hive_node_config(&hive_path, &req, is_remote)?;
-        append_config_audit(&caller, "hive", &summary);
-        if let Some(ref tx) = reconcile_tx {
-            let _ = tx.send(Some(hive_path));
-        }
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        false,
+        move |_st, caller, is_remote| {
+            let hive_path = anix_hive::resolve_default_config_path();
+            let summary = update_hive_node_config(&hive_path, &req, is_remote)?;
+            append_config_audit(&caller, "hive", &summary);
+            if let Some(ref tx) = reconcile_tx {
+                let _ = tx.send(Some(hive_path));
+            }
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_update_anix(
@@ -543,66 +489,46 @@ pub(super) async fn api_config_update_anix(
     Query(q): Query<TokenQuery>,
     Json(req): Json<AnixConfigUpdateRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let _ = capture_config_snapshot(&paths, "edit:anix", None);
-        let mut parts = Vec::new();
-        if let Some(ref defs) = req.defaults {
-            let s = update_anix_config(
-                &paths.anix_config,
-                &ProvidersUpdateRequest {
-                    defaults: Some(defs.clone()),
-                    upsert: Vec::new(),
-                    delete: Vec::new(),
-                },
-            )?;
-            parts.push(s);
-        }
-        if let Some(ref comp) = req.compact {
-            let s = update_anix_compact_config(&paths.anix_config, comp)?;
-            parts.push(s);
-        }
-        if let Some(ref mt) = req.models_toml {
-            write_models_toml_validated(&paths.models_toml, mt)?;
-            parts.push("models.toml".to_owned());
-        }
-        let summary = if parts.is_empty() {
-            "no-op".to_owned()
-        } else {
-            parts.join(", ")
-        };
-        append_config_audit(&caller, "anix", &summary);
-        st.engine.reload_local_configs_from_disk();
-        st.engine.spawn_models_refresh();
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-
-    *state.host_cache.write().await = None;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        true,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let _ = capture_config_snapshot(&paths, "edit:anix", None);
+            let mut parts = Vec::new();
+            if let Some(ref defs) = req.defaults {
+                let s = update_anix_config(
+                    &paths.anix_config,
+                    &ProvidersUpdateRequest {
+                        defaults: Some(defs.clone()),
+                        upsert: Vec::new(),
+                        delete: Vec::new(),
+                    },
+                )?;
+                parts.push(s);
+            }
+            if let Some(ref comp) = req.compact {
+                let s = update_anix_compact_config(&paths.anix_config, comp)?;
+                parts.push(s);
+            }
+            if let Some(ref mt) = req.models_toml {
+                write_models_toml_validated(&paths.models_toml, mt)?;
+                parts.push("models.toml".to_owned());
+            }
+            let summary = if parts.is_empty() {
+                "no-op".to_owned()
+            } else {
+                parts.join(", ")
+            };
+            append_config_audit(&caller, "anix", &summary);
+            st.engine.reload_local_configs_from_disk();
+            st.engine.spawn_models_refresh();
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_put_agent_file(
@@ -612,39 +538,21 @@ pub(super) async fn api_config_put_agent_file(
     Query(q): Query<TokenQuery>,
     Json(req): Json<AgentFileUpdateRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let _ = capture_config_snapshot(&paths, &format!("edit:agent-file:{name}"), None);
-        let saved = save_agent_file(&paths.agents_dir, &name, &req.content)?;
-        let summary = format!("save:{saved}");
-        append_config_audit(&caller, "agents", &summary);
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        false,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let _ = capture_config_snapshot(&paths, &format!("edit:agent-file:{name}"), None);
+            let saved = save_agent_file(&paths.agents_dir, &name, &req.content)?;
+            let summary = format!("save:{saved}");
+            append_config_audit(&caller, "agents", &summary);
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_delete_agent_file(
@@ -653,43 +561,25 @@ pub(super) async fn api_config_delete_agent_file(
     Path(name): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let _ = capture_config_snapshot(&paths, &format!("delete:agent-file:{name}"), None);
-        let removed = delete_agent_file(&paths.agents_dir, &name)?;
-        let summary = if removed {
-            format!("delete:{name}")
-        } else {
-            format!("missing:{name}")
-        };
-        append_config_audit(&caller, "agents", &summary);
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        false,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let _ = capture_config_snapshot(&paths, &format!("delete:agent-file:{name}"), None);
+            let removed = delete_agent_file(&paths.agents_dir, &name)?;
+            let summary = if removed {
+                format!("delete:{name}")
+            } else {
+                format!("missing:{name}")
+            };
+            append_config_audit(&caller, "agents", &summary);
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_update_sync_policy(
@@ -698,12 +588,7 @@ pub(super) async fn api_config_update_sync_policy(
     Query(q): Query<TokenQuery>,
     Json(policy): Json<NodeSyncPolicy>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    run_config_mutation(state, &headers, q.token.as_deref(), false, move |st, caller, _| {
         let paths = node_config_paths(&st);
         let mut sync_st = load_node_sync_state(&paths.sync_state);
         sync_st.policy = policy;
@@ -719,28 +604,9 @@ pub(super) async fn api_config_update_sync_policy(
             sync_st.policy.pin_local_shell
         );
         append_config_audit(&caller, "sync_policy", &summary);
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
+        Ok(summary)
     })
-    .await;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -754,39 +620,20 @@ pub(super) async fn api_config_rollback(
     Query(q): Query<TokenQuery>,
     Json(req): Json<RollbackConfigRequest>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let (caller, _) = verified_audit_caller(&state, &headers);
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let paths = node_config_paths(&st);
-        let summary = restore_config_snapshot(&paths, req.snapshot_id.trim())?;
-        append_config_audit(&caller, "rollback", &summary);
-        st.engine.reload_local_configs_from_disk();
-        let snap = build_node_config_snapshot(&st)?;
-        Ok::<_, String>((summary, snap))
-    })
-    .await;
-    *state.host_cache.write().await = None;
-    match res {
-        Ok(Ok((summary, snap))) => Json(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "config": snap,
-        }))
-        .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    run_config_mutation(
+        state,
+        &headers,
+        q.token.as_deref(),
+        true,
+        move |st, caller, _| {
+            let paths = node_config_paths(&st);
+            let summary = restore_config_snapshot(&paths, req.snapshot_id.trim())?;
+            append_config_audit(&caller, "rollback", &summary);
+            st.engine.reload_local_configs_from_disk();
+            Ok(summary)
+        },
+    )
+    .await
 }
 
 pub(super) async fn api_config_cluster_meta(

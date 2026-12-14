@@ -127,6 +127,29 @@ pub fn verify_loopback_auth_line<R: Read>(reader: &mut R, expected_token: &str) 
     text.trim().strip_prefix("AUTH ") == Some(expected_token)
 }
 
+/// Replace any existing `key=...` query parameter with `key=value` (or leave unchanged when
+/// `value` is `None` / empty).
+pub fn replace_query_param(path_and_query: &str, key: &str, value: Option<&str>) -> String {
+    let Some(val) = value.filter(|v| !v.is_empty()) else {
+        return path_and_query.to_owned();
+    };
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let prefix = format!("{key}=");
+    let mut kept: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with(&prefix))
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_pair = format!("{key}={val}");
+    kept.push(&new_pair);
+    format!("{path}?{}", kept.join("&"))
+}
+
 /// Append a `key=value` query parameter to a path-and-query string unless already present.
 pub fn append_query_param(path_and_query: &str, key: &str, value: &str) -> String {
     if value.is_empty() {
@@ -326,6 +349,11 @@ mod tests {
             "/ws?token=existing&a=1"
         );
         assert_eq!(append_query_param("/ws", "token", ""), "/ws");
+        assert_eq!(
+            replace_query_param("/ws?token=old&a=1", "token", Some("new")),
+            "/ws?a=1&token=new"
+        );
+        assert_eq!(replace_query_param("/ws?a=1", "token", None), "/ws?a=1");
     }
 
     #[test]
