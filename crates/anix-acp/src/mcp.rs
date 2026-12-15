@@ -436,8 +436,11 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            // When delegating to a remote Hive node, `args["cwd"]` is a path on the REMOTE machine
+            // and must not be used to guess which LOCAL session is calling `delegate`.
+            let local_cwd_hint = if node.is_some() { None } else { cwd_hint };
             let (resolved_parent_sid, inferred_parent_policy) =
-                infer_local_parent_context(web_sock, explicit_parent.as_deref(), cwd_hint);
+                infer_local_parent_context(web_sock, explicit_parent.as_deref(), local_cwd_hint);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("delegated_by".to_owned(), json!("mcp:anix"));
                 if !obj.contains_key("parent_session_id")
@@ -813,52 +816,13 @@ fn infer_local_parent_context(
     let parent_id = if let Some(pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pid.to_owned())
     } else if let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5)
-        && let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body)
+        && let Ok(sessions) = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body)
     {
-        let busy: Vec<&Value> = arr
-            .iter()
-            .filter(|s| {
-                s.get("is_busy").and_then(Value::as_bool) == Some(true)
-                    && s.get("parent_session_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-                    && s.get("delegated_by")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-            })
-            .collect();
-        if let Some(want_cwd) = cwd_hint {
-            let want_path = Path::new(want_cwd);
-            if let Some(matched) = busy.iter().find(|s| {
-                s.get("cwd")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| Path::new(c) == want_path)
-            }) {
-                matched.get("id").and_then(Value::as_str).map(str::to_owned)
-            } else if let Some(matched) = busy
-                .iter()
-                .filter_map(|s| {
-                    let c = Path::new(s.get("cwd").and_then(Value::as_str)?);
-                    want_path
-                        .starts_with(c)
-                        .then_some((c.components().count(), *s))
-                })
-                .max_by_key(|(depth, _)| *depth)
-                .map(|(_, s)| s)
-            {
-                matched.get("id").and_then(Value::as_str).map(str::to_owned)
-            } else if busy.len() == 1 {
-                busy[0].get("id").and_then(Value::as_str).map(str::to_owned)
-            } else {
-                None
-            }
-        } else if busy.len() == 1 {
-            busy[0].get("id").and_then(Value::as_str).map(str::to_owned)
-        } else {
-            None
-        }
+        workbench_proto::resolve_delegated_parent_session_id(
+            None,
+            cwd_hint.map(Path::new),
+            &sessions,
+        )
     } else {
         None
     };

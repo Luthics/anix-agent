@@ -179,6 +179,146 @@ pub struct SessionListItem {
     pub active_activity: Option<String>,
 }
 
+/// Whether a [`SessionListItem`] represents a delegated subagent session rather than a root chat.
+pub fn is_delegated_session_item(s: &SessionListItem) -> bool {
+    s.parent_session_id
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        || s.delegated_by
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+}
+
+/// Whether a session's `active_activity` string shows it is actively executing an `anix` MCP
+/// `delegate` tool call right now.
+pub fn is_active_delegate_activity(activity: Option<&str>) -> bool {
+    let Some(raw) = activity else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("running anix.delegate")
+        || lower.starts_with("running mcp__anix__delegate")
+        || lower.starts_with("running anix__delegate")
+        || lower.starts_with("running mcp tool delegate")
+        || lower.starts_with("running delegate")
+        || lower.contains("anix.delegate")
+        || lower.contains("mcp__anix__delegate")
+        || lower.contains("mcp tool delegate")
+}
+
+/// Resolve the parent Workbench session for a local delegated subagent:
+/// - Normalizes any explicit parent ID up to its top-level root ancestor (1-level subagent tree).
+/// - Never attaches a subagent under another delegated sibling (prevents staircase chains).
+/// - When inferred from the shared static `"anix"` MCP server (`explicit_parent == None`):
+///   1. Prefers busy root sessions actively running an `anix.delegate` tool call (unique match
+///      resolves immediately even when multiple unrelated chats share `cwd`, e.g. `/Users/wenl`).
+///   2. Otherwise matches by exact `cwd` -> deepest ancestor `cwd` -> descendant `cwd` -> unique
+///      busy root fallback, **strictly fail-closed (`None`) whenever a tier has > 1 candidate**
+///      so completion/approval wakeups are NEVER hijacked into an unrelated chat.
+pub fn resolve_delegated_parent_session_id(
+    explicit_parent: Option<&str>,
+    explicit_cwd: Option<&std::path::Path>,
+    sessions: &[SessionListItem],
+) -> Option<String> {
+    let by_id: std::collections::HashMap<&str, &SessionListItem> =
+        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    if let Some(raw_pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut cur = raw_pid;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(cur);
+        for _ in 0..16 {
+            let Some(item) = by_id.get(cur) else {
+                break;
+            };
+            let Some(next_pid) = item
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                break;
+            };
+            if !visited.insert(next_pid) {
+                break;
+            }
+            cur = next_pid;
+        }
+        return Some(cur.to_owned());
+    }
+
+    let busy_roots: Vec<&SessionListItem> = sessions
+        .iter()
+        .filter(|s| s.is_busy && !is_delegated_session_item(s))
+        .collect();
+    if busy_roots.is_empty() {
+        return None;
+    }
+
+    let delegating_roots: Vec<&SessionListItem> = busy_roots
+        .iter()
+        .copied()
+        .filter(|s| is_active_delegate_activity(s.active_activity.as_deref()))
+        .collect();
+    if delegating_roots.len() == 1 {
+        return Some(delegating_roots[0].id.clone());
+    }
+    let pool: &[&SessionListItem] = if !delegating_roots.is_empty() {
+        &delegating_roots
+    } else {
+        &busy_roots
+    };
+
+    if let Some(want_cwd) = explicit_cwd {
+        let exact: Vec<&SessionListItem> = pool
+            .iter()
+            .copied()
+            .filter(|s| std::path::Path::new(&s.cwd) == want_cwd)
+            .collect();
+        if exact.len() == 1 {
+            return Some(exact[0].id.clone());
+        }
+        if exact.len() > 1 {
+            return None;
+        }
+
+        let ancestors: Vec<(usize, &SessionListItem)> = pool
+            .iter()
+            .copied()
+            .filter_map(|s| {
+                let root = std::path::Path::new(&s.cwd);
+                want_cwd
+                    .starts_with(root)
+                    .then_some((root.components().count(), s))
+            })
+            .collect();
+        if let Some(max_depth) = ancestors.iter().map(|(d, _)| *d).max() {
+            let deepest: Vec<&SessionListItem> = ancestors
+                .into_iter()
+                .filter_map(|(d, s)| (d == max_depth).then_some(s))
+                .collect();
+            if deepest.len() == 1 {
+                return Some(deepest[0].id.clone());
+            }
+            return None;
+        }
+
+        let descendants: Vec<&SessionListItem> = pool
+            .iter()
+            .copied()
+            .filter(|s| std::path::Path::new(&s.cwd).starts_with(want_cwd))
+            .collect();
+        if descendants.len() == 1 {
+            return Some(descendants[0].id.clone());
+        }
+        if descendants.len() > 1 {
+            return None;
+        }
+    }
+
+    (pool.len() == 1).then(|| pool[0].id.clone())
+}
+
 /// Custom slash command (`commands/*.md`) or skill (`skills/*/SKILL.md`) discovered for `/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomSlashCommandDto {

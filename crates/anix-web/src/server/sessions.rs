@@ -790,86 +790,50 @@ pub(super) async fn wait_for_session_turn_end(
     }
 }
 
-pub(super) fn is_delegated_list_item(s: &workbench_proto::SessionListItem) -> bool {
-    s.parent_session_id
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty())
-        || s.delegated_by
-            .as_deref()
-            .is_some_and(|d| !d.trim().is_empty())
-}
-
-/// Resolve the parent Workbench session for a delegated subagent:
-/// - Never attaches a subagent under another delegated sibling (prevents staircase chains like W1 -> W2 -> W3).
-/// - Normalizes any explicit parent ID up to its top-level root ancestor (1-level subagent tree).
-/// - When inferred from the shared static `"anix"` MCP server, matches busy non-delegated root sessions by
-///   exact `cwd` -> deepest ancestor `cwd` -> descendant `cwd` -> single busy root fallback.
 pub(super) fn resolve_delegated_parent_session_id(
     explicit_parent: Option<&str>,
     explicit_cwd: Option<&std::path::Path>,
     sessions: &[workbench_proto::SessionListItem],
 ) -> Option<String> {
-    let by_id: std::collections::HashMap<&str, &workbench_proto::SessionListItem> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    workbench_proto::resolve_delegated_parent_session_id(explicit_parent, explicit_cwd, sessions)
+}
 
-    if let Some(raw_pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut cur = raw_pid;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(cur);
-        for _ in 0..16 {
-            let Some(item) = by_id.get(cur) else {
-                break;
-            };
-            let Some(next_pid) = item
-                .parent_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                break;
-            };
-            if !visited.insert(next_pid) {
-                break;
-            }
-            cur = next_pid;
-        }
-        return Some(cur.to_owned());
+/// Resolve `(parent_node, parent_session_id)` for `POST /api/sessions/delegate`:
+/// - For cross-node callers (explicit `parent_node` OR authenticated remote Hive peer via
+///   `x-anix-verified-caller`), NEVER infer a local parent session on the target node — an older
+///   peer omitting `parent_node`/`parent_session_id` must never hijack an unrelated local chat!
+/// - When an authenticated remote peer supplies `parent_session_id` without `parent_node`, bind
+///   `parent_node` to the verified remote caller so completion wakeups route back accurately.
+pub(super) fn resolve_delegate_parent_binding(
+    is_remote_mesh_caller: bool,
+    verified_caller: &str,
+    req_parent_node: Option<&str>,
+    explicit_parent: Option<&str>,
+    explicit_cwd: Option<&std::path::Path>,
+    local_node_id: Option<&str>,
+    local_sessions: &[workbench_proto::SessionListItem],
+) -> (Option<String>, Option<String>) {
+    let explicit_parent = explicit_parent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut parent_node = req_parent_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local") && local_node_id != Some(*s))
+        .map(str::to_owned);
+    if is_remote_mesh_caller && parent_node.is_none() && explicit_parent.is_some() {
+        parent_node = Some(verified_caller.to_owned());
     }
-
-    let busy_roots: Vec<&workbench_proto::SessionListItem> = sessions
-        .iter()
-        .filter(|s| s.is_busy && !is_delegated_list_item(s))
-        .collect();
-
-    if let Some(want_cwd) = explicit_cwd {
-        if let Some(m) = busy_roots
-            .iter()
-            .find(|s| std::path::Path::new(&s.cwd) == want_cwd)
-        {
-            return Some(m.id.clone());
-        }
-        if let Some(m) = busy_roots
-            .iter()
-            .filter_map(|s| {
-                let root = std::path::Path::new(&s.cwd);
-                want_cwd
-                    .starts_with(root)
-                    .then_some((root.components().count(), *s))
-            })
-            .max_by_key(|(depth, _)| *depth)
-            .map(|(_, s)| s)
-        {
-            return Some(m.id.clone());
-        }
-        if let Some(m) = busy_roots
-            .iter()
-            .find(|s| std::path::Path::new(&s.cwd).starts_with(want_cwd))
-        {
-            return Some(m.id.clone());
-        }
+    if parent_node.is_some() || is_remote_mesh_caller {
+        (parent_node, explicit_parent)
+    } else {
+        let resolved = resolve_delegated_parent_session_id(
+            explicit_parent.as_deref(),
+            explicit_cwd,
+            local_sessions,
+        );
+        (None, resolved)
     }
-
-    (busy_roots.len() == 1).then(|| busy_roots[0].id.clone())
 }
 
 pub(super) async fn api_delegate_session(
@@ -936,23 +900,8 @@ pub(super) async fn api_delegate_session(
             }
         };
 
-    let explicit_parent = req
-        .parent_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let (verified_caller, is_remote_mesh_caller) = verified_audit_caller(&state, &headers);
     let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
-    let parent_node = req
-        .parent_node
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s.eq_ignore_ascii_case("local")
-                && local_node_id.as_deref() != Some(*s)
-        })
-        .map(str::to_owned);
     let explicit_cwd = req
         .cwd
         .as_deref()
@@ -961,22 +910,26 @@ pub(super) async fn api_delegate_session(
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
 
-    // For local parents, resolve strictly to a non-delegated local root session (never chain
-    // sibling subagents). For cross-node parents, preserve the remote `(parent_node, parent_sid)`
-    // verbatim so approvals & completions wake the remote parent orchestrator.
-    let (parent_sid, parent_info) = if parent_node.is_some() {
-        (explicit_parent.clone(), None)
+    let local_sessions = if is_remote_mesh_caller || req.parent_node.is_some() {
+        Vec::new()
     } else {
-        let all_sessions = state.engine.list_sessions();
-        let resolved = resolve_delegated_parent_session_id(
-            explicit_parent.as_deref(),
-            explicit_cwd.as_deref(),
-            &all_sessions,
-        );
-        let info = resolved
+        state.engine.list_sessions()
+    };
+    let (parent_node, parent_sid) = resolve_delegate_parent_binding(
+        is_remote_mesh_caller,
+        &verified_caller,
+        req.parent_node.as_deref(),
+        req.parent_session_id.as_deref(),
+        explicit_cwd.as_deref(),
+        local_node_id.as_deref(),
+        &local_sessions,
+    );
+    let parent_info = if parent_node.is_some() || is_remote_mesh_caller {
+        None
+    } else {
+        parent_sid
             .as_deref()
-            .and_then(|pid| state.engine.session_cwd_and_policy(pid));
-        (resolved, info)
+            .and_then(|pid| state.engine.session_cwd_and_policy(pid))
     };
 
     let base_cwd = explicit_cwd

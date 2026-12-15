@@ -468,6 +468,77 @@ mod light_node_tests {
             ),
             None
         );
+
+        // Ambiguous same-cwd busy roots (e.g. H100 + zhihu both busy in `/Users/wenl`) without
+        // active `anix.delegate` disambiguation MUST fail-closed (`None`) instead of hijacking!
+        let mut h100 = mk("s-95af8bd4fa", "/Users/wenl", true, None, None);
+        h100.active_activity = Some("Running run_command: grep delegate src/".into());
+        let mut zhihu = mk("s-7c327a1e28", "/Users/wenl", true, None, None);
+        zhihu.active_activity = Some("Thinking…".into());
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/Users/wenl")),
+                &[h100.clone(), zhihu.clone()],
+            ),
+            None
+        );
+        // Same ambiguity when delegating into a subdirectory `/Users/wenl/Downloads`.
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/Users/wenl/Downloads")),
+                &[h100.clone(), zhihu.clone()],
+            ),
+            None
+        );
+
+        // Once `s-7c327a1e28` is actively running `anix.delegate`, disambiguation uniquely picks it
+        // even though `s-95af8bd4fa` is also busy in `/Users/wenl`!
+        zhihu.active_activity = Some("Running anix.delegate: Red-Team review".into());
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/Users/wenl")),
+                &[h100.clone(), zhihu.clone()],
+            )
+            .as_deref(),
+            Some("s-7c327a1e28")
+        );
+        // Works even when `explicit_cwd` is `None` (cross-node delegate from `mcp.rs`).
+        assert_eq!(
+            resolve_delegated_parent_session_id(None, None, &[h100.clone(), zhihu.clone()])
+                .as_deref(),
+            Some("s-7c327a1e28")
+        );
+
+        // Remote mesh caller (e.g. older v0.0.17 `luthics-yii` omitting `parent_node` and
+        // `parent_session_id`) MUST NEVER hijack a busy local session on `luthicszhao-mb3`!
+        let (pnode, psid) = resolve_delegate_parent_binding(
+            true,
+            "luthics-yii",
+            None,
+            None,
+            Some(std::path::Path::new("/Users/wenl")),
+            Some("luthicszhao-mb3"),
+            &[h100.clone()],
+        );
+        assert_eq!(pnode, None);
+        assert_eq!(psid, None);
+
+        // Remote mesh caller passing `parent_session_id` without `parent_node` binds back to the
+        // verified remote caller node rather than treating it as a local session ID.
+        let (pnode2, psid2) = resolve_delegate_parent_binding(
+            true,
+            "luthics-yii",
+            None,
+            Some("s-54bfbd18d4"),
+            Some(std::path::Path::new("/Users/wenl")),
+            Some("luthicszhao-mb3"),
+            &[h100],
+        );
+        assert_eq!(pnode2.as_deref(), Some("luthics-yii"));
+        assert_eq!(psid2.as_deref(), Some("s-54bfbd18d4"));
     }
 
     #[test]
