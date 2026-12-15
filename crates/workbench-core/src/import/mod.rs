@@ -3,6 +3,7 @@
 //! Tree WAL files verified by `anix fsck` — zero changes required in Layer 1 `anix-core`.
 
 mod antigravity;
+mod cache;
 mod claude;
 mod codex;
 mod dsh;
@@ -679,10 +680,10 @@ pub(crate) fn open_maybe_zstd_reader(path: &Path) -> io::Result<Box<dyn BufRead>
         && (magic == ZSTD_MAGIC
             || (magic_le & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE);
     if is_zstd {
-        let dec = MultiFrameZstdReader::new(BufReader::new(file))?;
-        Ok(Box::new(BufReader::new(dec)))
+        let dec = MultiFrameZstdReader::new(BufReader::with_capacity(64 * 1024, file))?;
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, dec)))
     } else {
-        Ok(Box::new(BufReader::new(file)))
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, file)))
     }
 }
 
@@ -703,6 +704,11 @@ pub(crate) fn cwd_matches(session_cwd: Option<&str>, current_cwd: &Path) -> bool
         return false;
     };
     let clean = strip_windows_verbatim_prefix(s);
+    if crate::session::normalize_cwd_str(clean)
+        == crate::session::normalize_cwd_str(&current_cwd.to_string_lossy())
+    {
+        return true;
+    }
     let sp = fs::canonicalize(Path::new(clean)).unwrap_or_else(|_| PathBuf::from(clean));
     let cp = fs::canonicalize(current_cwd).unwrap_or_else(|_| current_cwd.to_path_buf());
     sp == cp
@@ -999,6 +1005,7 @@ mod tests {
         assert_eq!(active.title, "排查 Java 分支拉取缓慢");
         assert_eq!(active.updated_at, "2026-12-10T10:15:00Z");
         assert_eq!(active.cwd.as_deref(), Some("/Users/demo/Axen"));
+        assert_eq!(active.turn_count, 2);
         assert!(active.matches_cwd);
 
         let archived = discovered
@@ -1007,6 +1014,7 @@ mod tests {
             .expect("archived .jsonl.zst session discovered");
         assert_eq!(archived.title, "对比 Strata 与 PSV");
         assert_eq!(archived.cwd.as_deref(), Some("/Users/demo/MaaS"));
+        assert_eq!(archived.turn_count, 2);
 
         // Verify loading the `.jsonl.zst` conversation parses turns & title accurately
         let loaded = load_external_session(&zst_path, None).expect("load zst codex rollout");
@@ -1017,6 +1025,58 @@ mod tests {
         assert_eq!(loaded.turns.len(), 2);
         assert_eq!(loaded.turns[0].text, "看看为什么 git pull 很慢");
         assert_eq!(loaded.turns[1].text, "排查完成，是代理超时导致的。");
+
+        // Cache file must be persisted under the isolated temp home and serve hits while still
+        // picking up fresh `session_index.jsonl` renames AND invalidating when a rollout grows.
+        assert!(cache::cache_path_for_home(&tmp).is_file());
+        let plain_path = sessions_dir.join("rollout-2026-12-10-live.jsonl");
+        let live_v1 = [
+            r#"{"timestamp":"2026-12-10T12:00:00Z","type":"session_meta","payload":{"id":"thread-live-003","cwd":"/Users/demo/Axen"}}"#,
+            r#"{"timestamp":"2026-12-10T12:00:01Z","type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#,
+            r#"{"timestamp":"2026-12-10T12:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first q"}]}}"#,
+            r#"{"timestamp":"2026-12-10T12:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first a"}]}}"#,
+        ]
+        .join("\n");
+        fs::write(&plain_path, &live_v1).unwrap();
+        let d2 = discover_all_sessions(
+            &tmp,
+            Path::new("/Users/demo/Axen"),
+            Some(ImportSource::Codex),
+        );
+        assert_eq!(
+            d2.iter()
+                .find(|s| s.id == "thread-live-003")
+                .unwrap()
+                .turn_count,
+            2
+        );
+
+        // Append a second user/assistant exchange -> cache stamp changes -> turn_count updates to 4.
+        let live_v2 = format!(
+            "{live_v1}\n{}\n{}",
+            r#"{"timestamp":"2026-12-10T12:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second q"}]}}"#,
+            r#"{"timestamp":"2026-12-10T12:01:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second a"}]}}"#,
+        );
+        fs::write(&plain_path, &live_v2).unwrap();
+        // Also rename `thread-zst-001` in `session_index.jsonl` without touching the `.zst` file.
+        let idx_path = tmp.join(".codex/session_index.jsonl");
+        let mut idx_text = fs::read_to_string(&idx_path).unwrap();
+        idx_text.push_str(
+            "\n{\"id\":\"thread-zst-001\",\"thread_name\":\"重命名后的标题\",\"updated_at\":\"2026-12-11T00:00:00Z\"}\n",
+        );
+        fs::write(&idx_path, idx_text).unwrap();
+
+        let d3 = discover_all_sessions(
+            &tmp,
+            Path::new("/Users/demo/OtherCwd"),
+            Some(ImportSource::Codex),
+        );
+        let live = d3.iter().find(|s| s.id == "thread-live-003").unwrap();
+        assert_eq!(live.turn_count, 4);
+        assert!(!live.matches_cwd);
+        let renamed = d3.iter().find(|s| s.id == "thread-zst-001").unwrap();
+        assert_eq!(renamed.title, "重命名后的标题");
+        assert_eq!(renamed.turn_count, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

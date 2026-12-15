@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::cache::{CachedTranscriptScan, bytes_contains, scan_transcripts_cached};
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
     ImportedTurn, coalesce_turns, cwd_matches, file_mtime_epoch_and_rfc3339, format_imported_tool,
@@ -72,26 +73,64 @@ impl ImportAdapter for ClaudeCodeAdapter {
         let Ok(proj_entries) = fs::read_dir(&projects_dir) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
         for proj in proj_entries.flatten() {
             let pdir = proj.path();
             if !pdir.is_dir() {
                 continue;
             }
-            let Ok(files) = fs::read_dir(&pdir) else {
+            let Ok(entries) = fs::read_dir(&pdir) else {
                 continue;
             };
-            for f in files.flatten() {
+            for f in entries.flatten() {
                 let path = f.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") || !path.is_file() {
-                    continue;
-                }
-                if let Some(summary) = scan_claude_summary(&path, current_cwd) {
-                    out.push(summary);
+                if path.extension().and_then(|s| s.to_str()) == Some("jsonl") && path.is_file() {
+                    files.push(path);
                 }
             }
         }
-        out
+        let scans = scan_transcripts_cached(
+            home,
+            ImportSource::Claude,
+            &files,
+            |path, _| scan_claude_file(path),
+            None::<fn(&Path) -> Option<CachedTranscriptScan>>,
+        );
+        files
+            .into_iter()
+            .zip(scans)
+            .filter_map(|(path, scan_opt)| {
+                let scan = scan_opt?;
+                let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(&path);
+                let (updated_epoch, updated_at) = match scan.last_ts {
+                    Some(ts) => {
+                        let ep = parse_rfc3339_epoch(&ts).unwrap_or(mtime_epoch);
+                        (ep, ts)
+                    }
+                    None => (mtime_epoch, mtime_rfc),
+                };
+                let final_title = normalize_title(
+                    scan.title
+                        .as_deref()
+                        .or(scan.first_prompt.as_deref())
+                        .unwrap_or(&scan.id),
+                    &scan.id,
+                );
+                let matches = cwd_matches(scan.cwd.as_deref(), current_cwd);
+                Some(ExternalSessionSummary {
+                    source: ImportSource::Claude,
+                    id: scan.id,
+                    title: final_title,
+                    cwd: scan.cwd,
+                    updated_at,
+                    updated_epoch,
+                    model: scan.model,
+                    turn_count: scan.turn_count,
+                    path,
+                    matches_cwd: matches,
+                })
+            })
+            .collect()
     }
 
     fn load(&self, path: &Path) -> Result<ImportedConversation, String> {
@@ -346,9 +385,9 @@ fn select_claude_lineage(records: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessionSummary> {
+fn scan_claude_file(path: &Path) -> Option<CachedTranscriptScan> {
     let f = File::open(path).ok()?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut id = path.file_stem()?.to_str()?.to_owned();
     let mut title: Option<String> = None;
     let mut first_prompt: Option<String> = None;
@@ -357,11 +396,25 @@ fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessio
     let mut model: Option<String> = None;
     let mut turns = 0usize;
 
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
+    let mut line_buf = Vec::with_capacity(32 * 1024);
+    let mut line_idx = 0usize;
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let cur_idx = line_idx;
+        line_idx += 1;
+
+        if cur_idx >= 8
+            && !bytes_contains(&line_buf, b"\"user\"")
+            && !bytes_contains(&line_buf, b"\"assistant\"")
+            && !bytes_contains(&line_buf, b"\"ai-title\"")
+        {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         if let Some(sid) = v.get("sessionId").and_then(Value::as_str)
@@ -421,30 +474,16 @@ fn scan_claude_summary(path: &Path, current_cwd: &Path) -> Option<ExternalSessio
         return None;
     }
 
-    let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
-    let (updated_epoch, updated_at) = match last_ts {
-        Some(ts) => {
-            let ep = parse_rfc3339_epoch(&ts).unwrap_or(mtime_epoch);
-            (ep, ts)
-        }
-        None => (mtime_epoch, mtime_rfc),
-    };
-    let final_title = normalize_title(
-        title.as_deref().or(first_prompt.as_deref()).unwrap_or(&id),
-        &id,
-    );
-    let matches = cwd_matches(cwd.as_deref(), current_cwd);
-    Some(ExternalSessionSummary {
-        source: ImportSource::Claude,
+    Some(CachedTranscriptScan {
         id,
-        title: final_title,
+        title,
+        first_prompt,
         cwd,
-        updated_at,
-        updated_epoch,
+        last_ts,
+        last_time_ms: None,
         model,
         turn_count: turns,
-        path: path.to_path_buf(),
-        matches_cwd: matches,
+        exact_turns: true,
     })
 }
 

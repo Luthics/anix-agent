@@ -505,7 +505,9 @@ export function NewSessionModal({
                           </span>
                         )}
                         <span style={{ marginLeft: 'auto', flexShrink: 0 }}>
-                          {ext.message_count > 0 ? `${ext.message_count} turns · ` : ''}
+                          {ext.message_count > 0
+                            ? `${ext.message_count} ${ext.message_count === 1 ? 'turn' : 'turns'} · `
+                            : ''}
                           {fmtRelativeTime(ext.updated_at)}
                         </span>
                       </div>

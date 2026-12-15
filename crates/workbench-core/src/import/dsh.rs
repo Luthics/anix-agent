@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::cache::{
+    CachedTranscriptScan, LARGE_ZST_BACKFILL_BYTES, bytes_contains, scan_transcripts_cached,
+};
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
     ImportedTurn, coalesce_turns, cwd_matches, epoch_to_rfc3339, file_mtime_epoch_and_rfc3339,
@@ -16,9 +19,9 @@ use super::{
     strip_windows_verbatim_prefix,
 };
 
-/// Upper bound on lines scanned per session during `discover()` so multi-megabyte `.jsonl.zstd`
-/// transcripts resolve metadata quickly without decompressing entire histories to EOF.
-const MAX_DISCOVER_SCAN_LINES: usize = 260;
+/// Upper bound on lines scanned during fast header-only fallback for giant (>4 MB) `.jsonl.zst[d]`
+/// transcripts before background exact backfill computes full turns.
+const MAX_FAST_HEADER_SCAN_LINES: usize = 260;
 
 #[derive(Debug, Clone, Default)]
 struct DshProjCacheEntry {
@@ -366,10 +369,27 @@ impl ImportAdapter for DshAdapter {
             b_mtime.cmp(&a_mtime)
         });
 
+        let scans = scan_transcripts_cached(
+            home,
+            ImportSource::Dsh,
+            &files,
+            |path, stamp| {
+                let is_large_zst = matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("zst" | "zstd")
+                ) && stamp.size > LARGE_ZST_BACKFILL_BYTES;
+                scan_dsh_file(path, is_large_zst)
+            },
+            Some(|path: &Path| scan_dsh_file(path, false)),
+        );
+
         let mut seen_ids = HashSet::new();
         let mut out = Vec::new();
-        for path in files {
-            if let Some(summary) = scan_dsh_summary(&path, current_cwd, &cache)
+        for (path, scan_opt) in files.into_iter().zip(scans) {
+            let Some(scan) = scan_opt else {
+                continue;
+            };
+            if let Some(summary) = build_dsh_summary(&path, scan, current_cwd, &cache)
                 && seen_ids.insert(summary.id.clone())
             {
                 out.push(summary);
@@ -608,12 +628,8 @@ fn collect_dsh_transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn scan_dsh_summary(
-    path: &Path,
-    current_cwd: &Path,
-    cache: &HashMap<String, DshProjCacheEntry>,
-) -> Option<ExternalSessionSummary> {
-    let reader = open_maybe_zstd_reader(path).ok()?;
+fn scan_dsh_file(path: &Path, fast_header_only: bool) -> Option<CachedTranscriptScan> {
+    let mut reader = open_maybe_zstd_reader(path).ok()?;
     let mut id = path
         .parent()
         .and_then(|p| p.file_name())
@@ -626,39 +642,51 @@ fn scan_dsh_summary(
     let mut first_prompt: Option<String> = None;
     let mut last_time_ms: Option<i64> = None;
     let mut turns = 0usize;
+    let mut truncated = false;
 
+    let mut line_buf = Vec::with_capacity(64 * 1024);
+    let mut line_idx = 0usize;
     let mut bytes_read = 0usize;
-    for (line_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
-        bytes_read = bytes_read.saturating_add(line.len());
-        let cached_entry = cache.get(&id);
-        let has_cached_title = cached_entry.and_then(|c| c.title.as_deref()).is_some();
-        if line_idx >= MAX_DISCOVER_SCAN_LINES
-            || (bytes_read > 2 * 1024 * 1024 && line_idx >= 5)
-            || (line_idx >= 60
-                && turns > 0
-                && cwd.is_some()
-                && model.is_some()
-                && (has_cached_title || event_title.is_some() || first_prompt.is_some()))
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        bytes_read = bytes_read.saturating_add(n);
+        let cur_idx = line_idx;
+        line_idx += 1;
+
+        if fast_header_only
+            && (cur_idx >= MAX_FAST_HEADER_SCAN_LINES
+                || (bytes_read > 2 * 1024 * 1024 && cur_idx >= 5)
+                || (cur_idx >= 60
+                    && turns > 0
+                    && cwd.is_some()
+                    && model.is_some()
+                    && (event_title.is_some() || first_prompt.is_some())))
         {
+            truncated = true;
             break;
         }
-        if line.len() > 256 * 1024 {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !trimmed.contains("\"session\"")
-            && !trimmed.contains("\"model/selection\"")
-            && !trimmed.contains("\"request/context\"")
-            && !trimmed.contains("\"session/title\"")
-            && !trimmed.contains("\"user/message\"")
-            && !trimmed.contains("\"assistant/message\"")
+        if !bytes_contains(&line_buf, b"\"session\"")
+            && !bytes_contains(&line_buf, b"\"model/selection\"")
+            && !bytes_contains(&line_buf, b"\"request/context\"")
+            && !bytes_contains(&line_buf, b"\"session/title\"")
+            && !bytes_contains(&line_buf, b"\"user/message\"")
+            && !bytes_contains(&line_buf, b"\"assistant/message\"")
         {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        if line_buf.len() > 2 * 1024 * 1024 {
+            if bytes_contains(&line_buf, b"\"user/message\"")
+                || bytes_contains(&line_buf, b"\"assistant/message\"")
+            {
+                turns += 1;
+            }
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         if let Some(t_ms) = v.get("time").and_then(Value::as_i64) {
@@ -738,27 +766,45 @@ fn scan_dsh_summary(
         }
     }
 
-    let cached_entry = cache.get(&id);
-    if cwd.is_none()
-        && let Some(c) = cached_entry.and_then(|e| e.cwd.clone())
-    {
-        cwd = Some(c);
-    }
-    if first_prompt.is_none()
-        && let Some(p) = cached_entry.and_then(|e| e.first_prompt.clone())
-    {
-        first_prompt = Some(p);
-    }
+    Some(CachedTranscriptScan {
+        id,
+        title: event_title,
+        first_prompt,
+        cwd,
+        last_ts: None,
+        last_time_ms,
+        model,
+        turn_count: if truncated { 0 } else { turns },
+        exact_turns: !truncated,
+    })
+}
+
+fn build_dsh_summary(
+    path: &Path,
+    scan: CachedTranscriptScan,
+    current_cwd: &Path,
+    cache: &HashMap<String, DshProjCacheEntry>,
+) -> Option<ExternalSessionSummary> {
+    let cached_entry = cache.get(&scan.id);
+    let cwd = scan
+        .cwd
+        .or_else(|| cached_entry.and_then(|e| e.cwd.clone()));
+    let first_prompt = scan
+        .first_prompt
+        .or_else(|| cached_entry.and_then(|e| e.first_prompt.clone()));
     let effective_turns = cached_entry
         .and_then(|e| e.turn_count)
-        .map(|c| c.max(turns))
-        .unwrap_or(turns);
-    if effective_turns == 0 {
+        .map(|c| c.max(scan.turn_count))
+        .unwrap_or(scan.turn_count);
+    // Keep fast-scanned giant `.zst` entries alive (they had `turns > 0` or `projcache` metadata),
+    // while filtering genuinely empty 0-turn transcripts.
+    if effective_turns == 0 && scan.exact_turns {
         return None;
     }
 
     let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
-    let event_epoch = last_time_ms
+    let event_epoch = scan
+        .last_time_ms
         .or_else(|| cached_entry.and_then(|e| e.created_at_ms))
         .map(|ms| ms / 1000);
     let (updated_epoch, updated_at) = match event_epoch {
@@ -770,18 +816,18 @@ fn scan_dsh_summary(
 
     let title = cached_entry
         .and_then(|e| e.title.clone())
-        .or(event_title)
-        .unwrap_or_else(|| normalize_title(first_prompt.as_deref().unwrap_or(&id), &id));
+        .or(scan.title)
+        .unwrap_or_else(|| normalize_title(first_prompt.as_deref().unwrap_or(&scan.id), &scan.id));
     let matches = cwd_matches(cwd.as_deref(), current_cwd);
 
     Some(ExternalSessionSummary {
         source: ImportSource::Dsh,
-        id,
+        id: scan.id,
         title,
         cwd,
         updated_at,
         updated_epoch,
-        model,
+        model: scan.model,
         turn_count: effective_turns,
         path: path.to_path_buf(),
         matches_cwd: matches,

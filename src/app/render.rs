@@ -1295,11 +1295,20 @@ impl Workbench {
                     ImportSource::Dsh => ("[dsh]   ", Color::Blue),
                 };
                 let cwd_tag = if item.matches_cwd { "[cwd] " } else { "" };
-                let right = format!(
-                    "{:>3} turns  {:>8}",
-                    item.turn_count,
-                    format_relative_time(&item.updated_at)
-                );
+                let right = if item.turn_count > 0 {
+                    let unit = if item.turn_count == 1 {
+                        "turn "
+                    } else {
+                        "turns"
+                    };
+                    format!(
+                        "{:>3} {unit}  {:>8}",
+                        item.turn_count,
+                        format_relative_time(&item.updated_at)
+                    )
+                } else {
+                    format!("{:>19}", format_relative_time(&item.updated_at))
+                };
                 let left_budget = width.saturating_sub(right.width() + 16).max(16);
                 let title_raw = format!("{cwd_tag}{}", item.title);
                 let title_text = pad_display_width(&title_raw, left_budget);

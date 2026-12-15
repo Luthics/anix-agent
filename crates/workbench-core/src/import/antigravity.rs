@@ -37,6 +37,7 @@ use serde_json::Value;
 
 use crate::session::split_agy_model_and_effort;
 
+use super::cache::{CachedTranscriptScan, bytes_contains, scan_transcripts_cached};
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
     ImportedTurn, coalesce_turns, cwd_matches, file_mtime_epoch_and_rfc3339, format_imported_tool,
@@ -73,7 +74,14 @@ impl ImportAdapter for AntigravityAdapter {
     }
 
     fn discover(&self, home: &Path, current_cwd: &Path) -> Vec<ExternalSessionSummary> {
-        let mut by_id: HashMap<String, ExternalSessionSummary> = HashMap::new();
+        struct AgyCandidate {
+            conv_id: String,
+            transcript: PathBuf,
+            title_override: Option<String>,
+            cwd_override: Option<String>,
+        }
+
+        let mut candidates: Vec<AgyCandidate> = Vec::new();
         for dir_name in AGY_APP_DATA_DIRS {
             let agy_root = home.join(".gemini").join(dir_name);
             let brain_dir = agy_root.join("brain");
@@ -95,23 +103,65 @@ impl ImportAdapter for AntigravityAdapter {
                 let ann_title =
                     read_agy_annotation_title(&annotations_dir.join(format!("{conv_id}.pbtxt")));
                 let db_row = db_meta.get(&conv_id);
-                let title_override = ann_title
-                    .as_deref()
-                    .or_else(|| db_row.and_then(|r| r.title.as_deref()));
-                let cwd_override = db_row.and_then(|r| r.cwd.as_deref());
-                if let Some(summary) = scan_agy_summary(
-                    &transcript,
-                    &conv_id,
-                    current_cwd,
+                let title_override = ann_title.or_else(|| db_row.and_then(|r| r.title.clone()));
+                let cwd_override = db_row.and_then(|r| r.cwd.clone());
+                candidates.push(AgyCandidate {
+                    conv_id,
+                    transcript,
                     title_override,
                     cwd_override,
-                ) {
-                    match by_id.get(&conv_id) {
-                        Some(existing) if existing.updated_epoch >= summary.updated_epoch => {}
-                        _ => {
-                            by_id.insert(conv_id, summary);
-                        }
-                    }
+                });
+            }
+        }
+
+        let paths: Vec<PathBuf> = candidates.iter().map(|c| c.transcript.clone()).collect();
+        let scans = scan_transcripts_cached(
+            home,
+            ImportSource::Antigravity,
+            &paths,
+            |path, _| scan_agy_file(path),
+            None::<fn(&Path) -> Option<CachedTranscriptScan>>,
+        );
+
+        let mut by_id: HashMap<String, ExternalSessionSummary> = HashMap::new();
+        for (cand, scan_opt) in candidates.into_iter().zip(scans) {
+            let Some(scan) = scan_opt else {
+                continue;
+            };
+            let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(&cand.transcript);
+            let (updated_epoch, updated_at) = match scan.last_ts {
+                Some(ts) => {
+                    let ep = parse_rfc3339_epoch(&ts).unwrap_or(mtime_epoch);
+                    (ep, ts)
+                }
+                None => (mtime_epoch, mtime_rfc),
+            };
+            let short_id: String = cand.conv_id.chars().take(12).collect();
+            let title = normalize_title(
+                cand.title_override
+                    .as_deref()
+                    .or(scan.first_prompt.as_deref())
+                    .unwrap_or(&short_id),
+                &short_id,
+            );
+            let cwd = cand.cwd_override.or(scan.cwd);
+            let matches = cwd_matches(cwd.as_deref(), current_cwd);
+            let summary = ExternalSessionSummary {
+                source: ImportSource::Antigravity,
+                id: cand.conv_id.clone(),
+                title,
+                cwd,
+                updated_at,
+                updated_epoch,
+                model: scan.model,
+                turn_count: scan.turn_count,
+                path: cand.transcript,
+                matches_cwd: matches,
+            };
+            match by_id.get(&cand.conv_id) {
+                Some(existing) if existing.updated_epoch >= summary.updated_epoch => {}
+                _ => {
+                    by_id.insert(cand.conv_id, summary);
                 }
             }
         }
@@ -483,26 +533,28 @@ fn parse_pbtxt_quoted(s: &str) -> Option<String> {
     None
 }
 
-fn scan_agy_summary(
-    path: &Path,
-    conv_id: &str,
-    current_cwd: &Path,
-    title_override: Option<&str>,
-    cwd_override: Option<&str>,
-) -> Option<ExternalSessionSummary> {
+fn scan_agy_file(path: &Path) -> Option<CachedTranscriptScan> {
     let f = File::open(path).ok()?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut first_prompt: Option<String> = None;
     let mut last_ts: Option<String> = None;
-    let mut cwd: Option<String> = cwd_override.map(ToOwned::to_owned);
+    let mut cwd: Option<String> = None;
     let mut model: Option<String> = None;
     let mut turns = 0usize;
 
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
+    let mut line_buf = Vec::with_capacity(32 * 1024);
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !bytes_contains(&line_buf, b"\"USER_INPUT\"")
+            && !bytes_contains(&line_buf, b"\"PLANNER_RESPONSE\"")
+        {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         if let Some(ts) = v.get("created_at").and_then(Value::as_str) {
@@ -544,33 +596,16 @@ fn scan_agy_summary(
         return None;
     }
 
-    let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
-    let (updated_epoch, updated_at) = match last_ts {
-        Some(ts) => {
-            let ep = parse_rfc3339_epoch(&ts).unwrap_or(mtime_epoch);
-            (ep, ts)
-        }
-        None => (mtime_epoch, mtime_rfc),
-    };
-    let short_id: String = conv_id.chars().take(12).collect();
-    let title = normalize_title(
-        title_override
-            .or(first_prompt.as_deref())
-            .unwrap_or(&short_id),
-        &short_id,
-    );
-    let matches = cwd_matches(cwd.as_deref(), current_cwd);
-    Some(ExternalSessionSummary {
-        source: ImportSource::Antigravity,
-        id: conv_id.to_owned(),
-        title,
+    Some(CachedTranscriptScan {
+        id: infer_agy_conv_id(path),
+        title: None,
+        first_prompt,
         cwd,
-        updated_at,
-        updated_epoch,
+        last_ts,
+        last_time_ms: None,
         model,
         turn_count: turns,
-        path: path.to_path_buf(),
-        matches_cwd: matches,
+        exact_turns: true,
     })
 }
 

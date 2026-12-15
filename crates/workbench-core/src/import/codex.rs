@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::cache::{
+    CachedTranscriptScan, LARGE_ZST_BACKFILL_BYTES, bytes_contains, scan_transcripts_cached,
+};
 use super::{
     ExternalSessionSummary, ImportAdapter, ImportSource, ImportedConversation, ImportedRole,
     ImportedTurn, coalesce_turns, cwd_matches, file_mtime_epoch_and_rfc3339, format_imported_tool,
@@ -16,9 +19,9 @@ use super::{
     strip_windows_verbatim_prefix,
 };
 
-/// Upper bound on lines scanned per rollout during `discover()` so multi-megabyte `.jsonl.zst`
-/// transcripts resolve metadata in milliseconds without decompressing to EOF.
-const MAX_DISCOVER_SCAN_LINES: usize = 260;
+/// Upper bound on lines scanned during fast header-only fallback for giant (>4 MB) `.jsonl.zst`
+/// rollouts before background exact backfill fills in the full turn count.
+const MAX_FAST_HEADER_SCAN_LINES: usize = 260;
 
 #[derive(Debug, Clone, Default)]
 struct CodexIndexEntry {
@@ -203,14 +206,28 @@ impl ImportAdapter for CodexAdapter {
                 .then_with(|| b_mtime.cmp(&a_mtime))
         });
 
+        let scans = scan_transcripts_cached(
+            home,
+            ImportSource::Codex,
+            &files,
+            |path, stamp| {
+                let is_large_zst = path.extension().and_then(|s| s.to_str()) == Some("zst")
+                    && stamp.size > LARGE_ZST_BACKFILL_BYTES;
+                scan_codex_file(path, is_large_zst)
+            },
+            Some(|path: &Path| scan_codex_file(path, false)),
+        );
+
         let mut seen_ids = HashSet::new();
         let mut out = Vec::new();
-        for path in files {
-            if let Some(summary) = scan_codex_summary(&path, current_cwd, &index)
-                && seen_ids.insert(summary.id.clone())
-            {
-                out.push(summary);
+        for (path, scan_opt) in files.into_iter().zip(scans) {
+            let Some(scan) = scan_opt else {
+                continue;
+            };
+            if !seen_ids.insert(scan.id.clone()) {
+                continue;
             }
+            out.push(build_codex_summary(&path, scan, current_cwd, &index));
         }
         out
     }
@@ -426,12 +443,8 @@ fn collect_rollouts_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) 
     }
 }
 
-fn scan_codex_summary(
-    path: &Path,
-    current_cwd: &Path,
-    index: &HashMap<String, CodexIndexEntry>,
-) -> Option<ExternalSessionSummary> {
-    let reader = open_maybe_zstd_reader(path).ok()?;
+fn scan_codex_file(path: &Path, fast_header_only: bool) -> Option<CachedTranscriptScan> {
+    let mut reader = open_maybe_zstd_reader(path).ok()?;
     let raw_stem = path.file_name()?.to_str()?;
     let mut id = raw_stem
         .strip_suffix(".jsonl.zst")
@@ -443,39 +456,54 @@ fn scan_codex_summary(
     let mut last_ts: Option<String> = None;
     let mut model: Option<String> = None;
     let mut turns = 0usize;
+    let mut truncated = false;
 
+    let mut line_buf = Vec::with_capacity(64 * 1024);
+    let mut line_idx = 0usize;
     let mut bytes_read = 0usize;
-    for (line_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
-        bytes_read = bytes_read.saturating_add(line.len());
-        let has_index_title = index
-            .get(&id)
-            .and_then(|e| e.thread_name.as_deref())
-            .is_some();
-        if line_idx >= MAX_DISCOVER_SCAN_LINES
-            || (bytes_read > 2 * 1024 * 1024 && line_idx >= 5)
-            || (line_idx >= 60
-                && turns > 0
-                && cwd.is_some()
-                && (first_prompt.is_some() || has_index_title))
+
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        bytes_read = bytes_read.saturating_add(n);
+        let cur_idx = line_idx;
+        line_idx += 1;
+
+        if fast_header_only
+            && (cur_idx >= MAX_FAST_HEADER_SCAN_LINES
+                || (bytes_read > 2 * 1024 * 1024 && cur_idx >= 5)
+                || (cur_idx >= 60 && turns > 0 && cwd.is_some() && first_prompt.is_some()))
         {
+            truncated = true;
             break;
         }
-        // Skip huge binary/image/tool-output lines during fast metadata discovery.
-        if line.len() > 256 * 1024 {
+
+        let is_meta = bytes_contains(&line_buf, b"\"session_meta\"");
+        let is_turn_ctx = !is_meta && bytes_contains(&line_buf, b"\"turn_context\"");
+        let is_msg = !is_meta
+            && !is_turn_ctx
+            && bytes_contains(&line_buf, b"\"response_item\"")
+            && bytes_contains(&line_buf, b"\"message\"");
+        if !is_meta && !is_turn_ctx && !is_msg {
             continue;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+        // Guard against pathological multi-megabyte inline image/paste lines while still counting
+        // genuine user/assistant message turns accurately.
+        if line_buf.len() > 2 * 1024 * 1024 {
+            if is_msg
+                && (bytes_contains(&line_buf, b"\"role\":\"user\"")
+                    || bytes_contains(&line_buf, b"\"role\":\"assistant\""))
+            {
+                turns += 1;
+            }
             continue;
         }
-        // Fast string prefilter avoids parsing megabytes of `function_call` / `reasoning` JSON.
-        if !trimmed.contains("\"session_meta\"")
-            && !trimmed.contains("\"turn_context\"")
-            && !trimmed.contains("\"message\"")
-        {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+
+        let Ok(v) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         if let Some(ts) = v.get("timestamp").and_then(Value::as_str) {
@@ -544,11 +572,9 @@ fn scan_codex_summary(
             }
             _ => {}
         }
-        if turns >= 1
-            && cwd.is_some()
-            && model.is_some()
-            && (first_prompt.is_some() || has_index_title)
-        {
+
+        if fast_header_only && turns >= 1 && cwd.is_some() && model.is_some() {
+            truncated = true;
             break;
         }
     }
@@ -557,7 +583,28 @@ fn scan_codex_summary(
         return None;
     }
 
-    let idx_entry = index.get(&id);
+    Some(CachedTranscriptScan {
+        id,
+        title: None,
+        first_prompt,
+        cwd,
+        last_ts,
+        last_time_ms: None,
+        model,
+        // Never emit a misleading partial `1` when we broke out early before EOF; background
+        // backfill will replace `exact_turns = false` with the exact count.
+        turn_count: if truncated { 0 } else { turns },
+        exact_turns: !truncated,
+    })
+}
+
+fn build_codex_summary(
+    path: &Path,
+    scan: CachedTranscriptScan,
+    current_cwd: &Path,
+    index: &HashMap<String, CodexIndexEntry>,
+) -> ExternalSessionSummary {
+    let idx_entry = index.get(&scan.id);
     let (mtime_epoch, mtime_rfc) = file_mtime_epoch_and_rfc3339(path);
     let is_zst = path.extension().and_then(|s| s.to_str()) == Some("zst");
     let (updated_epoch, updated_at) = if let Some(ts) =
@@ -567,7 +614,7 @@ fn scan_codex_summary(
         // `session_index.jsonl` stores the authoritative Codex thread update timestamp,
         // unaffected by later archiving, `.zst` compression, or file copies.
         (ep, ts.to_owned())
-    } else if let Some(ts) = last_ts.as_deref()
+    } else if let Some(ts) = scan.last_ts.as_deref()
         && let Some(ep) = parse_rfc3339_epoch(ts)
     {
         if is_zst || ep > mtime_epoch {
@@ -580,20 +627,22 @@ fn scan_codex_summary(
     };
     let title = idx_entry
         .and_then(|e| e.thread_name.clone())
-        .unwrap_or_else(|| normalize_title(first_prompt.as_deref().unwrap_or(&id), &id));
-    let matches = cwd_matches(cwd.as_deref(), current_cwd);
-    Some(ExternalSessionSummary {
+        .unwrap_or_else(|| {
+            normalize_title(scan.first_prompt.as_deref().unwrap_or(&scan.id), &scan.id)
+        });
+    let matches = cwd_matches(scan.cwd.as_deref(), current_cwd);
+    ExternalSessionSummary {
         source: ImportSource::Codex,
-        id,
+        id: scan.id,
         title,
-        cwd,
+        cwd: scan.cwd,
         updated_at,
         updated_epoch,
-        model,
-        turn_count: turns,
+        model: scan.model,
+        turn_count: scan.turn_count,
         path: path.to_path_buf(),
         matches_cwd: matches,
-    })
+    }
 }
 
 fn extract_codex_content_text(content: Option<&Value>) -> String {
