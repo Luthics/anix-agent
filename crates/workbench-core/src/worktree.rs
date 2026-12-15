@@ -154,8 +154,8 @@ pub fn detect_git_branch(cwd: &Path) -> Option<String> {
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
                 return Some(branch.to_owned());
             }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_owned());
+            if trimmed.chars().count() >= 7 {
+                return Some(trimmed.chars().take(7).collect());
             }
         }
         cur = dir.parent();

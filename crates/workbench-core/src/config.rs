@@ -723,13 +723,7 @@ impl AgentState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "-")
         {
-            let prefix = format!("{p}/");
-            let canonical =
-                if m.len() > prefix.len() && m[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-                    format!("{p}/{}", &m[prefix.len()..])
-                } else {
-                    format!("{p}/{m}")
-                };
+            let canonical = crate::session::format_provider_model(Some(p), m);
             if let Some(eff) = self.effort_for_model(&canonical) {
                 return Some(eff);
             }
@@ -861,6 +855,11 @@ mod tests {
         assert_eq!(
             state.effort_for_provider_model(Some("ds"), "deepseek-v4.1"),
             Some("xhigh")
+        );
+        // Non-ASCII model names whose UTF-8 char boundary falls inside `prefix.len()` must not panic.
+        assert_eq!(
+            state.effort_for_provider_model(Some("acp:agy"), "中文的模型"),
+            None
         );
         state.save_to(&path).unwrap();
         let reloaded = AgentState::load_at(&path);

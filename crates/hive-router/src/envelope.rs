@@ -19,7 +19,10 @@ pub struct MediaAttachment {
 /// suffix (without `Anix-X-`).
 pub fn normalize_x_header_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let suffix = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("anix-x-") {
+    let suffix = if trimmed
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("anix-x-"))
+    {
         &trimmed[7..]
     } else {
         trimmed
@@ -333,5 +336,12 @@ mod tests {
         let plain = MaildirEnvelope::parse("just plain text\nline 2", "fb-2");
         assert_eq!(plain.message_id(), "fb-2");
         assert_eq!(plain.body, "just plain text\nline 2");
+
+        // Non-ASCII extension header key must return None safely instead of slicing mid-char.
+        assert_eq!(normalize_x_header_key("中文的扩展头"), None);
+        assert_eq!(
+            normalize_x_header_key("Anix-X-Trace_Id"),
+            Some("trace_id".into())
+        );
     }
 }

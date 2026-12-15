@@ -1648,8 +1648,10 @@ impl Workbench {
                 let padded = pad_display_width(m, col_w);
                 if let Some(ref p) = parsed_prov
                     && padded.len() > p.len() + 1
-                    && padded[..p.len()].eq_ignore_ascii_case(p)
-                    && padded.as_bytes()[p.len()] == b'/'
+                    && padded
+                        .get(..p.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                    && padded.as_bytes().get(p.len()) == Some(&b'/')
                 {
                     let split_at = p.len() + 1;
                     row_spans.push(Span::styled(padded[..split_at].to_owned(), prov_style));

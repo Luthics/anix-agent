@@ -552,16 +552,12 @@ fn scan_agy_summary(
         }
         None => (mtime_epoch, mtime_rfc),
     };
-    let short_id = if conv_id.len() > 12 {
-        &conv_id[..12]
-    } else {
-        conv_id
-    };
+    let short_id: String = conv_id.chars().take(12).collect();
     let title = normalize_title(
         title_override
             .or(first_prompt.as_deref())
-            .unwrap_or(short_id),
-        short_id,
+            .unwrap_or(&short_id),
+        &short_id,
     );
     let matches = cwd_matches(cwd.as_deref(), current_cwd);
     Some(ExternalSessionSummary {

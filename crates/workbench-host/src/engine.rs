@@ -347,6 +347,20 @@ pub struct WorkbenchEngine {
 }
 
 impl WorkbenchEngine {
+    /// Acquire `self.inner`, recovering gracefully if an earlier request handler panicked while
+    /// holding the lock so a single bad request cannot permanently wedge the daemon into HTTP 500s.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, EngineInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!(
+                    "[workbench-host] WARNING: recovering poisoned engine lock after an earlier panic"
+                );
+                poisoned.into_inner()
+            }
+        }
+    }
+
     pub fn start(cfg: EngineConfig) -> Result<Self, Box<dyn std::error::Error>> {
         let store = SessionStore::open(&cfg.cwd)?;
         let anix_bin = resolve_anix_bin(cfg.anix_bin.as_deref())?;
@@ -647,10 +661,7 @@ impl WorkbenchEngine {
             return;
         }
         let cfg = {
-            let Ok(guard) = self.inner.lock() else {
-                self.retention_in_flight.store(false, Ordering::Release);
-                return;
-            };
+            let guard = self.lock_inner();
             let sessions_dir = guard.host.store.sessions_dir.clone();
             let worktrees_dir = sessions_dir
                 .parent()
@@ -717,26 +728,21 @@ impl WorkbenchEngine {
         mesh_shared: Arc<anix_hive::MeshSharedState>,
         gateway_inbox: PathBuf,
     ) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.host.hive_inbox = Some(gateway_inbox);
-            guard.hive_mesh = Some(mesh_shared);
-        }
+        let mut guard = self.lock_inner();
+        guard.host.hive_inbox = Some(gateway_inbox);
+        guard.hive_mesh = Some(mesh_shared);
     }
 
     /// Record the daemon's internal `host.web.sock` path so all spawned ACP bridges inherit
     /// `ANIX_HOST_WEB_SOCK` and advertise one static, session-invariant `"anix"` MCP server.
     pub fn set_host_web_sock(&self, web_sock: PathBuf) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.host.host_web_sock = Some(web_sock);
-        }
+        let mut guard = self.lock_inner();
+        guard.host.host_web_sock = Some(web_sock);
     }
 
     /// Resolved `anix` binary path configured on this engine.
     pub fn anix_bin(&self) -> PathBuf {
-        self.inner
-            .lock()
-            .map(|g| g.host.anix_bin.clone())
-            .unwrap_or_else(|_| PathBuf::from("anix"))
+        self.lock_inner().host.anix_bin.clone()
     }
 
     /// Current monotonic event sequence cursor.
@@ -849,7 +855,8 @@ impl WorkbenchEngine {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.lock_inner();
             guard.host.shutdown_all_sessions();
             guard.acp_mux_pool.shutdown();
         }
@@ -1007,9 +1014,7 @@ impl WorkbenchEngine {
         let mut host_changed = false;
         let mut cache_to_save: Option<ModelsCacheFile> = None;
         {
-            let Ok(mut guard) = self.inner.lock() else {
-                return (false, false);
-            };
+            let mut guard = self.lock_inner();
             let now = Instant::now();
             let prev_receiving_reasoning = guard
                 .host
@@ -1279,9 +1284,7 @@ impl WorkbenchEngine {
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut deferred_meta: Option<(PathBuf, SessionMeta)> = None;
         {
-            let Ok(mut guard) = self.inner.lock() else {
-                return;
-            };
+            let mut guard = self.lock_inner();
             // Route approval directly via explicit `ANIX_SESSION_ID` when present (exact even
             // under concurrent multi-session execution), falling back to busy-worker scan.
             let target_session_id = pending
@@ -1351,10 +1354,7 @@ impl WorkbenchEngine {
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut deferred_meta: Option<(PathBuf, SessionMeta)> = None;
         {
-            let Ok(mut guard) = self.inner.lock() else {
-                pending.cancel();
-                return;
-            };
+            let mut guard = self.lock_inner();
             let target_session_id = pending
                 .session_id
                 .as_deref()
@@ -1393,9 +1393,7 @@ impl WorkbenchEngine {
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut deferred_meta: Vec<(PathBuf, SessionMeta)> = Vec::new();
         {
-            let Ok(mut guard) = self.inner.lock() else {
-                return;
-            };
+            let mut guard = self.lock_inner();
             let now = Instant::now();
             let sids: Vec<String> = guard
                 .host
@@ -1585,7 +1583,7 @@ impl WorkbenchEngine {
             open_sessions,
             active_session_id,
         ) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             let acp_models = guard
                 .host
                 .models_cache
@@ -1664,17 +1662,17 @@ impl WorkbenchEngine {
     }
 
     pub fn anix_config_path(&self) -> PathBuf {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         resolve_anix_config_path(guard.host.config_file.as_deref())
     }
 
     pub fn agent_prefs_view(&self) -> AgentPrefsView {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         AgentPrefsView::from(&guard.host.agent_config)
     }
 
     pub fn update_agent_prefs(&self, req: &AgentPrefsUpdateRequest) -> Result<String, String> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         let mut changed = Vec::new();
         if let Some(mode) = req.default_mode {
             guard.host.agent_config.default_mode = mode;
@@ -1756,7 +1754,7 @@ impl WorkbenchEngine {
     /// (called after Cluster Baseline apply or rollback).
     pub fn reload_local_configs_from_disk(&self) {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             let cfg_path = guard.host.agent_config_path.clone();
             if let Ok(cfg) = AgentConfig::load_or_init_at(&cfg_path) {
                 let allowed_set: HashSet<String> =
@@ -1787,7 +1785,7 @@ impl WorkbenchEngine {
         probe_network: bool,
     ) -> Result<ProviderReloadSummary, String> {
         let (anix_bin, config_file) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             let resolved = resolve_anix_config_path(guard.host.config_file.as_deref());
             let effective_cfg = guard
                 .host
@@ -1803,7 +1801,7 @@ impl WorkbenchEngine {
         let default_provider = cat.default_provider.clone();
         let default_model = cat.default_model.clone();
         let known_models = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             guard.host.configured_providers = configured;
             guard.host.kernel_default_provider = default_provider.clone();
             guard.host.kernel_default_model = default_model.clone();
@@ -1858,7 +1856,7 @@ impl WorkbenchEngine {
         query: Option<&str>,
     ) -> Vec<String> {
         let cwd = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             session_id
                 .and_then(|sid| guard.host.session(sid))
                 .and_then(|s| s.meta.cwd.is_dir().then(|| s.meta.cwd.clone()))
@@ -1944,7 +1942,7 @@ impl WorkbenchEngine {
         // Build every open session directly from live in-memory state so `list_sessions()` never
         // re-parses actively growing `acp-bridge.jsonl` or WAL files for running agents.
         let (store, mut out, open_dirs, mut seen) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             let project_slug = guard.host.store.project_slug.as_str();
             let mut open_items: Vec<SessionListItem> = Vec::new();
             let mut open_dirs: HashSet<PathBuf> = HashSet::new();
@@ -2088,7 +2086,7 @@ impl WorkbenchEngine {
     ) -> NodeUsageStats {
         let key: UsageCacheKey = (node_id.to_owned(), range_days, include_external);
         let (home_dir, sessions_dir) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             (
                 guard.host.store.home_dir.clone(),
                 guard.host.store.sessions_dir.clone(),
@@ -2205,7 +2203,7 @@ impl WorkbenchEngine {
 
     pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {
         let (home_dir, cwd) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             (
                 guard.host.store.home_dir.clone(),
                 guard.host.store.cwd.clone(),
@@ -2293,7 +2291,7 @@ impl WorkbenchEngine {
         let now = Instant::now();
         // Fast path & cold-load metadata capture under lock (never hold `inner` during disk I/O).
         let (dir, mut meta, always_allowed, home_dir, native_defaults) = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if guard.host.session(session_id).is_some() {
                 guard.host.focus_session(session_id);
                 guard.host.active_session_mut().touch_access(now);
@@ -2440,7 +2438,7 @@ impl WorkbenchEngine {
             }
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if guard.host.session(session_id).is_some() {
             guard.host.focus_session(session_id);
             guard.host.active_session_mut().touch_access(now);
@@ -2481,7 +2479,7 @@ impl WorkbenchEngine {
         opts: SnapshotOptions,
     ) -> Result<TimelineHistoryPage, String> {
         {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             if let Some(sess) = guard.host.session(session_id) {
                 return Ok(sess.timeline.history_before(session_id, before_id, opts));
             }
@@ -2494,7 +2492,7 @@ impl WorkbenchEngine {
                 slim: true,
             },
         )?;
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let Some(sess) = guard.host.session(session_id) else {
             return Err(format!("session `{session_id}` not found"));
         };
@@ -2508,7 +2506,7 @@ impl WorkbenchEngine {
         item_id: &str,
     ) -> Result<TimelineItem, String> {
         {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             if let Some(sess) = guard.host.session(session_id) {
                 return sess
                     .timeline
@@ -2524,7 +2522,7 @@ impl WorkbenchEngine {
                 slim: true,
             },
         )?;
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let Some(sess) = guard.host.session(session_id) else {
             return Err(format!("session `{session_id}` not found"));
         };
@@ -2534,7 +2532,7 @@ impl WorkbenchEngine {
     }
 
     pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSnapshot, String> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if req.acp_profile.is_some() && guard.host.acp_bin.is_none() {
             return Err(
                 "ACP bridge executable unavailable (pass --acp-bin or use unified `anix-agent`)"
@@ -2792,7 +2790,7 @@ impl WorkbenchEngine {
     /// Strictly O(1) bounded per session (updates the existing `meta.json` in place, zero side logs).
     pub fn mark_session_read(&self, session_id: &str) -> Result<bool, String> {
         let changed = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if let Some(sess) = guard.host.session_mut(session_id) {
                 if sess.meta.read_seq < sess.meta.reply_seq {
                     sess.meta.read_seq = sess.meta.reply_seq;
@@ -2821,7 +2819,7 @@ impl WorkbenchEngine {
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if guard.host.active_session_id() == session_id {
             return Err("cannot delete the currently active session".into());
         }
@@ -2863,12 +2861,12 @@ impl WorkbenchEngine {
 
     /// Return the host node's configured default approval policy (`agent_config.default_mode`).
     pub fn default_approval_policy(&self) -> ApprovalPolicy {
-        self.inner.lock().unwrap().host.agent_config.default_mode
+        self.lock_inner().host.agent_config.default_mode
     }
 
     /// Look up the `(cwd, approval_policy)` of an existing session (open or on disk).
     pub fn session_cwd_and_policy(&self, session_id: &str) -> Option<(PathBuf, ApprovalPolicy)> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         if let Some(sess) = guard.host.session(session_id) {
             return Some((sess.meta.cwd.clone(), sess.approvals.policy));
         }
@@ -2973,7 +2971,7 @@ impl WorkbenchEngine {
         max_nodes: Option<usize>,
     ) -> Result<WalTreeResponse, String> {
         let (wal_path, leaf, is_acp) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             if let Some(sess) = guard.host.session(session_id) {
                 let is_acp = !sess.capabilities.supports_wal_tree;
                 let (w, l) = sess
@@ -3086,7 +3084,7 @@ impl WorkbenchEngine {
     }
 
     pub fn get_context_breakdown(&self, session_id: &str) -> Result<ContextBreakdownDto, String> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let Some(sess) = guard.host.session(session_id) else {
             return Err(format!("session `{session_id}` is not open"));
         };
@@ -3222,7 +3220,7 @@ impl WorkbenchEngine {
 
     pub fn get_diff(&self, session_id: Option<&str>) -> DiffResponse {
         let cwd = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             session_id
                 .and_then(|sid| guard.host.session(sid))
                 .and_then(|s| s.focused())
@@ -3238,7 +3236,7 @@ impl WorkbenchEngine {
         mime: String,
         bytes: Vec<u8>,
     ) -> Result<UploadedMediaDto, String> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         let id = Uuid::new_v4().to_string();
         let ext = match mime.as_str() {
             "image/png" => "png",
@@ -3280,7 +3278,7 @@ impl WorkbenchEngine {
         if !valid_id {
             return None;
         }
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         if let Some(entry) = guard.media_store.get(id)
             && let Ok(bytes) = std::fs::read(&entry.path)
         {
@@ -3331,7 +3329,7 @@ impl WorkbenchEngine {
                 decision,
             } => {
                 let resolved_count = {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not found"));
                     };
@@ -3361,11 +3359,11 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     if guard.host.session(&session_id).is_none() {
                         drop(guard);
                         self.open_or_get_session(&session_id)?;
-                        guard = self.inner.lock().unwrap();
+                        guard = self.lock_inner();
                     }
                     guard.host.focus_session(&session_id);
                     if let Some(sess) = guard.host.session_mut(&session_id)
@@ -3598,7 +3596,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -3639,7 +3637,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -3673,7 +3671,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -3765,7 +3763,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let resolved = {
                         let Some(sess) = guard.host.session_mut(&session_id) else {
                             return Err(format!("session `{session_id}` not open"));
@@ -3857,7 +3855,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -4010,7 +4008,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     if guard.host.session(&session_id).is_none() {
                         return Err(format!("session `{session_id}` not open"));
                     }
@@ -4209,7 +4207,7 @@ impl WorkbenchEngine {
                 session_id,
                 worker_id,
             } => {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 let Some(sess) = guard.host.session_mut(&session_id) else {
                     return Err(format!("session `{session_id}` not open"));
                 };
@@ -4235,7 +4233,7 @@ impl WorkbenchEngine {
             } => {
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -4292,7 +4290,7 @@ impl WorkbenchEngine {
                 session_id,
                 leaf_id,
             } => {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 let (wid, prev_leaf) = {
                     let Some(sess) = guard.host.session(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
@@ -4343,7 +4341,7 @@ impl WorkbenchEngine {
                 leaf_id,
                 name,
             } => {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 let (wid, src_wal, cur_leaf, session_dir) = {
                     let Some(sess) = guard.host.session(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
@@ -4411,7 +4409,7 @@ impl WorkbenchEngine {
                 worktree,
                 fork,
             } => {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 if guard.host.session(&session_id).is_none() {
                     return Err(format!("session `{session_id}` not open"));
                 }
@@ -4531,7 +4529,7 @@ impl WorkbenchEngine {
                 }
                 let mut to_emit = Vec::new();
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.lock_inner();
                     let Some(sess) = guard.host.session_mut(&session_id) else {
                         return Err(format!("session `{session_id}` not open"));
                     };
@@ -4574,7 +4572,7 @@ impl WorkbenchEngine {
                 if trimmed.is_empty() {
                     return Err("title cannot be empty".into());
                 }
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 if let Some(sess) = guard.host.session_mut(&session_id) {
                     sess.meta.title = trimmed.clone();
                     sess.meta.updated_at = now_rfc3339();
@@ -4605,7 +4603,7 @@ impl WorkbenchEngine {
                 taints,
                 cost_tier,
             } => {
-                let mesh = self.inner.lock().ok().and_then(|g| g.hive_mesh.clone());
+                let mesh = self.lock_inner().hive_mesh.clone();
                 let Some(mesh) = mesh else {
                     return Err("embedded Hive router is not enabled on this host".into());
                 };
@@ -4627,7 +4625,7 @@ impl WorkbenchEngine {
                 Ok(None)
             }
             ClientCommand::UnregisterPeer { id } => {
-                let mesh = self.inner.lock().ok().and_then(|g| g.hive_mesh.clone());
+                let mesh = self.lock_inner().hive_mesh.clone();
                 if let Some(mesh) = mesh {
                     mesh.unregister_local_peer(id);
                 }
@@ -5170,7 +5168,7 @@ fn collect_git_diff(cwd: &Path) -> DiffResponse {
 
     let mut files = Vec::new();
     for line in status_out.lines() {
-        if line.len() < 4 {
+        if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
             continue;
         }
         let code = line[..2].trim().to_owned();

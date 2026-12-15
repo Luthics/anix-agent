@@ -434,7 +434,10 @@ pub fn format_provider_model(provider: Option<&str>, model: &str) -> String {
         return m.to_owned();
     }
     let prefix = format!("{p}/");
-    if m.len() > prefix.len() && m[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+    if m.len() > prefix.len()
+        && m.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+    {
         format!("{p}/{}", &m[prefix.len()..])
     } else {
         format!("{p}/{m}")
@@ -2239,6 +2242,16 @@ mod tests {
         assert_eq!(
             format_provider_model(Some("ds"), "ds/deepseek-v4.1"),
             "ds/deepseek-v4.1"
+        );
+        // Regression: Chinese/non-ASCII model input whose UTF-8 byte boundary cuts across
+        // `prefix.len()` (e.g. `"acp:agy/"` = 8 bytes inside `'的'` at bytes 6..9) MUST NOT panic!
+        assert_eq!(
+            format_provider_model(Some("acp:agy"), "中文的模型"),
+            "acp:agy/中文的模型"
+        );
+        assert_eq!(
+            format_provider_model(Some("acp:agy"), "ACP:AGY/中文的模型"),
+            "acp:agy/中文的模型"
         );
 
         // Bare model discovered only in `models_cache` auto-routes to its unique configured provider.

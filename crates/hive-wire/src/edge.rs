@@ -69,7 +69,10 @@ pub fn normalize_relay_ws_url(raw: &str, token: Option<&str>) -> String {
 
 /// ASCII case-insensitive URI scheme prefix strip (e.g. `strip_scheme_ci("CAP://foo", "cap://")`).
 pub fn strip_scheme_ci<'a>(raw: &'a str, scheme: &str) -> Option<&'a str> {
-    if raw.len() >= scheme.len() && raw[..scheme.len()].eq_ignore_ascii_case(scheme) {
+    if raw
+        .get(..scheme.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    {
         Some(&raw[scheme.len()..])
     } else {
         None
@@ -341,6 +344,12 @@ mod tests {
         ));
         assert!(is_tool_target("esp1", None, Some("tool")));
         assert!(is_cancel_control(Some("CANCEL")));
+        // Non-ASCII target string whose UTF-8 bytes cross scheme length must return None cleanly.
+        assert_eq!(strip_scheme_ci("中文的协议", "cap://"), None);
+        assert_eq!(
+            strip_scheme_ci("CAP://ping.esp1", "cap://"),
+            Some("ping.esp1")
+        );
     }
 
     #[test]

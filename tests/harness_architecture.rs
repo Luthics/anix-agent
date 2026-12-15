@@ -163,6 +163,27 @@ fn single_source_for_local_ipc_shell_quote_and_title_cleanup() {
                 "Duplicated civil calendar arithmetic in `{rel}` — use `workbench_proto::time`"
             );
         }
+        // Guardrail: never byte-slice `&s[..n].eq_ignore_ascii_case(...)` directly (panics when
+        // UTF-8 multibyte text such as CJK straddles byte index `n`); use `s.get(..n)`.
+        for (idx, line) in body.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(pos) = trimmed.find("].eq_ignore_ascii_case(") {
+                assert!(
+                    !trimmed[..pos].contains("[.."),
+                    "Unsafe UTF-8 byte slice before `eq_ignore_ascii_case` in `{rel}:{}` — use `.get(..n).is_some_and(|h| h.eq_ignore_ascii_case(...))`",
+                    idx + 1
+                );
+            }
+        }
+        if rel == "crates/workbench-host/src/engine.rs" {
+            assert!(
+                !body.contains("self.inner.lock().unwrap()"),
+                "engine.rs must acquire `self.inner` via poison-resilient `self.lock_inner()` so a single request panic cannot permanently wedge the daemon into HTTP 500s"
+            );
+        }
     }
 
     let web_src = root.join("crates/anix-web/web/src");
