@@ -120,6 +120,15 @@ pub struct HiveStackConfig {
     /// Declarative local agent deployments reconciled by `anix-agent daemon` (supports Scale-to-Zero).
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "deployment")]
     pub deployments: Vec<DeploymentSpec>,
+    /// Retired legacy `[webui]` section retained for backward-compatible parsing of older `hive.toml` files.
+    #[serde(default, skip_serializing, rename = "webui")]
+    _legacy_webui: Option<toml::Value>,
+    /// Retired legacy `[[service]]` section retained for backward-compatible parsing of older `hive.toml` files.
+    #[serde(default, skip_serializing, rename = "service")]
+    _legacy_service: Option<toml::Value>,
+    /// Retired legacy `[llm]` egress section retained for backward-compatible parsing of older `hive.toml` files.
+    #[serde(default, skip_serializing, rename = "llm")]
+    _legacy_llm: Option<toml::Value>,
 }
 
 /// Optional in-process Agent Spawner Peer section (`[spawner]`).
@@ -408,5 +417,35 @@ max_agents = 4
     fn rejects_unknown_hive_toml_fields() {
         let bad = "node_id = \"mac\"\nunknown_typo = true\n";
         assert!(toml::from_str::<HiveStackConfig>(bad).is_err());
+    }
+
+    #[test]
+    fn ignores_retired_legacy_sections_webui_service_and_llm() {
+        let legacy = r#"
+node_id = "luthicszhao-mb3"
+listen = "0.0.0.0:19001"
+relay = "http://49.234.221.216:39777"
+
+[spawner]
+enabled = true
+max_agents = 8
+
+[webui]
+enabled = false
+listen = "0.0.0.0:19080"
+bin = "anix-hive-webui"
+
+[[service]]
+name = "feishu"
+command = "anix-channel-feishu"
+
+[llm]
+enabled = false
+"#;
+        let cfg: HiveStackConfig = toml::from_str(legacy)
+            .expect("legacy hive.toml with [webui]/[service]/[llm] must parse");
+        assert_eq!(cfg.node_id, "luthicszhao-mb3");
+        assert_eq!(cfg.relay.as_deref(), Some("http://49.234.221.216:39777"));
+        assert!(cfg.spawner.enabled);
     }
 }
