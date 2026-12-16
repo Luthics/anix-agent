@@ -179,6 +179,20 @@ mod light_node_tests {
         );
         assert_eq!(resolve_delegated_policy(None), ApprovalPolicy::Plan);
 
+        // Remote writable delegation (`ask`/`auto` over Hive mesh) MUST specify explicit `cwd`.
+        assert!(validate_remote_write_cwd(false, ApprovalPolicy::Auto, None).is_ok());
+        assert!(validate_remote_write_cwd(true, ApprovalPolicy::Plan, None).is_ok());
+        assert!(validate_remote_write_cwd(true, ApprovalPolicy::Ask, None).is_err());
+        assert!(validate_remote_write_cwd(true, ApprovalPolicy::Auto, None).is_err());
+        assert!(
+            validate_remote_write_cwd(
+                true,
+                ApprovalPolicy::Auto,
+                Some(std::path::Path::new("/srv/app"))
+            )
+            .is_ok()
+        );
+
         // Parser checks (native rejects arbitrary mode IDs and legacy `readonly`/`ro`; ACP accepts backend-native mode IDs).
         assert_eq!(parse_delegated_policy(None, true).unwrap(), (None, None));
         assert_eq!(

@@ -286,6 +286,12 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let policy_hint = args
+                .get("policy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            validate_mcp_remote_delegate_cwd(node, policy_hint, cwd_hint)?;
             // When delegating to a remote Hive node, `args["cwd"]` is a path on the REMOTE machine
             // and must not be used to guess which LOCAL session is calling `delegate`.
             let local_cwd_hint = if node.is_some() { None } else { cwd_hint };
@@ -705,6 +711,26 @@ fn infer_local_send_caller(
     )
 }
 
+fn validate_mcp_remote_delegate_cwd(
+    node: Option<&str>,
+    policy: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<(), String> {
+    if node.is_none() || cwd.is_some() {
+        return Ok(());
+    }
+    let Some(raw_policy) = policy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if workbench_proto::policy_for_acp_mode(raw_policy) == workbench_proto::ApprovalPolicy::Plan {
+        return Ok(());
+    }
+    Err(
+        "remote writable delegation (`policy: ask|auto` on another node) requires an explicit `cwd` on the target machine; pass `cwd` explicitly or omit `policy` (`plan`) for read-only inspection"
+            .to_owned(),
+    )
+}
+
 fn build_send_payload(
     message: &str,
     wait_s: u64,
@@ -762,8 +788,22 @@ mod tests {
         assert!(instr.contains("anix-agent session"));
         assert!(instr.contains("--steer"));
         assert!(instr.contains("--node <peer>"));
+        assert!(instr.contains("explicit `cwd`"));
         assert!(instr.contains("approve"));
         assert!(instr.contains("automatic wakeup"));
+
+        assert!(validate_mcp_remote_delegate_cwd(None, Some("auto"), None).is_ok());
+        assert!(validate_mcp_remote_delegate_cwd(Some("luthics-yii"), None, None).is_ok());
+        assert!(validate_mcp_remote_delegate_cwd(Some("luthics-yii"), Some("plan"), None).is_ok());
+        assert!(
+            validate_mcp_remote_delegate_cwd(Some("luthics-yii"), Some("read-only"), None).is_ok()
+        );
+        assert!(validate_mcp_remote_delegate_cwd(Some("luthics-yii"), Some("auto"), None).is_err());
+        assert!(validate_mcp_remote_delegate_cwd(Some("luthics-yii"), Some("ask"), None).is_err());
+        assert!(
+            validate_mcp_remote_delegate_cwd(Some("luthics-yii"), Some("auto"), Some("D:\\work"))
+                .is_ok()
+        );
 
         let send_tool = arr.iter().find(|t| t["name"] == "send").expect("send tool");
         assert!(

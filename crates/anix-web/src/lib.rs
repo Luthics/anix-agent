@@ -463,7 +463,7 @@ pub enum SessionAction {
         /// Target agent backend (`agy`, `codex`, `claude`, `gemini`, or `anix`).
         #[arg(long = "profile", default_value = "anix")]
         profile: String,
-        /// Target working directory (defaults to current working directory on local node).
+        /// Target working directory (defaults to current working directory locally; REQUIRED with `--node` when `--policy` allows writes).
         #[arg(long = "cwd")]
         cwd: Option<String>,
         /// Workspace isolation mode (`direct` or `worktree`).
@@ -876,15 +876,28 @@ fn run_session_create(
     as_json: bool,
     task: &str,
 ) -> ExitCode {
-    let resolved_cwd = cwd.map(str::to_owned).or_else(|| {
-        node.is_none()
-            .then(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.display().to_string())
-            })
-            .flatten()
-    });
+    let resolved_cwd = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            node.is_none()
+                .then(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|p| p.display().to_string())
+                })
+                .flatten()
+        });
+    if node.is_some()
+        && resolved_cwd.is_none()
+        && workbench_proto::policy_for_acp_mode(policy) != workbench_proto::ApprovalPolicy::Plan
+    {
+        eprintln!(
+            "anix-agent session create: remote writable session (`--node` with `--policy {policy}`) requires explicit `--cwd <path>` on the target machine"
+        );
+        return ExitCode::FAILURE;
+    }
     let resolved_parent = parent.map(str::to_owned).or_else(|| {
         std::env::var("ANIX_SESSION_ID")
             .ok()

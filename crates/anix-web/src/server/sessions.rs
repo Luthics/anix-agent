@@ -820,6 +820,22 @@ pub(super) fn resolve_delegated_policy(
     explicit_policy.unwrap_or(workbench_proto::ApprovalPolicy::Plan)
 }
 
+/// Guard against remote writable delegation mutating an unspecified default directory on another
+/// machine: cross-node `policy: ask|auto` MUST supply an explicit target `cwd`.
+pub(super) fn validate_remote_write_cwd(
+    is_remote: bool,
+    policy: workbench_proto::ApprovalPolicy,
+    explicit_cwd: Option<&std::path::Path>,
+) -> Result<(), String> {
+    if is_remote && policy != workbench_proto::ApprovalPolicy::Plan && explicit_cwd.is_none() {
+        return Err(
+            "remote writable delegation (`policy: ask|auto` on another node) requires an explicit `cwd` on the target machine; pass `cwd` explicitly or omit `policy` (`plan`) for read-only inspection"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn build_delegated_prompt(
     task: &str,
     workspace_mode: &str,
@@ -1082,6 +1098,17 @@ pub(super) async fn api_delegate_session(
             .and_then(|pid| state.engine.session_cwd_and_policy(pid))
     };
 
+    let policy = resolve_delegated_policy(explicit_policy);
+    if let Err(err) =
+        validate_remote_write_cwd(is_remote_mesh_caller, policy, explicit_cwd.as_deref())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
+
     let base_cwd = explicit_cwd
         .or_else(|| parent_info.as_ref().map(|(c, _)| c.clone()))
         .unwrap_or_else(|| PathBuf::from(state.engine.host_info().cwd));
@@ -1104,7 +1131,6 @@ pub(super) async fn api_delegate_session(
         (base_cwd, None, None)
     };
 
-    let policy = resolve_delegated_policy(explicit_policy);
     let short_title = req
         .title
         .as_deref()

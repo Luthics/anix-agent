@@ -11,7 +11,7 @@ pub(crate) fn build_mcp_instructions() -> String {
         .unwrap_or_default();
     format!(
         "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
-         - Delegated subagents (local or remote Hive node): use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`). Delegated agents run as first-class Workbench sessions visible in WebUI/Hive; pass `cwd` explicitly when working in a specific repo, and optional `node` for cross-machine delegation.\n\
+         - Delegated subagents (local or remote Hive node): use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`). `delegate` separates where the subagent runs (`workspace`: `direct` default or `worktree`) from what it can do (`policy`: `plan` read-only default, `ask`, or `auto`). When delegating to a remote `node` with write permission (`policy: ask|auto` or writable ACP mode), you MUST pass an explicit `cwd` on the target machine.\n\
          - Reactive ownership (whoever spawns a subagent owns it): delegated subagents automatically wake you up when they finish, ask a clarifying question, or request command approval — after delegating long-running work, end your turn to wait for automatic wakeup instead of polling `wait` in a loop. Answer subagent questions via `send`; review and resolve subagent approval requests via `approve` (or ask the user in your own reply if human judgment is required).\n\
          - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
          - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send [--steer] <id> \"<msg>\"` (use `--steer` to inject mid-turn without cancelling when busy, or `--notify` to report passively), `anix-agent session [--node <peer>] create|wait|cancel`."
@@ -31,7 +31,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "delegate",
-            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Supports local or remote Hive `node`. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
+            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Where it runs (`workspace`: `direct` default | `worktree`) is orthogonal to permissions (`policy`: `plan` read-only default | `ask` | `auto`). For remote Hive `node` write tasks (`policy: ask|auto`), `cwd` on the target machine is REQUIRED. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,7 +45,7 @@ pub(crate) fn tool_definitions() -> Value {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Target working directory path (recommended: pass the repository/project root explicitly)."
+                        "description": "Target working directory path on the target machine (recommended locally; REQUIRED when delegating to a remote `node` with writable `policy` such as `ask` or `auto`)."
                     },
                     "node": {
                         "type": "string",
@@ -62,7 +62,7 @@ pub(crate) fn tool_definitions() -> Value {
                     },
                     "policy": {
                         "type": "string",
-                        "description": "What the subagent is allowed to do: `plan` (default, read-only), `ask` (requires approval for writes/commands), `auto` (auto-approve writes/commands), or a backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). Never inherited automatically — pass explicitly to allow edits."
+                        "description": "What the subagent is allowed to do: `plan` (default, read-only), `ask` (requires approval for writes/commands), `auto` (auto-approve writes/commands), or a backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). Never inherited automatically — pass explicitly to allow edits, and always pair with an explicit `cwd` when targeting a remote `node`."
                     },
                     "model": {
                         "type": "string",
