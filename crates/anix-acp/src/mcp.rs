@@ -186,19 +186,54 @@ fn handle_tool_call(host_web_sock: Option<&Path>, name: &str, args: Value) -> (S
                 false,
             )
         }
-        "delegate" => match serde_json::from_value::<DelegateRequest>(args) {
-            Ok(dreq) => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                match run_once(dreq, &cwd, None) {
-                    Ok(snap) => (
-                        serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into()),
-                        false,
+        "delegate" => {
+            if let Some(node) = args
+                .get("node")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+            {
+                return (
+                    format!(
+                        "delegating to remote node `{node}` requires a running `anix-agent daemon`"
                     ),
-                    Err(err) => (err, true),
-                }
+                    true,
+                );
             }
-            Err(err) => (format!("invalid delegate arguments: {err}"), true),
-        },
+            let explicit_cwd = match args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let p = PathBuf::from(raw);
+                    if !p.is_dir() {
+                        return (
+                            format!("target cwd `{raw}` does not exist or is not a directory"),
+                            true,
+                        );
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            match serde_json::from_value::<DelegateRequest>(args) {
+                Ok(dreq) => {
+                    let cwd = explicit_cwd.unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                    match run_once(dreq, &cwd, None) {
+                        Ok(snap) => (
+                            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into()),
+                            false,
+                        ),
+                        Err(err) => (err, true),
+                    }
+                }
+                Err(err) => (format!("invalid delegate arguments: {err}"), true),
+            }
+        }
         _ => (
             format!("tool `{name}` requires a running `anix-agent daemon` (`ANIX_HOST_WEB_SOCK`)"),
             true,
@@ -219,7 +254,8 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 "mode": "workbench_daemon",
                 "agents": discover_agents(),
                 "nodes": nodes,
-                "workspace_modes": ["readonly", "worktree"],
+                "workspace_modes": ["direct", "worktree"],
+                "policies": ["plan", "ask", "auto"],
             }))
         }
         "delegate" => {
@@ -245,18 +281,6 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or(env_parent_sid);
-            let has_explicit_policy = args
-                .get("policy")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            let is_worktree = args
-                .get("workspace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|w| {
-                    w.eq_ignore_ascii_case("worktree") || w.eq_ignore_ascii_case("wt")
-                });
             let cwd_hint = args
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -265,8 +289,8 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             // When delegating to a remote Hive node, `args["cwd"]` is a path on the REMOTE machine
             // and must not be used to guess which LOCAL session is calling `delegate`.
             let local_cwd_hint = if node.is_some() { None } else { cwd_hint };
-            let (resolved_parent_sid, inferred_parent_policy) =
-                infer_local_parent_context(web_sock, explicit_parent.as_deref(), local_cwd_hint);
+            let resolved_parent_sid =
+                infer_local_parent_id(web_sock, explicit_parent.as_deref(), local_cwd_hint);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("delegated_by".to_owned(), json!("mcp:anix"));
                 if !obj.contains_key("parent_session_id")
@@ -274,18 +298,11 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 {
                     obj.insert("parent_session_id".to_owned(), json!(pid));
                 }
-                if node.is_some() {
-                    if !obj.contains_key("parent_node")
-                        && let Some(local_node) = fetch_local_hive_node_id(web_sock)
-                    {
-                        obj.insert("parent_node".to_owned(), json!(local_node));
-                    }
-                    if !has_explicit_policy
-                        && is_worktree
-                        && let Some(parent_pol) = inferred_parent_policy
-                    {
-                        obj.insert("policy".to_owned(), json!(parent_pol));
-                    }
+                if node.is_some()
+                    && !obj.contains_key("parent_node")
+                    && let Some(local_node) = fetch_local_hive_node_id(web_sock)
+                {
+                    obj.insert("parent_node".to_owned(), json!(local_node));
                 }
             }
             let prefix = daemon_node_prefix(node);
@@ -649,41 +666,21 @@ fn fetch_local_hive_node_id(web_sock: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Best-effort lookup of the local caller session ID and permission policy (`"auto" | "ask" | "plan"`)
-/// so both local and cross-node `delegate(...)` preserve parent ownership and worktree policy inheritance.
-fn infer_local_parent_context(
+/// Fail-closed lookup of the local caller session ID so local and cross-node `delegate(...)`
+/// preserve reactive parent ownership without silently inheriting permission policy.
+fn infer_local_parent_id(
     web_sock: &Path,
     explicit_parent: Option<&str>,
     cwd_hint: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let parent_id = if let Some(pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pid.to_owned())
-    } else if let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5)
-        && let Ok(sessions) = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body)
-    {
-        workbench_proto::resolve_delegated_parent_session_id(
-            None,
-            cwd_hint.map(Path::new),
-            &sessions,
-        )
-    } else {
-        None
+) -> Option<String> {
+    if let Some(pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(pid.to_owned());
+    }
+    let (200, body) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5).ok()? else {
+        return None;
     };
-
-    let Some(parent_id) = parent_id else {
-        return (None, None);
-    };
-
-    let path = format!("/api/sessions/{parent_id}?limit_turns=1");
-    let policy = daemon_ipc_json(web_sock, "GET", &path, None, 5)
-        .ok()
-        .and_then(|(code, body)| (code == 200).then_some(body))
-        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-        .and_then(|snap| {
-            let pol = snap.get("policy").and_then(Value::as_str)?.trim();
-            matches!(pol, "auto" | "ask" | "plan").then(|| pol.to_owned())
-        });
-    (Some(parent_id), policy)
+    let sessions = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body).ok()?;
+    workbench_proto::resolve_delegated_parent_session_id(None, cwd_hint.map(Path::new), &sessions)
 }
 
 /// Fail-closed caller lookup for MCP `anix.send` so cross-session messages consistently carry
@@ -744,6 +741,14 @@ mod tests {
         assert!(
             delegate_props.get("policy").is_some(),
             "delegate tool must expose optional permission `policy`"
+        );
+        assert!(
+            delegate_props.get("parent_session_id").is_none(),
+            "parent_session_id must be injected by host/env rather than exposed to LLMs"
+        );
+        assert_eq!(
+            delegate_props["workspace"]["enum"],
+            json!(["direct", "worktree"])
         );
         assert!(
             arr.iter().any(|t| t["name"] == "approve"),

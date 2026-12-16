@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,17 +19,19 @@ use uuid::Uuid;
 
 use crate::bridge::extract_session_options;
 use crate::client::{AcpProcess, ApprovalBroker, PermissionPolicy};
-use crate::profiles::{load_profile, resolve_command_on_path};
+use crate::profiles::load_profile;
+pub use crate::supervisor_discovery::{AgentEntry, discover_agents};
+use crate::supervisor_discovery::{resolve_anix_agent_binary, resolve_anix_binary};
 
 const DEFAULT_CHILD_TIMEOUT_S: u64 = 300;
 
-/// Workspace isolation mode for delegated subagents.
+/// Workspace isolation mode for delegated subagents (orthogonal to permission `policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceMode {
-    /// Read-only inspection in parent workspace (writes denied by ACP policy + post-run audit).
+    /// Run directly in the target `cwd` (works in non-git directories as well).
     #[default]
-    ReadOnly,
+    Direct,
     /// Dedicated `git worktree` branch (never auto-merged; parent/user decides).
     Worktree,
 }
@@ -37,18 +39,51 @@ pub enum WorkspaceMode {
 impl WorkspaceMode {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "readonly" | "read-only" | "read_only" => Ok(Self::ReadOnly),
-            "worktree" | "wt" => Ok(Self::Worktree),
+            "" | "direct" => Ok(Self::Direct),
+            "worktree" => Ok(Self::Worktree),
             other => Err(format!(
-                "invalid workspace `{other}` (expected `readonly` or `worktree`)"
+                "invalid workspace `{other}` (expected `direct` or `worktree`)"
             )),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ReadOnly => "readonly",
+            Self::Direct => "direct",
             Self::Worktree => "worktree",
+        }
+    }
+}
+
+/// Orthogonal permission policy for standalone delegated subagents (defaults to `Plan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DelegatedPolicy {
+    #[default]
+    Plan,
+    Ask,
+    Auto,
+}
+
+impl DelegatedPolicy {
+    fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
+        let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Plan);
+        };
+        match v.to_ascii_lowercase().as_str() {
+            "plan" => Ok(Self::Plan),
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "invalid permission policy `{other}` (expected `plan`, `ask`, or `auto`)"
+            )),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
         }
     }
 }
@@ -72,21 +107,6 @@ pub struct DelegateRequest {
     pub wait_s: Option<u64>,
     #[serde(default)]
     pub timeout_s: Option<u64>,
-}
-
-/// Discovery entry returned by `list_agents`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentEntry {
-    pub profile: String,
-    pub kind: String,
-    pub command: String,
-    pub installed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resolved_path: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub models: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub install_hint: Option<String>,
 }
 
 /// Public snapshot of a delegated child returned by `delegate` / `send` / `wait` / `cancel`.
@@ -117,85 +137,6 @@ pub struct ChildSnapshot {
     pub usage: Option<Value>,
 }
 
-/// Discover all built-in ACP profiles + native Layer 1 `anix` on this machine.
-pub fn discover_agents() -> Vec<AgentEntry> {
-    let mut entries = Vec::new();
-
-    for name in ["agy", "codex", "claude", "gemini", "dsh"] {
-        if let Ok(p) = load_profile(name) {
-            let resolved = resolve_command_on_path(&p.command);
-            entries.push(AgentEntry {
-                profile: p.name,
-                kind: "acp".to_owned(),
-                command: p.command,
-                installed: resolved.is_some(),
-                resolved_path: resolved.map(|r| r.display().to_string()),
-                models: Vec::new(),
-                install_hint: p.install_hint,
-            });
-        }
-    }
-
-    let anix_resolved = resolve_anix_binary();
-    let anix_models = anix_resolved
-        .as_deref()
-        .map(query_anix_offline_models)
-        .unwrap_or_default();
-    entries.push(AgentEntry {
-        profile: "anix".to_owned(),
-        kind: "anix-native".to_owned(),
-        command: "anix".to_owned(),
-        installed: anix_resolved.is_some(),
-        resolved_path: anix_resolved.map(|r| r.display().to_string()),
-        models: anix_models,
-        install_hint: Some("Install Layer 1 `anix` into ~/.local/bin/anix or $PATH".to_owned()),
-    });
-
-    entries
-}
-
-fn resolve_anix_binary() -> Option<PathBuf> {
-    workbench_proto::resolve_anix_bin(None).ok()
-}
-
-fn resolve_anix_agent_binary() -> Option<PathBuf> {
-    workbench_proto::resolve_anix_agent_bin()
-}
-
-fn query_anix_offline_models(anix_bin: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(anix_bin)
-        .args(["models", "--json", "--offline"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return Vec::new();
-    };
-    let mut models = Vec::new();
-    if let Some(providers) = v.get("providers").and_then(Value::as_array) {
-        for p in providers {
-            let pname = p.get("name").and_then(Value::as_str).unwrap_or("");
-            if let Some(ms) = p.get("models").and_then(Value::as_array) {
-                for m in ms {
-                    if let Some(mid) = m.as_str() {
-                        if pname.is_empty() {
-                            models.push(mid.to_owned());
-                        } else {
-                            models.push(format!("{pname}/{mid}"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    models
-}
-
 /// Standalone synchronous execution entry point backing `anix-acp run` (reuses the exact same
 /// child execution & workspace isolation logic as the bridge Supervisor).
 pub fn run_once(
@@ -206,7 +147,8 @@ pub fn run_once(
     static NEXT_RUN: AtomicUsize = AtomicUsize::new(1);
     let seq = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     let child_id = format!("run-{}-{seq}", &Uuid::new_v4().simple().to_string()[..6]);
-    let workspace = WorkspaceMode::parse_str(req.workspace.as_deref().unwrap_or("readonly"))?;
+    let workspace = WorkspaceMode::parse_str(req.workspace.as_deref().unwrap_or("direct"))?;
+    let policy = DelegatedPolicy::parse_opt(req.policy.as_deref())?;
     let timeout_s = req
         .timeout_s
         .unwrap_or(DEFAULT_CHILD_TIMEOUT_S)
@@ -218,7 +160,7 @@ pub fn run_once(
     let log_path = run_dir.join("output.md");
 
     let (exec_cwd, worktree_path, branch) = match workspace {
-        WorkspaceMode::ReadOnly => (cwd.to_path_buf(), None, None),
+        WorkspaceMode::Direct => (cwd.to_path_buf(), None, None),
         WorkspaceMode::Worktree => {
             let wt_dir = run_dir.join("worktree");
             let branch_name = format!("anix/{child_id}");
@@ -249,7 +191,7 @@ pub fn run_once(
         task: &req.task,
         context_files: &req.context_files,
         workspace,
-        policy: req.policy.as_deref(),
+        policy,
         cwd: &exec_cwd,
         run_dir: &run_dir,
         model: req.model.as_deref(),
@@ -296,7 +238,7 @@ struct ChildExecParams<'a> {
     task: &'a str,
     context_files: &'a [String],
     workspace: WorkspaceMode,
-    policy: Option<&'a str>,
+    policy: DelegatedPolicy,
     cwd: &'a Path,
     run_dir: &'a Path,
     model: Option<&'a str>,
@@ -325,19 +267,35 @@ fn build_structured_prompt(params: &ChildExecParams<'_>) -> String {
     }
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "[Anix Delegated Subagent]\n- worker_id: {}\n- workspace_mode: {}\n- cwd: {}\n",
+        "[Anix Delegated Subagent]\n- worker_id: {}\n- workspace_mode: {}\n- permission_policy: {}\n- cwd: {}\n",
         params.child_id,
         params.workspace.as_str(),
+        params.policy.as_str(),
         params.cwd.display()
     ));
     match params.workspace {
-        WorkspaceMode::ReadOnly => {
-            prompt.push_str(
-                "- constraint: READ-ONLY mode. Do NOT modify files or run mutating commands.\n",
-            );
+        WorkspaceMode::Direct => {
+            prompt.push_str("- workspace_constraint: Running directly in target directory.\n");
         }
         WorkspaceMode::Worktree => {
-            prompt.push_str("- constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n");
+            prompt.push_str("- workspace_constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n");
+        }
+    }
+    match params.policy {
+        DelegatedPolicy::Plan => {
+            prompt.push_str(
+                "- permission_constraint: READ-ONLY (`plan`) policy. Do NOT modify files or run mutating commands.\n",
+            );
+        }
+        DelegatedPolicy::Ask => {
+            prompt.push_str(
+                "- permission_constraint: `ask` policy. Only make changes explicitly requested by the task; mutating commands require approval.\n",
+            );
+        }
+        DelegatedPolicy::Auto => {
+            prompt.push_str(
+                "- permission_constraint: `auto` policy. Only make changes explicitly requested by the task.\n",
+            );
         }
     }
     if !params.context_files.is_empty() {
@@ -361,18 +319,14 @@ fn execute_child_task(params: ChildExecParams<'_>) -> Result<ChildExecOutput, St
 
 fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, String> {
     let prof = load_profile(params.profile)?;
-    let explicit_auto = params
-        .policy
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("auto") || p.eq_ignore_ascii_case("allow"));
-    let explicit_plan = params
-        .policy
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("plan") || p.eq_ignore_ascii_case("readonly"));
-    let perm = if explicit_auto {
-        PermissionPolicy::AllowAll
-    } else {
-        PermissionPolicy::ReadOnly
+    if params.policy == DelegatedPolicy::Ask && params.approve_ipc.is_none() {
+        return Err(
+            "standalone `policy: ask` requires an active approval broker (`anix-agent daemon`); pass `policy: plan` or `policy: auto`".to_owned(),
+        );
+    }
+    let perm = match params.policy {
+        DelegatedPolicy::Auto => PermissionPolicy::AllowAll,
+        DelegatedPolicy::Plan | DelegatedPolicy::Ask => PermissionPolicy::ReadOnly,
     };
 
     let mut proc = AcpProcess::spawn(
@@ -386,16 +340,7 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
     )?;
     *params.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = proc.pid();
 
-    // When `policy=auto`, auto-allow directly without blocking on `approve.sock`.
-    // When `policy=plan` or `readonly` (default), enforce ReadOnly directly without nagging the user.
-    // Otherwise in `worktree` (or explicit `ask`), forward permissions to the human via `approve.sock`.
-    let explicit_ask = params
-        .policy
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("ask"));
-    if !explicit_auto
-        && !explicit_plan
-        && (params.workspace == WorkspaceMode::Worktree || explicit_ask)
+    if params.policy == DelegatedPolicy::Ask
         && let Some(ipc) = params.approve_ipc
     {
         proc.set_approval_broker(Some(ApprovalBroker {
@@ -483,7 +428,7 @@ fn execute_acp_child(params: &ChildExecParams<'_>) -> Result<ChildExecOutput, St
         let _ = proc.set_config_option(&session.session_id, tid, e, boot_timeout);
     }
 
-    if params.workspace == WorkspaceMode::ReadOnly
+    if params.policy == DelegatedPolicy::Plan
         && let Some((mode_cfg_id, mode_val)) = find_readonly_mode_option(&session.raw)
     {
         let _ = proc.set_config_option(
@@ -541,16 +486,28 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
     })?;
 
     let agent_file = params.run_dir.join("subagent.agent");
-    let constraint = match params.workspace {
-        WorkspaceMode::ReadOnly => {
-            "You are in READ-ONLY mode. Only inspect files and run read-only commands; never edit or create workspace files."
+    if params.policy == DelegatedPolicy::Ask && params.approve_ipc.is_none() {
+        return Err(
+            "standalone `policy: ask` requires an active approval broker (`anix-agent daemon`); pass `policy: plan` or `policy: auto`".to_owned(),
+        );
+    }
+    let workspace_note = match params.workspace {
+        WorkspaceMode::Direct => "You are running directly in the target workspace directory.",
+        WorkspaceMode::Worktree => "You are in an isolated git worktree.",
+    };
+    let policy_note = match params.policy {
+        DelegatedPolicy::Plan => {
+            "You are in READ-ONLY (`plan`) policy. Only inspect files and run read-only commands; never edit or create workspace files."
         }
-        WorkspaceMode::Worktree => {
-            "You are in an isolated git worktree. Complete the requested edits cleanly and verify them."
+        DelegatedPolicy::Ask => {
+            "You are in `ask` policy. Only make requested edits cleanly; mutating commands require approval."
+        }
+        DelegatedPolicy::Auto => {
+            "You are in `auto` policy. Complete the requested edits cleanly and verify them."
         }
     };
     let agent_src = format!(
-        "#!/usr/bin/env anix\n---\nname: anix-subagent\nshell: msh\noutput: reply\nstderr: auto\nmax_turns: 30\n---\nYou are a focused Anix subagent (`{}`). {constraint}\nReturn a clear, concise result.\n",
+        "#!/usr/bin/env anix\n---\nname: anix-subagent\nshell: msh\noutput: reply\nstderr: auto\nmax_turns: 30\n---\nYou are a focused Anix subagent (`{}`). {workspace_note} {policy_note}\nReturn a clear, concise result.\n",
         params.child_id
     );
     fs::write(&agent_file, agent_src)
@@ -588,7 +545,7 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
         cmd.args(["--param", &format!("reasoning_effort={eff}")]);
     }
 
-    if params.workspace == WorkspaceMode::Worktree
+    if params.policy == DelegatedPolicy::Ask
         && let (Some(ipc), Some(agent_bin)) = (params.approve_ipc, resolve_anix_agent_binary())
     {
         let shell_chain = format!(
@@ -670,7 +627,10 @@ fn create_git_worktree(repo_cwd: &Path, wt_dir: &Path, branch: &str) -> Result<(
         .output()
         .map_err(|e| format!("failed invoking git for worktree: {e}"))?;
     if !check.status.success() {
-        return Err("`workspace: worktree` requires a git repository (use `readonly` for non-git directories)".to_owned());
+        return Err(
+            "`workspace: worktree` requires a git repository (use `direct` for non-git directories)"
+                .to_owned(),
+        );
     }
     let out = Command::new("git")
         .current_dir(repo_cwd)
@@ -704,4 +664,42 @@ fn git_diffstat(wt_dir: &Path) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_and_policy_parse_orthogonally_without_legacy_aliases() {
+        assert_eq!(WorkspaceMode::parse_str("").unwrap(), WorkspaceMode::Direct);
+        assert_eq!(
+            WorkspaceMode::parse_str("direct").unwrap(),
+            WorkspaceMode::Direct
+        );
+        assert_eq!(
+            WorkspaceMode::parse_str("worktree").unwrap(),
+            WorkspaceMode::Worktree
+        );
+        assert!(WorkspaceMode::parse_str("readonly").is_err());
+        assert!(WorkspaceMode::parse_str("wt").is_err());
+
+        assert_eq!(
+            DelegatedPolicy::parse_opt(None).unwrap(),
+            DelegatedPolicy::Plan
+        );
+        assert_eq!(
+            DelegatedPolicy::parse_opt(Some("plan")).unwrap(),
+            DelegatedPolicy::Plan
+        );
+        assert_eq!(
+            DelegatedPolicy::parse_opt(Some("ask")).unwrap(),
+            DelegatedPolicy::Ask
+        );
+        assert_eq!(
+            DelegatedPolicy::parse_opt(Some("auto")).unwrap(),
+            DelegatedPolicy::Auto
+        );
+        assert!(DelegatedPolicy::parse_opt(Some("readonly")).is_err());
+    }
 }

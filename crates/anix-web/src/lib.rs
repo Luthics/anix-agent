@@ -466,9 +466,12 @@ pub enum SessionAction {
         /// Target working directory (defaults to current working directory on local node).
         #[arg(long = "cwd")]
         cwd: Option<String>,
-        /// Workspace isolation mode (`readonly` or `worktree`).
-        #[arg(long = "workspace", default_value = "readonly")]
+        /// Workspace isolation mode (`direct` or `worktree`).
+        #[arg(long = "workspace", default_value = "direct")]
         workspace: String,
+        /// Permission policy (`plan`, `ask`, `auto`, or backend-native ACP mode ID; defaults to `plan`).
+        #[arg(long = "policy", default_value = "plan")]
+        policy: String,
         /// Optional model override.
         #[arg(long = "model")]
         model: Option<String>,
@@ -549,6 +552,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             profile,
             cwd,
             workspace,
+            policy,
             model,
             effort,
             parent,
@@ -562,6 +566,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             &profile,
             cwd.as_deref(),
             &workspace,
+            &policy,
             model.as_deref(),
             effort.as_deref(),
             parent.as_deref(),
@@ -862,6 +867,7 @@ fn run_session_create(
     profile: &str,
     cwd: Option<&str>,
     workspace: &str,
+    policy: &str,
     model: Option<&str>,
     effort: Option<&str>,
     parent: Option<&str>,
@@ -891,6 +897,7 @@ fn run_session_create(
         "task": task,
         "cwd": resolved_cwd,
         "workspace": workspace,
+        "policy": policy,
         "model": model,
         "effort": effort,
         "parent_session_id": resolved_parent,
@@ -1724,6 +1731,9 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 host_cache: Arc::new(tokio::sync::RwLock::new(None)),
                 shutdown_notify: Some(internal_shutdown),
                 active_waiters: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                delivered_wakeup_keys: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             {
                 let wakeup_state = internal_state.clone();

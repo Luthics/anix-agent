@@ -51,22 +51,18 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional remote Hive node ID (from `list_agents`) to run this subagent on another machine."
                     },
-                    "parent_session_id": {
-                        "type": "string",
-                        "description": "Optional parent Workbench session ID (auto-inferred when omitted)."
-                    },
                     "title": {
                         "type": "string",
                         "description": "Optional short title shown in WebUI sidebar tree."
                     },
                     "workspace": {
                         "type": "string",
-                        "enum": ["readonly", "worktree"],
-                        "description": "`readonly` (default, safe inspection) or `worktree` (isolated git worktree branch; never auto-merged)."
+                        "enum": ["direct", "worktree"],
+                        "description": "Where the subagent runs: `direct` (default, directly in `cwd`; works in non-git directories) or `worktree` (isolated git worktree branch; never auto-merged). Orthogonal to `policy`."
                     },
                     "policy": {
                         "type": "string",
-                        "description": "Optional permission policy (`auto`, `ask`, `plan`) or backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `agent`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). When omitted: `readonly` defaults to `plan`; `worktree` inherits the parent session's policy (or target node default_mode)."
+                        "description": "What the subagent is allowed to do: `plan` (default, read-only), `ask` (requires approval for writes/commands), `auto` (auto-approve writes/commands), or a backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). Never inherited automatically — pass explicitly to allow edits."
                     },
                     "model": {
                         "type": "string",

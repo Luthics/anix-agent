@@ -203,7 +203,7 @@ pub fn create_named_git_worktree(
         .map_err(|e| format!("failed checking git repository: {e}"))?;
     if !top.status.success() {
         return Err(
-            "`workspace: worktree` requires a git repository (use `readonly` for non-git directories)"
+            "`workspace: worktree` requires a git repository (use `direct` for non-git directories)"
                 .to_owned(),
         );
     }

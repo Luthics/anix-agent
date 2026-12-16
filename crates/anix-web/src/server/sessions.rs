@@ -539,6 +539,11 @@ pub(super) async fn api_send_session_message(
                 .await
                 {
                     Ok(mut snap) => {
+                        record_delivered_completion_wakeup(
+                            &state.delivered_wakeup_keys,
+                            &target_sid,
+                            &snap,
+                        );
                         let remaining_queued = snap
                             .get("queued_count")
                             .and_then(serde_json::Value::as_u64)
@@ -791,9 +796,10 @@ pub(super) fn parse_delegated_policy(
     match val.to_ascii_lowercase().as_str() {
         "auto" => Ok((Some(workbench_proto::ApprovalPolicy::Auto), None)),
         "ask" => Ok((Some(workbench_proto::ApprovalPolicy::Ask), None)),
-        "plan" | "readonly" | "ro" => Ok((Some(workbench_proto::ApprovalPolicy::Plan), None)),
+        "plan" => Ok((Some(workbench_proto::ApprovalPolicy::Plan), None)),
         other
             if !is_native
+                && !matches!(other, "readonly" | "ro")
                 && other.len() <= 64
                 && other
                     .chars()
@@ -803,25 +809,15 @@ pub(super) fn parse_delegated_policy(
             Ok((Some(aligned), Some(val.to_owned())))
         }
         other => Err(format!(
-            "unknown permission policy `{other}` (expected `auto`, `ask`, `plan`, or a backend-native ACP mode ID such as `agent-full-access`)"
+            "unknown permission policy `{other}` (expected `plan`, `ask`, `auto`, or a backend-native ACP mode ID such as `agent-full-access`)"
         )),
     }
 }
 
 pub(super) fn resolve_delegated_policy(
     explicit_policy: Option<workbench_proto::ApprovalPolicy>,
-    workspace_mode: &str,
-    parent_policy: Option<workbench_proto::ApprovalPolicy>,
-    node_default_policy: workbench_proto::ApprovalPolicy,
 ) -> workbench_proto::ApprovalPolicy {
-    if let Some(p) = explicit_policy {
-        return p;
-    }
-    if workspace_mode == "readonly" {
-        workbench_proto::ApprovalPolicy::Plan
-    } else {
-        parent_policy.unwrap_or(node_default_policy)
-    }
+    explicit_policy.unwrap_or(workbench_proto::ApprovalPolicy::Plan)
 }
 
 pub(super) fn build_delegated_prompt(
@@ -850,16 +846,27 @@ pub(super) fn build_delegated_prompt(
     );
     if workspace_mode == "worktree" {
         out.push_str(
-            "- constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n",
-        );
-    } else if policy == workbench_proto::ApprovalPolicy::Plan {
-        out.push_str(
-            "- constraint: READ-ONLY mode. Do NOT modify files or run mutating commands.\n",
+            "- workspace_constraint: Isolated git worktree. Leave changes clean and summarize modified files.\n",
         );
     } else {
-        out.push_str(
-            "- constraint: Shared workspace directory. Only make changes explicitly requested by the task.\n",
-        );
+        out.push_str("- workspace_constraint: Running directly in target directory.\n");
+    }
+    match policy {
+        workbench_proto::ApprovalPolicy::Plan => {
+            out.push_str(
+                "- permission_constraint: READ-ONLY (`plan`) policy. Do NOT modify files or run mutating commands.\n",
+            );
+        }
+        workbench_proto::ApprovalPolicy::Ask => {
+            out.push_str(
+                "- permission_constraint: `ask` policy. Only make changes explicitly requested by the task; mutating commands require approval.\n",
+            );
+        }
+        workbench_proto::ApprovalPolicy::Auto => {
+            out.push_str(
+                "- permission_constraint: `auto` policy. Only make changes explicitly requested by the task.\n",
+            );
+        }
     }
     if !context_files.is_empty() {
         out.push_str("- context_files:\n");
@@ -1002,18 +1009,18 @@ pub(super) async fn api_delegate_session(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("readonly")
+        .unwrap_or("direct")
         .to_ascii_lowercase()
         .as_str()
     {
-        "readonly" | "read-only" | "ro" => "readonly".to_owned(),
-        "worktree" | "wt" => "worktree".to_owned(),
+        "direct" => "direct".to_owned(),
+        "worktree" => "worktree".to_owned(),
         other => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("unknown workspace mode `{other}` (expected `readonly` or `worktree`)")
+                    "error": format!("unknown workspace mode `{other}` (expected `direct` or `worktree`)")
                 })),
             )
                 .into_response();
@@ -1035,13 +1042,23 @@ pub(super) async fn api_delegate_session(
 
     let (verified_caller, is_remote_mesh_caller) = verified_audit_caller(&state, &headers);
     let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
-    let explicit_cwd = req
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
+    let explicit_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if !p.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("target cwd `{raw}` does not exist or is not a directory")
+                    })),
+                )
+                    .into_response();
+            }
+            Some(p)
+        }
+        None => None,
+    };
 
     let local_sessions = if is_remote_mesh_caller || req.parent_node.is_some() {
         Vec::new()
@@ -1087,13 +1104,7 @@ pub(super) async fn api_delegate_session(
         (base_cwd, None, None)
     };
 
-    let node_default_policy = state.engine.default_approval_policy();
-    let policy = resolve_delegated_policy(
-        explicit_policy,
-        &workspace_mode,
-        parent_info.map(|(_, p)| p),
-        node_default_policy,
-    );
+    let policy = resolve_delegated_policy(explicit_policy);
     let short_title = req
         .title
         .as_deref()
@@ -1197,6 +1208,7 @@ pub(super) async fn api_delegate_session(
     .await
     {
         Ok(mut snap) => {
+            record_delivered_completion_wakeup(&state.delivered_wakeup_keys, &sid, &snap);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("ok".to_owned(), serde_json::json!(true));
             }
@@ -1265,6 +1277,7 @@ pub(super) async fn api_session_wait(
     .await
     {
         Ok(mut snap) => {
+            record_delivered_completion_wakeup(&state.delivered_wakeup_keys, &id, &snap);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("ok".to_owned(), serde_json::json!(true));
             }

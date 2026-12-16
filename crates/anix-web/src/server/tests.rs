@@ -161,60 +161,25 @@ mod light_node_tests {
     }
 
     #[test]
-    fn resolve_delegated_policy_respects_explicit_parent_and_node_default() {
+    fn resolve_delegated_policy_defaults_to_plan_without_workspace_coupling() {
         use workbench_proto::ApprovalPolicy;
 
-        // Explicit policy always wins (even on readonly).
+        // Explicit policy always wins; omitted policy always defaults to Plan (never silently inherited).
         assert_eq!(
-            resolve_delegated_policy(
-                Some(ApprovalPolicy::Auto),
-                "readonly",
-                Some(ApprovalPolicy::Plan),
-                ApprovalPolicy::Ask
-            ),
+            resolve_delegated_policy(Some(ApprovalPolicy::Auto)),
             ApprovalPolicy::Auto
         );
         assert_eq!(
-            resolve_delegated_policy(
-                Some(ApprovalPolicy::Plan),
-                "worktree",
-                Some(ApprovalPolicy::Auto),
-                ApprovalPolicy::Auto
-            ),
-            ApprovalPolicy::Plan
-        );
-
-        // Omitted policy + readonly => Plan.
-        assert_eq!(
-            resolve_delegated_policy(
-                None,
-                "readonly",
-                Some(ApprovalPolicy::Auto),
-                ApprovalPolicy::Auto
-            ),
-            ApprovalPolicy::Plan
-        );
-
-        // Omitted policy + worktree => inherit parent first, else target node's default_mode (NOT hardcoded Ask).
-        assert_eq!(
-            resolve_delegated_policy(
-                None,
-                "worktree",
-                Some(ApprovalPolicy::Auto),
-                ApprovalPolicy::Ask
-            ),
-            ApprovalPolicy::Auto
-        );
-        assert_eq!(
-            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Auto),
-            ApprovalPolicy::Auto
-        );
-        assert_eq!(
-            resolve_delegated_policy(None, "worktree", None, ApprovalPolicy::Ask),
+            resolve_delegated_policy(Some(ApprovalPolicy::Ask)),
             ApprovalPolicy::Ask
         );
+        assert_eq!(
+            resolve_delegated_policy(Some(ApprovalPolicy::Plan)),
+            ApprovalPolicy::Plan
+        );
+        assert_eq!(resolve_delegated_policy(None), ApprovalPolicy::Plan);
 
-        // Parser checks (native rejects arbitrary mode IDs; ACP accepts backend-native mode IDs).
+        // Parser checks (native rejects arbitrary mode IDs and legacy `readonly`/`ro`; ACP accepts backend-native mode IDs).
         assert_eq!(parse_delegated_policy(None, true).unwrap(), (None, None));
         assert_eq!(
             parse_delegated_policy(Some("  "), true).unwrap(),
@@ -232,6 +197,9 @@ mod light_node_tests {
             parse_delegated_policy(Some("plan"), true).unwrap(),
             (Some(ApprovalPolicy::Plan), None)
         );
+        assert!(parse_delegated_policy(Some("readonly"), true).is_err());
+        assert!(parse_delegated_policy(Some("readonly"), false).is_err());
+        assert!(parse_delegated_policy(Some("ro"), false).is_err());
         assert!(parse_delegated_policy(Some("agent-full-access"), true).is_err());
         assert_eq!(
             parse_delegated_policy(Some("agent-full-access"), false).unwrap(),
@@ -596,7 +564,7 @@ mod light_node_tests {
 
         let prompt = build_delegated_prompt(
             "Build VM",
-            "readonly",
+            "direct",
             workbench_proto::ApprovalPolicy::Auto,
             std::path::Path::new("/tmp/vms"),
             Some("s-parent"),
@@ -604,6 +572,9 @@ mod light_node_tests {
             &[],
         );
         assert!(prompt.contains("parent_session: luthicszhao-mb3:s-parent"));
+        assert!(prompt.contains("workspace_mode: direct"));
+        assert!(prompt.contains("permission_policy: auto"));
+        assert!(prompt.contains("Running directly in target directory"));
         assert!(prompt.contains("orchestrator agent, not a human user"));
 
         let apr = workbench_proto::ApprovalSummary {
@@ -733,5 +704,23 @@ mod light_node_tests {
             "last_exit_code": 0,
         });
         assert!(completion_wakeup_dedup_key(&turn5, Some(&key2)).is_some());
+
+        // Synchronous waiter delivery records the completion key so a late async `WorkersUpdated`
+        // event does not double-deliver `[Subagent Turn Completed]` after `WaiterGuard` drops.
+        let delivered: Arc<StdMutex<HashMap<String, (String, String)>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let running_snap = serde_json::json!({
+            "status": "running",
+            "turns": 1,
+            "summary_id": "msg-10",
+            "summary": "partial",
+            "has_pending_approval": false,
+        });
+        record_delivered_completion_wakeup(&delivered, "s-child", &running_snap);
+        assert!(delivered.lock().unwrap().is_empty());
+
+        record_delivered_completion_wakeup(&delivered, "s-child", &turn5);
+        let stored = delivered.lock().unwrap().get("s-child").cloned();
+        assert_eq!(completion_wakeup_dedup_key(&turn5, stored.as_ref()), None);
     }
 }

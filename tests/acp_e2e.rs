@@ -722,7 +722,7 @@ fn mcp_stdio_lists_orchestrator_tools_and_runs_standalone_delegate() {
             "arguments": {
                 "profile": profile_path.display().to_string(),
                 "task": "hello standalone",
-                "workspace": "readonly",
+                "workspace": "direct",
                 "wait_s": 15
             }
         }

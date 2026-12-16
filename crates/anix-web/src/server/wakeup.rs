@@ -165,6 +165,36 @@ pub(super) fn completion_wakeup_dedup_key(
     Some(key)
 }
 
+/// Record that a synchronous waiter (`/delegate`, `/send?wait_s`, or `/wait`) has already
+/// delivered this completed turn snapshot directly to the parent, closing the race where the
+/// `WaiterGuard` drops milliseconds before `run_delegated_parent_wakeup_loop` reads `WorkersUpdated`.
+pub(super) fn record_delivered_completion_wakeup(
+    delivered: &Arc<StdMutex<HashMap<String, (String, String)>>>,
+    session_id: &str,
+    snap: &serde_json::Value,
+) {
+    let status = snap
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("running");
+    let has_pending_approval = snap
+        .get("has_pending_approval")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if status == "running" || has_pending_approval {
+        return;
+    }
+    let Some(key) = completion_wakeup_dedup_key(snap, None) else {
+        return;
+    };
+    if let Ok(mut guard) = delivered.lock() {
+        if guard.len() > 2048 {
+            guard.clear();
+        }
+        guard.insert(session_id.to_owned(), key);
+    }
+}
+
 /// Daemon background watcher implementing reactive parent ownership ("whoever spawns a subagent
 /// owns it"): automatically wakes up the parent session (local or remote Hive node) whenever a
 /// delegated child requests approval or finishes a turn, unless the parent is already synchronously
@@ -178,7 +208,6 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
         .map(|s| (s.id, s.is_busy))
         .collect();
     let mut notified_approvals: HashSet<String> = HashSet::new();
-    let mut last_notified_reply: HashMap<String, (String, String)> = HashMap::new();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -288,15 +317,22 @@ pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicB
                 else {
                     continue;
                 };
-                let Some(dedup_key) =
-                    completion_wakeup_dedup_key(&snap, last_notified_reply.get(&session_id))
-                else {
+                let Some(dedup_key) = ({
+                    let Ok(mut guard) = state.delivered_wakeup_keys.lock() else {
+                        continue;
+                    };
+                    let next = completion_wakeup_dedup_key(&snap, guard.get(&session_id));
+                    if let Some(ref k) = next {
+                        if guard.len() > 2048 {
+                            guard.clear();
+                        }
+                        guard.insert(session_id.clone(), k.clone());
+                    }
+                    next
+                }) else {
                     continue;
                 };
-                if last_notified_reply.len() > 2048 {
-                    last_notified_reply.clear();
-                }
-                last_notified_reply.insert(session_id.clone(), dedup_key);
+                let _ = dedup_key;
                 let parent_node = snap
                     .get("parent_node")
                     .and_then(serde_json::Value::as_str)

@@ -2946,7 +2946,7 @@ impl WorkbenchEngine {
         Ok(serde_json::json!({
             "id": snap.session_id,
             "profile": profile,
-            "workspace": snap.workspace_mode.clone().unwrap_or_else(|| "readonly".to_owned()),
+            "workspace": snap.workspace_mode.clone().unwrap_or_else(|| "direct".to_owned()),
             "policy": snap.policy.as_str(),
             "status": status,
             "turns": turns,

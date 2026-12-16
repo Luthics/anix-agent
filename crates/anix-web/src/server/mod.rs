@@ -86,6 +86,10 @@ pub struct AppState {
     /// so the reactive parent-wakeup watcher suppresses duplicate inbox messages while a parent is
     /// already synchronously awaiting the same event.
     pub active_waiters: Arc<StdMutex<HashMap<String, usize>>>,
+    /// Last completion wakeup key `(summary_id_or_status, summary)` already delivered to a child's
+    /// parent (either synchronously by `/delegate` / `/send?wait_s` / `/wait`, or asynchronously by
+    /// `run_delegated_parent_wakeup_loop`) so a late `WorkersUpdated` event never double-notifies.
+    pub delivered_wakeup_keys: Arc<StdMutex<HashMap<String, (String, String)>>>,
 }
 
 /// Lenient boolean query-parameter deserializer so Axum `Query<T>` endpoints accept both
@@ -694,7 +698,6 @@ use hive::*;
 use light_node::*;
 use node_proxy::*;
 use sessions::*;
-#[cfg(test)]
 use wakeup::*;
 
 pub use config::run_cluster_config_autosync_loop;

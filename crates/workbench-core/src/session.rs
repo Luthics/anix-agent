@@ -28,7 +28,7 @@ Be concise, accurate, and pragmatic. Inspect before editing, verify changes with
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace readonly|worktree] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, and `anix-agent session [--node <peer>] list|read|send` to collaborate across sessions and the Hive Mesh; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace direct|worktree] [--policy plan|ask|auto] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, and `anix-agent session [--node <peer>] list|read|send` to collaborate across sessions and the Hive Mesh; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -82,7 +82,7 @@ pub struct SessionMeta {
     /// Originator label (e.g. `"mcp:anix"` or `"cli:session"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
-    /// Workspace mode for delegated child sessions (`"readonly"` or `"worktree"`).
+    /// Workspace mode for delegated child sessions (`"direct"` or `"worktree"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mode: Option<String>,
     /// Git branch created when `workspace_mode == "worktree"`.

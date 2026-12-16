@@ -113,6 +113,7 @@ impl IsolatedHarness {
             host_cache: Arc::new(tokio::sync::RwLock::new(None)),
             shutdown_notify: None,
             active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 }

@@ -11,3 +11,4 @@ pub mod mux;
 pub mod probe;
 pub mod profiles;
 pub mod supervisor;
+mod supervisor_discovery;

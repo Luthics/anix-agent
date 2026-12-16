@@ -23,9 +23,12 @@ pub enum AcpCommand {
         /// Target backend (`codex`, `agy`, `claude`, `gemini`, `anix`, or `.toml` path).
         #[arg(long = "profile")]
         profile: String,
-        /// Workspace isolation mode (`readonly` | `worktree`).
-        #[arg(long = "workspace", default_value = "readonly")]
+        /// Workspace isolation mode (`direct` | `worktree`).
+        #[arg(long = "workspace", default_value = "direct")]
         workspace: String,
+        /// Permission policy (`plan` | `ask` | `auto`, defaults to `plan`).
+        #[arg(long = "policy", default_value = "plan")]
+        policy: String,
         /// Optional target model ID.
         #[arg(long = "model")]
         model: Option<String>,
@@ -223,6 +226,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
         AcpCommand::Run {
             profile,
             workspace,
+            policy,
             model,
             effort,
             cwd,
@@ -249,7 +253,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 profile,
                 task: task_text,
                 workspace: Some(workspace),
-                policy: None,
+                policy: Some(policy),
                 model,
                 effort,
                 context_files,
