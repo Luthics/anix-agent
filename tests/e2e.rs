@@ -318,6 +318,7 @@ for line in sys.stdin:
     let mut main_worker = WorkerHandle::spawn(
         WorkerSpec {
             id: "main".into(),
+            session_id: String::new(),
             anix_bin: anix_bin.clone(),
             agent_path: agent_path.clone(),
             cwd: work.clone(),
@@ -480,6 +481,7 @@ for line in sys.stdin:
     let mut w1 = WorkerHandle::spawn(
         WorkerSpec {
             id: "w1".into(),
+            session_id: String::new(),
             anix_bin: anix_bin.clone(),
             agent_path: agent_path.clone(),
             cwd: work.clone(),

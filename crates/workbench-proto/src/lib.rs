@@ -126,9 +126,17 @@ pub struct ApprovalSummary {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always_allow_bin: Option<String>,
+    /// `true` when the backend executes the edited command string returned by `Edit`
+    /// (true for native `anix` shell wrapper; false for ACP permission callbacks).
+    #[serde(default = "default_true")]
+    pub editable: bool,
     /// `true` when mirrored from a remote `anix-agent` host rather than executing on this host.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn is_false(v: &bool) -> bool {

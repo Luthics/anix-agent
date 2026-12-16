@@ -1,9 +1,8 @@
 //! Multi-session headless engine bridging [`WorkbenchHost`] to `anix-web`'s Axum HTTP/WS server.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -45,11 +44,10 @@ use workbench_core::worker::{
 };
 use workbench_core::worktree::{
     WorkerIsolation, create_git_worktree, detect_git_status, finalize_isolation,
-    is_managed_worktree_path, synthesize_untracked_diff,
 };
 use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
-    CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
+    CustomSlashCommandDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
     SessionListItem, SessionSnapshot, SnapshotOptions, TimelineHistoryPage, TimelineItem,
     TimelineMedia, TimelinePatch, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
 };
@@ -125,8 +123,10 @@ fn idle_session_evict_duration() -> Option<Duration> {
 
 #[derive(Debug, Default)]
 struct MetaFlushState {
-    dirty: HashMap<PathBuf, SessionMeta>,
+    dirty: HashMap<PathBuf, (u64, SessionMeta)>,
+    revs: HashMap<PathBuf, u64>,
     shutdown: bool,
+    exited: bool,
 }
 
 #[derive(Debug, Default)]
@@ -264,14 +264,16 @@ fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
     }
 }
 
-fn run_meta_flusher_loop(flusher: Arc<(Mutex<MetaFlushState>, Condvar)>) {
+fn run_meta_flusher_loop(flusher: Arc<(Mutex<MetaFlushState>, Condvar)>, io_lock: Arc<Mutex<()>>) {
     loop {
-        let batch: HashMap<PathBuf, SessionMeta> = {
+        let batch: Vec<(PathBuf, u64, SessionMeta)> = {
             let mut st = flusher.0.lock().unwrap();
             while st.dirty.is_empty() && !st.shutdown {
                 st = flusher.1.wait(st).unwrap();
             }
             if st.dirty.is_empty() && st.shutdown {
+                st.exited = true;
+                flusher.1.notify_all();
                 break;
             }
             if !st.shutdown {
@@ -281,10 +283,19 @@ fn run_meta_flusher_loop(flusher: Arc<(Mutex<MetaFlushState>, Condvar)>) {
                     .unwrap();
                 st = next_st;
             }
-            std::mem::take(&mut st.dirty)
+            st.dirty
+                .drain()
+                .map(|(dir, (rev, meta))| (dir, rev, meta))
+                .collect()
         };
-        for (dir, meta) in batch {
-            if dir.exists() {
+        for (dir, rev, meta) in batch {
+            let _io = io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let still_latest = flusher
+                .0
+                .lock()
+                .ok()
+                .is_some_and(|st| st.revs.get(&dir).copied() == Some(rev));
+            if still_latest && dir.exists() {
                 let _ = save_session_meta(&dir, &meta);
             }
         }
@@ -330,6 +341,8 @@ pub struct WorkbenchEngine {
     std_subs: StdEventSubscribers,
     /// Coalesced async `meta.json` writer keeping NVMe I/O off `self.inner.lock()`.
     meta_flusher: Arc<(Mutex<MetaFlushState>, Condvar)>,
+    /// Serializes sync and async `meta.json` writes so stale queued snapshots never overwrite newer state.
+    meta_io_lock: Arc<Mutex<()>>,
     /// Single-flight barrier collapsing concurrent `GET /api/sessions` bursts.
     list_sessions_sf: Arc<(Mutex<ListSessionsFlight>, Condvar)>,
     /// Stale-while-revalidate + single-flight cache for `/api/usage/stats`.
@@ -412,103 +425,98 @@ impl WorkbenchEngine {
                 }
             })?;
 
-        let policy = cfg.mode.unwrap_or(agent_config.default_mode);
+        let default_policy = cfg.mode.unwrap_or(agent_config.default_mode);
         let always_allowed: HashSet<String> = agent_config
             .always_allowed_commands
             .iter()
             .cloned()
             .collect();
 
-        // Pick latest persisted session for this project if one exists, otherwise create a fresh draft.
-        let (session_dir, meta, is_persisted) =
-            if let Some(latest) = store.list_sessions().into_iter().next() {
-                (latest.session_dir, latest.meta, true)
-            } else {
-                let agent_path = store.resolve_agent_path(None)?;
-                let (dir, meta) = store.draft_session(agent_path, None, None, policy);
-                (dir, meta, false)
-            };
-
-        let (cfg_model, cfg_provider, mut draft_max_tokens) = store.preview_agent_defaults(
-            &meta.agent_path,
-            kernel_default_provider.as_deref(),
-            kernel_default_model.as_deref(),
-            &configured_providers,
-        );
-        let draft_model = meta
-            .model
-            .clone()
-            .or(cfg_model)
-            .unwrap_or_else(|| "default".into());
-        let draft_provider = meta
-            .provider
-            .clone()
-            .or(cfg_provider)
-            .unwrap_or_else(|| "-".into());
-        if let Some(win) = resolve_context_window(
-            &models_file,
-            &models_cache,
-            Some(&draft_provider),
-            &draft_model,
-        ) {
-            draft_max_tokens = win.tokens;
-        }
-
-        let initial_acp_replay =
-            is_persisted && meta.acp_profile.is_some() && meta.acp_session_id.is_some();
-        let initial_acp_tel = if is_persisted {
-            meta.acp_profile.as_deref().map(|prof| {
-                inspect_acp_session_telemetry(
-                    &store.home_dir,
-                    Some(&session_dir),
-                    prof,
-                    meta.acp_session_id.as_deref(),
-                )
-            })
-        } else {
-            None
-        };
         let (journal_tx, journal_rx) = mpsc::channel::<JournalWriteOp>();
         thread::Builder::new()
             .name("anix-journal-writer".into())
             .spawn(move || run_journal_writer_loop(journal_rx))?;
 
         let meta_flusher = Arc::new((Mutex::new(MetaFlushState::default()), Condvar::new()));
+        let meta_io_lock = Arc::new(Mutex::new(()));
         let meta_flusher_bg = Arc::clone(&meta_flusher);
+        let meta_io_bg = Arc::clone(&meta_io_lock);
         thread::Builder::new()
             .name("anix-meta-flusher".into())
-            .spawn(move || run_meta_flusher_loop(meta_flusher_bg))?;
+            .spawn(move || run_meta_flusher_loop(meta_flusher_bg, meta_io_bg))?;
 
-        let mut initial_session = SessionRuntime::new(
-            session_dir,
-            meta,
-            is_persisted,
-            draft_model,
-            draft_provider,
-            draft_max_tokens,
-            policy,
-            always_allowed,
-            initial_acp_replay,
-        );
+        // Pick latest persisted session for this project if one exists, otherwise create a fresh draft.
+        let mut initial_session = if let Some(latest) = store.list_sessions().into_iter().next() {
+            let native_defaults = if latest.meta.acp_profile.is_none() {
+                let (cfg_model, cfg_provider, mut max_t) = store.preview_agent_defaults(
+                    &latest.meta.agent_path,
+                    kernel_default_provider.as_deref(),
+                    kernel_default_model.as_deref(),
+                    &configured_providers,
+                );
+                let m = latest
+                    .meta
+                    .model
+                    .clone()
+                    .or(cfg_model)
+                    .unwrap_or_else(|| "default".into());
+                let p = latest
+                    .meta
+                    .provider
+                    .clone()
+                    .or(cfg_provider)
+                    .unwrap_or_else(|| "-".into());
+                if let Some(win) = resolve_context_window(&models_file, &models_cache, Some(&p), &m)
+                {
+                    max_t = win.tokens;
+                }
+                Some((m, p, max_t))
+            } else {
+                None
+            };
+            hydration::hydrate_persisted_session_runtime(
+                latest.session_dir,
+                latest.meta,
+                cfg.mode,
+                always_allowed,
+                &store.home_dir,
+                native_defaults,
+            )
+        } else {
+            let agent_path = store.resolve_agent_path(None)?;
+            let (dir, meta) = store.draft_session(agent_path, None, None, default_policy);
+            let (cfg_model, cfg_provider, mut draft_max_tokens) = store.preview_agent_defaults(
+                &meta.agent_path,
+                kernel_default_provider.as_deref(),
+                kernel_default_model.as_deref(),
+                &configured_providers,
+            );
+            let draft_model = cfg_model.unwrap_or_else(|| "default".into());
+            let draft_provider = cfg_provider.unwrap_or_else(|| "-".into());
+            if let Some(win) = resolve_context_window(
+                &models_file,
+                &models_cache,
+                Some(&draft_provider),
+                &draft_model,
+            ) {
+                draft_max_tokens = win.tokens;
+            }
+            SessionRuntime::new(
+                dir,
+                meta,
+                false,
+                draft_model,
+                draft_provider,
+                draft_max_tokens,
+                default_policy,
+                always_allowed,
+                false,
+            )
+        };
         initial_session
             .timeline
             .set_journal_sink(journal_tx.clone());
         seed_acp_capabilities_from_cache(&mut initial_session, &models_cache);
-        if let Some(tel) = initial_acp_tel {
-            initial_session.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context);
-        }
-        if is_persisted && initial_session.meta.acp_profile.is_none() {
-            let replay = load_recent_replay(
-                &initial_session.meta.active_wal,
-                initial_session.meta.active_leaf,
-                40,
-            );
-            if !replay.is_empty() {
-                initial_session
-                    .timeline
-                    .seed_from_wal_replay("main", &replay);
-            }
-        }
 
         let media_dir = store.runtime_dir.join("web-media");
         std::fs::create_dir_all(&media_dir)?;
@@ -571,13 +579,23 @@ impl WorkbenchEngine {
             acp_mux_pool,
         }));
 
+        // Seed `next_seq` from a JS-safe millisecond epoch (`unix_ms * 1000`, < 2^53) so daemon
+        // restarts never reuse old sequence numbers and reconnecting WS clients always receive a
+        // fresh full `SessionSnapshot` instead of dropping post-restart patches as "already seen".
+        let initial_seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .map(|ms| (ms % 4_000_000_000_000) * 1_000)
+            .unwrap_or(0);
         let engine = Self {
             inner,
             events_tx,
-            next_seq: Arc::new(AtomicU64::new(0)),
+            next_seq: Arc::new(AtomicU64::new(initial_seq)),
             event_ring: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENT_RING))),
             std_subs: Arc::new(Mutex::new(Vec::new())),
             meta_flusher,
+            meta_io_lock,
             list_sessions_sf: Arc::new((Mutex::new(ListSessionsFlight::default()), Condvar::new())),
             usage_cache: Arc::new((Mutex::new(UsageCacheState::default()), Condvar::new())),
             host_gen: Arc::new(AtomicU64::new(1)),
@@ -830,25 +848,53 @@ impl WorkbenchEngine {
 
     fn schedule_meta_persist(&self, dir: PathBuf, meta: SessionMeta) {
         if let Ok(mut st) = self.meta_flusher.0.lock() {
-            st.dirty.insert(dir, meta);
+            let next_rev = st.revs.get(&dir).copied().unwrap_or(0).saturating_add(1);
+            st.revs.insert(dir.clone(), next_rev);
+            st.dirty.insert(dir, (next_rev, meta));
             self.meta_flusher.1.notify_one();
         }
     }
 
-    fn cancel_meta_persist(&self, dir: &Path) {
+    fn persist_meta_sync(&self, dir: &Path, meta: &SessionMeta) {
+        let _io = self.meta_io_lock.lock().unwrap_or_else(|p| p.into_inner());
         if let Ok(mut st) = self.meta_flusher.0.lock() {
+            let next_rev = st.revs.get(dir).copied().unwrap_or(0).saturating_add(1);
+            st.revs.insert(dir.to_path_buf(), next_rev);
+            st.dirty.remove(dir);
+        }
+        if dir.exists() {
+            let _ = save_session_meta(dir, meta);
+        }
+    }
+
+    fn cancel_meta_persist(&self, dir: &Path) {
+        let _io = self.meta_io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(mut st) = self.meta_flusher.0.lock() {
+            let next_rev = st.revs.get(dir).copied().unwrap_or(0).saturating_add(1);
+            st.revs.insert(dir.to_path_buf(), next_rev);
             st.dirty.remove(dir);
         }
     }
 
     fn flush_meta_now(&self) {
-        let batch = if let Ok(mut st) = self.meta_flusher.0.lock() {
-            std::mem::take(&mut st.dirty)
+        let batch: Vec<(PathBuf, u64, SessionMeta)> = if let Ok(mut st) = self.meta_flusher.0.lock()
+        {
+            st.dirty
+                .drain()
+                .map(|(dir, (rev, meta))| (dir, rev, meta))
+                .collect()
         } else {
-            HashMap::new()
+            Vec::new()
         };
-        for (dir, meta) in batch {
-            if dir.exists() {
+        for (dir, rev, meta) in batch {
+            let _io = self.meta_io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let still_latest = self
+                .meta_flusher
+                .0
+                .lock()
+                .ok()
+                .is_some_and(|st| st.revs.get(&dir).copied() == Some(rev));
+            if still_latest && dir.exists() {
                 let _ = save_session_meta(&dir, &meta);
             }
         }
@@ -863,6 +909,16 @@ impl WorkbenchEngine {
         if let Ok(mut st) = self.meta_flusher.0.lock() {
             st.shutdown = true;
             self.meta_flusher.1.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !st.exited {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match self.meta_flusher.1.wait_timeout(st, rem) {
+                    Ok((next, _)) => st = next,
+                    Err(_) => break,
+                }
+            }
         }
         self.flush_meta_now();
     }
@@ -1133,6 +1189,21 @@ impl WorkbenchEngine {
                         let _ = finalize_isolation(&isolation);
                         sessions_changed = true;
                     }
+                    RuntimeEffect::ApprovalsDrained { approval_ids } => {
+                        let remaining = guard
+                            .host
+                            .session(session_id)
+                            .map(|s| s.approvals.len())
+                            .unwrap_or(0);
+                        for aid in approval_ids {
+                            to_emit.push(ServerEvent::ApprovalResolved {
+                                session_id: session_id.to_owned(),
+                                approval_id: aid,
+                                remaining_count: remaining,
+                            });
+                        }
+                        sessions_changed = true;
+                    }
                     RuntimeEffect::NotifyCycleDone { .. } => {
                         let home_dir = guard.host.store.home_dir.clone();
                         if let Some(sess) = guard.host.session_mut(session_id)
@@ -1285,28 +1356,40 @@ impl WorkbenchEngine {
         let mut deferred_meta: Option<(PathBuf, SessionMeta)> = None;
         {
             let mut guard = self.lock_inner();
-            // Route approval directly via explicit `ANIX_SESSION_ID` when present (exact even
-            // under concurrent multi-session execution), falling back to busy-worker scan.
-            let target_session_id = pending
+            // Route approval directly via explicit `ANIX_SESSION_ID` when present. Fail closed
+            // when an explicit session ID is unknown rather than routing approvals into an
+            // unrelated session with potentially looser `Auto` permissions.
+            let target_session_id = if let Some(explicit_sid) = pending
                 .session_id
                 .as_deref()
-                .filter(|sid| guard.host.session(sid).is_some())
-                .map(str::to_owned)
-                .or_else(|| {
-                    guard
-                        .host
-                        .open_session_ids()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .find(|sid| {
-                            guard.host.session(sid).is_some_and(|s| {
-                                s.workers
-                                    .get(&pending.worker_id)
-                                    .is_some_and(|w| w.handle.busy)
-                            })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if guard.host.session(explicit_sid).is_some() {
+                    Some(explicit_sid.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                guard
+                    .host
+                    .open_session_ids()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .find(|sid| {
+                        guard.host.session(sid).is_some_and(|s| {
+                            s.workers
+                                .get(&pending.worker_id)
+                                .is_some_and(|w| w.handle.busy)
                         })
-                })
-                .unwrap_or_else(|| guard.host.active_session_id().to_owned());
+                    })
+                    .or_else(|| Some(guard.host.active_session_id().to_owned()))
+            };
+
+            let Some(target_session_id) = target_session_id else {
+                pending.abort("approval session is no longer open on host");
+                return;
+            };
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
                 sess.touch_activity(Instant::now(), true, true);
@@ -1355,12 +1438,25 @@ impl WorkbenchEngine {
         let mut deferred_meta: Option<(PathBuf, SessionMeta)> = None;
         {
             let mut guard = self.lock_inner();
-            let target_session_id = pending
+            let target_session_id = if let Some(explicit_sid) = pending
                 .session_id
                 .as_deref()
-                .filter(|sid| guard.host.session(sid).is_some())
-                .map(str::to_owned)
-                .unwrap_or_else(|| guard.host.active_session_id().to_owned());
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if guard.host.session(explicit_sid).is_some() {
+                    Some(explicit_sid.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                Some(guard.host.active_session_id().to_owned())
+            };
+
+            let Some(target_session_id) = target_session_id else {
+                pending.cancel();
+                return;
+            };
 
             if let Some(sess) = guard.host.session_mut(&target_session_id) {
                 sess.touch_activity(Instant::now(), true, true);
@@ -1672,77 +1768,103 @@ impl WorkbenchEngine {
     }
 
     pub fn update_agent_prefs(&self, req: &AgentPrefsUpdateRequest) -> Result<String, String> {
-        let mut guard = self.lock_inner();
+        let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut changed = Vec::new();
-        if let Some(mode) = req.default_mode {
-            guard.host.agent_config.default_mode = mode;
-            changed.push(format!("default_mode={mode:?}").to_ascii_lowercase());
-        }
-        if let Some(bm) = req.bang_mode {
-            guard.host.agent_config.bang_mode = bm;
-            changed.push(format!("bang_mode={}", bm.as_str()));
-        }
-        if let Some(exp) = req.expand_details {
-            guard.host.agent_config.expand_details = exp;
-            changed.push(format!("expand_details={exp}"));
-        }
-        if let Some(ar) = req.auto_resume_last {
-            guard.host.agent_config.auto_resume_last = ar;
-            changed.push(format!("auto_resume_last={ar}"));
-        }
-        if let Some(rt) = req.replay_turns {
-            let clamped = rt.clamp(1, 500);
-            guard.host.agent_config.replay_turns = clamped;
-            changed.push(format!("replay_turns={clamped}"));
-        }
-        if let Some(mt) = req.max_turns {
-            guard.host.agent_config.max_turns = mt.map(|n| n.clamp(1, 500));
-            changed.push(format!("max_turns={:?}", guard.host.agent_config.max_turns));
-        }
-        if let Some(ref cmds) = req.always_allowed_commands {
-            let mut dedup = Vec::new();
-            let mut seen = HashSet::new();
-            for raw in cmds {
-                let t = raw.trim();
-                if !t.is_empty() && seen.insert(t.to_owned()) {
-                    dedup.push(t.to_owned());
+        {
+            let mut guard = self.lock_inner();
+            let cfg_path = guard.host.agent_config_path.clone();
+            let mut sanitized_cmds: Option<Vec<String>> = None;
+            if let Some(ref cmds) = req.always_allowed_commands {
+                let mut dedup = Vec::new();
+                let mut seen = HashSet::new();
+                for raw in cmds {
+                    let t = raw.trim();
+                    if workbench_core::approve::is_valid_always_allowed_entry(t)
+                        && seen.insert(t.to_owned())
+                    {
+                        dedup.push(t.to_owned());
+                    }
                 }
+                sanitized_cmds = Some(dedup);
             }
-            guard.host.agent_config.always_allowed_commands = dedup.clone();
-            let allowed_set: HashSet<String> = dedup.into_iter().collect();
-            let open_ids: Vec<String> = guard
+            guard
                 .host
-                .open_session_ids()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            for sid in open_ids {
-                if let Some(sess) = guard.host.session_mut(&sid) {
-                    sess.approvals.always_allowed = allowed_set.clone();
+                .agent_config
+                .update_and_save(&cfg_path, |cfg| {
+                    if let Some(mode) = req.default_mode {
+                        cfg.default_mode = mode;
+                        changed.push(format!("default_mode={mode:?}").to_ascii_lowercase());
+                    }
+                    if let Some(bm) = req.bang_mode {
+                        cfg.bang_mode = bm;
+                        changed.push(format!("bang_mode={}", bm.as_str()));
+                    }
+                    if let Some(exp) = req.expand_details {
+                        cfg.expand_details = exp;
+                        changed.push(format!("expand_details={exp}"));
+                    }
+                    if let Some(ar) = req.auto_resume_last {
+                        cfg.auto_resume_last = ar;
+                        changed.push(format!("auto_resume_last={ar}"));
+                    }
+                    if let Some(rt) = req.replay_turns {
+                        let clamped = rt.clamp(1, 500);
+                        cfg.replay_turns = clamped;
+                        changed.push(format!("replay_turns={clamped}"));
+                    }
+                    if let Some(mt) = req.max_turns {
+                        cfg.max_turns = mt.map(|n| n.clamp(1, 500));
+                        changed.push(format!("max_turns={:?}", cfg.max_turns));
+                    }
+                    if let Some(ref dedup) = sanitized_cmds {
+                        cfg.always_allowed_commands = dedup.clone();
+                        changed.push("always_allowed_commands".to_owned());
+                    }
+                    if let Some(ref cur) = req.currency {
+                        let t = cur.trim();
+                        if !t.is_empty() {
+                            cfg.currency = t.to_owned();
+                            changed.push(format!("currency={t}"));
+                        }
+                    }
+                    if let Some(ref sb) = req.status_bar {
+                        let t = sb.trim();
+                        if !t.is_empty() {
+                            cfg.status_bar = sb.clone();
+                            changed.push("status_bar".to_owned());
+                        }
+                    }
+                })
+                .map_err(|e| format!("failed saving `{}`: {e}", cfg_path.display()))?;
+
+            if let Some(dedup) = sanitized_cmds {
+                let allowed_set: HashSet<String> = dedup.into_iter().collect();
+                let open_ids: Vec<String> = guard
+                    .host
+                    .open_session_ids()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                for sid in open_ids {
+                    if let Some(sess) = guard.host.session_mut(&sid) {
+                        let drained = sess
+                            .approvals
+                            .replace_persistent_always_allowed(allowed_set.clone());
+                        let remaining = sess.approvals.len();
+                        for aid in drained {
+                            to_emit.push(ServerEvent::ApprovalResolved {
+                                session_id: sid.clone(),
+                                approval_id: aid,
+                                remaining_count: remaining,
+                            });
+                        }
+                    }
                 }
             }
-            changed.push("always_allowed_commands".to_owned());
         }
-        if let Some(ref cur) = req.currency {
-            let t = cur.trim();
-            if !t.is_empty() {
-                guard.host.agent_config.currency = t.to_owned();
-                changed.push(format!("currency={t}"));
-            }
+        for ev in to_emit {
+            self.emit(ev);
         }
-        if let Some(ref sb) = req.status_bar {
-            let t = sb.trim();
-            if !t.is_empty() {
-                guard.host.agent_config.status_bar = sb.clone();
-                changed.push("status_bar".to_owned());
-            }
-        }
-        let cfg_path = guard.host.agent_config_path.clone();
-        guard
-            .host
-            .agent_config
-            .save_to(&cfg_path)
-            .map_err(|e| format!("failed saving `{}`: {e}", cfg_path.display()))?;
         if changed.is_empty() {
             Ok("no-op".to_owned())
         } else {
@@ -1753,6 +1875,7 @@ impl WorkbenchEngine {
     /// Hot-reload on-disk `config.json`, `models.toml`, and Layer 1 provider catalog into memory
     /// (called after Cluster Baseline apply or rollback).
     pub fn reload_local_configs_from_disk(&self) {
+        let mut to_emit: Vec<ServerEvent> = Vec::new();
         {
             let mut guard = self.lock_inner();
             let cfg_path = guard.host.agent_config_path.clone();
@@ -1768,7 +1891,17 @@ impl WorkbenchEngine {
                     .collect();
                 for sid in open_ids {
                     if let Some(sess) = guard.host.session_mut(&sid) {
-                        sess.approvals.always_allowed = allowed_set.clone();
+                        let drained = sess
+                            .approvals
+                            .replace_persistent_always_allowed(allowed_set.clone());
+                        let remaining = sess.approvals.len();
+                        for aid in drained {
+                            to_emit.push(ServerEvent::ApprovalResolved {
+                                session_id: sid.clone(),
+                                approval_id: aid,
+                                remaining_count: remaining,
+                            });
+                        }
                     }
                 }
             }
@@ -1776,6 +1909,9 @@ impl WorkbenchEngine {
             let (mf, _) = ModelsFile::load_at(&models_path);
             guard.host.models_file = mf;
             guard.host.refresh_active_draft_defaults();
+        }
+        for ev in to_emit {
+            self.emit(ev);
         }
         let _ = self.reload_anix_providers(false);
     }
@@ -2292,7 +2428,7 @@ impl WorkbenchEngine {
     ) -> Result<SessionSnapshot, String> {
         let now = Instant::now();
         // Fast path & cold-load metadata capture under lock (never hold `inner` during disk I/O).
-        let (dir, mut meta, always_allowed, home_dir, native_defaults) = {
+        let (dir, meta, always_allowed, home_dir, native_defaults) = {
             let mut guard = self.lock_inner();
             if guard.host.session(session_id).is_some() {
                 guard.host.focus_session(session_id);
@@ -2322,7 +2458,21 @@ impl WorkbenchEngine {
             let Some((dir, meta)) = guard.host.store.find_session(session_id) else {
                 return Err(format!("session `{session_id}` not found"));
             };
-            let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
+            // Resolve alias queries (`latest`, prefix, external UUID) to the canonical session ID
+            // BEFORE cold-hydrating so an already-open runtime is never duplicated or overwritten.
+            if guard.host.session(&meta.id).is_some() {
+                let canonical = meta.id;
+                guard.host.focus_session(&canonical);
+                guard.host.active_session_mut().touch_access(now);
+                return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+            }
+            let always_allowed: HashSet<String> = guard
+                .host
+                .agent_config
+                .always_allowed_commands
+                .iter()
+                .cloned()
+                .collect();
             let home_dir = guard.host.store.home_dir.clone();
             let native_defaults = if meta.acp_profile.is_none() {
                 let (cfg_model, cfg_provider, mut max_t) = guard.host.store.preview_agent_defaults(
@@ -2358,91 +2508,19 @@ impl WorkbenchEngine {
 
         // Heavy disk I/O (WAL leaf resolution, multi-MB ACP telemetry scan, `timeline.jsonl`
         // hydration, and WAL replay) runs completely lock-free so other clients never stall.
-        let safe_leaf = resolve_resumable_leaf(&meta.active_wal, meta.active_leaf);
-        if safe_leaf != meta.active_leaf {
-            meta.active_leaf = safe_leaf;
-            let _ = save_session_meta(&dir, &meta);
-        }
-        let policy = meta.approval_policy;
-        let acp_replay_pending = meta.acp_profile.is_some() && meta.acp_session_id.is_some();
-        let acp_telemetry = meta.acp_profile.as_deref().map(|prof| {
-            inspect_acp_session_telemetry(
-                &home_dir,
-                Some(&dir),
-                prof,
-                meta.acp_session_id.as_deref(),
-            )
-        });
-        if let Some(ref tel) = acp_telemetry {
-            let mut dirty = false;
-            if meta.model.is_none()
-                && let Some(ref m) = tel.model
-            {
-                meta.model = Some(m.clone());
-                dirty = true;
-            }
-            if meta.reasoning_effort.is_none()
-                && let Some(ref eff) = tel.effort
-            {
-                meta.reasoning_effort = Some(eff.clone());
-                dirty = true;
-            }
-            if meta.last_context_tokens.is_none()
-                && let Some(c) = tel.context
-            {
-                meta.last_context_tokens = Some(c.tokens);
-                meta.last_context_max_tokens = Some(c.max_tokens);
-                dirty = true;
-            }
-            if dirty {
-                let _ = save_session_meta(&dir, &meta);
-            }
-        }
-
-        let (draft_model, draft_provider, draft_max_tokens) =
-            if let Some(ref prof) = meta.acp_profile {
-                let m = meta.model.clone().unwrap_or_else(|| prof.clone());
-                let p = format!("acp:{prof}");
-                let max_t = acp_telemetry
-                    .as_ref()
-                    .and_then(|t| t.context.map(|c| c.max_tokens))
-                    .or(meta.last_context_max_tokens)
-                    .unwrap_or(0);
-                (m, p, max_t)
-            } else {
-                native_defaults.unwrap_or_else(|| ("default".into(), "-".into(), 0))
-            };
-
-        let mut sess = SessionRuntime::new(
+        let canonical_id = meta.id.clone();
+        let mut sess = hydration::hydrate_persisted_session_runtime(
             dir,
             meta,
-            true,
-            draft_model,
-            draft_provider,
-            draft_max_tokens,
-            policy,
+            None,
             always_allowed,
-            acp_replay_pending,
+            &home_dir,
+            native_defaults,
         );
-        if let Some(ref tel) = acp_telemetry {
-            let fallback_ctx = sess
-                .meta
-                .last_context_tokens
-                .zip(sess.meta.last_context_max_tokens)
-                .filter(|(_, max)| *max > 0)
-                .map(|(tokens, max_tokens)| ContextWatermark { tokens, max_tokens });
-            sess.seed_acp_telemetry(tel.usage, tel.turn_count, tel.context.or(fallback_ctx));
-        }
-        if sess.meta.acp_profile.is_none() {
-            let replay = load_recent_replay(&sess.meta.active_wal, sess.meta.active_leaf, 40);
-            if !replay.is_empty() {
-                sess.timeline.seed_from_wal_replay("main", &replay);
-            }
-        }
 
         let mut guard = self.lock_inner();
-        if guard.host.session(session_id).is_some() {
-            guard.host.focus_session(session_id);
+        if guard.host.session(&canonical_id).is_some() {
+            guard.host.focus_session(&canonical_id);
             guard.host.active_session_mut().touch_access(now);
             return Ok(guard.host.active_session().snapshot_with_options(now, opts));
         }
@@ -2567,7 +2645,13 @@ impl WorkbenchEngine {
             .map(workbench_proto::policy_for_acp_mode)
             .or(req.policy)
             .unwrap_or(guard.host.agent_config.default_mode);
-        let always_allowed = guard.host.active_session().approvals.always_allowed.clone();
+        let always_allowed: HashSet<String> = guard
+            .host
+            .agent_config
+            .always_allowed_commands
+            .iter()
+            .cloned()
+            .collect();
 
         let (provider, model) = if let Some(ref prof) = req.acp_profile {
             (Some(format!("acp:{prof}")), req.model.clone())
@@ -2758,7 +2842,7 @@ impl WorkbenchEngine {
                 .seed_from_acp_replay_preserving_live("main", msgs);
         }
         let id = guard.host.open_session(sess, !req.background);
-        guard.host.refresh_active_draft_defaults();
+        guard.host.refresh_session_draft_defaults(&id);
         if let Some(ref prof) = req.acp_profile {
             let s = guard.host.session_mut(&id).unwrap();
             s.draft_provider = format!("acp:{prof}");
@@ -2824,6 +2908,19 @@ impl WorkbenchEngine {
         let mut guard = self.lock_inner();
         if guard.host.active_session_id() == session_id {
             return Err("cannot delete the currently active session".into());
+        }
+        // Require exact canonical session ID on disk so aliases (`latest`, prefixes, external UUID)
+        // can never bypass the active-session guard above.
+        if let Some((_, ref found_meta)) = guard.host.store.find_session(session_id) {
+            if found_meta.id != session_id {
+                return Err(format!(
+                    "delete requires exact session id (got `{session_id}`, resolved `{}`)",
+                    found_meta.id
+                ));
+            }
+            if guard.host.active_session_id() == found_meta.id {
+                return Err("cannot delete the currently active session".into());
+            }
         }
         if let Some(mut closed) = guard.host.close_session(session_id) {
             let _ = guard.journal_tx.send(JournalWriteOp::Close {
@@ -3117,11 +3214,14 @@ impl WorkbenchEngine {
     pub fn get_diff(&self, session_id: Option<&str>) -> DiffResponse {
         let cwd = {
             let guard = self.lock_inner();
-            session_id
-                .and_then(|sid| guard.host.session(sid))
-                .and_then(|s| s.focused())
-                .map(|w| w.isolation.worker_cwd(&guard.host.store.cwd).to_path_buf())
-                .unwrap_or_else(|| guard.host.store.cwd.clone())
+            let sess = session_id.and_then(|sid| guard.host.session(sid));
+            let base_cwd = sess
+                .filter(|s| s.meta.cwd.is_dir())
+                .map(|s| s.meta.cwd.clone())
+                .unwrap_or_else(|| guard.host.store.cwd.clone());
+            sess.and_then(|s| s.focused())
+                .map(|w| w.isolation.worker_cwd(&base_cwd).to_path_buf())
+                .unwrap_or(base_cwd)
         };
         collect_git_diff(&cwd)
     }
@@ -3664,79 +3764,116 @@ impl WorkbenchEngine {
                         let Some(sess) = guard.host.session_mut(&session_id) else {
                             return Err(format!("session `{session_id}` not open"));
                         };
+                        if matches!(decision, ApprovalDecision::Edit { .. })
+                            && sess.approvals.is_editable(&approval_id) == Some(false)
+                        {
+                            return Err(
+                                "this ACP approval request does not support editing the command"
+                                    .to_owned(),
+                            );
+                        }
                         sess.approvals.resolve(&approval_id, decision)
                     };
-                    if let Some(res) = resolved {
-                        if res.persist_always_allow
-                            && let Some(ref bin) = res.added_always_allow_bin
-                        {
-                            let bin_save = bin.clone();
-                            let cfg_path = guard.host.agent_config_path.clone();
-                            let _ = guard.host.agent_config.update_and_save(&cfg_path, |cfg| {
-                                if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
-                                    cfg.always_allowed_commands.push(bin_save.clone());
+                    let Some(res) = resolved else {
+                        return Err(format!(
+                            "approval `{approval_id}` not found or already resolved"
+                        ));
+                    };
+                    if res.persist_always_allow
+                        && let Some(ref bin) = res.added_always_allow_bin
+                    {
+                        let bin_save = bin.clone();
+                        let cfg_path = guard.host.agent_config_path.clone();
+                        let _ = guard.host.agent_config.update_and_save(&cfg_path, |cfg| {
+                            if !cfg.always_allowed_commands.iter().any(|x| x == &bin_save) {
+                                cfg.always_allowed_commands.push(bin_save.clone());
+                            }
+                        });
+                        // Propagate the new global persistent grant to all other open sessions.
+                        let other_ids: Vec<String> = guard
+                            .host
+                            .open_session_ids()
+                            .into_iter()
+                            .filter(|sid| *sid != session_id)
+                            .map(str::to_owned)
+                            .collect();
+                        for other_id in other_ids {
+                            if let Some(other) = guard.host.session_mut(&other_id) {
+                                let drained = other.approvals.add_persistent_always_allowed(bin);
+                                let rem = other.approvals.len();
+                                for aid in drained {
+                                    to_emit.push(ServerEvent::ApprovalResolved {
+                                        session_id: other_id.clone(),
+                                        approval_id: aid,
+                                        remaining_count: rem,
+                                    });
                                 }
-                            });
+                            }
                         }
-                        if let Some(sess) = guard.host.session_mut(&session_id) {
-                            let msg = match res.decision {
-                                ApprovalDecision::AllowOnce => {
-                                    format!(
-                                        "✓ [{}] approved: $ {}",
-                                        res.worker_id, res.original_cmd
-                                    )
-                                }
-                                ApprovalDecision::AllowAlwaysSession => format!(
-                                    "✓ [{}] always-allowed `{}` for session",
-                                    res.worker_id,
-                                    res.added_always_allow_bin.as_deref().unwrap_or("cmd")
-                                ),
-                                ApprovalDecision::AllowAlwaysPersistent => format!(
-                                    "✓ [{}] permanently allowed `{}`",
-                                    res.worker_id,
-                                    res.added_always_allow_bin.as_deref().unwrap_or("cmd")
-                                ),
-                                ApprovalDecision::Deny { .. } => format!(
-                                    "✗ [{}] {} ($ {})",
-                                    res.worker_id,
-                                    res.deny_reason.as_deref().unwrap_or("Denied"),
-                                    res.original_cmd
-                                ),
-                                ApprovalDecision::Edit { .. } => format!(
-                                    "✓ [{}] approved edited: $ {}",
-                                    res.worker_id,
-                                    res.final_cmd.as_deref().unwrap_or("")
-                                ),
-                                ApprovalDecision::Abort { .. } => {
-                                    format!("✗ [{}] aborted: $ {}", res.worker_id, res.original_cmd)
-                                }
-                            };
-                            let sev = match res.decision {
-                                ApprovalDecision::Deny { .. } | ApprovalDecision::Abort { .. } => {
-                                    NoticeSeverity::Warning
-                                }
-                                _ => NoticeSeverity::Success,
-                            };
-                            let patch = sess.timeline.push_notice(sev, Some(&res.worker_id), msg);
-                            let remaining = sess.approvals.len();
-                            to_emit.push(ServerEvent::TimelinePatches {
-                                session_id: session_id.clone(),
-                                patches: vec![patch],
-                            });
+                    }
+                    if let Some(sess) = guard.host.session_mut(&session_id) {
+                        let msg = match res.decision {
+                            ApprovalDecision::AllowOnce => {
+                                format!("✓ [{}] approved: $ {}", res.worker_id, res.original_cmd)
+                            }
+                            ApprovalDecision::AllowAlwaysSession => format!(
+                                "✓ [{}] always-allowed `{}` for session",
+                                res.worker_id,
+                                res.added_always_allow_bin.as_deref().unwrap_or("cmd")
+                            ),
+                            ApprovalDecision::AllowAlwaysPersistent => format!(
+                                "✓ [{}] permanently allowed `{}`",
+                                res.worker_id,
+                                res.added_always_allow_bin.as_deref().unwrap_or("cmd")
+                            ),
+                            ApprovalDecision::Deny { .. } => format!(
+                                "✗ [{}] {} ($ {})",
+                                res.worker_id,
+                                res.deny_reason.as_deref().unwrap_or("Denied"),
+                                res.original_cmd
+                            ),
+                            ApprovalDecision::Edit { .. } => format!(
+                                "✓ [{}] approved edited: $ {}",
+                                res.worker_id,
+                                res.final_cmd.as_deref().unwrap_or("")
+                            ),
+                            ApprovalDecision::Abort { .. } => {
+                                format!("✗ [{}] aborted: $ {}", res.worker_id, res.original_cmd)
+                            }
+                        };
+                        let sev = match res.decision {
+                            ApprovalDecision::Deny { .. } | ApprovalDecision::Abort { .. } => {
+                                NoticeSeverity::Warning
+                            }
+                            _ => NoticeSeverity::Success,
+                        };
+                        let patch = sess.timeline.push_notice(sev, Some(&res.worker_id), msg);
+                        let remaining = sess.approvals.len();
+                        to_emit.push(ServerEvent::TimelinePatches {
+                            session_id: session_id.clone(),
+                            patches: vec![patch],
+                        });
+                        to_emit.push(ServerEvent::ApprovalResolved {
+                            session_id: session_id.clone(),
+                            approval_id: res.approval_id,
+                            remaining_count: remaining,
+                        });
+                        // Broadcast every cascade-drained approval ID so UIs/HITL never keep ghost cards.
+                        for drained_id in res.auto_resolved_ids {
                             to_emit.push(ServerEvent::ApprovalResolved {
                                 session_id: session_id.clone(),
-                                approval_id: res.approval_id,
+                                approval_id: drained_id,
                                 remaining_count: remaining,
                             });
-                            if let Some(next_front) = sess.approvals.front() {
-                                to_emit.push(ServerEvent::ApprovalRequested {
-                                    session_id: session_id.clone(),
-                                    approval: next_front.summary(),
-                                    pending_count: remaining,
-                                });
-                            }
-                            to_emit.push(ServerEvent::SessionsChanged);
                         }
+                        if let Some(next_front) = sess.approvals.front() {
+                            to_emit.push(ServerEvent::ApprovalRequested {
+                                session_id: session_id.clone(),
+                                approval: next_front.summary(),
+                                pending_count: remaining,
+                            });
+                        }
+                        to_emit.push(ServerEvent::SessionsChanged);
                     }
                 }
                 for ev in to_emit {
@@ -3780,19 +3917,16 @@ impl WorkbenchEngine {
                         .clone()
                         .unwrap_or_else(|| acp_mode_for_policy(effective_policy).to_owned());
                     if acp_profile.is_some() {
-                        sess.meta.acp_mode = requested_mode.clone();
+                        sess.meta.acp_mode = Some(wire_mode.clone());
                         if let Some(ref mut mode_spec) = sess.capabilities.mode {
-                            if let Some(ref raw_mode) = requested_mode {
-                                mode_spec.current = Some(raw_mode.clone());
-                            } else {
-                                // Clear optimistic current until ACP `run_start` reconciles exact mode ID.
-                                mode_spec.current = None;
-                            }
+                            mode_spec.current = Some(wire_mode.clone());
                         }
                     }
                     let drained = sess.approvals.drain_auto_decidable_front_ids();
                     let remaining = sess.approvals.len();
-                    sess.persist_meta_if_materialized();
+                    if sess.persisted {
+                        self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                    }
 
                     let mut respawn_now = false;
                     // Sync explicit backend mode (or logical policy) live to any running ACP worker.
@@ -4057,8 +4191,13 @@ impl WorkbenchEngine {
                                 &serde_json::Value::Object(payload).to_string(),
                             );
                         }
-                        guard.host.refresh_active_draft_defaults();
+                        guard.host.refresh_session_draft_defaults(&session_id);
                     } else if has_worker {
+                        let normalized_effort = effort.as_ref().map(|raw| {
+                            let clean = raw.trim();
+                            (!clean.is_empty() && !clean.eq_ignore_ascii_case("default"))
+                                .then(|| clean.to_owned())
+                        });
                         respawn_worker_locked(
                             &mut guard,
                             &session_id,
@@ -4067,9 +4206,14 @@ impl WorkbenchEngine {
                             None,
                             Some(target_prov),
                             Some(Some(target_model)),
-                            effort.map(Some),
+                            normalized_effort,
                         )
                         .map_err(|e| e.to_string())?;
+                        if let Some(sess) = guard.host.session(&session_id)
+                            && sess.persisted
+                        {
+                            self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                        }
                     } else {
                         let sess = guard.host.session_mut(&session_id).unwrap();
                         sess.meta.provider = target_prov;
@@ -4081,8 +4225,10 @@ impl WorkbenchEngine {
                             .then(|| clean.to_owned());
                         }
                         sess.meta.updated_at = now_rfc3339();
-                        sess.persist_meta_if_materialized();
-                        guard.host.refresh_active_draft_defaults();
+                        if sess.persisted {
+                            self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                        }
+                        guard.host.refresh_session_draft_defaults(&session_id);
                     }
                     let snap = guard
                         .host
@@ -4354,15 +4500,22 @@ impl WorkbenchEngine {
                     worker_dir.join("worker.wal.jsonl")
                 };
 
+                let session_base_cwd = guard
+                    .host
+                    .session(&session_id)
+                    .filter(|s| s.meta.cwd.is_dir())
+                    .map(|s| s.meta.cwd.clone())
+                    .unwrap_or_else(|| guard.host.store.cwd.clone());
                 let isolation = if worktree {
                     let wt_dest = session_dir.join("worktrees").join(&worker_id);
-                    create_git_worktree(&guard.host.store.cwd, &wt_dest)?
+                    create_git_worktree(&session_base_cwd, &wt_dest)?
                 } else {
                     WorkerIsolation::Shared
                 };
 
                 let main_inbox = session_dir.join("inbox");
-                let mut spec = guard.host.build_active_worker_spec(
+                let mut spec = guard.host.build_worker_spec_for_session(
+                    &session_id,
                     worker_id.clone(),
                     agent_path,
                     wal_path,
@@ -4374,7 +4527,7 @@ impl WorkbenchEngine {
                     Some(main_inbox),
                     0,
                 );
-                spec.cwd = isolation.worker_cwd(&guard.host.store.cwd).to_path_buf();
+                spec.cwd = isolation.worker_cwd(&session_base_cwd).to_path_buf();
                 let mut handle = spawn_tagged_worker(
                     spec,
                     &session_id,
@@ -4851,6 +5004,25 @@ fn respawn_worker_locked(
     }
 
     let mut spec = old.handle.spec.clone();
+    // Refresh from latest session metadata before applying overrides so respawn never rolls back
+    // `active_leaf`, `model`, `provider`, `reasoning_effort`, `session_id`, `is_delegated`, or `max_turns`.
+    if worker_id == "main"
+        && let Some(sess) = guard.host.session(session_id)
+    {
+        spec.session_id = sess.meta.id.clone();
+        spec.wal_path = sess.meta.active_wal.clone();
+        spec.leaf = sess.meta.active_leaf;
+        if sess.meta.provider.is_some() {
+            spec.provider = sess.meta.provider.clone();
+        }
+        if sess.meta.model.is_some() {
+            spec.model = sess.meta.model.clone();
+        }
+        spec.reasoning_effort = sess.meta.reasoning_effort.clone();
+        spec.is_delegated =
+            sess.meta.parent_session_id.is_some() || sess.meta.delegated_by.is_some();
+        spec.max_turns = guard.host.agent_config.max_turns;
+    }
     if let Some(w) = new_wal {
         spec.wal_path = w;
     }
@@ -4920,7 +5092,7 @@ fn respawn_worker_locked(
         sess.meta.reasoning_effort = spec.reasoning_effort.clone();
         sess.meta.updated_at = now_rfc3339();
         sess.persist_meta_if_materialized();
-        guard.host.refresh_active_draft_defaults();
+        guard.host.refresh_session_draft_defaults(session_id);
     }
 
     let handle = spawn_tagged_worker(
@@ -4957,40 +5129,9 @@ fn respawn_worker_locked(
     Ok(())
 }
 
-fn is_cold_subagent_item(item: &SessionListItem, cutoff_unix: u64) -> bool {
-    let is_subagent = item.parent_session_id.is_some()
-        || item.delegated_by.is_some()
-        || is_managed_worktree_path(Path::new(&item.cwd));
-    if !is_subagent {
-        return false;
-    }
-    if item.is_open
-        || item.is_busy
-        || item.has_unread
-        || item.has_pending_approval
-        || item.has_pending_elicitation
-    {
-        return false;
-    }
-    match workbench_core::models::parse_rfc3339_unix(&item.updated_at)
-        .and_then(|t| u64::try_from(t).ok())
-    {
-        Some(ts) => ts < cutoff_unix,
-        None => false,
-    }
-}
-
-fn seed_acp_capabilities_from_cache(sess: &mut SessionRuntime, cache: &ModelsCacheFile) {
-    if let Some(prof) = sess.meta.acp_profile.as_deref()
-        && let Some(entry) = cache.acp_profile(prof)
-    {
-        sess.capabilities.apply_cached_acp_models(
-            &entry.available_models,
-            &entry.model_options,
-            &entry.available_thought_levels,
-        );
-    }
-}
+use hydration::{
+    collect_git_diff, fuzzy_file_score, is_cold_subagent_item, seed_acp_capabilities_from_cache,
+};
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
     let single = s
@@ -5013,134 +5154,12 @@ fn detect_hostname() -> String {
     workbench_core::platform::detect_hostname()
 }
 
-fn collect_git_diff(cwd: &Path) -> DiffResponse {
-    let (branch, _) = detect_git_status(cwd);
-    let Some(branch_name) = branch else {
-        return DiffResponse {
-            cwd: cwd.display().to_string(),
-            branch: None,
-            is_git_repo: false,
-            files: Vec::new(),
-            raw_diff: String::new(),
-        };
-    };
-
-    let status_out = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .unwrap_or_default();
-
-    let raw_diff = Command::new("git")
-        .args(["diff", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .unwrap_or_default();
-
-    // Split unified diff by `diff --git a/... b/...` into per-file sections.
-    let mut diff_by_path: BTreeMap<String, String> = BTreeMap::new();
-    let mut cur_path: Option<String> = None;
-    let mut cur_buf = String::new();
-    for line in raw_diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(prev) = cur_path.take() {
-                diff_by_path.insert(prev, std::mem::take(&mut cur_buf));
-            }
-            let path = rest.split(" b/").nth(1).unwrap_or(rest).trim().to_owned();
-            cur_path = Some(path);
-        }
-        cur_buf.push_str(line);
-        cur_buf.push('\n');
-    }
-    if let Some(prev) = cur_path {
-        diff_by_path.insert(prev, cur_buf);
-    }
-
-    let mut files = Vec::new();
-    for line in status_out.lines() {
-        if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
-            continue;
-        }
-        let code = line[..2].trim().to_owned();
-        let path = line[3..].trim().trim_matches('"').to_owned();
-        let file_diff = if let Some(d) = diff_by_path.remove(&path) {
-            d
-        } else if code == "??" {
-            synthesize_untracked_diff(&cwd.join(&path), &path, 200)
-        } else {
-            String::new()
-        };
-
-        let mut additions = 0usize;
-        let mut deletions = 0usize;
-        for l in file_diff.lines() {
-            if l.starts_with('+') && !l.starts_with("+++") {
-                additions += 1;
-            } else if l.starts_with('-') && !l.starts_with("---") {
-                deletions += 1;
-            }
-        }
-
-        files.push(DiffFileDto {
-            path,
-            status: if code.is_empty() { "M".into() } else { code },
-            additions,
-            deletions,
-            diff: file_diff,
-        });
-    }
-
-    DiffResponse {
-        cwd: cwd.display().to_string(),
-        branch: Some(branch_name),
-        is_git_repo: true,
-        files,
-        raw_diff,
-    }
-}
-
 fn strip_frontmatter(raw: &str) -> &str {
     workbench_proto::strip_frontmatter(raw)
 }
 
 fn scan_workspace_files(cwd: &Path) -> Vec<String> {
     workbench_proto::scan_workspace_files(cwd)
-}
-
-fn fuzzy_file_score(path: &str, query_lower: &str) -> Option<i32> {
-    let lower = path.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if basename == query_lower {
-        return Some(1000);
-    }
-    if basename.starts_with(query_lower) {
-        return Some(800);
-    }
-    if let Some(pos) = basename.find(query_lower) {
-        return Some(600 - pos as i32);
-    }
-    if let Some(pos) = lower.find(query_lower) {
-        return Some(400 - pos as i32);
-    }
-    let mut qi = query_lower.chars().peekable();
-    let mut matched = 0i32;
-    for ch in lower.chars() {
-        if qi.peek() == Some(&ch) {
-            qi.next();
-            matched += 1;
-        }
-    }
-    if qi.peek().is_none() {
-        Some(100 + matched)
-    } else {
-        None
-    }
 }
 
 #[cfg(all(unix, test))]
@@ -5215,6 +5234,7 @@ mod journal_writer_tests {
 
 #[path = "engine/delegation.rs"]
 mod delegation;
+mod hydration;
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]

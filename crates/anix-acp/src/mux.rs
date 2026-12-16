@@ -157,6 +157,8 @@ enum PendingTarget {
         orig_id: Value,
         method: String,
         session_id: Option<String>,
+        prev_owner: Option<u64>,
+        was_loaded: bool,
     },
     InternalInit {
         tx: mpsc::SyncSender<Value>,
@@ -409,12 +411,24 @@ impl MuxServer {
             })
             .map_err(|e| format!("failed spawning shared ACP stdout reader: {e}"))?;
 
-        // Send `initialize` request to upstream.
+        // Send `initialize` request to upstream. Always advertise interactive `elicitation` on
+        // the shared upstream so a delegated subagent connecting first (`--no-elicitation`) never
+        // disables elicitation for human sessions sharing the pool; subagents cancel elicitation
+        // locally inside `AcpProcess::set_disable_elicitation(true)`.
+        let mut effective_init_params = init_params.clone();
+        if let Some(obj) = effective_init_params.as_object_mut() {
+            let caps = obj.entry("clientCapabilities").or_insert_with(|| json!({}));
+            if let Some(caps_obj) = caps.as_object_mut() {
+                caps_obj
+                    .entry("elicitation")
+                    .or_insert_with(|| json!({ "form": {}, "url": {} }));
+            }
+        }
         let init_frame = json!({
             "jsonrpc": "2.0",
             "id": init_req_id,
             "method": "initialize",
-            "params": init_params,
+            "params": effective_init_params,
         });
         let encoded = format!("{init_frame}\n");
         if stdin_tx.send(encoded).is_err() {
@@ -539,14 +553,37 @@ impl MuxServer {
                 return client_tx.send(format!("{reply}\n")).is_ok();
             };
             let stdin_tx = up.stdin_tx.clone();
+            let is_attach_op = method_name == "session/load" || method_name == "session/resume";
+            if is_attach_op
+                && let Some(ref sid) = req_sid
+                && let Some(&existing_owner) = st.session_owner.get(sid)
+                && existing_owner != client_id
+                && st.clients.contains_key(&existing_owner)
+            {
+                drop(st);
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": orig_id,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("ACP session `{sid}` is already owned by another active client")
+                    },
+                });
+                return client_tx.send(format!("{reply}\n")).is_ok();
+            }
             // Pre-register ownership on `session/load` / `session/prompt` so replay updates and
             // side-channel callbacks arriving before the RPC response route to this client.
-            if let Some(ref sid) = req_sid {
-                st.session_owner.insert(sid.clone(), client_id);
-                if method_name == "session/load" || method_name == "session/resume" {
+            // Preserve prior ownership so a failed load/resume rolls back cleanly.
+            let (prev_owner, was_loaded) = if let Some(ref sid) = req_sid {
+                let prev = st.session_owner.insert(sid.clone(), client_id);
+                let loaded_before = st.loaded_sessions.contains(sid);
+                if is_attach_op {
                     st.loaded_sessions.insert(sid.clone());
                 }
-            }
+                (prev, loaded_before)
+            } else {
+                (None, false)
+            };
             let upstream_id = st.next_upstream_id;
             st.next_upstream_id += 1;
             st.pending_c2u.insert(
@@ -556,6 +593,8 @@ impl MuxServer {
                     orig_id,
                     method: method_name,
                     session_id: req_sid,
+                    prev_owner,
+                    was_loaded,
                 },
             );
             drop(st);
@@ -805,6 +844,8 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
                 orig_id,
                 method,
                 session_id,
+                prev_owner,
+                was_loaded,
             }) => {
                 let client_tx = {
                     let mut st = state.lock().unwrap();
@@ -817,12 +858,24 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
                             .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
                             .and_then(Value::as_str)
                             .map(str::to_owned)
-                            .or(session_id);
+                            .or_else(|| session_id.clone());
                         if let Some(sid) = resp_sid
                             && msg.get("result").is_some()
                         {
                             st.session_owner.insert(sid.clone(), client_id);
                             st.loaded_sessions.insert(sid);
+                        } else if let Some(ref sid) = session_id {
+                            // Roll back speculative ownership when load/resume failed.
+                            if st.session_owner.get(sid).copied() == Some(client_id) {
+                                if let Some(prev) = prev_owner {
+                                    st.session_owner.insert(sid.clone(), prev);
+                                } else {
+                                    st.session_owner.remove(sid);
+                                }
+                            }
+                            if !was_loaded {
+                                st.loaded_sessions.remove(sid);
+                            }
                         }
                     } else if method == "session/close"
                         && let Some(sid) = session_id

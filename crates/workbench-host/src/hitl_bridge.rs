@@ -279,6 +279,7 @@ impl HitlApprovalBridge {
             session_id: Some(approval.session_id.clone()),
             cmd: approval.cmd,
             cwd: approval.cwd,
+            editable: approval.editable,
         })
         .map_err(|_| HitlError::Encoding)?;
         let raw_payload_sha256 = Sha256::digest(raw_payload.as_bytes()).into();
@@ -482,6 +483,7 @@ mod tests {
             cwd: "/work/测试".into(),
             cmd: format!("  echo '雪'\n{}\nlast line  ", "x".repeat(8192)),
             always_allow_bin: Some("echo".into()),
+            editable: true,
             remote: false,
         }
     }

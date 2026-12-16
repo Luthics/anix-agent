@@ -251,9 +251,34 @@ impl WorkbenchHost {
 
     /// Recompute `draft_model`, `draft_provider`, and `draft_max_tokens` for the active session.
     pub fn refresh_active_draft_defaults(&mut self) {
-        let agent_path = self.active_session().meta.agent_path.clone();
-        let meta_model = self.active_session().meta.model.clone();
-        let meta_provider = self.active_session().meta.provider.clone();
+        let active_id = self.active_session_id.clone();
+        self.refresh_session_draft_defaults(&active_id);
+    }
+
+    /// Recompute `draft_model`, `draft_provider`, and `draft_max_tokens` for a specific open session,
+    /// preserving ACP profile/model/context semantics without overwriting them with native defaults.
+    pub fn refresh_session_draft_defaults(&mut self, session_id: &str) {
+        let Some(sess) = self.sessions.get(session_id) else {
+            return;
+        };
+        if let Some(prof) = sess.meta.acp_profile.clone() {
+            let draft_model = sess.meta.model.clone().unwrap_or_else(|| prof.clone());
+            let draft_provider = format!("acp:{prof}");
+            let draft_max_tokens = sess
+                .seeded_acp_context
+                .map(|c| c.max_tokens)
+                .or(sess.meta.last_context_max_tokens)
+                .unwrap_or(0);
+            if let Some(sess_mut) = self.sessions.get_mut(session_id) {
+                sess_mut.draft_model = draft_model;
+                sess_mut.draft_provider = draft_provider;
+                sess_mut.draft_max_tokens = draft_max_tokens;
+            }
+            return;
+        }
+        let agent_path = sess.meta.agent_path.clone();
+        let meta_model = sess.meta.model.clone();
+        let meta_provider = sess.meta.provider.clone();
         let (cfg_model, cfg_provider, max_tok) = self.store.preview_agent_defaults(
             &agent_path,
             self.kernel_default_provider.as_deref(),
@@ -270,10 +295,11 @@ impl WorkbenchHost {
         )
         .map(|w| w.tokens)
         .unwrap_or(max_tok);
-        let sess = self.active_session_mut();
-        sess.draft_model = draft_model;
-        sess.draft_provider = draft_provider;
-        sess.draft_max_tokens = draft_max_tokens;
+        if let Some(sess_mut) = self.sessions.get_mut(session_id) {
+            sess_mut.draft_model = draft_model;
+            sess_mut.draft_provider = draft_provider;
+            sess_mut.draft_max_tokens = draft_max_tokens;
+        }
     }
 
     /// Build a fully resolved [`WorkerSpec`] for spawning a worker inside the active session.
@@ -291,7 +317,41 @@ impl WorkbenchHost {
         notify_dir: Option<PathBuf>,
         idle_timeout_secs: u64,
     ) -> WorkerSpec {
-        let sess = self.active_session();
+        self.build_worker_spec_for_session(
+            &self.active_session_id,
+            id,
+            agent_path,
+            wal_path,
+            inbox_dir,
+            leaf,
+            model,
+            provider,
+            reasoning_effort,
+            notify_dir,
+            idle_timeout_secs,
+        )
+    }
+
+    /// Build a fully resolved [`WorkerSpec`] for a specific open session without altering focus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_worker_spec_for_session(
+        &self,
+        session_id: &str,
+        id: String,
+        agent_path: PathBuf,
+        wal_path: PathBuf,
+        inbox_dir: PathBuf,
+        leaf: Option<u64>,
+        model: Option<String>,
+        provider: Option<String>,
+        reasoning_effort: Option<String>,
+        notify_dir: Option<PathBuf>,
+        idle_timeout_secs: u64,
+    ) -> WorkerSpec {
+        let sess = self
+            .sessions
+            .get(session_id)
+            .unwrap_or_else(|| self.active_session());
         let eff_model = model.as_deref().unwrap_or(&sess.draft_model);
         let eff_provider = provider.as_deref().or_else(|| {
             let p = sess.draft_provider.trim();
@@ -318,6 +378,7 @@ impl WorkbenchHost {
         };
         WorkerSpec {
             id,
+            session_id: sess.meta.id.clone(),
             anix_bin: self.anix_bin.clone(),
             agent_path,
             cwd: worker_cwd,

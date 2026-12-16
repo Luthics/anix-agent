@@ -25,8 +25,8 @@ impl WorkbenchEngine {
             if sess.meta.delegated_by.take().is_some() {
                 changed = true;
             }
-            if changed {
-                sess.persist_meta_if_materialized();
+            if changed && sess.persisted {
+                self.persist_meta_sync(&sess.session_dir, &sess.meta);
             }
         } else if let Some((dir, mut meta)) = guard.host.store.find_session(session_id) {
             found = true;

@@ -324,6 +324,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             worker_id: opts.worker_id.clone(),
         }));
     }
+    proc.set_disable_elicitation(opts.disable_elicitation);
 
     let boot_timeout = if opts.turn_timeout_sec == 0 {
         Duration::from_secs(60)

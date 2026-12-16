@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use super::*;
 
 #[test]
@@ -100,6 +102,75 @@ fn cold_subagent_filter_protects_active_items_and_collect_git_diff_handles_binar
     assert_eq!(untracked.additions, 2);
     let bin = diff.files.iter().find(|f| f.path == "bin.dat").unwrap();
     assert!(bin.diff.contains("Binary file"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
+    let dir = std::env::temp_dir().join(format!("ax-hydrate-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = SessionMeta {
+        id: "s-auto-agy".into(),
+        title: "Persisted Auto AGY".into(),
+        cwd: dir.clone(),
+        created_at: "2026-12-16T00:00:00Z".into(),
+        updated_at: "2026-12-16T01:00:00Z".into(),
+        agent_path: dir.join("default.agent"),
+        model: Some("gemini-4-neon".into()),
+        provider: Some("acp:agy".into()),
+        reasoning_effort: Some("high".into()),
+        acp_profile: Some("agy".into()),
+        acp_session_id: Some("ext-123".into()),
+        acp_mode: Some("auto".into()),
+        import_source: None,
+        external_session_id: None,
+        last_context_tokens: Some(42_000),
+        last_context_max_tokens: Some(1_048_576),
+        reply_seq: 1,
+        read_seq: 1,
+        last_preview: None,
+        parent_session_id: None,
+        parent_node: None,
+        delegated_by: None,
+        workspace_mode: Some("direct".into()),
+        worktree_branch: None,
+        worktree_repo_root: None,
+        active_wal: dir.join("main.wal.jsonl"),
+        active_leaf: None,
+        approval_policy: ApprovalPolicy::Auto,
+    };
+    save_session_meta(&dir, &meta).unwrap();
+
+    // Even when global default_mode is Ask (passed as policy_override=None), hydration must keep Auto,
+    // preserve ACP draft model/provider/max_tokens, and seed cold capabilities mode/effort.
+    let sess = hydration::hydrate_persisted_session_runtime(
+        dir.clone(),
+        meta,
+        None,
+        HashSet::new(),
+        &dir,
+        Some(("native-model".into(), "openai".into(), 256_000)),
+    );
+    assert_eq!(sess.approvals.policy, ApprovalPolicy::Auto);
+    assert_eq!(sess.meta.approval_policy, ApprovalPolicy::Auto);
+    assert_eq!(sess.draft_model, "gemini-4-neon");
+    assert_eq!(sess.draft_provider, "acp:agy");
+    assert_eq!(sess.draft_max_tokens, 1_048_576);
+    assert_eq!(
+        sess.capabilities
+            .mode
+            .as_ref()
+            .and_then(|m| m.current.as_deref()),
+        Some("auto")
+    );
+    assert_eq!(
+        sess.capabilities
+            .effort
+            .as_ref()
+            .and_then(|e| e.current.as_deref()),
+        Some("high")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

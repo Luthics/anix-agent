@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use crate::supervisor::{DelegateRequest, discover_agents, run_once};
 
 const MCP_PROTOCOL_FALLBACK: &str = "2024-11-05";
+/// Static MCP server version so routine `anix-agent` patch releases do not gratuitously
+/// invalidate LLM prompt prefix caches when MCP tool schemas are unchanged.
+const MCP_SERVER_VERSION: &str = "1";
 
 /// Run the stdio MCP server loop until EOF on stdin.
 pub fn run_mcp_stdio() -> Result<(), String> {
@@ -52,7 +55,7 @@ pub fn run_mcp_stdio() -> Result<(), String> {
                         "capabilities": { "tools": {} },
                         "serverInfo": {
                             "name": "anix",
-                            "version": env!("CARGO_PKG_VERSION"),
+                            "version": MCP_SERVER_VERSION,
                         },
                         "instructions": build_mcp_instructions(),
                     }

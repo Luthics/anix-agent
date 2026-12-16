@@ -4,12 +4,14 @@
 //! the same prompt concurrently while guaranteeing atomic single-consumer resolution.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::approve::{ApprovalResponseWire, PendingApproval, extract_argv0, try_auto_decide};
+use uuid::Uuid;
+
+use crate::approve::{
+    ApprovalResponseWire, PendingApproval, eligible_always_allow_bin,
+    is_valid_always_allowed_entry, try_auto_decide,
+};
 pub use workbench_proto::{ApprovalDecision, ApprovalPolicy, ApprovalSummary};
-
-static NEXT_APPROVAL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Live queued approval holding its one-shot IPC responder.
 #[derive(Debug)]
@@ -29,7 +31,8 @@ impl QueuedApproval {
             worker_id: self.pending.worker_id.clone(),
             cmd: self.pending.cmd.clone(),
             cwd: self.pending.cwd.clone(),
-            always_allow_bin: extract_argv0(&self.pending.cmd),
+            always_allow_bin: eligible_always_allow_bin(&self.pending.cmd),
+            editable: self.pending.editable,
             remote: self.remote,
         }
     }
@@ -65,25 +68,65 @@ pub struct ResolvedApproval {
     pub persist_always_allow: bool,
     /// Optional human-readable deny/abort reason sent back to the worker.
     pub deny_reason: Option<String>,
-    /// Number of additional queued approvals auto-resolved after `always_allowed` expanded.
-    pub auto_resolved_following: usize,
+    /// Additional queued approval IDs auto-resolved after `always_allowed` expanded.
+    pub auto_resolved_ids: Vec<String>,
 }
 
-/// Session-scoped approval queue, policy, and `always_allowed` set.
+/// Session-scoped approval queue, policy, and separated persistent/session allowlists.
 #[derive(Debug)]
 pub struct ApprovalQueue {
     pub policy: ApprovalPolicy,
-    pub always_allowed: HashSet<String>,
+    persistent_always_allowed: HashSet<String>,
+    session_always_allowed: HashSet<String>,
     queue: VecDeque<QueuedApproval>,
 }
 
 impl ApprovalQueue {
-    pub fn new(policy: ApprovalPolicy, always_allowed: HashSet<String>) -> Self {
+    pub fn new(policy: ApprovalPolicy, persistent_always_allowed: HashSet<String>) -> Self {
+        let persistent_always_allowed = persistent_always_allowed
+            .into_iter()
+            .filter(|b| is_valid_always_allowed_entry(b))
+            .collect();
         Self {
             policy,
-            always_allowed,
+            persistent_always_allowed,
+            session_always_allowed: HashSet::new(),
             queue: VecDeque::new(),
         }
+    }
+
+    /// Combined view of persistent + session-only allowlisted binaries for this session.
+    pub fn effective_always_allowed(&self) -> HashSet<String> {
+        let mut combined = self.persistent_always_allowed.clone();
+        combined.extend(self.session_always_allowed.iter().cloned());
+        combined
+    }
+
+    /// Replace only the global persistent allowlist (preserving active session-only grants)
+    /// and auto-drain any newly decidable front approvals.
+    pub fn replace_persistent_always_allowed(&mut self, cmds: HashSet<String>) -> Vec<String> {
+        self.persistent_always_allowed = cmds
+            .into_iter()
+            .filter(|b| is_valid_always_allowed_entry(b))
+            .collect();
+        self.drain_auto_decidable_front_ids()
+    }
+
+    /// Insert one globally persisted binary (propagated from another open session) and
+    /// auto-drain any newly decidable front approvals.
+    pub fn add_persistent_always_allowed(&mut self, bin: &str) -> Vec<String> {
+        if is_valid_always_allowed_entry(bin) {
+            self.persistent_always_allowed.insert(bin.to_owned());
+        }
+        self.drain_auto_decidable_front_ids()
+    }
+
+    /// Returns whether the queued approval `approval_id` supports `ApprovalDecision::Edit`.
+    pub fn is_editable(&self, approval_id: &str) -> Option<bool> {
+        self.queue
+            .iter()
+            .find(|e| e.approval_id == approval_id)
+            .map(|e| e.pending.editable)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -113,7 +156,8 @@ impl ApprovalQueue {
         session_id: impl Into<String>,
         pending: PendingApproval,
     ) -> EnqueueApprovalOutcome {
-        if let Some(decision) = try_auto_decide(self.policy, &self.always_allowed, &pending.cmd) {
+        let effective = self.effective_always_allowed();
+        if let Some(decision) = try_auto_decide(self.policy, &effective, &pending.cmd) {
             let worker_id = pending.worker_id.clone();
             let cmd = pending.cmd.clone();
             apply_wire_decision(pending, decision.clone());
@@ -124,7 +168,7 @@ impl ApprovalQueue {
             };
         }
         let became_front = self.queue.is_empty();
-        let approval_id = format!("apr-{}", NEXT_APPROVAL_ID.fetch_add(1, Ordering::Relaxed));
+        let approval_id = format!("apr-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let entry = QueuedApproval {
             approval_id,
             session_id: session_id.into(),
@@ -154,7 +198,12 @@ impl ApprovalQueue {
         self.queue.push_back(QueuedApproval {
             approval_id: summary.approval_id,
             session_id: summary.session_id,
-            pending: PendingApproval::detached(summary.worker_id, summary.cmd, summary.cwd),
+            pending: PendingApproval::detached_with_editable(
+                summary.worker_id,
+                summary.cmd,
+                summary.cwd,
+                summary.editable,
+            ),
             remote: true,
         });
         became_front
@@ -212,10 +261,13 @@ impl ApprovalQueue {
     /// Like [`Self::drain_auto_decidable_front`], returning the `approval_id`s that were auto-resolved.
     pub fn drain_auto_decidable_front_ids(&mut self) -> Vec<String> {
         let mut resolved = Vec::new();
+        let effective = self.effective_always_allowed();
         while let Some(front) = self.queue.front() {
-            if let Some(decision) =
-                try_auto_decide(self.policy, &self.always_allowed, &front.pending.cmd)
-            {
+            // Never auto-drain host-owned mirrored approvals locally in an attached TUI client.
+            if front.remote {
+                break;
+            }
+            if let Some(decision) = try_auto_decide(self.policy, &effective, &front.pending.cmd) {
                 if let Some(entry) = self.queue.pop_front() {
                     let id = entry.approval_id;
                     apply_wire_decision(entry.pending, decision);
@@ -240,6 +292,10 @@ impl ApprovalQueue {
             .queue
             .iter()
             .position(|entry| entry.approval_id == approval_id)?;
+        // Never allow `Edit` to execute an unedited command on non-editable (ACP) approvals.
+        if matches!(decision, ApprovalDecision::Edit { .. }) && !self.queue[idx].pending.editable {
+            return None;
+        }
         let entry = self.queue.remove(idx)?;
         let worker_id = entry.pending.worker_id.clone();
         let original_cmd = entry.pending.cmd.clone();
@@ -254,16 +310,16 @@ impl ApprovalQueue {
                 entry.pending.allow(original_cmd.clone());
             }
             ApprovalDecision::AllowAlwaysSession => {
-                if let Some(bin) = extract_argv0(&original_cmd) {
-                    self.always_allowed.insert(bin.clone());
+                if let Some(bin) = eligible_always_allow_bin(&original_cmd) {
+                    self.session_always_allowed.insert(bin.clone());
                     added_always_allow_bin = Some(bin);
                 }
                 final_cmd = Some(original_cmd.clone());
                 entry.pending.allow(original_cmd.clone());
             }
             ApprovalDecision::AllowAlwaysPersistent => {
-                if let Some(bin) = extract_argv0(&original_cmd) {
-                    self.always_allowed.insert(bin.clone());
+                if let Some(bin) = eligible_always_allow_bin(&original_cmd) {
+                    self.persistent_always_allowed.insert(bin.clone());
                     added_always_allow_bin = Some(bin);
                     persist_always_allow = true;
                 }
@@ -298,7 +354,7 @@ impl ApprovalQueue {
             }
         }
 
-        let auto_resolved_following = self.drain_auto_decidable_front();
+        let auto_resolved_ids = self.drain_auto_decidable_front_ids();
         Some(ResolvedApproval {
             approval_id: entry.approval_id,
             worker_id,
@@ -308,7 +364,7 @@ impl ApprovalQueue {
             added_always_allow_bin,
             persist_always_allow,
             deny_reason,
-            auto_resolved_following,
+            auto_resolved_ids,
         })
     }
 
@@ -399,7 +455,7 @@ mod tests {
             .resolve(&id1, ApprovalDecision::AllowAlwaysSession)
             .expect("first resolve must succeed");
         assert_eq!(res.added_always_allow_bin.as_deref(), Some("cargo"));
-        assert_eq!(res.auto_resolved_following, 1);
+        assert_eq!(res.auto_resolved_ids.len(), 1);
         assert!(q.is_empty());
         assert!(matches!(
             rx1.try_recv().unwrap(),
@@ -442,6 +498,7 @@ mod tests {
             cmd: "rm -rf /tmp/demo".into(),
             cwd: "/tmp".into(),
             always_allow_bin: Some("rm".into()),
+            editable: true,
             remote: true,
         };
         let s2 = ApprovalSummary {
@@ -451,6 +508,7 @@ mod tests {
             cmd: "git push".into(),
             cwd: "/tmp".into(),
             always_allow_bin: Some("git".into()),
+            editable: true,
             remote: true,
         };
 
@@ -460,6 +518,10 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert!(q.front().unwrap().remote);
         assert_eq!(q.front().unwrap().approval_id, "apr-100");
+        // Remote mirrors must never be locally auto-drained even when local policy flips to Auto.
+        q.policy = ApprovalPolicy::Auto;
+        assert!(q.drain_auto_decidable_front_ids().is_empty());
+        assert_eq!(q.len(), 2);
 
         assert!(q.dismiss_remote("apr-100"));
         assert!(!q.dismiss_remote("apr-100"));
@@ -467,5 +529,54 @@ mod tests {
 
         q.clear_remote();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn non_editable_acp_approval_rejects_edit_and_reload_preserves_session_grants() {
+        let mut q = ApprovalQueue::new(ApprovalPolicy::Ask, HashSet::new());
+        let (p1, _rx1) = PendingApproval::new_for_test_with_editable(
+            "main",
+            "[unsandboxed] docker build .",
+            "/tmp",
+            false,
+        );
+        let id1 = match q.enqueue("s-1", p1) {
+            EnqueueApprovalOutcome::Queued { summary, .. } => {
+                assert!(!summary.editable);
+                assert_eq!(summary.always_allow_bin, None);
+                summary.approval_id
+            }
+            other => panic!("expected Queued, got {other:?}"),
+        };
+        // Edit must be refused without consuming the pending approval.
+        assert!(
+            q.resolve(
+                &id1,
+                ApprovalDecision::Edit {
+                    cmd: "echo safe".into()
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(q.len(), 1);
+
+        // Session-only allowlist survives global persistent reload.
+        let (p2, _rx2) = fake_pending("cargo build");
+        let id2 = match q.enqueue("s-1", p2) {
+            EnqueueApprovalOutcome::Queued { summary, .. } => summary.approval_id,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+        let r2 = q
+            .resolve(&id2, ApprovalDecision::AllowAlwaysSession)
+            .expect("resolve cargo");
+        assert_eq!(r2.added_always_allow_bin.as_deref(), Some("cargo"));
+        let mut next_global = HashSet::new();
+        next_global.insert("git".to_owned());
+        next_global.insert("[unsandboxed]".to_owned());
+        q.replace_persistent_always_allowed(next_global);
+        let eff = q.effective_always_allowed();
+        assert!(eff.contains("cargo"));
+        assert!(eff.contains("git"));
+        assert!(!eff.contains("[unsandboxed]"));
     }
 }

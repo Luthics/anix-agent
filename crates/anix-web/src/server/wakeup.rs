@@ -103,7 +103,7 @@ pub(super) async fn deliver_parent_wakeup(
     let _ = tokio::task::spawn_blocking(move || {
         eng.execute_command(ClientCommand::SendPrompt {
             session_id: parent_session_id,
-            worker_id: None,
+            worker_id: Some("main".to_owned()),
             text,
             media_ids: Vec::new(),
             local_media: Vec::new(),

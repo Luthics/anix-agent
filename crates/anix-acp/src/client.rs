@@ -207,6 +207,7 @@ impl ApprovalBroker {
             "session_id": session_id,
             "cmd": cmd_label,
             "cwd": effective_cwd,
+            "editable": false,
         });
         let Ok(mut stream) = connect_broker_stream(&self.ipc_path) else {
             return select_reject(req);
@@ -231,7 +232,16 @@ impl ApprovalBroker {
             return select_reject(req);
         };
         match resp.get("decision").and_then(Value::as_str) {
-            Some("allow") => select_allow(req),
+            Some("allow") => {
+                // ACP callbacks cannot substitute an edited command; refuse if caller returned
+                // a modified command string rather than silently running the unedited command.
+                if let Some(returned_cmd) = resp.get("cmd").and_then(Value::as_str)
+                    && returned_cmd != cmd_label
+                {
+                    return select_reject(req);
+                }
+                select_allow(req)
+            }
             Some("abort") => PermissionOutcome::Cancelled,
             _ => select_reject(req),
         }
@@ -290,15 +300,30 @@ impl ApprovalBroker {
     }
 }
 
+fn is_persistent_option_id(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains("always") || low.contains("persist") || low.contains("session")
+}
+
 fn select_allow(req: &PermissionRequest) -> PermissionOutcome {
+    // Strictly select a single-use approval option; never silently escalate an `allow_once`
+    // decision into a persistent/always-allow option.
     req.options
         .iter()
         .find(|o| o.kind == "allow_once")
-        .or_else(|| req.options.iter().find(|o| o.kind.starts_with("allow")))
+        .or_else(|| {
+            req.options.iter().find(|o| {
+                o.kind.starts_with("allow")
+                    && !is_persistent_option_id(&o.kind)
+                    && !is_persistent_option_id(&o.option_id)
+            })
+        })
         .or_else(|| {
             req.options.iter().find(|o| {
                 let low = o.option_id.to_ascii_lowercase();
-                low.contains("allow") || low.contains("approve") || low == "yes"
+                !is_persistent_option_id(&o.kind)
+                    && !is_persistent_option_id(&low)
+                    && (low.contains("allow") || low.contains("approve") || low == "yes")
             })
         })
         .map(|o| PermissionOutcome::Selected {
@@ -308,14 +333,23 @@ fn select_allow(req: &PermissionRequest) -> PermissionOutcome {
 }
 
 fn select_reject(req: &PermissionRequest) -> PermissionOutcome {
+    // Strictly select a single-use rejection option; never escalate to persistent deny.
     req.options
         .iter()
         .find(|o| o.kind == "reject_once")
-        .or_else(|| req.options.iter().find(|o| o.kind.starts_with("reject")))
+        .or_else(|| {
+            req.options.iter().find(|o| {
+                o.kind.starts_with("reject")
+                    && !is_persistent_option_id(&o.kind)
+                    && !is_persistent_option_id(&o.option_id)
+            })
+        })
         .or_else(|| {
             req.options.iter().find(|o| {
                 let low = o.option_id.to_ascii_lowercase();
-                low.contains("reject") || low.contains("deny") || low == "no"
+                !is_persistent_option_id(&o.kind)
+                    && !is_persistent_option_id(&low)
+                    && (low.contains("reject") || low.contains("deny") || low == "no")
             })
         })
         .map(|o| PermissionOutcome::Selected {
@@ -341,7 +375,6 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
                 || low == format!("mcp__anix__{t}")
                 || low == format!("run mcp_anix_{t}")
                 || low == format!("anix: {t}")
-                || low == format!("mcp tool {t}")
             {
                 return true;
             }
@@ -862,6 +895,7 @@ pub struct AcpProcess {
     cwd: PathBuf,
     permission_policy: PermissionPolicy,
     approval_broker: Option<ApprovalBroker>,
+    disable_elicitation: bool,
     allow_outside_cwd: bool,
     terminals: TerminalManager,
     pub metrics: MediationMetrics,
@@ -966,6 +1000,7 @@ impl AcpProcess {
             cwd: canonical_cwd,
             permission_policy,
             approval_broker: None,
+            disable_elicitation: false,
             allow_outside_cwd,
             terminals: TerminalManager::default(),
             metrics: MediationMetrics::default(),
@@ -1026,6 +1061,7 @@ impl AcpProcess {
             cwd: canonical_cwd,
             permission_policy,
             approval_broker: None,
+            disable_elicitation: false,
             allow_outside_cwd,
             terminals: TerminalManager::default(),
             metrics: MediationMetrics::default(),
@@ -1037,6 +1073,12 @@ impl AcpProcess {
     /// Attach a live external approval broker (e.g. `anix-agent`'s `approve.sock`).
     pub fn set_approval_broker(&mut self, broker: Option<ApprovalBroker>) {
         self.approval_broker = broker;
+    }
+
+    /// Suppress interactive `elicitation/create` prompts even when sharing a multiplexed upstream
+    /// that advertised elicitation support (used for delegated subagents).
+    pub fn set_disable_elicitation(&mut self, disabled: bool) {
+        self.disable_elicitation = disabled;
     }
 
     fn write_line(&mut self, line: &str) -> Result<(), String> {
@@ -1869,7 +1911,9 @@ impl AcpProcess {
             }
             AcpEvent::ElicitationRequested { id, request } => {
                 self.metrics.elicitation_requests += 1;
-                let outcome = if let Some(ref broker) = self.approval_broker {
+                let outcome = if self.disable_elicitation {
+                    ElicitationOutcome::Cancel
+                } else if let Some(ref broker) = self.approval_broker {
                     broker.elicit(request, cancel_flag)
                 } else {
                     ElicitationOutcome::Cancel
@@ -2538,5 +2582,43 @@ done
             formatted.contains("already owned by an active write handle"),
             "expected dsh data.details in formatted error: {formatted}"
         );
+
+        // Generic third-party MCP tools named `send`/`approve` must NOT bypass approval as `anix`.
+        let foreign_mcp = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({
+                "toolCallId": "tc-foreign",
+                "name": "mcp_gmail_send",
+                "title": "MCP tool send"
+            }),
+            options: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(!is_anix_orchestrator_tool(&foreign_mcp));
+
+        let real_anix = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({
+                "toolCallId": "tc-anix",
+                "name": "mcp_anix_delegate",
+                "title": "anix: delegate"
+            }),
+            options: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(is_anix_orchestrator_tool(&real_anix));
+
+        // `select_allow` must never silently escalate to `allow_always` when `allow_once` is absent.
+        let only_always = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({}),
+            options: vec![acp_codec::PermissionOption {
+                option_id: "allow-always".to_owned(),
+                name: "Always allow".to_owned(),
+                kind: "allow_always".to_owned(),
+            }],
+            raw: json!({}),
+        };
+        assert_eq!(select_allow(&only_always), PermissionOutcome::Cancelled);
     }
 }

@@ -113,16 +113,18 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
               >
                 Deny
               </button>
-              <button
-                type="button"
-                className="anix-btn-ghost"
-                onClick={() => {
-                  setEditedCmd(front.cmd);
-                  setEditingId(front.approval_id);
-                }}
-              >
-                Edit
-              </button>
+              {front.editable !== false && (
+                <button
+                  type="button"
+                  className="anix-btn-ghost"
+                  onClick={() => {
+                    setEditedCmd(front.cmd);
+                    setEditingId(front.approval_id);
+                  }}
+                >
+                  Edit
+                </button>
+              )}
               {front.always_allow_bin && (
                 <>
                   <button

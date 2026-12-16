@@ -601,6 +601,8 @@ pub enum RuntimeEffect {
         exit_code: i32,
         isolation: WorkerIsolation,
     },
+    /// Queued approvals were auto-resolved after an ACP `run_start` reconciled session policy.
+    ApprovalsDrained { approval_ids: Vec<String> },
 }
 
 /// Output of reducing a single [`WorkerMessage`] against [`SessionRuntime`].
@@ -665,11 +667,14 @@ impl SessionRuntime {
         always_allowed: HashSet<String>,
         acp_replay_pending: bool,
     ) -> Self {
-        let capabilities = BackendCapabilities::from_session_meta(
+        let mut capabilities = BackendCapabilities::from_session_meta(
             meta.acp_profile.as_deref(),
             meta.acp_session_id.as_deref(),
             meta.reasoning_effort.as_deref(),
         );
+        capabilities
+            .seed_acp_session_prefs(meta.acp_mode.as_deref(), meta.reasoning_effort.as_deref());
+        let next_worker_seq = next_worker_seq_from_disk(&session_dir);
         let mut timeline = TimelineProjection::new();
         let mut effective_acp_replay_pending = acp_replay_pending;
         let mut meta = meta;
@@ -697,7 +702,7 @@ impl SessionRuntime {
             acp_replay_pending: effective_acp_replay_pending,
             workers: BTreeMap::new(),
             focused_worker: "main".into(),
-            next_worker_seq: 1,
+            next_worker_seq,
             approvals: ApprovalQueue::new(policy, always_allowed),
             elicitations: ElicitationQueue::new(),
             timeline,
@@ -1162,23 +1167,10 @@ impl SessionRuntime {
                         let preserved_mode = defer_pool_mode_override
                             .then(|| self.meta.acp_mode.clone())
                             .flatten();
-                        self.capabilities.apply_acp_run_start(&meta);
-                        if let Some(ref prof) = self.meta.acp_profile
-                            && (!meta.available_models.is_empty() || !meta.model_options.is_empty())
-                        {
-                            out.effects.push(RuntimeEffect::CacheAcpProfileModels {
-                                profile: prof.clone(),
-                                available_models: meta.available_models.clone(),
-                                model_options: meta.model_options.clone(),
-                                available_thought_levels: meta.available_thought_levels.clone(),
-                            });
-                        }
-                        if let Some(pending_mode) = preserved_mode
-                            && let Some(ref mut mode_spec) = self.capabilities.mode
-                        {
-                            mode_spec.current = Some(pending_mode);
-                        }
-                        if let Some(ref sid) = meta.session_id {
+                        // Validate external session binding BEFORE updating `capabilities` so
+                        // `capabilities.external_session_id` never diverges from `meta.acp_session_id`.
+                        let mut effective_meta = meta;
+                        if let Some(ref sid) = effective_meta.session_id {
                             match self.meta.acp_session_id.as_deref() {
                                 None => {
                                     self.meta.acp_session_id = Some(sid.clone());
@@ -1198,10 +1190,30 @@ impl SessionRuntime {
                                         severity: NoticeSeverity::Warning,
                                         text,
                                     });
+                                    effective_meta.session_id = Some(existing.to_owned());
                                 }
                             }
                         }
-                        if let Some(ref lvl) = meta.thought_level {
+                        self.capabilities.apply_acp_run_start(&effective_meta);
+                        if let Some(ref prof) = self.meta.acp_profile
+                            && (!effective_meta.available_models.is_empty()
+                                || !effective_meta.model_options.is_empty())
+                        {
+                            out.effects.push(RuntimeEffect::CacheAcpProfileModels {
+                                profile: prof.clone(),
+                                available_models: effective_meta.available_models.clone(),
+                                model_options: effective_meta.model_options.clone(),
+                                available_thought_levels: effective_meta
+                                    .available_thought_levels
+                                    .clone(),
+                            });
+                        }
+                        if let Some(pending_mode) = preserved_mode
+                            && let Some(ref mut mode_spec) = self.capabilities.mode
+                        {
+                            mode_spec.current = Some(pending_mode);
+                        }
+                        if let Some(ref lvl) = effective_meta.thought_level {
                             if let Some(st) = self.workers.get_mut(&worker_id) {
                                 st.handle.spec.reasoning_effort = Some(lvl.clone());
                             }
@@ -1210,15 +1222,29 @@ impl SessionRuntime {
                                 meta_dirty = true;
                             }
                         }
-                        if let Some(ref mode) = meta.active_mode {
+                        if let Some(ref mode) = effective_meta.active_mode {
                             if let Some(st) = self.workers.get_mut(&worker_id) {
                                 st.handle.spec.acp_mode = Some(mode.clone());
                             }
-                            if !defer_pool_mode_override
-                                && self.meta.acp_mode.as_deref() != Some(mode.as_str())
-                            {
-                                self.meta.acp_mode = Some(mode.clone());
-                                meta_dirty = true;
+                            if !defer_pool_mode_override {
+                                if self.meta.acp_mode.as_deref() != Some(mode.as_str()) {
+                                    self.meta.acp_mode = Some(mode.clone());
+                                    meta_dirty = true;
+                                }
+                                let synced_policy = workbench_proto::policy_for_acp_mode(mode);
+                                if self.approvals.policy != synced_policy
+                                    || self.meta.approval_policy != synced_policy
+                                {
+                                    self.approvals.policy = synced_policy;
+                                    self.meta.approval_policy = synced_policy;
+                                    meta_dirty = true;
+                                    let drained = self.approvals.drain_auto_decidable_front_ids();
+                                    if !drained.is_empty() {
+                                        out.effects.push(RuntimeEffect::ApprovalsDrained {
+                                            approval_ids: drained,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2248,6 +2274,21 @@ impl SessionRuntime {
 
         out
     }
+}
+
+fn next_worker_seq_from_disk(session_dir: &std::path::Path) -> u32 {
+    let mut max_seq = 0u32;
+    if let Ok(rd) = std::fs::read_dir(session_dir.join("workers")) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(num_str) = name.strip_prefix('w')
+                && let Ok(n) = num_str.parse::<u32>()
+            {
+                max_seq = max_seq.max(n);
+            }
+        }
+    }
+    max_seq.saturating_add(1)
 }
 
 fn latest_assistant_preview_from_timeline(timeline: &TimelineProjection) -> Option<String> {

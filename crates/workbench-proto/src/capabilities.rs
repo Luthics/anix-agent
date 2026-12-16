@@ -310,6 +310,43 @@ impl BackendCapabilities {
             .unwrap_or(&[])
     }
 
+    /// Seed persisted `acp_mode` and `reasoning_effort` into cold ACP capabilities so UIs
+    /// display exact saved settings before the ACP worker spawns.
+    pub fn seed_acp_session_prefs(
+        &mut self,
+        acp_mode: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) {
+        if !self.is_acp() {
+            return;
+        }
+        if let Some(m) = acp_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            let mode = self.mode.get_or_insert_with(|| {
+                Box::new(ModeControlSpec {
+                    config_id: None,
+                    current: None,
+                    options: Vec::new(),
+                })
+            });
+            if mode.current.is_none() {
+                mode.current = Some(m.to_owned());
+            }
+        }
+        if let Some(eff) = reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        {
+            let effort = self.effort.get_or_insert_with(|| EffortControlSpec {
+                config_id: None,
+                current: None,
+                available: Vec::new(),
+            });
+            if effort.current.is_none() {
+                effort.current = Some(eff.to_owned());
+            }
+        }
+    }
+
     /// Seed cached ACP profile models & thought levels for a cold/unwarmed ACP session.
     ///
     /// Live `run_start` announcements always supersede cached entries.

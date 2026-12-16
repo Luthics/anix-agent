@@ -55,8 +55,11 @@ pub const DEFAULT_SAFE_COMMANDS: &[&str] = &[
     "aclr",
     "aview",
     "aplan",
-    "asub",
 ];
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequestWire {
@@ -65,6 +68,9 @@ pub struct ApprovalRequestWire {
     pub session_id: Option<String>,
     pub cmd: String,
     pub cwd: String,
+    /// `true` when the backend honors an edited command string (native shell wrapper).
+    #[serde(default = "default_true")]
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +173,7 @@ pub struct PendingApproval {
     pub session_id: Option<String>,
     pub cmd: String,
     pub cwd: String,
+    pub editable: bool,
     reply_tx: Option<mpsc::SyncSender<ApprovalResponseWire>>,
 }
 
@@ -178,11 +185,22 @@ impl PendingApproval {
         cmd: impl Into<String>,
         cwd: impl Into<String>,
     ) -> Self {
+        Self::detached_with_editable(worker_id, cmd, cwd, true)
+    }
+
+    /// Construct a display-only mirrored approval with explicit editability.
+    pub fn detached_with_editable(
+        worker_id: impl Into<String>,
+        cmd: impl Into<String>,
+        cwd: impl Into<String>,
+        editable: bool,
+    ) -> Self {
         Self {
             worker_id: worker_id.into(),
             session_id: None,
             cmd: cmd.into(),
             cwd: cwd.into(),
+            editable,
             reply_tx: None,
         }
     }
@@ -193,6 +211,16 @@ impl PendingApproval {
         cmd: impl Into<String>,
         cwd: impl Into<String>,
     ) -> (Self, mpsc::Receiver<ApprovalResponseWire>) {
+        Self::new_for_test_with_editable(worker_id, cmd, cwd, true)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test_with_editable(
+        worker_id: impl Into<String>,
+        cmd: impl Into<String>,
+        cwd: impl Into<String>,
+        editable: bool,
+    ) -> (Self, mpsc::Receiver<ApprovalResponseWire>) {
         let (tx, rx) = mpsc::sync_channel(1);
         (
             Self {
@@ -200,6 +228,7 @@ impl PendingApproval {
                 session_id: None,
                 cmd: cmd.into(),
                 cwd: cwd.into(),
+                editable,
                 reply_tx: Some(tx),
             },
             rx,
@@ -310,6 +339,7 @@ impl ApprovalServer {
                 session_id: req.session_id,
                 cmd: req.cmd,
                 cwd: req.cwd,
+                editable: req.editable,
                 reply_tx: Some(reply_tx),
             });
 
@@ -342,6 +372,60 @@ fn write_json_response<T: Serialize>(mut stream: LocalIpcStream, resp: &T) -> io
     stream.flush()
 }
 
+/// Returns `true` if `cmd` starts with a bracketed ACP/risk display prefix such as
+/// `[unsandboxed]`, `[daemon]`, `[+permissions]`, or `[acp:edit]`.
+pub fn has_approval_tag_prefix(cmd: &str) -> bool {
+    let t = cmd.trim_start();
+    t.starts_with('[') && t.find(']').is_some()
+}
+
+/// Returns `true` for explicitly read-only ACP permission prompts (`[acp:read]`, `[acp:search]`,
+/// `[acp:think]`) so `Plan` and `Ask` modes do not falsely auto-deny read-only ACP tools.
+pub fn is_acp_readonly_permission(cmd: &str) -> bool {
+    let t = cmd.trim();
+    const READONLY_PREFIXES: &[&str] = &["[acp:read]", "[acp:search]", "[acp:think]"];
+    READONLY_PREFIXES.iter().any(|p| {
+        t.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            && t.as_bytes()
+                .get(p.len())
+                .is_none_or(|b| b.is_ascii_whitespace())
+    })
+}
+
+/// Validate that a candidate `always_allowed_commands` entry is a real executable token rather than
+/// a bracketed display tag (such as `[unsandboxed]` or `[acp:read]`) or whitespace.
+pub fn is_valid_always_allowed_entry(bin: &str) -> bool {
+    let t = bin.trim();
+    !t.is_empty()
+        && !t.starts_with('[')
+        && !t.ends_with(']')
+        && !t.chars().any(char::is_whitespace)
+        && !t.contains('=')
+}
+
+/// Extract the executable name eligible for `AllowAlwaysSession` / `AllowAlwaysPersistent`.
+///
+/// Rejects:
+/// - Bracketed risk/tool tags (`[unsandboxed]`, `[daemon]`, `[+permissions]`, `[acp:*]`) so
+///   escalated or non-shell prompts can never poison the allowlist.
+/// - Compound/chained commands (`&&`, `||`, `;`, `|`, redirections, command substitutions) because
+///   `try_auto_decide` only auto-allows single simple commands.
+/// - Leading `KEY=VAL` environment assignments (prevents `LD_PRELOAD=... <allowed_bin>` bypass).
+pub fn eligible_always_allow_bin(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || has_approval_tag_prefix(trimmed) || !is_single_simple_command(trimmed)
+    {
+        return None;
+    }
+    let words = split_shell_words(trimmed);
+    let first = words.first()?;
+    if !is_valid_always_allowed_entry(first) {
+        return None;
+    }
+    Some(first.clone())
+}
+
 /// Evaluate automatic approval rules before deciding whether to show an inline prompt.
 /// Returns `Some(ApprovalResponseWire)` if decided automatically, or `None` if user input is needed.
 pub fn try_auto_decide(
@@ -354,7 +438,7 @@ pub fn try_auto_decide(
             cmd: cmd.to_owned(),
         }),
         ApprovalPolicy::Plan => {
-            if matches_safe_commands(cmd) {
+            if is_acp_readonly_permission(cmd) || matches_safe_commands(cmd) {
                 Some(ApprovalResponseWire::Allow {
                     cmd: cmd.to_owned(),
                 })
@@ -365,13 +449,12 @@ pub fn try_auto_decide(
             }
         }
         ApprovalPolicy::Ask => {
-            if matches_safe_commands(cmd) {
+            if is_acp_readonly_permission(cmd) || matches_safe_commands(cmd) {
                 return Some(ApprovalResponseWire::Allow {
                     cmd: cmd.to_owned(),
                 });
             }
-            if is_single_simple_command(cmd)
-                && let Some(bin) = extract_argv0(cmd)
+            if let Some(bin) = eligible_always_allow_bin(cmd)
                 && always_allowed.contains(&bin)
             {
                 return Some(ApprovalResponseWire::Allow {
@@ -425,6 +508,7 @@ pub fn run_approve_wrap(ipc: &Path, worker_id: &str, wrapped: &[String]) -> Exit
         session_id,
         cmd: cmd_str,
         cwd,
+        editable: true,
     };
     let Ok(mut payload) = serde_json::to_string(&req) else {
         eprintln!("anix-agent approve-wrap: failed serializing approval request");
@@ -621,13 +705,75 @@ fn segment_is_safe(segment: &str) -> bool {
         None
     };
 
-    DEFAULT_SAFE_COMMANDS.iter().any(|&allowed| {
+    let matched = DEFAULT_SAFE_COMMANDS.iter().any(|&allowed| {
         if allowed.contains(' ') {
             first_two.as_deref() == Some(allowed)
         } else {
             first == allowed
         }
-    })
+    });
+    if !matched {
+        return false;
+    }
+
+    // Argument-level read-only guards for commands that also have destructive/mutating flags.
+    if first == "find" {
+        for arg in &tokens[1..] {
+            if matches!(
+                arg.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+            ) {
+                return false;
+            }
+        }
+    } else if first_two.as_deref() == Some("git branch") {
+        // Only allow strictly read-only inspection forms of `git branch` (no branch creation,
+        // deletion, rename, copy, or upstream mutation).
+        for arg in &tokens[2..] {
+            let a = arg.as_str();
+            let is_readonly_flag = matches!(
+                a,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-l"
+                    | "--list"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
+                    | "--abbrev"
+                    | "--no-abbrev"
+                    | "--color"
+                    | "--no-color"
+                    | "--column"
+                    | "--no-column"
+                    | "--ignore-case"
+                    | "-i"
+            ) || a.starts_with("--sort=")
+                || a.starts_with("--format=")
+                || a.starts_with("--color=")
+                || a.starts_with("--abbrev=");
+            if !is_readonly_flag {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn split_safe_pipeline(cmd: &str) -> Option<Vec<String>> {
@@ -805,5 +951,61 @@ mod tests {
             Some(ApprovalResponseWire::Allow { .. })
         ));
         assert!(try_auto_decide(ApprovalPolicy::Ask, &always, "rm -rf x").is_none());
+    }
+
+    #[test]
+    fn bracketed_tags_env_prefixes_and_mutating_flags_never_bypass_approvals() {
+        let mut always = HashSet::new();
+        always.insert("cargo".to_owned());
+        // Even if an old config.json had poisoned bracketed tags, they must never auto-approve.
+        always.insert("[unsandboxed]".to_owned());
+        always.insert("[acp:edit]".to_owned());
+
+        // Bracketed risk/tool tags are never eligible for always-allow extraction or matching.
+        assert_eq!(eligible_always_allow_bin("[unsandboxed] cargo test"), None);
+        assert_eq!(eligible_always_allow_bin("[acp:edit] write_file"), None);
+        assert_eq!(
+            eligible_always_allow_bin("docker build . && docker push foo"),
+            None
+        );
+        assert_eq!(
+            eligible_always_allow_bin("LD_PRELOAD=/tmp/evil.so cargo test"),
+            None
+        );
+        assert_eq!(
+            eligible_always_allow_bin("cargo test").as_deref(),
+            Some("cargo")
+        );
+
+        assert!(try_auto_decide(ApprovalPolicy::Ask, &always, "[unsandboxed] rm -rf /").is_none());
+        assert!(try_auto_decide(ApprovalPolicy::Ask, &always, "[acp:edit] foo.rs").is_none());
+        assert!(
+            try_auto_decide(
+                ApprovalPolicy::Ask,
+                &always,
+                "LD_PRELOAD=/tmp/evil.so cargo test"
+            )
+            .is_none()
+        );
+
+        // Read-only ACP permissions are allowed in both Plan and Ask.
+        assert!(matches!(
+            try_auto_decide(ApprovalPolicy::Plan, &always, "[acp:read] src/lib.rs"),
+            Some(ApprovalResponseWire::Allow { .. })
+        ));
+        assert!(matches!(
+            try_auto_decide(ApprovalPolicy::Ask, &always, "[acp:search] grep foo"),
+            Some(ApprovalResponseWire::Allow { .. })
+        ));
+
+        // Mutating flags on `find`, `git branch`, and `asub` are rejected in Plan and Ask.
+        assert!(!matches_safe_commands("find . -delete"));
+        assert!(!matches_safe_commands("find . -exec rm -rf {} +"));
+        assert!(!matches_safe_commands("git branch -D main"));
+        assert!(!matches_safe_commands("git branch new-feature"));
+        assert!(!matches_safe_commands("asub \"do stuff\""));
+        assert!(matches_safe_commands("find src -name '*.rs'"));
+        assert!(matches_safe_commands("git branch --show-current"));
+        assert!(matches_safe_commands("git branch -a -v"));
     }
 }

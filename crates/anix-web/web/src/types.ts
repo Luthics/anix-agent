@@ -126,6 +126,7 @@ export interface ApprovalSummary {
   cmd: string;
   cwd: string;
   always_allow_bin?: string | null;
+  editable?: boolean;
 }
 
 export type ApprovalDecision =

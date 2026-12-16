@@ -505,7 +505,13 @@ impl Workbench {
         new_dir: PathBuf,
         mut new_meta: SessionMeta,
     ) -> io::Result<()> {
-        let always_allowed = self.session().approvals.always_allowed.clone();
+        let always_allowed: HashSet<String> = self
+            .host
+            .agent_config
+            .always_allowed_commands
+            .iter()
+            .cloned()
+            .collect();
         self.shutdown_all_workers();
         self.local_submitted_prompts.clear();
         self.remote_items.clear();
@@ -1643,7 +1649,12 @@ impl Workbench {
                         sess.meta.agent_path.clone(),
                         sess.meta.model.clone(),
                         sess.approvals.policy,
-                        sess.approvals.always_allowed.clone(),
+                        self.host
+                            .agent_config
+                            .always_allowed_commands
+                            .iter()
+                            .cloned()
+                            .collect::<HashSet<String>>(),
                     )
                 };
                 self.shutdown_all_workers();

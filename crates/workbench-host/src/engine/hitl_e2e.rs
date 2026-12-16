@@ -139,6 +139,7 @@ async fn exercise() {
             session_id: Some(engine.host_info().active_session_id),
             cmd: "example-command --ask".into(),
             cwd: "/private".into(),
+            editable: true,
         };
         writeln!(client, "{}", serde_json::to_string(&action).unwrap()).unwrap();
 

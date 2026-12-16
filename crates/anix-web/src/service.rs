@@ -223,6 +223,14 @@ fn clear_std_handle_inheritance() {
 /// Spawn `anix-agent daemon` detached in the background (survives terminal close / `SIGHUP`)
 /// and wait up to 4 seconds for `sock_path` to become ready.
 pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
+    spawn_detached_daemon_with_cwd(sock_path, None)
+}
+
+/// Spawn `anix-agent daemon` detached using an explicit `--cwd` (or saved daemon cwd / current dir).
+pub fn spawn_detached_daemon_with_cwd(
+    sock_path: &Path,
+    explicit_cwd: Option<&Path>,
+) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate `anix-agent` executable: {e}"))?;
     if let Some(parent) = sock_path.parent() {
@@ -232,7 +240,9 @@ pub fn spawn_detached_daemon(sock_path: &Path) -> Result<(), String> {
 
     let mut cmd = Command::new(exe);
     cmd.arg("daemon").arg("--socket").arg(sock_path);
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = resolve_effective_daemon_cwd(sock_path, explicit_cwd)
+        .or_else(|| std::env::current_dir().ok())
+    {
         cmd.arg("--cwd").arg(cwd);
     }
 
@@ -308,6 +318,13 @@ pub fn wait_for_socket_ready(sock_path: &Path, timeout: Duration) -> Result<(), 
 
 /// Start the OS service if installed (auto-refreshing stale legacy launchers), otherwise spawn detached.
 pub fn start_daemon(sock_path: &Path) -> Result<&'static str, String> {
+    start_daemon_with_cwd(sock_path, None)
+}
+
+pub fn start_daemon_with_cwd(
+    sock_path: &Path,
+    explicit_cwd: Option<&Path>,
+) -> Result<&'static str, String> {
     if HostClient::try_connect(sock_path).is_some() {
         return Ok("already running");
     }
@@ -315,7 +332,7 @@ pub fn start_daemon(sock_path: &Path) -> Result<&'static str, String> {
     if info.installed {
         let is_system_unit = info.backend == "systemd (system)";
         if !is_system_unit && daemon_os_service_needs_refresh(sock_path) {
-            let cwd = resolve_effective_daemon_cwd(sock_path, None);
+            let cwd = resolve_effective_daemon_cwd(sock_path, explicit_cwd);
             let refreshed = install_os_service(sock_path, cwd.as_deref())?;
             return Ok(refreshed.backend);
         }
@@ -323,7 +340,7 @@ pub fn start_daemon(sock_path: &Path) -> Result<&'static str, String> {
         wait_for_socket_ready(sock_path, Duration::from_secs(6))?;
         return Ok(info.backend);
     }
-    spawn_detached_daemon(sock_path)?;
+    spawn_detached_daemon_with_cwd(sock_path, explicit_cwd)?;
     Ok("detached")
 }
 
@@ -997,6 +1014,8 @@ impl Default for WebServiceConfig {
 pub struct WebSiblingRecord {
     pub pid: u32,
     pub bind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_enabled: Option<bool>,
 }
 
 /// Runtime metadata written to `<state_dir>/web.json` while `anix-agent web` is running.
@@ -1134,110 +1153,10 @@ pub fn write_web_service_config(sock_path: &Path, cfg: &WebServiceConfig) -> Res
     write_json_service_config(&web_service_config_path(sock_path), cfg, "web", true)
 }
 
-/// Tokenize a legacy OS launcher file (`.plist`, `.service`, or Windows `.vbs`) into an ordered
-/// sequence of CLI arguments so upgrades can preserve user settings (`--bind`, `--no-auth`,
-/// `--dev-ui`, `--cwd`) without manual reinstall.
-fn tokenize_launcher_args(raw: &str) -> Vec<String> {
-    // macOS plist XML: extract `<string>...</string>` elements inside `<array>...</array>`.
-    if raw.contains("<plist") && raw.contains("<key>ProgramArguments</key>") {
-        let mut out = Vec::new();
-        let start = raw.find("<key>ProgramArguments</key>").unwrap_or(0);
-        let slice = &raw[start..];
-        let end = slice.find("</array>").unwrap_or(slice.len());
-        let array_block = &slice[..end];
-        let mut rest = array_block;
-        while let Some(open) = rest.find("<string>") {
-            let after_open = &rest[open + 8..];
-            let Some(close) = after_open.find("</string>") else {
-                break;
-            };
-            let val = after_open[..close]
-                .replace("&quot;", "\"")
-                .replace("&gt;", ">")
-                .replace("&lt;", "<")
-                .replace("&amp;", "&");
-            out.push(val);
-            rest = &after_open[close + 9..];
-        }
-        return out;
-    }
-
-    // Extract the command line payload from systemd `ExecStart=...` or Windows VBS `shell.Run "..."`.
-    let cmdline = if let Some(line) = raw
-        .lines()
-        .find(|l| l.trim_start().starts_with("ExecStart="))
-    {
-        line.trim_start()
-            .trim_start_matches("ExecStart=")
-            .trim()
-            .to_owned()
-    } else if let Some(line) = raw.lines().find(|l| l.contains("shell.Run")) {
-        // Unescape VBScript `""` -> `"` inside the first string literal passed to `shell.Run`.
-        if let Some(first_q) = line.find('"') {
-            let rest = &line[first_q + 1..];
-            // Strip trailing `", 0, False` suffix.
-            let body = rest.rsplit_once("\",").map(|(lhs, _)| lhs).unwrap_or(rest);
-            body.replace("\"\"", "\"")
-        } else {
-            line.to_owned()
-        }
-    } else {
-        raw.to_owned()
-    };
-
-    // Split shell-style quoted/unquoted tokens.
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = cmdline.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-            }
-            '\\' if in_quotes && chars.peek() == Some(&'"') => {
-                let _ = chars.next();
-                cur.push('"');
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens
-}
-
-/// Extract an explicit `--socket <path>` / `--socket=<path>` argument from an installed OS launcher.
-pub fn parse_launcher_socket(raw: &str) -> Option<PathBuf> {
-    let tokens = tokenize_launcher_args(raw);
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "--socket" => {
-                if let Some(v) = tokens.get(i + 1)
-                    && !v.trim().is_empty()
-                {
-                    return Some(PathBuf::from(v.trim()));
-                }
-            }
-            arg if arg.starts_with("--socket=") => {
-                let v = arg.trim_start_matches("--socket=").trim();
-                if !v.is_empty() {
-                    return Some(PathBuf::from(v));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
+use crate::service_launcher::tokenize_launcher_args;
+pub use crate::service_launcher::{
+    encode_utf16le_with_bom, launcher_text_needs_refresh, parse_launcher_socket,
+};
 
 /// Resolve the socket path owned by an installed Web OS launcher, falling back to `default_sock`.
 pub fn resolve_installed_web_socket(default_sock: &Path) -> PathBuf {
@@ -1266,17 +1185,6 @@ fn read_text_auto_encoding(path: &Path) -> io::Result<String> {
     }
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     Ok(String::from_utf8_lossy(slice).into_owned())
-}
-
-/// Encode a Windows `.vbs` launcher as UTF-16LE with BOM so `wscript.exe` decodes non-ASCII
-/// usernames/paths identically regardless of the Windows system ANSI code page.
-pub fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + s.len() * 2);
-    out.extend_from_slice(&[0xFF, 0xFE]);
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
 }
 
 fn installed_launcher_text_for(target: &OsServiceTarget, sock_path: &Path) -> Option<String> {
@@ -1317,22 +1225,6 @@ fn installed_web_launcher_text(sock_path: &Path) -> Option<String> {
 
 fn installed_daemon_launcher_text(sock_path: &Path) -> Option<String> {
     installed_launcher_text_for(&DAEMON_TARGET, sock_path)
-}
-
-pub fn launcher_text_needs_refresh(raw: &str, exe: &Path, log_marker: Option<&str>) -> bool {
-    if !raw.contains("--service") {
-        return true;
-    }
-    let exe_str = exe.display().to_string();
-    if !exe_str.is_empty() && !raw.contains(&exe_str) {
-        return true;
-    }
-    if let Some(marker) = log_marker
-        && !raw.contains(marker)
-    {
-        return true;
-    }
-    false
 }
 
 /// Returns `true` when the installed Web OS login service launcher is stale (e.g. pre-`--service`
@@ -1379,19 +1271,52 @@ pub fn resolve_effective_web_spec(
     explicit_no_auth: bool,
     explicit_dev_ui: Option<PathBuf>,
 ) -> WebServiceSpec {
-    let base = read_web_service_config(sock_path)
-        .or_else(|| {
-            read_live_web_state(sock_path).map(|st| {
-                let parsed = st.bind.parse::<std::net::SocketAddr>().ok();
-                let is_loopback = parsed.is_some_and(|a| a.ip().is_loopback());
-                WebServiceConfig {
-                    bind: st.bind,
-                    no_auth: !st.auth_enabled && !is_loopback,
-                    dev_ui: None,
-                }
-            })
+    let from_live = || {
+        read_live_web_state(sock_path).map(|st| {
+            let is_loopback = st
+                .bind
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback());
+            WebServiceConfig {
+                bind: st.bind,
+                no_auth: !st.auth_enabled && !is_loopback,
+                dev_ui: None,
+            }
         })
-        .unwrap_or_default();
+    };
+    let from_launcher = || {
+        let tokens = tokenize_launcher_args(&installed_web_launcher_text(sock_path)?);
+        let mut cfg = WebServiceConfig::default();
+        let mut found = false;
+        for i in 0..tokens.len() {
+            match tokens[i].as_str() {
+                "--bind" if i + 1 < tokens.len() => {
+                    cfg.bind = tokens[i + 1].clone();
+                    found = true;
+                }
+                "--no-auth" => {
+                    cfg.no_auth = true;
+                    found = true;
+                }
+                "--dev-ui" if i + 1 < tokens.len() => {
+                    cfg.dev_ui = Some(PathBuf::from(&tokens[i + 1]));
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        found.then_some(cfg)
+    };
+    let base = if web_service_info().installed {
+        read_web_service_config(sock_path)
+            .or_else(from_launcher)
+            .or_else(from_live)
+            .unwrap_or_default()
+    } else {
+        from_live()
+            .or_else(|| read_web_service_config(sock_path))
+            .unwrap_or_default()
+    };
 
     let bind = explicit_bind
         .or_else(|| base.bind.parse::<std::net::SocketAddr>().ok())
@@ -1415,7 +1340,14 @@ pub fn resolve_effective_daemon_cwd(
     if let Some(dir) = explicit_cwd {
         return Some(dir.to_path_buf());
     }
-    read_daemon_service_config(sock_path).and_then(|c| c.cwd)
+    read_daemon_service_config(sock_path)
+        .and_then(|c| c.cwd)
+        .or_else(|| {
+            let tokens = tokenize_launcher_args(&installed_daemon_launcher_text(sock_path)?);
+            (0..tokens.len()).find_map(|i| {
+                (tokens[i] == "--cwd").then(|| tokens.get(i + 1).map(PathBuf::from))?
+            })
+        })
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> Option<String> {
@@ -1485,6 +1417,7 @@ pub fn write_web_runtime_state(sock_path: &Path, state: &WebRuntimeState) -> Vec
             merged.siblings.push(WebSiblingRecord {
                 pid: prev.pid,
                 bind: prev.bind,
+                auth_enabled: Some(prev.auth_enabled),
             });
         }
         for sib in prev.siblings {
@@ -1531,11 +1464,12 @@ pub fn clear_web_runtime_state_if_owned(sock_path: &Path) {
             st.siblings
                 .retain(|s| s.pid > 0 && s.pid != my_pid && pid_is_alive(s.pid));
             if let Some(promoted) = st.siblings.pop() {
-                let auth_enabled = promoted
-                    .bind
-                    .parse::<std::net::SocketAddr>()
-                    .ok()
-                    .is_some_and(|a| !a.ip().is_loopback());
+                let auth_enabled = promoted.auth_enabled.unwrap_or_else(|| {
+                    promoted
+                        .bind
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|a| !a.ip().is_loopback())
+                });
                 let next = WebRuntimeState {
                     pid: promoted.pid,
                     url: format!("http://{}/", promoted.bind),
@@ -1568,11 +1502,17 @@ pub fn read_live_web_state(sock_path: &Path) -> Option<WebRuntimeState> {
     if st.pid > 0 && pid_is_alive(st.pid) {
         Some(st)
     } else if let Some(promoted) = st.siblings.pop() {
+        let auth_enabled = promoted.auth_enabled.unwrap_or_else(|| {
+            promoted
+                .bind
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| !a.ip().is_loopback())
+        });
         Some(WebRuntimeState {
             pid: promoted.pid,
             url: format!("http://{}/", promoted.bind),
             bind: promoted.bind,
-            auth_enabled: st.auth_enabled,
+            auth_enabled,
             socket: st.socket,
             siblings: st.siblings,
         })
@@ -1587,9 +1527,19 @@ pub fn web_service_info() -> ServiceInfo {
 }
 
 pub fn wait_for_web_ready(sock_path: &Path, timeout: Duration) -> Result<WebRuntimeState, String> {
+    wait_for_web_ready_excluding(sock_path, timeout, &[])
+}
+
+pub fn wait_for_web_ready_excluding(
+    sock_path: &Path,
+    timeout: Duration,
+    exclude_pids: &[u32],
+) -> Result<WebRuntimeState, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(st) = read_live_web_state(sock_path) {
+        if let Some(st) = read_live_web_state(sock_path)
+            && !exclude_pids.contains(&st.pid)
+        {
             return Ok(st);
         }
         thread::sleep(Duration::from_millis(40));
@@ -1741,12 +1691,20 @@ pub fn restart_web(
     spec: &WebServiceSpec,
     refresh_service: bool,
 ) -> Result<(&'static str, WebRuntimeState), String> {
+    let prev_pids: Vec<u32> = read_live_web_state(&spec.sock_path)
+        .map(|s| {
+            std::iter::once(s.pid)
+                .chain(s.siblings.into_iter().map(|b| b.pid))
+                .collect()
+        })
+        .unwrap_or_default();
     let info = web_service_info();
     if info.installed {
         let is_system_unit = info.backend == "systemd (system)";
         if is_system_unit {
             os_web_service_restart()?;
-            let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))?;
+            let st =
+                wait_for_web_ready_excluding(&spec.sock_path, Duration::from_secs(6), &prev_pids)?;
             return Ok((info.backend, st));
         }
         write_web_service_config(&spec.sock_path, &spec.to_service_config())?;
@@ -1756,7 +1714,7 @@ pub fn restart_web(
         }
         let _ = stop_web(&spec.sock_path);
         os_web_service_start()?;
-        let st = wait_for_web_ready(&spec.sock_path, Duration::from_secs(6))?;
+        let st = wait_for_web_ready_excluding(&spec.sock_path, Duration::from_secs(6), &prev_pids)?;
         return Ok((info.backend, st));
     }
     let _ = stop_web(&spec.sock_path);
@@ -1803,11 +1761,11 @@ pub fn uninstall_web_os_service(sock_path: &Path) -> Result<bool, String> {
     if !web_service_info().installed {
         return Ok(false);
     }
-    #[cfg(target_os = "windows")]
     let _ = stop_web(sock_path);
     let removed = uninstall_os_service_unit(&WEB_TARGET, sock_path.parent())?;
     if removed {
         let _ = fs::remove_file(web_state_path(sock_path));
+        let _ = fs::remove_file(web_service_config_path(sock_path));
     }
     Ok(removed)
 }

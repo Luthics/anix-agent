@@ -202,9 +202,11 @@ fn sweep_sessions(
                 continue;
             }
 
-            let is_delegated_subagent = meta.parent_session_id.is_some()
-                || meta.delegated_by.is_some()
-                || is_managed_worktree_path(&norm_cwd);
+            // Only explicitly delegated sessions are eligible for cold subagent auto-pruning;
+            // detached root sessions (whose `parent_session_id`/`delegated_by` were cleared) are
+            // preserved even if their cwd still points at a managed worktree directory.
+            let is_delegated_subagent =
+                meta.parent_session_id.is_some() || meta.delegated_by.is_some();
 
             // 1. Prune expired delegated subagent session directories (NEVER root user sessions!).
             if is_delegated_subagent
@@ -318,7 +320,13 @@ fn sweep_managed_worktrees(
         // is actually installed and functional on this machine.
         let git_dot = wt_dir.join(".git");
         let is_git_worktree = git_dot.exists();
-        if is_git_worktree && let Some(status) = inspect_git_worktree(&wt_dir) {
+        if is_git_worktree {
+            let Some(status) = inspect_git_worktree(&wt_dir) else {
+                // Fail-closed: `.git` is present, so NEVER fall through to CoW directory deletion
+                // when `git` is unavailable or returns an error — preserve uncommitted user work.
+                prune_regenerable_caches(&wt_dir, false, report);
+                continue;
+            };
             if status.clean && status.unique_commits == 0 {
                 let bytes = dir_size_bounded(&wt_dir, 50_000);
                 if remove_git_worktree(

@@ -213,6 +213,15 @@ pub struct ProvidersUpdateRequest {
     pub delete: Vec<String>,
 }
 
+/// Distinguish omitted JSON field (`None`) from explicit `null` (`Some(None)`) vs value (`Some(Some(v))`).
+fn deserialize_nullable_opt<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Request for `PUT /api/config/agent`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentPrefsUpdateRequest {
@@ -227,7 +236,7 @@ pub struct AgentPrefsUpdateRequest {
     #[serde(default)]
     pub replay_turns: Option<usize>,
     /// `Some(Some(n))` sets `max_turns = n`; `Some(None)` clears override to defer to Layer 1.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
     pub max_turns: Option<Option<u32>>,
     #[serde(default)]
     pub always_allowed_commands: Option<Vec<String>>,
@@ -240,11 +249,11 @@ pub struct AgentPrefsUpdateRequest {
 /// Request for `PUT /api/config/hive`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HiveNodeConfigUpdateRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
     pub listen: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
     pub advertise: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
     pub relay: Option<Option<String>>,
     #[serde(default)]
     pub direct_reachable: Option<bool>,
@@ -1103,5 +1112,28 @@ mod tests {
         assert_eq!(recent[1].summary, "second");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nullable_opt_distinguishes_omitted_null_and_present_values() {
+        let omitted: AgentPrefsUpdateRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.max_turns, None);
+
+        let cleared: AgentPrefsUpdateRequest =
+            serde_json::from_str(r#"{"max_turns": null}"#).unwrap();
+        assert_eq!(cleared.max_turns, Some(None));
+
+        let set_val: AgentPrefsUpdateRequest =
+            serde_json::from_str(r#"{"max_turns": 42}"#).unwrap();
+        assert_eq!(set_val.max_turns, Some(Some(42)));
+
+        let hive_clear: HiveNodeConfigUpdateRequest =
+            serde_json::from_str(r#"{"listen": null, "relay": "http://1.2.3.4:39777"}"#).unwrap();
+        assert_eq!(hive_clear.listen, Some(None));
+        assert_eq!(hive_clear.advertise, None);
+        assert_eq!(
+            hive_clear.relay,
+            Some(Some("http://1.2.3.4:39777".to_owned()))
+        );
     }
 }

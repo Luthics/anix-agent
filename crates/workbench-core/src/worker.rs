@@ -27,6 +27,9 @@ pub use workbench_proto::{AcpRunStartMeta, PlanStep, PlanStepStatus};
 #[derive(Debug, Clone)]
 pub struct WorkerSpec {
     pub id: String,
+    /// Canonical owning Workbench session ID (`s-xxxxxxxx`) injected as `ANIX_SESSION_ID`.
+    /// When empty, `session_id_of()` derives it from `wal_path` / `inbox_dir`.
+    pub session_id: String,
     pub anix_bin: PathBuf,
     pub agent_path: PathBuf,
     pub cwd: PathBuf,
@@ -345,6 +348,12 @@ fn session_root_of(spec: &WorkerSpec) -> PathBuf {
         .map(Path::to_path_buf)
         .or_else(|| spec.inbox_dir.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| spec.inbox_dir.clone());
+    // Forked branch WALs live under `<session_root>/branches/<branch>.wal.jsonl`.
+    if base.file_name().and_then(|s| s.to_str()) == Some("branches")
+        && let Some(session_root) = base.parent()
+    {
+        return session_root.to_path_buf();
+    }
     // Background workers live under `<session_root>/workers/<worker_id>/`.
     if let Some(parent) = base.parent()
         && parent.file_name().and_then(|s| s.to_str()) == Some("workers")
@@ -355,8 +364,12 @@ fn session_root_of(spec: &WorkerSpec) -> PathBuf {
     base
 }
 
-/// Session ID (`s-xxxxxxxx`) as recorded in the session directory name.
+/// Session ID (`s-xxxxxxxx`) as recorded on `WorkerSpec` or derived from the session directory name.
 fn session_id_of(spec: &WorkerSpec) -> String {
+    let explicit = spec.session_id.trim();
+    if !explicit.is_empty() {
+        return explicit.to_owned();
+    }
     session_root_of(spec)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1045,6 +1058,7 @@ impl WorkerHandle {
             instance_id,
             spec: WorkerSpec {
                 id: "main".into(),
+                session_id: String::new(),
                 anix_bin: PathBuf::from("anix"),
                 agent_path: dir.join("default.agent"),
                 cwd: dir.to_path_buf(),
@@ -1641,6 +1655,7 @@ mod tests {
     fn session_root_resolves_for_main_and_background_workers() {
         let base_spec = |id: &str, wal: &str, inbox: &str| WorkerSpec {
             id: id.into(),
+            session_id: String::new(),
             anix_bin: PathBuf::from("/bin/true"),
             agent_path: PathBuf::from("/tmp/default.agent"),
             wal_path: PathBuf::from(wal),
@@ -1683,5 +1698,18 @@ mod tests {
             "/tmp/sessions/s-deadbeef/workers/w1/inbox",
         );
         assert_eq!(session_id_of(&w1_spec), "s-deadbeef");
+
+        // Forked branch WAL under `<session_root>/branches/` must resolve to `s-deadbeef`, never `"branches"`.
+        let forked_spec = base_spec(
+            "main",
+            "/tmp/sessions/s-deadbeef/branches/b-1234.wal.jsonl",
+            "/tmp/sessions/s-deadbeef/inbox",
+        );
+        assert_eq!(session_id_of(&forked_spec), "s-deadbeef");
+
+        // Explicit `session_id` takes precedence over path derivation.
+        let mut explicit_spec = forked_spec;
+        explicit_spec.session_id = "s-explicit99".into();
+        assert_eq!(session_id_of(&explicit_spec), "s-explicit99");
     }
 }

@@ -26,7 +26,7 @@ interface NewSessionModalProps {
 
 type ModalTab = 'new' | 'external';
 type EngineChoice = 'native' | KnownAcpProfileId;
-type PolicyChoice = ApprovalPolicy | 'turbo';
+type PolicyChoice = 'default' | ApprovalPolicy | 'turbo';
 
 const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: boolean }> = [
   { id: 'native', title: 'Native Anix', subtitle: 'WAL · Fork · Worktrees' },
@@ -48,7 +48,7 @@ export function NewSessionModal({
 }: NewSessionModalProps) {
   const [tab, setTab] = useState<ModalTab>(initialTab);
   const [engine, setEngine] = useState<EngineChoice>('native');
-  const [policy, setPolicy] = useState<PolicyChoice>('ask');
+  const [policy, setPolicy] = useState<PolicyChoice>('default');
   const [model, setModel] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
   const [cwd, setCwd] = useState('');
@@ -68,6 +68,7 @@ export function NewSessionModal({
     setSubmitting(false);
     setResumeId('');
     setModel('');
+    setPolicy('default');
     setCustomModelMode(false);
     setCwd(initialCwd || host?.cwd || '');
   }, [open, initialTab, initialCwd, host?.cwd]);
@@ -123,7 +124,8 @@ export function NewSessionModal({
     setError(null);
     try {
       const isAgyTurbo = engine === 'agy' && policy === 'turbo';
-      const effectivePolicy: ApprovalPolicy = policy === 'turbo' ? 'auto' : policy;
+      const effectivePolicy: ApprovalPolicy | undefined =
+        policy === 'default' ? undefined : policy === 'turbo' ? 'auto' : policy;
       const req: CreateSessionRequest = {
         policy: effectivePolicy,
         cwd: cwd.trim() || undefined,
@@ -158,7 +160,7 @@ export function NewSessionModal({
         acp_mode: isAgyTurbo ? 'bypassPermissions' : undefined,
         cwd: ext.cwd || undefined,
         title: formatAcpSessionTitle(ext.title, ext.acp_profile),
-        policy: policy === 'turbo' ? 'auto' : policy,
+        policy: policy === 'default' ? undefined : policy === 'turbo' ? 'auto' : policy,
       });
       onClose();
     } catch (e) {
@@ -327,17 +329,19 @@ export function NewSessionModal({
                 <label className="anix-field-label">Approval Policy</label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   {(engine === 'agy'
-                    ? (['ask', 'auto', 'turbo', 'plan'] as const)
-                    : (['ask', 'auto', 'plan'] as const)
+                    ? (['default', 'ask', 'auto', 'turbo', 'plan'] as const)
+                    : (['default', 'ask', 'auto', 'plan'] as const)
                   ).map((p) => (
                     <button
                       key={p}
                       type="button"
                       className="anix-btn-ghost"
                       title={
-                        p === 'turbo'
-                          ? 'No review or sandbox (--dangerously-skip-permissions)'
-                          : undefined
+                        p === 'default'
+                          ? 'Use node default approval policy'
+                          : p === 'turbo'
+                            ? 'No review or sandbox (--dangerously-skip-permissions)'
+                            : undefined
                       }
                       style={{
                         flex: 1,
@@ -350,13 +354,15 @@ export function NewSessionModal({
                       }}
                       onClick={() => setPolicy(p)}
                     >
-                      {p === 'ask'
-                        ? 'Ask'
-                        : p === 'auto'
-                          ? 'Auto'
-                          : p === 'turbo'
-                            ? 'Turbo'
-                            : 'Plan'}
+                      {p === 'default'
+                        ? 'Default'
+                        : p === 'ask'
+                          ? 'Ask'
+                          : p === 'auto'
+                            ? 'Auto'
+                            : p === 'turbo'
+                              ? 'Turbo'
+                              : 'Plan'}
                     </button>
                   ))}
                 </div>

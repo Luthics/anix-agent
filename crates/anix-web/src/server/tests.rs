@@ -599,6 +599,7 @@ mod light_node_tests {
             cmd: "rm -rf /tmp/foo".into(),
             cwd: "/tmp".into(),
             always_allow_bin: None,
+            editable: true,
             remote: false,
         };
         let apr_msg = format_parent_approval_wakeup("luthics-yii:s-child", "Phase 1", &apr);

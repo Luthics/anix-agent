@@ -8,6 +8,7 @@ pub use fleet::{
 pub mod proxy;
 pub mod server;
 pub mod service;
+pub(crate) mod service_launcher;
 pub use workbench_host::{attach, engine};
 
 use std::io;
@@ -206,23 +207,15 @@ fn default_web_bind_addr() -> SocketAddr {
 }
 
 fn build_web_install_spec(cli: &WebCliArgs) -> service::WebServiceSpec {
-    let sock_path = cli
-        .socket
-        .clone()
-        .unwrap_or_else(HostClient::default_socket_path);
-    service::WebServiceSpec {
-        bind: cli.bind.unwrap_or_else(default_web_bind_addr),
-        sock_path,
-        no_auth: cli.no_auth,
-        dev_ui: cli.dev_ui.clone(),
-    }
+    resolve_web_action_spec(cli)
 }
 
 fn resolve_web_action_spec(cli: &WebCliArgs) -> service::WebServiceSpec {
+    let default_sock = HostClient::default_socket_path();
     let sock_path = cli
         .socket
         .clone()
-        .unwrap_or_else(HostClient::default_socket_path);
+        .unwrap_or_else(|| service::resolve_installed_web_socket(&default_sock));
     service::resolve_effective_web_spec(&sock_path, cli.bind, cli.no_auth, cli.dev_ui.clone())
 }
 
@@ -235,10 +228,11 @@ fn web_sessions_path(sock_path: &Path) -> PathBuf {
 }
 
 fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
+    let default_sock = HostClient::default_socket_path();
     let sock_path = cli
         .socket
         .clone()
-        .unwrap_or_else(HostClient::default_socket_path);
+        .unwrap_or_else(|| service::resolve_installed_web_socket(&default_sock));
     match action {
         WebAction::Status => {
             let svc = service::web_service_info();
@@ -1580,7 +1574,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         .unwrap_or_else(HostClient::default_socket_path);
     match args.action {
         Some(DaemonAction::Status) => return run_daemon_status(&path),
-        Some(DaemonAction::Start) => return run_daemon_start(&path),
+        Some(DaemonAction::Start) => return run_daemon_start(&path, args.cwd.as_deref()),
         Some(DaemonAction::Stop) => return run_daemon_stop(&path),
         Some(DaemonAction::Restart) => return run_daemon_restart(&path, args.cwd.as_deref()),
         Some(DaemonAction::Install) => return run_daemon_install(&path, args.cwd.as_deref()),
@@ -1905,8 +1899,8 @@ fn run_daemon_status(path: &Path) -> ExitCode {
     }
 }
 
-fn run_daemon_start(path: &Path) -> ExitCode {
-    match service::start_daemon(path) {
+fn run_daemon_start(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
+    match service::start_daemon_with_cwd(path, explicit_cwd) {
         Ok("already running") => {
             println!(
                 "◈ anix-agent daemon is already running ({})",
@@ -2070,7 +2064,7 @@ fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
         eprintln!("anix-agent daemon restart: {err}");
         return ExitCode::FAILURE;
     }
-    match service::spawn_detached_daemon(path) {
+    match service::spawn_detached_daemon_with_cwd(path, explicit_cwd) {
         Ok(()) => {
             let pid_str = probe_host_hello(path)
                 .map(|(pid, _, _)| format!(" (pid={pid})"))
