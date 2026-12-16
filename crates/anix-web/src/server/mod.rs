@@ -359,6 +359,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/approve", post(api_session_approve))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
+        .route("/api/sessions/{id}/detach", post(api_detach_session))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
         .route("/api/diff", get(api_diff))

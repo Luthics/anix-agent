@@ -22,6 +22,7 @@ import {
   ackHiveNotification,
   deleteHiveNotification,
   deleteSession,
+  detachSession,
   fetchHiveNotifications,
   testNodeProviders,
   type NotificationRecordDto,
@@ -222,6 +223,23 @@ export function App() {
       }
     },
     [activeNodeId, removeSession, refreshAgents, pushToast],
+  );
+
+  const handleDetachClusterSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      void detachSession(sessionId, hostNodeId)
+        .then((res) => {
+          void refreshAgents();
+          pushToast(
+            res.detached
+              ? 'Detached from parent — promoted to standalone session'
+              : 'Session is already standalone',
+            'success',
+          );
+        })
+        .catch((e: Error) => pushToast(e.message, 'error'));
+    },
+    [refreshAgents, pushToast],
   );
 
   const refreshNotifications = useCallback(async () => {
@@ -1066,6 +1084,7 @@ export function App() {
           setNewModalOpen(true);
         }}
         onDeleteClusterSession={handleDeleteClusterSession}
+        onDetachClusterSession={handleDetachClusterSession}
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}

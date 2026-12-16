@@ -347,6 +347,7 @@ export interface SessionListItem {
   parent_node?: string | null;
   delegated_by?: string | null;
   workspace_mode?: string | null;
+  policy?: ApprovalPolicy | null;
   worktree_branch?: string | null;
   worktree_repo_root?: string | null;
   turn_count: number;

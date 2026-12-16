@@ -25,6 +25,7 @@ import {
   SquarePen,
   Sun,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
@@ -83,6 +84,7 @@ interface SidebarProps {
   onSelectClusterSession: (hostNodeId: string | null, sessionId: string) => void;
   onOpenNewModal: (cwd?: string, hostNodeId?: string | null) => void;
   onDeleteClusterSession: (hostNodeId: string | null, sessionId: string) => void;
+  onDetachClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
@@ -189,6 +191,7 @@ export function Sidebar({
   onSelectClusterSession,
   onOpenNewModal,
   onDeleteClusterSession,
+  onDetachClusterSession,
   onToast,
   themePref,
   onChangeTheme,
@@ -488,7 +491,8 @@ export function Sidebar({
     const isSelected = isEntryActive(entry);
     const isUnread = Boolean(s.has_unread) && !s.is_busy;
     const isPinnedSession = !isChild && pinnedSessionSet.has(compositeId);
-    const isDelegated = isChild || Boolean(s.parent_session_id || s.delegated_by);
+    const hasParentBinding = Boolean(s.parent_session_id || s.delegated_by);
+    const isDelegated = isChild || hasParentBinding;
     const showSubBadge =
       s.workspace_mode === 'worktree' || (!isChild && isDelegated);
     const cleanTitle = cleanSessionTitle(s.title);
@@ -498,7 +502,14 @@ export function Sidebar({
       isUnread ? 'Unread reply' : null,
       s.last_preview ? `Latest: ${s.last_preview}` : null,
       s.parent_session_id ? `Parent: ${s.parent_session_id}` : null,
-      s.workspace_mode ? `Workspace: ${s.workspace_mode}` : null,
+      s.workspace_mode || s.policy
+        ? [
+            s.workspace_mode ? `Workspace: ${s.workspace_mode}` : null,
+            s.policy ? `Policy: ${s.policy}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : null,
       s.worktree_branch ? `Branch: ${s.worktree_branch}` : null,
       s.model ? `Model: ${s.model}` : null,
       s.import_source ? `Imported static WAL (${s.import_source})` : null,
@@ -640,8 +651,21 @@ export function Sidebar({
             <span className="anix-session-time">{fmtRelativeTime(s.updated_at)}</span>
           )}
 
-          {(!isChild || !isSelected) && (
+          {(!isChild || !isSelected || (hasParentBinding && Boolean(onDetachClusterSession))) && (
             <span className="anix-session-actions">
+              {hasParentBinding && onDetachClusterSession && (
+                <button
+                  type="button"
+                  className="anix-row-action-btn"
+                  title="Detach from parent (make standalone session & stop parent wakeups)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDetachClusterSession(entry.hostNodeId, s.id);
+                  }}
+                >
+                  <Unlink size={12.5} />
+                </button>
+              )}
               {!isChild && (
                 <button
                   type="button"

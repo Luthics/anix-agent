@@ -18,6 +18,7 @@ fn cold_subagent_filter_protects_active_items_and_collect_git_diff_handles_binar
         parent_node: None,
         delegated_by: Some("codex".into()),
         workspace_mode: Some("worktree".into()),
+        policy: Some(ApprovalPolicy::Plan),
         worktree_branch: None,
         worktree_repo_root: None,
         turn_count: 1,

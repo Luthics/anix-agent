@@ -358,6 +358,7 @@ mod light_node_tests {
                     parent_node: None,
                     delegated_by: delegated_by.map(str::to_owned),
                     workspace_mode: None,
+                    policy: None,
                     worktree_branch: None,
                     worktree_repo_root: None,
                     turn_count: 1,

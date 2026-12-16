@@ -263,6 +263,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/wait", Method::POST, false),
     ("/api/sessions/{id}/approve", Method::POST, false),
     ("/api/sessions/{id}/cancel", Method::POST, true),
+    ("/api/sessions/{id}/detach", Method::POST, true),
     ("/api/sessions/{id}/tree", Method::GET, true),
     ("/api/sessions/{id}/context", Method::GET, true),
     ("/api/diff", Method::GET, true),

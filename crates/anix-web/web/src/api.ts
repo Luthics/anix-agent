@@ -420,6 +420,19 @@ export function cancelSessionQueued(
   );
 }
 
+export function detachSession(
+  sessionId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; session_id: string; detached: boolean }> {
+  return requestJson<{ ok: boolean; session_id: string; detached: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/detach`,
+    {
+      method: 'POST',
+      timeoutMs: 10_000,
+    },
+  );
+}
+
 export function fetchWalTree(
   sessionId: string,
   limit = 200,

@@ -1461,6 +1461,38 @@ pub(super) async fn api_session_cancel(
     }
 }
 
+pub(super) async fn api_detach_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let eng = state.engine.clone();
+    let sid = id.clone();
+    match tokio::task::spawn_blocking(move || eng.detach_session_parent(&sid)).await {
+        Ok(Ok(detached)) => {
+            if let Ok(mut guard) = state.delivered_wakeup_keys.lock() {
+                guard.remove(&id);
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "session_id": id,
+                "detached": detached,
+            }))
+            .into_response()
+        }
+        Ok(Err(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 pub(super) async fn api_delete_session(
     State(state): State<AppState>,
     headers: HeaderMap,

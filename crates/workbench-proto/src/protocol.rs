@@ -158,6 +158,8 @@ pub struct SessionListItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
     /// Original repository root for managed worktree sessions (keeps orphan worktrees grouped under their real project).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +818,7 @@ mod tests {
             parent_node: None,
             delegated_by: None,
             workspace_mode: None,
+            policy: None,
             worktree_branch: None,
             worktree_repo_root: None,
             turn_count: 1,
