@@ -390,18 +390,18 @@ mod light_node_tests {
             };
 
         // Sibling readonly subagent W1 is newest and busy in the same cwd,
-        // while root session ai-dj-neon is older and busy: W2 must attach to ai-dj-neon, NOT W1!
-        let sessions = vec![
-            mk(
-                "s-w1",
-                "/proj/ai-dj",
-                true,
-                Some("s-root"),
-                Some("mcp:anix"),
-            ),
-            mk("s-root", "/proj/ai-dj", true, None, None),
-            mk("s-other", "/proj/spark", true, None, None),
-        ];
+        // while root session ai-dj-neon is actively running `anix.delegate`: W2 must attach to ai-dj-neon, NOT W1!
+        let mut w1 = mk(
+            "s-w1",
+            "/proj/ai-dj",
+            true,
+            Some("s-root"),
+            Some("mcp:anix"),
+        );
+        w1.active_activity = Some("Running anix.delegate: child".into());
+        let mut root = mk("s-root", "/proj/ai-dj", true, None, None);
+        root.active_activity = Some("Running anix.delegate: worker 2".into());
+        let sessions = vec![w1, root, mk("s-other", "/proj/spark", true, None, None)];
         assert_eq!(
             resolve_delegated_parent_session_id(
                 None,
@@ -429,8 +429,13 @@ mod light_node_tests {
             Some("s-root")
         );
 
-        // Ancestor cwd match: orchestrator in `/works/anix` delegates into `/works/anix/anix-tui`
-        // while a sibling readonly subagent is already busy in `/works/anix/anix-tui`.
+        // Ancestor cwd disambiguation when two root sessions are both actively delegating:
+        // orchestrator in `/works/anix` delegates into `/works/anix/anix-tui` while `/works/spark`
+        // also calls `anix.delegate` concurrently.
+        let mut orch = mk("s-orch", "/works/anix", true, None, None);
+        orch.active_activity = Some("Running anix.delegate: fix tui".into());
+        let mut spark = mk("s-spark", "/works/spark", true, None, None);
+        spark.active_activity = Some("Running anix.delegate: review spark".into());
         let ancestor_cases = vec![
             mk(
                 "s-a22",
@@ -439,8 +444,8 @@ mod light_node_tests {
                 None,
                 Some("mcp:anix"),
             ),
-            mk("s-orch", "/works/anix", true, None, None),
-            mk("s-spark", "/works/spark", true, None, None),
+            orch,
+            spark,
         ];
         assert_eq!(
             resolve_delegated_parent_session_id(
@@ -450,6 +455,20 @@ mod light_node_tests {
             )
             .as_deref(),
             Some("s-orch")
+        );
+
+        // External MCP caller (e.g. Antigravity IDE outside Workbench) delegating into
+        // `/Users/wenl/works/xjtu-demo-1` MUST NOT hijack an unrelated busy chat in `/Users/wenl`
+        // (`s-c376fa4505` running `kubectl`, NOT `anix.delegate`)!
+        let mut unrelated_home = mk("s-c376fa4505", "/Users/wenl", true, None, None);
+        unrelated_home.active_activity = Some("Running run_command: kubectl get pods".into());
+        assert_eq!(
+            resolve_delegated_parent_session_id(
+                None,
+                Some(std::path::Path::new("/Users/wenl/works/xjtu-demo-1")),
+                &[unrelated_home],
+            ),
+            None
         );
 
         // If only delegated sessions are busy (e.g. external IDE delegated), do NOT attach to a delegated sibling.
@@ -626,5 +645,93 @@ mod light_node_tests {
             assert!(has_active_waiter(&waiters, "s-child"));
         }
         assert!(!has_active_waiter(&waiters, "s-child"));
+    }
+
+    #[test]
+    fn send_delivery_report_distinguishes_immediate_steer_and_queued_behind_busy_turn() {
+        use workbench_proto::PromptDelivery;
+
+        // Idle target -> immediate delivery, never queued.
+        let idle = build_send_delivery_report(PromptDelivery::Queue, false, true, false, 0);
+        assert_eq!(idle.delivery, "immediate");
+        assert!(!idle.queued);
+        assert!(!idle.target_was_busy);
+        assert!(idle.delivery_note.is_none());
+
+        // Busy target + queue + unwaited (e.g. CLI `session send` without `--steer`) -> explicitly warns.
+        let busy_q = build_send_delivery_report(PromptDelivery::Queue, true, true, false, 2);
+        assert_eq!(busy_q.delivery, "queued");
+        assert!(busy_q.queued);
+        assert!(busy_q.target_was_busy);
+        assert_eq!(busy_q.queued_count, 2);
+        assert!(
+            busy_q
+                .delivery_note
+                .unwrap()
+                .contains("has NOT been seen yet")
+        );
+
+        // Busy target + queue + waited, turn finished and queue drained -> no longer queued.
+        let drained = build_send_delivery_report(PromptDelivery::Queue, true, true, true, 0);
+        assert_eq!(drained.delivery, "queued");
+        assert!(!drained.queued);
+        assert!(drained.delivery_note.is_none());
+
+        // Busy target + steer on native-steer backend -> steered without cancelling.
+        let steered = build_send_delivery_report(PromptDelivery::Steer, true, true, true, 0);
+        assert_eq!(steered.delivery, "steer");
+        assert!(!steered.queued);
+        assert!(steered.delivery_note.unwrap().contains("native lossless"));
+
+        // Busy target + steer requested on non-steer backend -> downgraded honestly to queued.
+        let downgraded = build_send_delivery_report(PromptDelivery::Steer, true, false, true, 1);
+        assert_eq!(downgraded.delivery, "queued");
+        assert!(downgraded.queued);
+        assert!(!downgraded.supports_native_steer);
+        assert!(
+            downgraded
+                .delivery_note
+                .unwrap()
+                .contains("does not support native mid-turn steering")
+        );
+    }
+
+    #[test]
+    fn completion_wakeup_skips_sigint_and_unchanged_stale_reply() {
+        let turn2 = serde_json::json!({
+            "status": "done",
+            "turns": 2,
+            "summary_id": "msg-297",
+            "summary": "以下分为三部分...",
+            "last_exit_code": 0,
+        });
+        let key2 = completion_wakeup_dedup_key(&turn2, None).expect("first reply emits wakeup");
+        // Subsequent turn ended (turns=4) without producing any new assistant reply -> MUST NOT re-send!
+        let stale_turn4 = serde_json::json!({
+            "status": "done",
+            "turns": 4,
+            "summary_id": "msg-297",
+            "summary": "以下分为三部分...",
+            "last_exit_code": 0,
+        });
+        assert_eq!(completion_wakeup_dedup_key(&stale_turn4, Some(&key2)), None);
+        // Interrupted turn (`SIGINT` = 130) -> MUST NOT wake parent even if reply changed.
+        let interrupted = serde_json::json!({
+            "status": "error",
+            "turns": 3,
+            "summary_id": "msg-300",
+            "summary": "partial",
+            "last_exit_code": 130,
+        });
+        assert_eq!(completion_wakeup_dedup_key(&interrupted, Some(&key2)), None);
+        // Genuine new reply -> emits wakeup.
+        let turn5 = serde_json::json!({
+            "status": "done",
+            "turns": 5,
+            "summary_id": "msg-400",
+            "summary": "新排查结果",
+            "last_exit_code": 0,
+        });
+        assert!(completion_wakeup_dedup_key(&turn5, Some(&key2)).is_some());
     }
 }

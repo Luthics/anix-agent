@@ -2884,6 +2884,7 @@ impl WorkbenchEngine {
         let snap = self.open_or_get_session(session_id)?;
         let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
         let is_busy = main_w.is_some_and(|w| w.busy);
+        let queued_count = main_w.map(|w| w.queued_prompts.len()).unwrap_or(0);
         let turns = main_w.map(|w| w.total_turns).unwrap_or(0);
         let last_exit = main_w.and_then(|w| w.last_exit_code);
         let profile = match &snap.capabilities.kind {
@@ -2902,8 +2903,10 @@ impl WorkbenchEngine {
             "done"
         };
 
-        // Extract latest assistant message text for concise parent consumption.
+        // Extract latest assistant message text + stable item ID for concise parent consumption
+        // and stale-reply deduplication (e.g. when a subsequent turn is interrupted before replying).
         let mut summary: Option<String> = None;
+        let mut summary_id: Option<String> = None;
         for item in snap.timeline.items.iter().rev() {
             if let workbench_proto::TimelineItemKind::AssistantMessage { text, .. } = &item.kind
                 && !text.trim().is_empty()
@@ -2920,6 +2923,7 @@ impl WorkbenchEngine {
                     trimmed.to_owned()
                 };
                 summary = Some(out);
+                summary_id = Some(item.id.clone());
                 break;
             }
         }
@@ -2957,12 +2961,43 @@ impl WorkbenchEngine {
             "branch": snap.worktree_branch,
             "model": model,
             "summary": summary,
+            "summary_id": summary_id,
+            "last_exit_code": last_exit,
             "diffstat": diffstat,
             "has_pending_approval": !snap.pending_approvals.is_empty(),
             "pending_approvals": snap.pending_approvals,
             "has_pending_elicitation": !snap.pending_elicitations.is_empty(),
+            "queued_count": queued_count,
+            "supports_native_steer": snap.capabilities.supports_native_steer,
             "usage": main_w.map(|w| w.session_usage),
         }))
+    }
+
+    /// Lightweight in-memory probe of a session worker's `(is_busy, supports_native_steer, queued_count, turns)`
+    /// without cloning timelines or spawning `git diff`.
+    pub fn session_delivery_state(
+        &self,
+        session_id: &str,
+        worker_id: Option<&str>,
+    ) -> Option<(bool, bool, usize, u64)> {
+        let guard = self.lock_inner();
+        let sess = guard.host.session(session_id)?;
+        let wid = worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sess.focused_worker);
+        let st = sess.workers.get(wid);
+        let is_busy = st.is_some_and(|w| {
+            w.active_cycle_running || w.awaiting_user_cycle || w.compacting || w.handle.busy
+        });
+        let queued_count = st.map(|w| w.queued_prompts.len()).unwrap_or(0);
+        let turns = st.map(|w| w.total_turns).unwrap_or(0);
+        Some((
+            is_busy,
+            sess.capabilities.supports_native_steer,
+            queued_count,
+            turns,
+        ))
     }
 
     pub fn get_wal_tree(

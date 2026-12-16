@@ -332,4 +332,40 @@ describe('projectTimelineRows', () => {
     expect(findProjectedRowIndexForItem(rows, 't2')).toBe(1);
     expect(findProjectedRowIndexForItem(rows, 'a2')).toBe(3);
   });
+
+  test('live trailing group whose tools all finished displays Thinking instead of stale tool label', () => {
+    const items: TimelineItem[] = [
+      userMsg('u1', 'Sync plan and reply'),
+      tool('t1', 'update_steps', 'Step 3/4', { category: 'plan', running: false }),
+      tool('t2', 'anix.send', 'id=s-parent', { category: 'tools', running: false }),
+      tool('t3', 'update_steps', 'All done (4/4)', {
+        category: 'plan',
+        running: false,
+        meta: {
+          category: 'plan',
+          detail: { type: 'plan', summary: 'All done (4/4)', completed: 4, total: 4 },
+        },
+      }),
+    ];
+
+    const rows = projectTimelineRows({
+      items,
+      isBusy: true,
+      mode: 'standard',
+      foldedReplies: 'all',
+      expandedTurnIds: new Set(),
+      expandedGroupIds: new Set(),
+    });
+
+    expect(rows.map((r) => r.kind)).toEqual(['item', 'process_group']);
+    const grp = rows[1];
+    expect(grp.kind).toBe('process_group');
+    if (grp.kind === 'process_group') {
+      expect(grp.running).toBe(true);
+      expect(grp.category).toBe('thinking');
+      expect(grp.liveTitle).toBe('Thinking');
+      expect(grp.liveDetail).toBeNull();
+      expect(grp.toolCount).toBe(3);
+    }
+  });
 });

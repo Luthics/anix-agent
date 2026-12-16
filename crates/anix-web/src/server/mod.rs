@@ -684,6 +684,7 @@ mod node_proxy;
 mod sessions;
 #[cfg(test)]
 mod tests;
+mod wakeup;
 
 use auth::*;
 use config::*;
@@ -693,6 +694,8 @@ use hive::*;
 use light_node::*;
 use node_proxy::*;
 use sessions::*;
+#[cfg(test)]
+use wakeup::*;
 
 pub use config::run_cluster_config_autosync_loop;
-pub use sessions::run_delegated_parent_wakeup_loop;
+pub use wakeup::run_delegated_parent_wakeup_loop;

@@ -232,8 +232,12 @@ function buildProcessGroup(
   const running = isLiveGroup || hasActiveItem;
   const closed = composeClosedSummary(groupItems);
 
-  // Pick the most informative live item (prefer currently waiting/running tool, then streaming reasoning, then latest item).
-  let activeItem: ProcessTimelineItem = groupItems[groupItems.length - 1];
+  // Pick the currently active item (prefer waiting/running tool, then streaming reasoning).
+  // When the turn is still busy (`isLiveGroup`) but every item in this trailing burst has
+  // already finished (`!hasActiveItem`), the model is thinking/drafting its next step or reply —
+  // never keep showing the last finished tool's present-progressive label (e.g. `Updating plan`
+  // right above `4/4 · All steps completed`).
+  let activeItem: ProcessTimelineItem | null = null;
   for (let i = groupItems.length - 1; i >= 0; i--) {
     const it = groupItems[i];
     if (it.kind === 'tool_call' && (it.waiting || it.running)) {
@@ -249,7 +253,11 @@ function buildProcessGroup(
   let liveCategory: ProcessCategory;
   let liveTitle: string;
   let liveDetail: string | null = null;
-  if (activeItem.kind === 'tool_call') {
+  if (!activeItem) {
+    liveCategory = 'thinking';
+    liveTitle = LIVE_LABELS.thinking;
+    liveDetail = null;
+  } else if (activeItem.kind === 'tool_call') {
     const meta = activeItem.meta ?? null;
     const shellDetail = meta?.detail?.type === 'shell' ? meta.detail : null;
     const planDetail = meta?.detail?.type === 'plan' ? meta.detail : null;

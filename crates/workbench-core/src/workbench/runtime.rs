@@ -900,7 +900,16 @@ impl SessionRuntime {
         let mut active_subagent_desc: Option<&str> = None;
 
         for w in ordered_workers {
-            if let Some(tool) = w.active_tools.last() {
+            let active_tool = w
+                .active_tools
+                .iter()
+                .rev()
+                .find(|t| {
+                    workbench_proto::is_active_mcp_tool_activity(Some(&t.name), "delegate")
+                        || workbench_proto::is_active_mcp_tool_activity(Some(&t.name), "send")
+                })
+                .or_else(|| w.active_tools.last());
+            if let Some(tool) = active_tool {
                 let extra = w.active_tools.len().saturating_sub(1);
                 let suffix = if extra > 0 {
                     format!(" (+{extra})")

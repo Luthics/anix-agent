@@ -103,181 +103,7 @@ pub fn run_mcp_stdio() -> Result<(), String> {
     Ok(())
 }
 
-fn build_mcp_instructions() -> String {
-    let sid_hint = std::env::var("ANIX_SESSION_ID")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(" (current session: `{s}`)"))
-        .unwrap_or_default();
-    format!(
-        "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
-         - Delegated subagents (local or remote Hive node): use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`). Delegated agents run as first-class Workbench sessions visible in WebUI/Hive; pass `cwd` explicitly when working in a specific repo, and optional `node` for cross-machine delegation.\n\
-         - Reactive ownership (whoever spawns a subagent owns it): delegated subagents automatically wake you up when they finish, ask a clarifying question, or request command approval — after delegating long-running work, end your turn to wait for automatic wakeup instead of polling `wait` in a loop. Answer subagent questions via `send`; review and resolve subagent approval requests via `approve` (or ask the user in your own reply if human judgment is required).\n\
-         - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
-         - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send <id> \"<msg>\"` (use `--notify` to report passively without interrupting), `anix-agent session [--node <peer>] create|wait|cancel`."
-    )
-}
-
-fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "list_agents",
-            "description": "List available coding agents (`codex`, `agy`, `claude`, `gemini`, native `anix`) and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        },
-        {
-            "name": "delegate",
-            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Supports local or remote Hive `node`. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "profile": {
-                        "type": "string",
-                        "description": "Target agent backend: `codex`, `agy`, `claude`, `gemini`, or `anix`."
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": "Self-contained task instructions (goal, constraints, expected output)."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Target working directory path (recommended: pass the repository/project root explicitly)."
-                    },
-                    "node": {
-                        "type": "string",
-                        "description": "Optional remote Hive node ID (from `list_agents`) to run this subagent on another machine."
-                    },
-                    "parent_session_id": {
-                        "type": "string",
-                        "description": "Optional parent Workbench session ID (auto-inferred when omitted)."
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Optional short title shown in WebUI sidebar tree."
-                    },
-                    "workspace": {
-                        "type": "string",
-                        "enum": ["readonly", "worktree"],
-                        "description": "`readonly` (default, safe inspection) or `worktree` (isolated git worktree branch; never auto-merged)."
-                    },
-                    "policy": {
-                        "type": "string",
-                        "description": "Optional permission policy (`auto`, `ask`, `plan`) or backend-native ACP mode ID (e.g. Codex `agent-full-access`, `workspace-write`, `agent`, `read-only`; Claude `acceptEdits`, `bypassPermissions`). When omitted: `readonly` defaults to `plan`; `worktree` inherits the parent session's policy (or target node default_mode)."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional target model ID (e.g. `gpt-6.2-sol`, `claude-opus-5-5`, or `provider/model` for `anix`)."
-                    },
-                    "effort": {
-                        "type": "string",
-                        "description": "Optional reasoning effort level (e.g. `low`, `medium`, `high`, `xhigh`, `max`)."
-                    },
-                    "context_files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional relevant file paths for the subagent to inspect."
-                    },
-                    "wait_s": {
-                        "type": "integer",
-                        "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."
-                    }
-                },
-                "required": ["profile", "task"]
-            }
-        },
-        {
-            "name": "send",
-            "description": "Send a follow-up message to an existing delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), resuming its exact conversation history and workspace. If the subagent is still running, messages safely queue for its next turn without cancelling it (or pass `steer: true` to use native non-cancelling mid-turn steering when supported). Waits up to `wait_s` seconds (default 45s).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "Existing subagent ID returned by `delegate` (local `s-...` or remote `<node>:s-...`)."
-                    },
-                    "message": {
-                        "type": "string",
-                        "description": "Follow-up instruction or question for the subagent."
-                    },
-                    "steer": {
-                        "type": "boolean",
-                        "description": "Optional: when true and the subagent is busy, deliver immediately via native lossless mid-turn steering instead of queuing for the next turn (default false)."
-                    },
-                    "wait_s": {
-                        "type": "integer",
-                        "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."
-                    }
-                },
-                "required": ["id", "message"]
-            }
-        },
-        {
-            "name": "wait",
-            "description": "Wait for one or more delegated Anix subagents to finish (supports both local `s-...` and remote `<node>:s-...` IDs).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ids": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Subagent IDs returned by `delegate` (omit or pass [] to wait on any active delegated session)."
-                    },
-                    "timeout_s": {
-                        "type": "integer",
-                        "description": "Max seconds to wait (default 45, max 120)."
-                    }
-                },
-                "required": []
-            }
-        },
-        {
-            "name": "approve",
-            "description": "Resolve a pending command/tool approval requested by a delegated Anix subagent (`id`, local `s-...` or remote `<node>:s-...`).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "Subagent ID returned by `delegate` (local `s-...` or remote `<node>:s-...`)."
-                    },
-                    "approval_id": {
-                        "type": "string",
-                        "description": "Exact `approval_id` from the subagent approval wakeup or `wait` snapshot."
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": ["allow_once", "allow_always_session", "allow_always_persistent", "deny", "abort"],
-                        "description": "Decision for the pending approval."
-                    },
-                    "reason": {
-                        "type": "string",
-                        "description": "Optional reason when denying or aborting."
-                    }
-                },
-                "required": ["id", "approval_id", "action"]
-            }
-        },
-        {
-            "name": "cancel",
-            "description": "Cancel/interrupt a running delegated Anix subagent by ID (local `s-...` or remote `<node>:s-...`).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "Subagent ID returned by `delegate`."
-                    }
-                },
-                "required": ["id"]
-            }
-        }
-    ])
-}
+use crate::mcp_schema::{build_mcp_instructions, tool_definitions};
 
 fn resolve_host_web_sock() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("ANIX_HOST_WEB_SOCK") {
@@ -498,16 +324,33 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 .and_then(Value::as_u64)
                 .unwrap_or(45)
                 .clamp(1, 120);
-            let steer = args.get("steer").and_then(Value::as_bool).unwrap_or(false);
+            let steer = args.get("steer").and_then(Value::as_bool).unwrap_or(true);
             let (node, sid) = parse_node_target(raw_id);
+            let env_from_sid = std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let explicit_from = args
+                .get("from_session")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(env_from_sid);
+            let exclude_local_sid = if node.is_none() { Some(sid) } else { None };
+            let mut from_session =
+                infer_local_send_caller(web_sock, explicit_from.as_deref(), exclude_local_sid);
+            if node.is_some()
+                && let Some(local_sid) = from_session.as_ref()
+                && !local_sid.contains(':')
+                && let Some(local_node) = fetch_local_hive_node_id(web_sock)
+            {
+                from_session = Some(format!("{local_node}:{local_sid}"));
+            }
             let prefix = daemon_node_prefix(node);
             let path = format!("{prefix}/api/sessions/{sid}/send");
-            let payload = json!({
-                "text": message,
-                "wait_s": wait_s,
-                "delivery": if steer { "steer" } else { "queue" },
-            })
-            .to_string();
+            let payload =
+                build_send_payload(message, wait_s, steer, from_session.as_deref()).to_string();
             let (status, resp_body) =
                 daemon_ipc_json(web_sock, "POST", &path, Some(&payload), wait_s + 25)?;
             let mut parsed: Value = serde_json::from_str(&resp_body)
@@ -843,6 +686,47 @@ fn infer_local_parent_context(
     (Some(parent_id), policy)
 }
 
+/// Fail-closed caller lookup for MCP `anix.send` so cross-session messages consistently carry
+/// `[from session: ...]` provenance even when launched through a shared static MCP process.
+fn infer_local_send_caller(
+    web_sock: &Path,
+    explicit_from: Option<&str>,
+    exclude_local_sid: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = explicit_from.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_owned());
+    }
+    let (200, body) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5).ok()? else {
+        return None;
+    };
+    let sessions = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body).ok()?;
+    workbench_proto::resolve_active_mcp_caller_session_id(
+        "send",
+        None,
+        exclude_local_sid,
+        &sessions,
+    )
+}
+
+fn build_send_payload(
+    message: &str,
+    wait_s: u64,
+    steer: bool,
+    from_session: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("text".to_owned(), json!(message));
+    obj.insert("wait_s".to_owned(), json!(wait_s));
+    obj.insert(
+        "delivery".to_owned(),
+        json!(if steer { "steer" } else { "queue" }),
+    );
+    if let Some(from) = from_session.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("from_session".to_owned(), json!(from));
+    }
+    Value::Object(obj)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,9 +755,25 @@ mod tests {
         assert!(instr.contains("anix-agent hive notify"));
         assert!(!instr.contains("--body"));
         assert!(instr.contains("anix-agent session"));
+        assert!(instr.contains("--steer"));
         assert!(instr.contains("--node <peer>"));
         assert!(instr.contains("approve"));
         assert!(instr.contains("automatic wakeup"));
+
+        let send_tool = arr.iter().find(|t| t["name"] == "send").expect("send tool");
+        assert!(
+            send_tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Defaults to `steer: true`")
+        );
+
+        let p_default = build_send_payload("stop now", 10, true, Some("s-caller"));
+        assert_eq!(p_default["delivery"], "steer");
+        assert_eq!(p_default["from_session"], "s-caller");
+        let p_queue = build_send_payload("after turn", 45, false, None);
+        assert_eq!(p_queue["delivery"], "queue");
+        assert!(p_queue.get("from_session").is_none());
     }
 
     #[test]

@@ -189,32 +189,76 @@ pub fn is_delegated_session_item(s: &SessionListItem) -> bool {
             .is_some_and(|d| !d.trim().is_empty())
 }
 
-/// Whether a session's `active_activity` string shows it is actively executing an `anix` MCP
-/// `delegate` tool call right now.
-pub fn is_active_delegate_activity(activity: Option<&str>) -> bool {
+/// Whether a session's `active_activity` string shows it is actively executing a given `anix` MCP
+/// tool call (e.g. `"delegate"`, `"send"`) right now.
+pub fn is_active_mcp_tool_activity(activity: Option<&str>, tool_name: &str) -> bool {
     let Some(raw) = activity else {
         return false;
     };
+    let tool = tool_name.trim().to_ascii_lowercase();
+    if tool.is_empty() {
+        return false;
+    }
     let lower = raw.to_ascii_lowercase();
-    lower.starts_with("running anix.delegate")
-        || lower.starts_with("running mcp__anix__delegate")
-        || lower.starts_with("running anix__delegate")
-        || lower.starts_with("running mcp tool delegate")
-        || lower.starts_with("running delegate")
-        || lower.contains("anix.delegate")
-        || lower.contains("mcp__anix__delegate")
-        || lower.contains("mcp tool delegate")
+    let anix_dot = format!("anix.{tool}");
+    let mcp_dunder = format!("mcp__anix__{tool}");
+    let anix_dunder = format!("anix__{tool}");
+    let mcp_tool = format!("mcp tool {tool}");
+    let running_exact = format!("running {tool}");
+    let matches_exact_running = lower == running_exact
+        || lower
+            .strip_prefix(&running_exact)
+            .is_some_and(|rest| rest.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+    matches_exact_running
+        || lower.contains(&anix_dot)
+        || lower.contains(&mcp_dunder)
+        || lower.contains(&anix_dunder)
+        || lower.contains(&mcp_tool)
+}
+
+/// Whether a session's `active_activity` string shows it is actively executing an `anix` MCP
+/// `delegate` tool call right now.
+pub fn is_active_delegate_activity(activity: Option<&str>) -> bool {
+    is_active_mcp_tool_activity(activity, "delegate")
+}
+
+/// Fail-closed caller identification for shared static MCP tool calls (e.g. `anix.send`):
+/// - Returns `explicit_caller` directly when supplied (`args.from_session` / `$ANIX_SESSION_ID`).
+/// - Otherwise inspects live busy sessions (excluding `exclude_session_id`, e.g. the local target)
+///   and returns the caller **only** when a unique busy session is actively running `anix.<tool_name>`.
+/// - Returns `None` on zero or ambiguous (>1) matches so sender provenance is never misattributed.
+pub fn resolve_active_mcp_caller_session_id(
+    tool_name: &str,
+    explicit_caller: Option<&str>,
+    exclude_session_id: Option<&str>,
+    sessions: &[SessionListItem],
+) -> Option<String> {
+    if let Some(raw) = explicit_caller.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_owned());
+    }
+    let excluded = exclude_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut matches = sessions.iter().filter(|s| {
+        s.is_busy
+            && excluded != Some(s.id.as_str())
+            && is_active_mcp_tool_activity(s.active_activity.as_deref(), tool_name)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first.id.clone())
 }
 
 /// Resolve the parent Workbench session for a local delegated subagent:
 /// - Normalizes any explicit parent ID up to its top-level root ancestor (1-level subagent tree).
 /// - Never attaches a subagent under another delegated sibling (prevents staircase chains).
 /// - When inferred from the shared static `"anix"` MCP server (`explicit_parent == None`):
-///   1. Prefers busy root sessions actively running an `anix.delegate` tool call (unique match
-///      resolves immediately even when multiple unrelated chats share `cwd`, e.g. `/Users/wenl`).
-///   2. Otherwise matches by exact `cwd` -> deepest ancestor `cwd` -> descendant `cwd` -> unique
-///      busy root fallback, **strictly fail-closed (`None`) whenever a tier has > 1 candidate**
-///      so completion/approval wakeups are NEVER hijacked into an unrelated chat.
+///   1. ONLY considers busy root sessions actively running an `anix.delegate` tool call right now.
+///      If zero Workbench sessions are executing `anix.delegate` (e.g. an external IDE / CLI caller),
+///      strictly returns `None` instead of hijacking an unrelated busy chat in `/Users/wenl`.
+///   2. If > 1 root session is concurrently calling `anix.delegate`, disambiguates strictly among
+///      those delegating roots by exact `cwd` -> deepest ancestor `cwd` -> descendant `cwd`,
+///      failing closed (`None`) on any tie.
 pub fn resolve_delegated_parent_session_id(
     explicit_parent: Option<&str>,
     explicit_cwd: Option<&std::path::Path>,
@@ -247,27 +291,21 @@ pub fn resolve_delegated_parent_session_id(
         return Some(cur.to_owned());
     }
 
-    let busy_roots: Vec<&SessionListItem> = sessions
+    let delegating_roots: Vec<&SessionListItem> = sessions
         .iter()
-        .filter(|s| s.is_busy && !is_delegated_session_item(s))
+        .filter(|s| {
+            s.is_busy
+                && !is_delegated_session_item(s)
+                && is_active_delegate_activity(s.active_activity.as_deref())
+        })
         .collect();
-    if busy_roots.is_empty() {
+    if delegating_roots.is_empty() {
         return None;
     }
-
-    let delegating_roots: Vec<&SessionListItem> = busy_roots
-        .iter()
-        .copied()
-        .filter(|s| is_active_delegate_activity(s.active_activity.as_deref()))
-        .collect();
     if delegating_roots.len() == 1 {
         return Some(delegating_roots[0].id.clone());
     }
-    let pool: &[&SessionListItem] = if !delegating_roots.is_empty() {
-        &delegating_roots
-    } else {
-        &busy_roots
-    };
+    let pool: &[&SessionListItem] = &delegating_roots;
 
     if let Some(want_cwd) = explicit_cwd {
         let exact: Vec<&SessionListItem> = pool
@@ -759,5 +797,84 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn mk_session(id: &str, is_busy: bool, activity: Option<&str>) -> SessionListItem {
+        SessionListItem {
+            id: id.into(),
+            title: id.into(),
+            cwd: "/tmp".into(),
+            is_current_project: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            model: None,
+            provider: None,
+            acp_profile: Some("agy".into()),
+            acp_session_id: None,
+            import_source: None,
+            parent_session_id: None,
+            parent_node: None,
+            delegated_by: None,
+            workspace_mode: None,
+            worktree_branch: None,
+            worktree_repo_root: None,
+            turn_count: 1,
+            is_open: true,
+            is_busy,
+            has_pending_approval: false,
+            has_pending_elicitation: false,
+            has_unread: false,
+            last_preview: None,
+            active_activity: activity.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn active_mcp_caller_resolution_matches_unique_sender_and_fails_closed() {
+        assert!(is_active_mcp_tool_activity(
+            Some("Running anix.send"),
+            "send"
+        ));
+        assert!(is_active_mcp_tool_activity(
+            Some("Running MCP Tool send"),
+            "send"
+        ));
+        assert!(is_active_mcp_tool_activity(
+            Some("Running mcp__anix__send"),
+            "send"
+        ));
+        assert!(!is_active_mcp_tool_activity(
+            Some("Running send_email"),
+            "send"
+        ));
+        assert!(is_active_delegate_activity(Some("Running anix.delegate")));
+
+        let sessions = vec![
+            mk_session("s-caller", true, Some("Running MCP Tool send")),
+            mk_session("s-target", true, Some("Running anix.send")),
+            mk_session("s-idle", false, Some("Running anix.send")),
+        ];
+        // Excludes local target (`s-target`), so `s-caller` resolves uniquely.
+        assert_eq!(
+            resolve_active_mcp_caller_session_id("send", None, Some("s-target"), &sessions)
+                .as_deref(),
+            Some("s-caller")
+        );
+        // Without excluding target, two busy callers exist -> fail closed (`None`).
+        assert_eq!(
+            resolve_active_mcp_caller_session_id("send", None, None, &sessions),
+            None
+        );
+        // Explicit caller always wins.
+        assert_eq!(
+            resolve_active_mcp_caller_session_id(
+                "send",
+                Some(" s-explicit "),
+                Some("s-target"),
+                &sessions
+            )
+            .as_deref(),
+            Some("s-explicit")
+        );
     }
 }

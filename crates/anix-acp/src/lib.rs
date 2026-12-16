@@ -6,6 +6,7 @@ pub mod cli;
 pub mod client;
 pub mod maildir;
 pub mod mcp;
+mod mcp_schema;
 pub mod mux;
 pub mod probe;
 pub mod profiles;

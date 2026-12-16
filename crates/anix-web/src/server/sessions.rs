@@ -208,6 +208,100 @@ pub(super) struct CancelQueuedRequest {
 
 pub(super) const MAX_CROSS_SESSION_HOPS: u8 = 2;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SendDeliveryReport {
+    pub delivery: &'static str,
+    pub queued: bool,
+    pub target_was_busy: bool,
+    pub queued_count: usize,
+    pub supports_native_steer: bool,
+    pub delivery_note: Option<&'static str>,
+}
+
+impl SendDeliveryReport {
+    pub(super) fn apply_to_json(&self, obj: &mut serde_json::Map<String, serde_json::Value>) {
+        obj.insert("delivery".to_owned(), serde_json::json!(self.delivery));
+        obj.insert("queued".to_owned(), serde_json::json!(self.queued));
+        obj.insert(
+            "target_was_busy".to_owned(),
+            serde_json::json!(self.target_was_busy),
+        );
+        obj.insert(
+            "queued_count".to_owned(),
+            serde_json::json!(self.queued_count),
+        );
+        obj.insert(
+            "supports_native_steer".to_owned(),
+            serde_json::json!(self.supports_native_steer),
+        );
+        if let Some(note) = self.delivery_note {
+            obj.insert("delivery_note".to_owned(), serde_json::json!(note));
+        }
+    }
+}
+
+pub(super) fn build_send_delivery_report(
+    requested: workbench_proto::PromptDelivery,
+    target_was_busy: bool,
+    supports_native_steer: bool,
+    waited: bool,
+    remaining_queued: usize,
+) -> SendDeliveryReport {
+    let effective_steer =
+        matches!(requested, workbench_proto::PromptDelivery::Steer) && supports_native_steer;
+    if !target_was_busy {
+        return SendDeliveryReport {
+            delivery: "immediate",
+            queued: remaining_queued > 0,
+            target_was_busy: false,
+            queued_count: remaining_queued,
+            supports_native_steer,
+            delivery_note: None,
+        };
+    }
+    if effective_steer {
+        let still_queued = waited && remaining_queued > 0;
+        return SendDeliveryReport {
+            delivery: "steer",
+            queued: still_queued,
+            target_was_busy: true,
+            queued_count: remaining_queued,
+            supports_native_steer: true,
+            delivery_note: if still_queued {
+                Some(
+                    "Target session was busy; native mid-turn steer was requested, but queued prompt(s) are still pending.",
+                )
+            } else {
+                Some(
+                    "Target session was busy; delivered mid-turn via native lossless steering without cancelling the active turn.",
+                )
+            },
+        };
+    }
+    let still_queued = if waited { remaining_queued > 0 } else { true };
+    let note = if still_queued {
+        if supports_native_steer {
+            Some(
+                "Target session was busy; your message is QUEUED behind the active turn and has NOT been seen yet. Pass `steer: true` (or `--steer`) to inject mid-turn without cancelling.",
+            )
+        } else {
+            Some(
+                "Target session was busy and does not support native mid-turn steering; your message is QUEUED behind the active turn and will run only after the current turn finishes.",
+            )
+        }
+    } else {
+        None
+    };
+    SendDeliveryReport {
+        delivery: "queued",
+        queued: still_queued,
+        target_was_busy: true,
+        queued_count: remaining_queued,
+        supports_native_steer,
+        delivery_note: note,
+    }
+}
+
 pub(super) async fn api_get_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -407,21 +501,20 @@ pub(super) async fn api_send_session_message(
 
     let engine = state.engine.clone();
     let target_sid = id.clone();
+    let worker_id_probe = req.worker_id.clone();
+    let requested_delivery = req.delivery;
     let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 120));
     let mut rx = wait_s.map(|_| state.engine.subscribe_events());
-    let initial_turns = if wait_s.is_some() {
+    let (target_was_busy, pre_supports_native_steer, initial_turns) = {
         let eng = state.engine.clone();
         let sid_q = target_sid.clone();
-        tokio::task::spawn_blocking(move || {
-            eng.session_delegation_status(&sid_q)
-                .ok()
-                .and_then(|v| v.get("turns").and_then(serde_json::Value::as_u64))
-                .unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0)
-    } else {
-        0
+        let wid_q = worker_id_probe.clone();
+        tokio::task::spawn_blocking(move || eng.session_delivery_state(&sid_q, wid_q.as_deref()))
+            .await
+            .ok()
+            .flatten()
+            .map(|(busy, steer, _queued, turns)| (busy, steer, turns))
+            .unwrap_or((false, false, 0))
     };
     let cmd = ClientCommand::SendPrompt {
         session_id: id,
@@ -429,7 +522,7 @@ pub(super) async fn api_send_session_message(
         text: formatted,
         media_ids: req.media_ids,
         local_media: Vec::new(),
-        delivery: req.delivery,
+        delivery: requested_delivery,
     };
     match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
         Ok(Ok(_)) => {
@@ -446,10 +539,26 @@ pub(super) async fn api_send_session_message(
                 .await
                 {
                     Ok(mut snap) => {
+                        let remaining_queued = snap
+                            .get("queued_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let supports_native_steer = snap
+                            .get("supports_native_steer")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(pre_supports_native_steer);
+                        let report = build_send_delivery_report(
+                            requested_delivery,
+                            target_was_busy,
+                            supports_native_steer,
+                            true,
+                            remaining_queued,
+                        );
                         if let Some(obj) = snap.as_object_mut() {
                             obj.insert("ok".to_owned(), serde_json::json!(true));
                             obj.insert("mode".to_owned(), serde_json::json!("prompt"));
                             obj.insert("hop".to_owned(), serde_json::json!(next_hop));
+                            report.apply_to_json(obj);
                         }
                         return Json(snap).into_response();
                     }
@@ -462,13 +571,33 @@ pub(super) async fn api_send_session_message(
                     }
                 }
             }
-            Json(serde_json::json!({
-                "ok": true,
-                "mode": "prompt",
-                "session_id": target_sid,
-                "hop": next_hop,
-            }))
-            .into_response()
+            let (post_supports_native_steer, post_queued) = {
+                let eng = state.engine.clone();
+                let sid_q = target_sid.clone();
+                let wid_q = worker_id_probe;
+                tokio::task::spawn_blocking(move || {
+                    eng.session_delivery_state(&sid_q, wid_q.as_deref())
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|(_busy, steer, queued, _turns)| (steer, queued))
+                .unwrap_or((pre_supports_native_steer, usize::from(target_was_busy)))
+            };
+            let report = build_send_delivery_report(
+                requested_delivery,
+                target_was_busy,
+                post_supports_native_steer,
+                false,
+                post_queued,
+            );
+            let mut resp = serde_json::Map::new();
+            resp.insert("ok".to_owned(), serde_json::json!(true));
+            resp.insert("mode".to_owned(), serde_json::json!("prompt"));
+            resp.insert("session_id".to_owned(), serde_json::json!(target_sid));
+            resp.insert("hop".to_owned(), serde_json::json!(next_hop));
+            report.apply_to_json(&mut resp);
+            Json(serde_json::Value::Object(resp)).into_response()
         }
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
@@ -772,11 +901,15 @@ pub(super) async fn wait_for_session_turn_end(
             .get("status")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|s| s == "running");
+        let queued_count = snap
+            .get("queued_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         let turns = snap
             .get("turns")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        if is_busy {
+        if is_busy || queued_count > 0 {
             saw_busy = true;
         } else if !require_busy_or_turn_advance || saw_busy || turns > initial_turns {
             return Ok(snap);
@@ -1250,282 +1383,6 @@ pub(super) async fn api_session_approve(
         )
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
-}
-
-pub(super) fn format_parent_approval_wakeup(
-    child_ref: &str,
-    title: &str,
-    approval: &workbench_proto::ApprovalSummary,
-) -> String {
-    format!(
-        "[Subagent Approval Required]\n\
-         - child_id: {child_ref}\n\
-         - title: {title}\n\
-         - approval_id: {}\n\
-         - cwd: {}\n\
-         - command: {}\n\n\
-         Review this command against your delegated task scope. Call `anix` MCP `approve(id=\"{child_ref}\", approval_id=\"{}\", action=\"allow_once\"|\"allow_always_session\"|\"deny\", reason=...)` to resolve it, or ask the user in your own reply if human confirmation is needed.",
-        approval.approval_id, approval.cwd, approval.cmd, approval.approval_id
-    )
-}
-
-pub(super) fn format_parent_completion_wakeup(child_ref: &str, snap: &serde_json::Value) -> String {
-    let title = snap
-        .get("title")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(child_ref);
-    let status = snap
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("done");
-    let turns = snap
-        .get("turns")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let mut msg = format!(
-        "[Subagent Turn Completed]\n\
-         - child_id: {child_ref}\n\
-         - title: {title}\n\
-         - status: {status}\n\
-         - turns: {turns}\n"
-    );
-    if let Some(branch) = snap
-        .get("branch")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        msg.push_str(&format!("- branch: {branch}\n"));
-    }
-    if let Some(diffstat) = snap
-        .get("diffstat")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        msg.push_str(&format!("- diffstat:\n{diffstat}\n"));
-    }
-    if let Some(summary) = snap
-        .get("summary")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        msg.push_str(&format!("\nLatest reply:\n{summary}\n"));
-    }
-    msg.push_str(&format!(
-        "\n(If the subagent asked a clarifying question or needs follow-up, answer it via `anix` MCP `send(id=\"{child_ref}\", message=\"...\")`.)"
-    ));
-    msg
-}
-
-pub(super) async fn deliver_parent_wakeup(
-    state: AppState,
-    parent_node: Option<String>,
-    parent_session_id: String,
-    child_ref: String,
-    text: String,
-) {
-    let local_node_id = state.hive.as_ref().map(|h| h.mesh_shared.node_id.clone());
-    let remote_target = parent_node.as_deref().map(str::trim).filter(|n| {
-        !n.is_empty() && !n.eq_ignore_ascii_case("local") && local_node_id.as_deref() != Some(*n)
-    });
-
-    if let Some(remote_node) = remote_target {
-        let Some(ref hive) = state.hive else {
-            return;
-        };
-        let payload = serde_json::json!({
-            "text": text,
-            "from_session": child_ref,
-            "hop": 1,
-            "delivery": "queue",
-        });
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let api_path = format!("api/sessions/{parent_session_id}/send");
-            let _ = call_internal_json_on_remote_node(hive, remote_node, "POST", &api_path, &bytes)
-                .await;
-        }
-        return;
-    }
-
-    let eng = state.engine.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        eng.execute_command(ClientCommand::SendPrompt {
-            session_id: parent_session_id,
-            worker_id: None,
-            text,
-            media_ids: Vec::new(),
-            local_media: Vec::new(),
-            delivery: workbench_proto::PromptDelivery::Queue,
-        })
-    })
-    .await;
-}
-
-/// Daemon background watcher implementing reactive parent ownership ("whoever spawns a subagent
-/// owns it"): automatically wakes up the parent session (local or remote Hive node) whenever a
-/// delegated child requests approval or finishes a turn, unless the parent is already synchronously
-/// blocking inside `/wait` / `/delegate` / `/send?wait_s`.
-pub async fn run_delegated_parent_wakeup_loop(state: AppState, stop: Arc<AtomicBool>) {
-    let mut rx = state.engine.subscribe_events();
-    let mut was_busy: HashMap<String, bool> = state
-        .engine
-        .list_sessions()
-        .into_iter()
-        .map(|s| (s.id, s.is_busy))
-        .collect();
-    let mut notified_approvals: HashSet<String> = HashSet::new();
-    let mut last_notified_turn: HashMap<String, (u64, String)> = HashMap::new();
-
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let ev = match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-            Ok(Ok((_, ev))) => ev,
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-            Err(_) => continue,
-        };
-
-        match ev {
-            ServerEvent::Snapshot { snapshot } => {
-                let busy = snapshot.workers.iter().any(|w| w.busy);
-                was_busy.insert(snapshot.session_id.clone(), busy);
-            }
-            ServerEvent::ApprovalResolved { approval_id, .. } => {
-                notified_approvals.remove(&approval_id);
-            }
-            ServerEvent::ApprovalRequested {
-                session_id,
-                approval,
-                ..
-            } => {
-                if notified_approvals.len() > 2048 {
-                    notified_approvals.clear();
-                }
-                if !notified_approvals.insert(approval.approval_id.clone()) {
-                    continue;
-                }
-                let eng = state.engine.clone();
-                let sid = session_id.clone();
-                let Ok(Ok(snap)) =
-                    tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid)).await
-                else {
-                    continue;
-                };
-                if has_active_waiter(&state.active_waiters, &session_id) {
-                    continue;
-                }
-                let Some(parent_sid) = snap
-                    .get("parent_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let parent_node = snap
-                    .get("parent_node")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let title = snap
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(&session_id);
-                let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
-                let child_ref = match (&parent_node, local_node) {
-                    (Some(_), Some(ln)) => format!("{ln}:{session_id}"),
-                    _ => session_id.clone(),
-                };
-                let msg = format_parent_approval_wakeup(&child_ref, title, &approval);
-                let st_send = state.clone();
-                tokio::spawn(async move {
-                    deliver_parent_wakeup(st_send, parent_node, parent_sid, child_ref, msg).await;
-                });
-            }
-            ServerEvent::WorkersUpdated {
-                session_id,
-                workers,
-                ..
-            } => {
-                let now_busy = workers.iter().any(|w| w.busy);
-                let prev_busy = was_busy
-                    .insert(session_id.clone(), now_busy)
-                    .unwrap_or(false);
-                if !(prev_busy && !now_busy) {
-                    continue;
-                }
-                let eng = state.engine.clone();
-                let sid = session_id.clone();
-                let Ok(Ok(snap)) =
-                    tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid)).await
-                else {
-                    continue;
-                };
-                if has_active_waiter(&state.active_waiters, &session_id) {
-                    continue;
-                }
-                if snap
-                    .get("has_pending_approval")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Some(parent_sid) = snap
-                    .get("parent_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let turns = snap
-                    .get("turns")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let summary_str = snap
-                    .get("summary")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                if turns == 0 && summary_str.is_empty() {
-                    // Ignore initial ACP process boot idle transition before any turn ran.
-                    continue;
-                }
-                let dedup_key = (turns, summary_str);
-                if last_notified_turn.get(&session_id) == Some(&dedup_key) {
-                    continue;
-                }
-                if last_notified_turn.len() > 2048 {
-                    last_notified_turn.clear();
-                }
-                last_notified_turn.insert(session_id.clone(), dedup_key);
-                let parent_node = snap
-                    .get("parent_node")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
-                let child_ref = match (&parent_node, local_node) {
-                    (Some(_), Some(ln)) => format!("{ln}:{session_id}"),
-                    _ => session_id.clone(),
-                };
-                let msg = format_parent_completion_wakeup(&child_ref, &snap);
-                let st_send = state.clone();
-                tokio::spawn(async move {
-                    deliver_parent_wakeup(st_send, parent_node, parent_sid, child_ref, msg).await;
-                });
-            }
-            _ => {}
-        }
     }
 }
 

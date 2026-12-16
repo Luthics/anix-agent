@@ -36,7 +36,8 @@ pub use protocol::{
     CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto,
     HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, QueuedPromptSnapshot,
     ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse, WorkerSnapshot, is_active_delegate_activity, is_delegated_session_item,
+    WalTreeResponse, WorkerSnapshot, is_active_delegate_activity, is_active_mcp_tool_activity,
+    is_delegated_session_item, resolve_active_mcp_caller_session_id,
     resolve_delegated_parent_session_id,
 };
 pub use time::{

@@ -451,6 +451,9 @@ pub enum SessionAction {
         /// Cross-session hop depth (auto-enforced max 2 to prevent infinite agent loops).
         #[arg(long = "hop", default_value_t = 0)]
         hop: u8,
+        /// Deliver immediately mid-turn via native lossless steering when the target session is busy (no cancellation).
+        #[arg(long = "steer")]
+        steer: bool,
         /// Message body to deliver.
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
@@ -529,6 +532,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             title,
             from,
             hop,
+            steer,
             message,
         } => run_session_send(
             &web_sock,
@@ -538,6 +542,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             title.as_deref(),
             from.as_deref(),
             hop,
+            steer,
             &message.join(" "),
         ),
         SessionAction::Create {
@@ -799,6 +804,7 @@ fn run_session_send(
     title: Option<&str>,
     from_override: Option<&str>,
     hop: u8,
+    steer: bool,
     message: &str,
 ) -> ExitCode {
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
@@ -829,6 +835,7 @@ fn run_session_send(
         "title": title,
         "notify": notify,
         "hop": hop,
+        "delivery": if steer { "steer" } else { "queue" },
     })
     .to_string();
     let path = format!("{}/api/sessions/{sid}/send", session_api_prefix(node));
