@@ -192,7 +192,8 @@ impl CachedJournalHandle {
         }
         #[cfg(not(unix))]
         {
-            path.exists()
+            let _ = path;
+            false
         }
     }
 }
@@ -219,6 +220,7 @@ fn run_journal_writer_loop(rx: mpsc::Receiver<JournalWriteOp>) {
                     h.file.write_all(line.as_bytes()).is_ok()
                 } else if let Ok(mut h) = CachedJournalHandle::open_append(&path) {
                     let res = h.file.write_all(line.as_bytes()).is_ok();
+                    #[cfg(unix)]
                     if res {
                         handles.insert(path.clone(), h);
                     }

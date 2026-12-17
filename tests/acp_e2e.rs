@@ -2327,7 +2327,13 @@ fn daemon_e2e_journal_inode_compaction_replay_splice_and_agy_yolo_pool_switch() 
         panic!("timed out waiting for idle assistant text `{needle}`; last={last}");
     }
 
-    fn spawn_daemon(bin: &str, home: &Path, ws: &Path, host_sock: &Path) -> ChildGuard {
+    fn spawn_daemon(
+        bin: &str,
+        home: &Path,
+        ws: &Path,
+        host_sock: &Path,
+        fake_anix: &Path,
+    ) -> ChildGuard {
         let data_dir = home.join(".local/share");
         let state_dir = home.join(".local/state");
         let config_dir = home.join(".config");
@@ -2338,6 +2344,8 @@ fn daemon_e2e_journal_inode_compaction_replay_splice_and_agy_yolo_pool_switch() 
                 &ws.display().to_string(),
                 "--socket",
                 &host_sock.display().to_string(),
+                "--anix-bin",
+                &fake_anix.display().to_string(),
             ])
             .env("HOME", home)
             .env("XDG_DATA_HOME", &data_dir)
@@ -2563,8 +2571,14 @@ for raw in sys.stdin:
     let bin = env!("CARGO_BIN_EXE_anix-agent");
     let host_sock = short_root.join("h.sock");
     let web_sock = ThinHostClient::web_socket_path(&host_sock);
+    let fake_anix = short_root.join("fake-anix");
+    fs::write(&fake_anix, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_anix, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
-    let daemon1 = spawn_daemon(bin, &home, &ws, &host_sock);
+    let daemon1 = spawn_daemon(bin, &home, &ws, &host_sock, &fake_anix);
 
     // 1. Create `agy` session and verify `Turbo (No review)` (`bypassPermissions`) is advertised.
     let (st, created) = uds_http_json(
@@ -2778,7 +2792,7 @@ for raw in sys.stdin:
     fs::write(&hist_file, serde_json::to_string(&hist).unwrap()).unwrap();
     fs::write(store_dir.join("load_delay_ms"), "250").unwrap();
 
-    let daemon2 = spawn_daemon(bin, &home, &ws, &host_sock);
+    let daemon2 = spawn_daemon(bin, &home, &ws, &host_sock, &fake_anix);
     // Open cold session (hydrates local timeline.jsonl without the 2 external turns), then
     // IMMEDIATELY submit `"live wakeup 5"` before delayed `session/load` finishes!
     let (st_open, _) = uds_http_json(

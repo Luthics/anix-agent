@@ -182,14 +182,22 @@ fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_ori
     let tmp = std::env::temp_dir().join(format!("ax-orig-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let fake_anix = tmp.join("fake-anix");
-    // Sleep briefly without draining inbox so we can inspect the delivered Maildir envelope on disk.
-    std::fs::write(&fake_anix, "#!/bin/sh\nsleep 5\n").unwrap();
     #[cfg(unix)]
-    {
+    let fake_anix = {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        let p = tmp.join("fake-anix");
+        // Sleep briefly without draining inbox so we can inspect the delivered Maildir envelope on disk.
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = tmp.join("fake-anix.cmd");
+        // Exit cleanly without draining inbox so we can inspect the delivered Maildir envelope on disk.
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
 
     let engine = WorkbenchEngine::start(EngineConfig {
         cwd: tmp.clone(),
