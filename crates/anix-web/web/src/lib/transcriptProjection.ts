@@ -1,5 +1,6 @@
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
 import type { TimelineItem, ToolCategory } from '../types';
+import { extractToolImagePaths } from './toolArgs';
 
 export type ProcessCategory = 'thinking' | ToolCategory;
 
@@ -115,7 +116,11 @@ export function toolCategoryOf(
   item: Extract<TimelineItem, { kind: 'tool_call' }>,
 ): ProcessCategory {
   if (item.waiting) return 'questions';
-  return item.meta?.category ?? 'tools';
+  const cat = item.meta?.category ?? 'tools';
+  if ((cat === 'read' || cat === 'tools') && extractToolImagePaths(item).length > 0) {
+    return 'read_image';
+  }
+  return cat;
 }
 
 export function liveLabelForCategory(cat: ProcessCategory): string {
@@ -135,7 +140,7 @@ export function composeClosedSummary(items: readonly ProcessTimelineItem[]): {
 
   for (const it of items) {
     if (it.kind !== 'tool_call') continue;
-    const cat: ProcessCategory = it.meta?.category ?? 'tools';
+    const cat: ProcessCategory = toolCategoryOf(it);
     if (!seen.has(cat)) {
       seen.add(cat);
       orderedToolCategories.push(cat);

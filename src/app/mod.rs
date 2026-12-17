@@ -1048,6 +1048,7 @@ impl Workbench {
                     .iter()
                     .map(|q| crate::workbench::QueuedPrompt {
                         id: q.id.clone(),
+                        origin: q.origin.clone(),
                         preview: q.text.clone(),
                         display: q.text.clone(),
                         media: Vec::new(),
@@ -1387,6 +1388,7 @@ impl Workbench {
                     TimelineItemKind::UserMessage {
                         worker_id,
                         text,
+                        origin,
                         steering,
                         media,
                     } => {
@@ -1403,11 +1405,7 @@ impl Workbench {
                             return Ok(());
                         }
                         self.commit_ready_stream(terminal)?;
-                        let prefix = if worker_id == "main" {
-                            "❯ ".to_owned()
-                        } else {
-                            format!("❯ [{worker_id}] ")
-                        };
+                        let (prefix, prefix_color) = tui_prompt_prefix(origin.as_ref(), &worker_id);
                         let shown_text = if !media.is_empty() && !text.contains('[') {
                             format!("[{} image(s)] {text}", media.len())
                         } else {
@@ -1417,7 +1415,7 @@ impl Workbench {
                             &shown_text,
                             &prefix,
                             Style::default()
-                                .fg(Color::Cyan)
+                                .fg(prefix_color)
                                 .add_modifier(Modifier::BOLD),
                             Style::default().fg(Color::White),
                             width,
@@ -1432,7 +1430,9 @@ impl Workbench {
                                 st.busy_since = Some(Instant::now());
                             }
                         }
-                        sess.timeline.push_user_message(&worker_id, text, steering);
+                        sess.timeline.push_user_message_with_origin(
+                            &worker_id, text, origin, steering, media,
+                        );
                     }
                     TimelineItemKind::Reasoning {
                         worker_id,
@@ -1956,12 +1956,13 @@ impl Workbench {
         ))];
         for entry in entries {
             match entry {
-                ReplayEntry::User { text } => {
+                ReplayEntry::User { text, origin } => {
+                    let (prefix, prefix_color) = tui_prompt_prefix(origin.as_ref(), "main");
                     lines.extend(wrap_prefixed_lines(
                         &text,
-                        "❯ ",
+                        &prefix,
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(prefix_color)
                             .add_modifier(Modifier::BOLD),
                         Style::default().fg(Color::White),
                         width,
@@ -2862,8 +2863,11 @@ impl Workbench {
             .get_mut(&wid)
             .map(|st| {
                 let _ = st.handle.discard_queued_inbox_prompts();
+                // Strictly restore Human-authored queued drafts so Agent/Subagent messages are
+                // never laundered into the interactive composer on interrupt.
                 std::mem::take(&mut st.queued_prompts)
                     .into_iter()
+                    .filter(|q| q.origin.is_human())
                     .map(|q| q.display)
                     .filter(|s| !s.trim().is_empty())
                     .collect()
@@ -3399,6 +3403,55 @@ fn format_rewind_notice(from_leaf: Option<u64>, to_leaf: u64, forked: bool) -> S
          Re-inspect relevant files (or `git status` / `git diff`) before assuming their state.\n\
          </system_notice>"
     )
+}
+
+fn tui_prompt_prefix(
+    origin: Option<&workbench_proto::PromptOrigin>,
+    worker_id: &str,
+) -> (String, Color) {
+    match origin {
+        Some(workbench_proto::PromptOrigin::Agent {
+            node_id,
+            session_id,
+            ..
+        }) => {
+            let mut label = String::from("↳ Agent");
+            match (node_id.as_deref(), session_id.as_deref()) {
+                (Some(n), Some(s)) => label.push_str(&format!(" · {n}:{s}")),
+                (Some(n), None) => label.push_str(&format!(" · {n}")),
+                (None, Some(s)) => label.push_str(&format!(" · {s}")),
+                (None, None) => {}
+            }
+            label.push_str(": ");
+            (label, Color::Yellow)
+        }
+        Some(workbench_proto::PromptOrigin::Subagent {
+            node_id,
+            session_id,
+            event,
+        }) => {
+            let child_ref = match node_id.as_deref() {
+                Some(n) => format!("{n}:{session_id}"),
+                None => session_id.clone(),
+            };
+            match event {
+                workbench_proto::SubagentEvent::Completed => {
+                    (format!("✓ Subagent · {child_ref}: "), Color::Green)
+                }
+                workbench_proto::SubagentEvent::ApprovalRequired => {
+                    (format!("! Approval · {child_ref}: "), Color::LightRed)
+                }
+            }
+        }
+        None | Some(workbench_proto::PromptOrigin::Human) => {
+            let prefix = if worker_id == "main" {
+                "❯ ".to_owned()
+            } else {
+                format!("❯ [{worker_id}] ")
+            };
+            (prefix, Color::Cyan)
+        }
+    }
 }
 
 #[cfg(test)]

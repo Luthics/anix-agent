@@ -257,7 +257,7 @@ fn platform_enumerate_ipv4() -> Vec<LocalInterface> {
     if let Ok(output) = std::process::Command::new("ipconfig").output()
         && output.status.success()
     {
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = workbench_proto::decode_process_output(&output.stdout);
         let mut current_iface = "net".to_string();
         for line in text.lines() {
             let trimmed = line.trim();

@@ -26,7 +26,9 @@ import {
   X,
 } from 'lucide-react';
 import { fmtBytes, fmtDuration } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
+import { LocaleSection } from './LocaleSection';
 import {
   applyClusterBaselineToNode,
   deleteNodeAgentFile,
@@ -154,6 +156,7 @@ export function SettingsModal({
   onConfigChanged,
   onToast,
 }: SettingsModalProps) {
+  const { t } = useI18n();
   const [targetNodeId, setTargetNodeId] = useState<string | null>(initialNodeId);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [loading, setLoading] = useState(false);
@@ -877,11 +880,11 @@ export function SettingsModal({
         >
           {(
             [
-              ['display', 'Display', Palette],
-              ['providers', 'Providers', KeyRound],
+              ['display', t('settings.tab_display'), Palette],
+              ['providers', t('settings.tab_providers'), KeyRound],
               ['anix', 'Anix Kernel', Cpu],
-              ['agent', 'Agent', SlidersHorizontal],
-              ['cluster', 'Cluster & Hive', Network],
+              ['agent', t('settings.tab_agent'), SlidersHorizontal],
+              ['cluster', t('settings.tab_hive'), Network],
             ] as const
           ).map(([id, label, Icon]) => {
             const active = tab === id;
@@ -932,6 +935,7 @@ export function SettingsModal({
         <div style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
           {tab === 'display' ? (
             <div className="anix-display-settings">
+              <LocaleSection cardStyle={CARD_STYLE} onToast={onToast} />
               {/* Appearance & Typography */}
               <div style={CARD_STYLE}>
                 <div className="anix-disp-card-hdr">
@@ -1286,9 +1290,9 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Compact metrics &amp; usage</span>
+                    <span className="anix-disp-row-label">{t('settings.display_compact_metrics')}</span>
                     <span className="anix-disp-row-desc">
-                      Hide per-message token tags and composer speed/usage pills
+                      {t('settings.display_compact_metrics_desc')}
                     </span>
                   </div>
                   <label className="anix-toggle">
@@ -1303,9 +1307,9 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Show developer views</span>
+                    <span className="anix-disp-row-label">{t('settings.display_dev_views')}</span>
                     <span className="anix-disp-row-desc">
-                      Show WAL DAG Tree, Git Diff, Telemetry buttons, and runtime badges in the header
+                      {t('settings.display_dev_views_desc')}
                     </span>
                   </div>
                   <label className="anix-toggle">
@@ -1320,9 +1324,26 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Expand thinking blocks by default</span>
+                    <span className="anix-disp-row-label">{t('settings.display_track_attention')}</span>
                     <span className="anix-disp-row-desc">
-                      Keep reasoning sections open instead of collapsed
+                      {t('settings.display_track_attention_desc')}
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.trackAttention}
+                      onChange={(e) => onUpdateDisplayPrefs({ trackAttention: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">{t('settings.display_expand_thinking')}</span>
+                    <span className="anix-disp-row-desc">
+                      {t('settings.display_expand_thinking_desc')}
                     </span>
                   </div>
                   <label className="anix-toggle">
@@ -1337,8 +1358,8 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Expand tool calls by default</span>
-                    <span className="anix-disp-row-desc">Show tool command & output automatically</span>
+                    <span className="anix-disp-row-label">{t('settings.display_expand_tools')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.display_expand_tools_desc')}</span>
                   </div>
                   <label className="anix-toggle">
                     <input

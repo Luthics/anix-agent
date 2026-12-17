@@ -42,6 +42,7 @@ import {
   type PaletteCandidate,
 } from '../lib/slash';
 import { isLightNode } from '../lib/lightNode';
+import { useI18n } from '../lib/i18n';
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
@@ -174,6 +175,7 @@ export function Composer({
   onCompact,
   onError,
 }: ComposerProps) {
+  const { t } = useI18n();
   const [text, setText] = useState('');
   const [cursor, setCursor] = useState(0);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
@@ -651,8 +653,9 @@ export function Composer({
   };
 
   const handleInterrupt = () => {
-    if (queuedItems.length > 0) {
-      restoreTextToDraft(queuedItems.map((q) => q.text).join('\n\n'));
+    const humanQueued = queuedItems.filter((q) => q.origin?.kind === 'human');
+    if (humanQueued.length > 0) {
+      restoreTextToDraft(humanQueued.map((q) => q.text).join('\n\n'));
     }
     onInterrupt();
   };
@@ -789,7 +792,7 @@ export function Composer({
   const folderName = useMemo(() => folderBaseName(activeCwd, 'Workspace'), [activeCwd]);
 
   const localGw = gateways.find((g) => g.is_local);
-  const activeDeviceLabel = activeNodeId ? activeNodeId : '此计算机';
+  const activeDeviceLabel = activeNodeId ? activeNodeId : t('common.this_computer');
 
   return (
     <div ref={rootRef} className={`anix-composer-wrap${variant === 'hero' ? ' hero' : ''}`}>
@@ -842,8 +845,8 @@ export function Composer({
               <button
                 type="button"
                 className="anix-plan-dismiss"
-                title="隐藏步骤条"
-                aria-label="Hide plan"
+                title={t('composer.hide_plan')}
+                aria-label={t('composer.hide_plan')}
                 onClick={handleDismissPlan}
               >
                 <X size={13} />
@@ -861,32 +864,51 @@ export function Composer({
             {queuedItems.map((item) => {
               const rowBusy = Boolean(busyQueueIds[item.id] || busyQueueIds['__all__']);
               const menuOpen = openQueueMenuId === item.id;
+              const isHumanItem = item.origin?.kind === 'human';
+              const canSteerItem = Boolean(
+                supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued,
+              );
+              const originKind =
+                item.origin?.kind === 'subagent' && item.origin.event === 'approval_required'
+                  ? 'approval'
+                  : item.origin?.kind === 'agent' || item.origin?.kind === 'subagent'
+                    ? item.origin.kind
+                    : null;
+              const originLabel =
+                originKind === 'agent'
+                  ? t('composer.queue_origin_agent')
+                  : originKind === 'approval'
+                    ? t('composer.queue_origin_approval')
+                    : originKind === 'subagent'
+                      ? t('composer.queue_origin_subagent')
+                      : null;
               return (
                 <div key={item.id} className="anix-queue-row">
                   <QueueItemIcon />
+                  {originLabel && (
+                    <span className={`anix-queue-origin-badge ${originKind}`}>{originLabel}</span>
+                  )}
                   <span className="anix-queue-text" title={item.text}>
                     {item.text}
                   </span>
                   <div className="anix-queue-actions">
-                    {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued ? (
+                    {canSteerItem ? (
                       <button
                         type="button"
                         className="anix-queue-steer-btn"
                         disabled={rowBusy}
                         onClick={() => void handleSteerQueued(item.id)}
-                        title="立即引导到当前轮次（不中断 · ⌥M）"
+                        title={t('composer.steer_now_tip')}
                       >
                         {rowBusy ? (
                           <Loader2 size={12.5} className="anix-spin" />
                         ) : (
                           <CornerDownRight size={13} />
                         )}
-                        <span>引导</span>
+                        <span>{t('composer.steer_now')}</span>
                       </button>
                     ) : (
-                      <span className="anix-queue-hint">
-                        {isAcp ? '下轮执行' : '下步执行'}
-                      </span>
+                      <span className="anix-queue-hint">{isAcp ? t('composer.next_turn') : t('composer.next_step')}</span>
                     )}
                     {onCancelQueued && (
                       <button
@@ -894,55 +916,58 @@ export function Composer({
                         className="anix-queue-icon-btn danger"
                         disabled={rowBusy}
                         onClick={() => void handleDeleteQueued(item.id)}
-                        title="删除"
-                        aria-label="Delete queued message"
+                        title={t('common.delete')}
+                        aria-label={t('common.delete')}
                       >
                         <Trash2 size={13.5} />
                       </button>
                     )}
-                    <div className="anix-popover-anchor">
-                      <button
-                        type="button"
-                        className="anix-queue-icon-btn"
-                        aria-expanded={menuOpen}
-                        onClick={() => {
-                          setOpenMenu(null);
-                          setOpenQueueMenuId((v) => (v === item.id ? null : item.id));
-                        }}
-                        title="更多操作"
-                        aria-label="Queued message actions"
-                      >
-                        <MoreHorizontal size={14} />
-                      </button>
-                      {menuOpen && (
-                        <div className="anix-menu-surface" style={{ minWidth: 168 }}>
-                          <button
-                            type="button"
-                            className="anix-menu-item"
-                            onClick={() => {
-                              setOpenQueueMenuId(null);
-                              void handleEditQueued(item);
-                            }}
-                          >
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                              <Pencil size={13} />
-                              <span>编辑（退回输入框）</span>
-                            </span>
-                          </button>
-                          {supportsNativeSteer && isBusy && !isBootingAcp && onSteerQueued && (
-                            <button
-                              type="button"
-                              className="anix-menu-item"
-                              onClick={() => {
-                                setOpenQueueMenuId(null);
-                                void handleSteerQueued(item.id);
-                              }}
-                            >
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                <CornerDownRight size={13} />
-                                <span>立即引导</span>
-                              </span>
-                              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
+                    {(isHumanItem || canSteerItem) && (
+                      <div className="anix-popover-anchor">
+                        <button
+                          type="button"
+                          className="anix-queue-icon-btn"
+                          aria-expanded={menuOpen}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setOpenQueueMenuId((v) => (v === item.id ? null : item.id));
+                          }}
+                          title={t('common.more_actions')}
+                          aria-label={t('common.more_actions')}
+                        >
+                          <MoreHorizontal size={14} />
+                        </button>
+                        {menuOpen && (
+                          <div className="anix-menu-surface" style={{ minWidth: 168 }}>
+                            {isHumanItem && (
+                              <button
+                                type="button"
+                                className="anix-menu-item"
+                                onClick={() => {
+                                  setOpenQueueMenuId(null);
+                                  void handleEditQueued(item);
+                                }}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                  <Pencil size={13} />
+                                  <span>{t('composer.edit_to_draft')}</span>
+                                </span>
+                              </button>
+                            )}
+                            {canSteerItem && (
+                              <button
+                                type="button"
+                                className="anix-menu-item"
+                                onClick={() => {
+                                  setOpenQueueMenuId(null);
+                                  void handleSteerQueued(item.id);
+                                }}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                  <CornerDownRight size={13} />
+                                  <span>{t('composer.steer_now_long')}</span>
+                                </span>
+                                <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
                                 ⌥M
                               </span>
                             </button>
@@ -958,13 +983,14 @@ export function Composer({
                             >
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                                 <Trash2 size={13} />
-                                <span>删除</span>
+                                <span>{t('common.delete')}</span>
                               </span>
                             </button>
                           )}
+                            </div>
+                          )}
                         </div>
                       )}
-                    </div>
                   </div>
                 </div>
               );
@@ -1004,7 +1030,7 @@ export function Composer({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                   <span className="anix-hive-dot ok" />
-                  <span>此计算机</span>
+                  <span>{t('common.this_computer')}</span>
                   <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>
                     {localGw?.id || host?.hostname || 'local'}
                   </span>
@@ -1071,7 +1097,7 @@ export function Composer({
                     color: 'var(--dsw-alias-label-caption)',
                   }}
                 >
-                  暂无其他已连接设备
+                  {t('composer.no_other_devices')}
                 </div>
               )}
 
@@ -1086,7 +1112,7 @@ export function Composer({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                   <Network size={13} />
-                  <span>打开 Hive 蜂巢拓扑图</span>
+                  <span>{t('composer.open_hive_topology')}</span>
                 </span>
                 <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-caption)' }}>⌘2</span>
               </button>
@@ -1113,7 +1139,7 @@ export function Composer({
           {openMenu === 'folder' && (
             <div className="anix-menu-surface align-left" style={{ minWidth: 290 }}>
               <div className="anix-menu-section-label">
-                Workspace Folder ({activeDeviceLabel})
+                {t('composer.workspace_folder', { device: activeDeviceLabel })}
               </div>
               <form
                 onSubmit={(e) => {
@@ -1209,7 +1235,7 @@ export function Composer({
                   onOpenNewModal();
                 }}
               >
-                <span>Switch Engine / New Session…</span>
+                <span>{t('composer.switch_engine_new')}</span>
               </button>
               <button
                 type="button"
@@ -1416,7 +1442,7 @@ export function Composer({
             <button
               type="button"
               className="anix-circle-add"
-              title="Attach image (or paste / drag-drop)"
+              title={t('composer.attach_image_tip')}
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -1821,8 +1847,8 @@ export function Composer({
                 onClick={handleInterrupt}
                 title={
                   queuedItems.length > 0
-                    ? 'Stop current turn & return queued message to input (SIGINT)'
-                    : 'Stop generation (SIGINT)'
+                    ? t('composer.stop_and_return_queue')
+                    : t('composer.stop_generation')
                 }
               >
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">

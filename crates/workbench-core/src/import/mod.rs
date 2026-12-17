@@ -26,6 +26,7 @@ use anix_proto::wal::{WalConfigSnapshot, WalEvent, WalRole};
 use crate::session::now_rfc3339;
 
 pub use antigravity::{AGY_APP_DATA_DIRS, AntigravityAdapter, find_agy_transcript};
+pub(crate) use antigravity::{AgyDbMeta, load_agy_db_summaries, unwrap_agy_user_request};
 pub use claude::{ClaudeCodeAdapter, find_claude_transcript};
 pub use codex::{CodexAdapter, find_codex_rollout_file, resolve_codex_home};
 pub use dsh::{

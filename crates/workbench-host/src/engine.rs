@@ -14,6 +14,9 @@ use uuid::Uuid;
 use workbench_core::approve::{
     ApprovalResponseWire, ApprovalServer, PendingApproval, PendingElicitation,
 };
+use workbench_core::attention::{
+    AttentionIngestRequest, AttentionIngestResult, AttentionReport, AttentionTracker,
+};
 use workbench_core::config::{AgentConfig, AgentState};
 use workbench_core::import::{
     ImportSource, ImportedRole, discover_all_sessions, find_dsh_session_file, load_external_session,
@@ -26,7 +29,7 @@ use workbench_core::node_config::{
     AgentPrefsUpdateRequest, AgentPrefsView, resolve_anix_config_path,
 };
 use workbench_core::session::{
-    CustomSlashKind, SessionMeta, SessionStore, effective_import_source, format_provider_model,
+    SessionMeta, SessionStore, effective_import_source, format_provider_model,
     inspect_acp_session_telemetry, normalize_cwd_path, now_rfc3339,
     parse_provider_model_spec_with_cache, resolve_anix_acp_bin, resolve_anix_bin,
     save_session_meta,
@@ -49,7 +52,7 @@ use workbench_proto::{
     ApprovalPolicy, ClientCommand, ContextBreakdownDto, CreateSessionRequest,
     CustomSlashCommandDto, DiffResponse, ExternalSessionDto, HostInfo, ServerEvent,
     SessionListItem, SessionSnapshot, SnapshotOptions, TimelineHistoryPage, TimelineItem,
-    TimelineMedia, TimelinePatch, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    TimelinePatch, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
 };
 
 const MAX_EVENT_RING: usize = 2048;
@@ -347,6 +350,10 @@ pub struct WorkbenchEngine {
     list_sessions_sf: Arc<(Mutex<ListSessionsFlight>, Condvar)>,
     /// Stale-while-revalidate + single-flight cache for `/api/usage/stats`.
     usage_cache: Arc<(Mutex<UsageCacheState>, Condvar)>,
+    /// Human attention & reading-time telemetry ledger (`<data_dir>/attention/YYYY-MM.jsonl`).
+    attention: Arc<AttentionTracker>,
+    /// External UI locale pack directory (`<config_dir>/locales/*.json`).
+    locales_dir: PathBuf,
     /// Monotonic generation bumped whenever `HostInfo` changes (model catalog, ACP cache, MRU).
     host_gen: Arc<AtomicU64>,
     /// Monotonic generation bumped on every `ServerEvent::SessionsChanged` for `/api/sessions` ETag.
@@ -520,6 +527,11 @@ impl WorkbenchEngine {
 
         let media_dir = store.runtime_dir.join("web-media");
         std::fs::create_dir_all(&media_dir)?;
+        let attention = Arc::new(AttentionTracker::new(store.data_dir.join("attention")));
+        let locales_dir = agent_config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("locales");
         let acp_mux_pool = Arc::new(anix_acp::mux::AcpMuxPool::new(
             store.runtime_dir.clone(),
             store.cwd.clone(),
@@ -598,6 +610,8 @@ impl WorkbenchEngine {
             meta_io_lock,
             list_sessions_sf: Arc::new((Mutex::new(ListSessionsFlight::default()), Condvar::new())),
             usage_cache: Arc::new((Mutex::new(UsageCacheState::default()), Condvar::new())),
+            attention,
+            locales_dir,
             host_gen: Arc::new(AtomicU64::new(1)),
             sessions_gen: Arc::new(AtomicU64::new(1)),
             models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -921,6 +935,7 @@ impl WorkbenchEngine {
             }
         }
         self.flush_meta_now();
+        self.attention.flush_all();
     }
 
     fn emit(&self, ev: ServerEvent) -> u64 {
@@ -2339,6 +2354,30 @@ impl WorkbenchEngine {
         )
     }
 
+    pub fn ingest_attention(&self, req: AttentionIngestRequest) -> AttentionIngestResult {
+        self.attention.ingest(req)
+    }
+
+    pub fn query_attention_report(
+        &self,
+        node_id: &str,
+        from_unix: Option<i64>,
+        to_unix: Option<i64>,
+        range_days: Option<u32>,
+        max_spans: Option<usize>,
+    ) -> AttentionReport {
+        self.attention
+            .query_report(node_id, from_unix, to_unix, range_days, max_spans)
+    }
+
+    pub fn clear_attention_history(&self) -> io::Result<usize> {
+        self.attention.clear_all()
+    }
+
+    pub fn locales_dir(&self) -> PathBuf {
+        self.locales_dir.clone()
+    }
+
     pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {
         let (home_dir, cwd) = {
             let guard = self.lock_inner();
@@ -2426,21 +2465,50 @@ impl WorkbenchEngine {
         session_id: &str,
         opts: SnapshotOptions,
     ) -> Result<SessionSnapshot, String> {
+        self.open_or_get_session_inner(session_id, opts, true, true)
+    }
+
+    /// Cold-load or inspect a session snapshot without altering host focus or eagerly spawning
+    /// an ACP worker (safe for background status probes and parent pull-watchers).
+    pub fn get_session_snapshot_no_focus(
+        &self,
+        session_id: &str,
+        opts: SnapshotOptions,
+    ) -> Result<SessionSnapshot, String> {
+        self.open_or_get_session_inner(session_id, opts, false, false)
+    }
+
+    /// Ensure a session is loaded into memory without changing host focus, returning its canonical ID.
+    pub fn ensure_session_loaded(&self, session_id: &str) -> Result<String, String> {
+        let snap =
+            self.open_or_get_session_inner(session_id, SnapshotOptions::default(), false, false)?;
+        Ok(snap.session_id)
+    }
+
+    fn open_or_get_session_inner(
+        &self,
+        session_id: &str,
+        opts: SnapshotOptions,
+        focus: bool,
+        spawn_acp: bool,
+    ) -> Result<SessionSnapshot, String> {
         let now = Instant::now();
         // Fast path & cold-load metadata capture under lock (never hold `inner` during disk I/O).
         let (dir, meta, always_allowed, home_dir, native_defaults) = {
             let mut guard = self.lock_inner();
             if guard.host.session(session_id).is_some() {
-                guard.host.focus_session(session_id);
-                guard.host.active_session_mut().touch_access(now);
-                let needs_acp_spawn = guard.host.active_session().meta.acp_profile.is_some()
-                    && guard.host.active_session().acp_replay_pending
-                    && guard
-                        .host
-                        .active_session()
-                        .workers
-                        .get("main")
-                        .is_none_or(|w| !w.handle.alive);
+                if focus {
+                    guard.host.focus_session(session_id);
+                }
+                if let Some(sess) = guard.host.session_mut(session_id) {
+                    sess.touch_access(now);
+                }
+                let needs_acp_spawn = spawn_acp
+                    && guard.host.session(session_id).is_some_and(|s| {
+                        s.meta.acp_profile.is_some()
+                            && s.acp_replay_pending
+                            && s.workers.get("main").is_none_or(|w| !w.handle.alive)
+                    });
                 if needs_acp_spawn
                     && let Err(err) = spawn_main_worker_locked(&mut guard, session_id)
                 {
@@ -2452,7 +2520,11 @@ impl WorkbenchEngine {
                         format!("failed to start ACP worker: {err}"),
                     );
                 }
-                return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+                return Ok(guard
+                    .host
+                    .session(session_id)
+                    .unwrap()
+                    .snapshot_with_options(now, opts));
             }
 
             let Some((dir, meta)) = guard.host.store.find_session(session_id) else {
@@ -2462,9 +2534,17 @@ impl WorkbenchEngine {
             // BEFORE cold-hydrating so an already-open runtime is never duplicated or overwritten.
             if guard.host.session(&meta.id).is_some() {
                 let canonical = meta.id;
-                guard.host.focus_session(&canonical);
-                guard.host.active_session_mut().touch_access(now);
-                return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+                if focus {
+                    guard.host.focus_session(&canonical);
+                }
+                if let Some(sess) = guard.host.session_mut(&canonical) {
+                    sess.touch_access(now);
+                }
+                return Ok(guard
+                    .host
+                    .session(&canonical)
+                    .unwrap()
+                    .snapshot_with_options(now, opts));
             }
             let always_allowed: HashSet<String> = guard
                 .host
@@ -2520,17 +2600,26 @@ impl WorkbenchEngine {
 
         let mut guard = self.lock_inner();
         if guard.host.session(&canonical_id).is_some() {
-            guard.host.focus_session(&canonical_id);
-            guard.host.active_session_mut().touch_access(now);
-            return Ok(guard.host.active_session().snapshot_with_options(now, opts));
+            if focus {
+                guard.host.focus_session(&canonical_id);
+            }
+            if let Some(s) = guard.host.session_mut(&canonical_id) {
+                s.touch_access(now);
+            }
+            return Ok(guard
+                .host
+                .session(&canonical_id)
+                .unwrap()
+                .snapshot_with_options(now, opts));
         }
         sess.timeline.set_journal_sink(guard.journal_tx.clone());
         seed_acp_capabilities_from_cache(&mut sess, &guard.host.models_cache);
-        let id = guard.host.open_session(sess, true);
-        if guard
-            .host
-            .session(&id)
-            .is_some_and(|s| s.meta.acp_profile.is_some() && s.acp_replay_pending)
+        let id = guard.host.open_session(sess, focus);
+        if spawn_acp
+            && guard
+                .host
+                .session(&id)
+                .is_some_and(|s| s.meta.acp_profile.is_some() && s.acp_replay_pending)
             && let Err(err) = spawn_main_worker_locked(&mut guard, &id)
         {
             let s = guard.host.session_mut(&id).unwrap();
@@ -2547,7 +2636,9 @@ impl WorkbenchEngine {
             .unwrap()
             .snapshot_with_options(now, opts);
         drop(guard);
-        self.emit(ServerEvent::SessionsChanged);
+        if focus {
+            self.emit(ServerEvent::SessionsChanged);
+        }
         Ok(snap)
     }
 
@@ -2564,19 +2655,12 @@ impl WorkbenchEngine {
                 return Ok(sess.timeline.history_before(session_id, before_id, opts));
             }
         }
-        let _ = self.open_or_get_session_with_options(
-            session_id,
-            SnapshotOptions {
-                limit_turns: Some(1),
-                limit_items: Some(1),
-                slim: true,
-            },
-        )?;
+        let canonical = self.ensure_session_loaded(session_id)?;
         let guard = self.lock_inner();
-        let Some(sess) = guard.host.session(session_id) else {
+        let Some(sess) = guard.host.session(&canonical) else {
             return Err(format!("session `{session_id}` not found"));
         };
-        Ok(sess.timeline.history_before(session_id, before_id, opts))
+        Ok(sess.timeline.history_before(&canonical, before_id, opts))
     }
 
     /// Fetch the full, un-slimmed [`TimelineItem`] for lazy card expansion (`GET /api/sessions/{id}/items/{item_id}`).
@@ -2594,16 +2678,9 @@ impl WorkbenchEngine {
                     .ok_or_else(|| format!("timeline item `{item_id}` not found"));
             }
         }
-        let _ = self.open_or_get_session_with_options(
-            session_id,
-            SnapshotOptions {
-                limit_turns: Some(1),
-                limit_items: Some(1),
-                slim: true,
-            },
-        )?;
+        let canonical = self.ensure_session_loaded(session_id)?;
         let guard = self.lock_inner();
-        let Some(sess) = guard.host.session(session_id) else {
+        let Some(sess) = guard.host.session(&canonical) else {
             return Err(format!("session `{session_id}` not found"));
         };
         sess.timeline
@@ -3299,6 +3376,14 @@ impl WorkbenchEngine {
     }
 
     pub fn execute_command(&self, cmd: ClientCommand) -> Result<Option<ServerEvent>, String> {
+        self.execute_command_with_origin(cmd, workbench_proto::PromptOrigin::Human)
+    }
+
+    pub fn execute_command_with_origin(
+        &self,
+        cmd: ClientCommand,
+        prompt_origin: workbench_proto::PromptOrigin,
+    ) -> Result<Option<ServerEvent>, String> {
         match cmd {
             ClientCommand::Subscribe {
                 session_id,
@@ -3353,236 +3438,17 @@ impl WorkbenchEngine {
                 local_media,
                 delivery,
             } => {
-                let mut to_emit = Vec::new();
-                {
-                    let mut guard = self.lock_inner();
-                    if guard.host.session(&session_id).is_none() {
-                        drop(guard);
-                        self.open_or_get_session(&session_id)?;
-                        guard = self.lock_inner();
-                    }
-                    guard.host.focus_session(&session_id);
-                    if let Some(sess) = guard.host.session_mut(&session_id)
-                        && sess.meta.read_seq < sess.meta.reply_seq
-                    {
-                        sess.meta.read_seq = sess.meta.reply_seq;
-                        sess.persist_meta_if_materialized();
-                        to_emit.push(ServerEvent::SessionsChanged);
-                    }
-
-                    let mut media: Vec<(String, PathBuf)> = Vec::new();
-                    let mut timeline_media: Vec<TimelineMedia> = Vec::new();
-                    for mid in &media_ids {
-                        if let Some(m) = guard.media_store.get(mid) {
-                            media.push((m.mime.clone(), m.path.clone()));
-                            timeline_media.push(TimelineMedia {
-                                id: mid.clone(),
-                                url: format!("/api/media/{mid}"),
-                                mime: m.mime.clone(),
-                                filename: m.filename.clone(),
-                            });
-                        } else if !mid.is_empty()
-                            && mid.len() <= 64
-                            && mid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-                        {
-                            for (ext, mime) in [
-                                ("png", "image/png"),
-                                ("jpg", "image/jpeg"),
-                                ("webp", "image/webp"),
-                                ("gif", "image/gif"),
-                            ] {
-                                let candidate = guard.media_dir.join(format!("{mid}.{ext}"));
-                                if candidate.is_file() {
-                                    media.push((mime.to_owned(), candidate));
-                                    timeline_media.push(TimelineMedia {
-                                        id: mid.clone(),
-                                        url: format!("/api/media/{mid}"),
-                                        mime: mime.to_owned(),
-                                        filename: format!("{mid}.{ext}"),
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    for (mime, path) in local_media {
-                        if path.is_file() {
-                            media.push((mime, path));
-                        }
-                    }
-
-                    let display = if text.trim().is_empty() && !media.is_empty() {
-                        format!("[{} image(s)]", media.len())
-                    } else {
-                        text.clone()
-                    };
-                    let mut payload_text = if text.trim().is_empty() && !media.is_empty() {
-                        "Please inspect the attached image(s).".to_owned()
-                    } else {
-                        text
-                    };
-
-                    // Expand custom slash commands (`commands/*.md`) and skills (`skills/*/SKILL.md`)
-                    // identically to `anix-agent`.
-                    let mut custom_notice: Option<String> = None;
-                    let trimmed_in = payload_text.trim();
-                    if trimmed_in.starts_with('/') {
-                        let (cmd_tok, rest_args) = match trimmed_in.find(char::is_whitespace) {
-                            Some(idx) => (&trimmed_in[..idx], trimmed_in[idx..].trim()),
-                            None => (trimmed_in, ""),
-                        };
-                        let entries = guard.host.store.discover_custom_slash_entries();
-                        if let Some(entry) = entries
-                            .into_iter()
-                            .find(|e| e.slash_name.eq_ignore_ascii_case(cmd_tok))
-                        {
-                            match entry.kind {
-                                CustomSlashKind::Command(path) => {
-                                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                                        let body = strip_frontmatter(&raw).trim();
-                                        payload_text = if body.contains("$ARGUMENTS") {
-                                            body.replace("$ARGUMENTS", rest_args)
-                                        } else if !rest_args.is_empty() {
-                                            format!("{body}\n\n{rest_args}")
-                                        } else {
-                                            body.to_owned()
-                                        };
-                                        custom_notice = Some(format!(
-                                            "running custom command {} ({})",
-                                            entry.slash_name, entry.source_tag
-                                        ));
-                                    }
-                                }
-                                CustomSlashKind::Skill(skill_md) => {
-                                    payload_text = if rest_args.is_empty() {
-                                        format!(
-                                            "Read and follow the skill instructions at `{}`.",
-                                            skill_md.display()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Read and follow the skill instructions at `{}` for this task:\n\n{rest_args}",
-                                            skill_md.display()
-                                        )
-                                    };
-                                    custom_notice = Some(format!(
-                                        "invoking skill {} ({})",
-                                        entry.slash_name,
-                                        skill_md.display()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    let wid = worker_id.unwrap_or_else(|| {
-                        guard
-                            .host
-                            .session(&session_id)
-                            .map(|s| s.focused_worker.clone())
-                            .unwrap_or_else(|| "main".into())
-                    });
-
-                    let was_persisted =
-                        guard.host.session(&session_id).is_some_and(|s| s.persisted);
-                    let mut title_updated = false;
-                    {
-                        let sess = guard.host.session_mut(&session_id).unwrap();
-                        if sess.meta.title == "New session" {
-                            sess.meta.title = truncate_line(&display, 48);
-                            sess.meta.updated_at = now_rfc3339();
-                            sess.persist_meta_if_materialized();
-                            title_updated = true;
-                        } else if let Some(ref prof) = sess.meta.acp_profile
-                            && sess.meta.title == format!("[acp:{prof}] New session")
-                        {
-                            sess.meta.title =
-                                format!("[acp:{prof}] {}", truncate_line(&display, 42));
-                            sess.meta.updated_at = now_rfc3339();
-                            sess.persist_meta_if_materialized();
-                            title_updated = true;
-                        }
-                    }
-
-                    if wid == "main" {
-                        ensure_main_worker_ready_locked(&mut guard, &session_id)
-                            .map_err(|e| e.to_string())?;
-                    }
-
-                    let sess = guard.host.session_mut(&session_id).unwrap();
-                    let payload = if let Some(notice) = sess.pending_rewind_notice.take() {
-                        format!("{notice}\n\n{payload_text}")
-                    } else {
-                        payload_text
-                    };
-
-                    let effective_delivery = if sess.capabilities.supports_native_steer {
-                        delivery
-                    } else {
-                        workbench_proto::PromptDelivery::Queue
-                    };
-                    let Some(st) = sess.workers.get_mut(&wid) else {
-                        return Err(format!("worker `{wid}` is not running"));
-                    };
-                    let defer_into_queue =
-                        st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
-                    st.awaiting_user_cycle = true;
-                    if st.busy_since.is_none() {
-                        st.busy_since = Some(Instant::now());
-                    }
-                    let msg_id = st
-                        .handle
-                        .send_prompt_with_delivery_and_media(
-                            &payload,
-                            "user",
-                            &media,
-                            effective_delivery,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if defer_into_queue {
-                        st.queued_prompts
-                            .push(workbench_core::workbench::QueuedPrompt {
-                                id: msg_id,
-                                preview: truncate_line(&display, 80),
-                                display,
-                                media: timeline_media,
-                                custom_notice,
-                            });
-                    } else {
-                        let mut send_patches = sess.timeline.finalize_streams(&wid);
-                        if let Some(notice) = custom_notice {
-                            send_patches.push(sess.timeline.push_notice(
-                                NoticeSeverity::Info,
-                                Some(&wid),
-                                notice,
-                            ));
-                        }
-                        send_patches.push(sess.timeline.push_user_message_with_media(
-                            &wid,
-                            display,
-                            false,
-                            timeline_media,
-                        ));
-                        to_emit.push(ServerEvent::TimelinePatches {
-                            session_id: session_id.clone(),
-                            patches: send_patches,
-                        });
-                    }
-                    to_emit.push(ServerEvent::WorkersUpdated {
-                        session_id: session_id.clone(),
-                        focused_worker: sess.focused_worker.clone(),
-                        policy: sess.approvals.policy,
-                        capabilities: sess.capabilities.clone(),
-                        acp_replay_pending: sess.acp_replay_pending,
-                        workers: sess.workers_snapshot(Instant::now()),
-                    });
-                    if title_updated || !was_persisted {
-                        to_emit.push(ServerEvent::SessionsChanged);
-                    }
-                }
-                for ev in to_emit {
-                    self.emit(ev);
-                }
+                self.submit_prompt(
+                    PromptSubmission {
+                        session_id,
+                        worker_id,
+                        text,
+                        media_ids,
+                        local_media,
+                        delivery,
+                    },
+                    prompt_origin,
+                )?;
                 Ok(None)
             }
             ClientCommand::SteerQueued {
@@ -3608,9 +3474,31 @@ impl WorkbenchEngine {
                         return Err(format!("worker `{wid}` is not running"));
                     };
                     if st.handle.alive && st.handle.busy && !st.queued_prompts.is_empty() {
-                        st.handle
-                            .send_steer_queued(message_id.as_deref())
-                            .map_err(|e| e.to_string())?;
+                        if let Some(ref mid) = message_id {
+                            st.handle
+                                .send_steer_queued(Some(mid.as_str()))
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            // Bulk Alt+M steer: prioritize queued human prompts when present in a
+                            // mixed queue; otherwise promote all queued items.
+                            let human_ids: Vec<String> = st
+                                .queued_prompts
+                                .iter()
+                                .filter(|q| q.origin.is_human())
+                                .map(|q| q.id.clone())
+                                .collect();
+                            if human_ids.is_empty() || human_ids.len() == st.queued_prompts.len() {
+                                st.handle
+                                    .send_steer_queued(None)
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                for mid in human_ids {
+                                    st.handle
+                                        .send_steer_queued(Some(&mid))
+                                        .map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id: session_id.clone(),
                             focused_worker: sess.focused_worker.clone(),
@@ -4727,7 +4615,6 @@ fn spawn_tagged_worker(
 }
 
 fn ensure_main_worker_ready_locked(guard: &mut EngineInner, session_id: &str) -> io::Result<()> {
-    guard.host.focus_session(session_id);
     if !guard.host.session(session_id).unwrap().persisted {
         let (dir, meta) = {
             let s = guard.host.session(session_id).unwrap();
@@ -4823,7 +4710,6 @@ fn event_matches_session(ev: &ServerEvent, session_id: &str) -> bool {
 }
 
 fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Result<()> {
-    guard.host.focus_session(session_id);
     if let Some(mut old) = guard
         .host
         .session_mut(session_id)
@@ -4866,7 +4752,8 @@ fn spawn_main_worker_locked(guard: &mut EngineInner, session_id: &str) -> io::Re
             effort,
         )
     };
-    let spec = guard.host.build_active_worker_spec(
+    let spec = guard.host.build_worker_spec_for_session(
+        session_id,
         "main".into(),
         agent_path,
         active_wal,
@@ -4934,7 +4821,6 @@ fn respawn_worker_locked(
     new_model: Option<Option<String>>,
     new_effort: Option<Option<String>>,
 ) -> io::Result<()> {
-    guard.host.focus_session(session_id);
     let keep_plan = new_wal.is_none() && new_leaf.is_none();
     let Some(mut old) = guard
         .host
@@ -4962,7 +4848,7 @@ fn respawn_worker_locked(
             }
             sess.meta.updated_at = now_rfc3339();
             sess.persist_meta_if_materialized();
-            guard.host.refresh_active_draft_defaults();
+            guard.host.refresh_session_draft_defaults(session_id);
         }
         return Ok(());
     };
@@ -5154,10 +5040,6 @@ fn detect_hostname() -> String {
     workbench_core::platform::detect_hostname()
 }
 
-fn strip_frontmatter(raw: &str) -> &str {
-    workbench_proto::strip_frontmatter(raw)
-}
-
 fn scan_workspace_files(cwd: &Path) -> Vec<String> {
     workbench_proto::scan_workspace_files(cwd)
 }
@@ -5235,6 +5117,10 @@ mod journal_writer_tests {
 #[path = "engine/delegation.rs"]
 mod delegation;
 mod hydration;
+#[path = "engine/prompt.rs"]
+mod prompt;
+
+pub use prompt::PromptSubmission;
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]

@@ -43,6 +43,7 @@ pub struct WalGraph {
 pub enum ReplayEntry {
     User {
         text: String,
+        origin: Option<workbench_proto::PromptOrigin>,
     },
     Thought {
         text: String,
@@ -949,15 +950,21 @@ pub fn load_recent_replay(
                 ..
             } => match role {
                 WalRole::User => {
-                    let clean = unwrap_maildir_input(text.as_deref().unwrap_or(""));
-                    let t = clean.trim();
-                    if !t.is_empty() {
-                        if is_internal_checkpoint_text(t) {
-                            entries.push(ReplayEntry::Compact {
-                                summary: "Context compacted".into(),
-                            });
-                        } else {
-                            entries.push(ReplayEntry::User { text: t.to_owned() });
+                    let parsed_inputs =
+                        unwrap_maildir_inputs_with_origin(text.as_deref().unwrap_or(""));
+                    for (origin, clean) in parsed_inputs {
+                        let t = clean.trim();
+                        if !t.is_empty() {
+                            if is_internal_checkpoint_text(t) {
+                                entries.push(ReplayEntry::Compact {
+                                    summary: "Context compacted".into(),
+                                });
+                            } else {
+                                entries.push(ReplayEntry::User {
+                                    text: t.to_owned(),
+                                    origin,
+                                });
+                            }
                         }
                     }
                 }
@@ -1416,12 +1423,21 @@ fn short_ts(ts: &str) -> String {
     }
 }
 
-/// Strip `<input ...>...</input>` Maildir envelope wrappers so UI views (`/rewind`, `/tree`,
-/// `/resume` replay) display clean user prompt text.
-pub fn unwrap_maildir_input(raw: &str) -> String {
+/// Parse `<input ...>...</input>` Maildir envelope wrappers into individual `(origin, clean_text)`
+/// entries so multi-message batches preserve per-message provenance and model-framed wrappers
+/// normalize back to their original display text.
+pub fn unwrap_maildir_inputs_with_origin(
+    raw: &str,
+) -> Vec<(Option<workbench_proto::PromptOrigin>, String)> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
     if !trimmed.starts_with("<input ") || !trimmed.ends_with("</input>") {
-        return trimmed.to_owned();
+        if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(trimmed) {
+            return vec![(Some(framed_origin), clean)];
+        }
+        return vec![(None, trimmed.to_owned())];
     }
     let mut parts = Vec::new();
     let mut rest = trimmed;
@@ -1430,20 +1446,50 @@ pub fn unwrap_maildir_input(raw: &str) -> String {
         let Some(gt) = after_start.find('>') else {
             break;
         };
+        let attrs = &after_start["<input ".len()..gt];
+        let attr_origin = extract_xml_attr(attrs, "from")
+            .and_then(workbench_proto::PromptOrigin::from_maildir_from);
         let body_and_tail = &after_start[gt + 1..];
         let Some(close) = body_and_tail.find("</input>") else {
             break;
         };
         let inner = body_and_tail[..close].trim();
         if !inner.is_empty() {
-            parts.push(inner);
+            if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(inner) {
+                parts.push((attr_origin.or(Some(framed_origin)), clean));
+            } else {
+                parts.push((attr_origin, inner.to_owned()));
+            }
         }
         rest = &body_and_tail[close + "</input>".len()..];
     }
     if parts.is_empty() {
-        trimmed.to_owned()
+        vec![(None, trimmed.to_owned())]
     } else {
-        parts.join("\n\n")
+        parts
+    }
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = attrs.find(&needle)? + needle.len();
+    let rest = &attrs[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Strip `<input ...>...</input>` Maildir envelope wrappers so UI views (`/rewind`, `/tree`,
+/// `/resume` replay) display clean user prompt text.
+pub fn unwrap_maildir_input(raw: &str) -> String {
+    let parts = unwrap_maildir_inputs_with_origin(raw);
+    if parts.is_empty() {
+        raw.trim().to_owned()
+    } else {
+        parts
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 
@@ -1565,7 +1611,8 @@ mod tests {
         assert_eq!(
             replay[0],
             ReplayEntry::User {
-                text: "first".into()
+                text: "first".into(),
+                origin: None,
             }
         );
         assert_eq!(
@@ -1590,6 +1637,26 @@ mod tests {
             unwrap_maildir_input("<input source=\"a.msg\" from=\"user\">\nhello world\n</input>"),
             "hello world"
         );
+        let agent_origin = workbench_proto::PromptOrigin::Agent {
+            node_id: Some("worker-1".into()),
+            session_id: Some("s-caller".into()),
+            hop: 1,
+        };
+        let batch = format!(
+            "<input source=\"1.msg\" from=\"user\">\nhuman msg\n</input>\n\n<input source=\"2.msg\" from=\"{}\">\n{}\n</input>",
+            agent_origin.to_maildir_from(),
+            workbench_proto::format_model_prompt(&agent_origin, "agent msg"),
+        );
+        let parsed_batch = unwrap_maildir_inputs_with_origin(&batch);
+        assert_eq!(parsed_batch.len(), 2);
+        assert_eq!(
+            parsed_batch[0],
+            (
+                Some(workbench_proto::PromptOrigin::Human),
+                "human msg".into()
+            )
+        );
+        assert_eq!(parsed_batch[1], (Some(agent_origin), "agent msg".into()));
 
         let exported = export_wal_to_markdown(
             &tmp,

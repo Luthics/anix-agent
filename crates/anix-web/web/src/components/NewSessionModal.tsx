@@ -8,6 +8,7 @@ import {
   type KnownAcpProfileId,
 } from '../lib/acpProfiles';
 import { fmtRelativeTime, shortPath } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import type {
   ApprovalPolicy,
   CreateSessionRequest,
@@ -46,6 +47,7 @@ export function NewSessionModal({
   onClose,
   onCreate,
 }: NewSessionModalProps) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<ModalTab>(initialTab);
   const [engine, setEngine] = useState<EngineChoice>('native');
   const [policy, setPolicy] = useState<PolicyChoice>('default');
@@ -177,9 +179,9 @@ export function NewSessionModal({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="anix-modal" role="dialog" aria-modal="true" aria-label="New Session">
+      <div className="anix-modal" role="dialog" aria-modal="true" aria-label={t('new_session.title')}>
         <div className="anix-modal-header">
-          <h2 className="anix-modal-title">New Session</h2>
+          <h2 className="anix-modal-title">{t('new_session.title')}</h2>
           <button type="button" className="anix-icon-btn" onClick={onClose} disabled={submitting}>
             <X size={16} />
           </button>
@@ -191,7 +193,7 @@ export function NewSessionModal({
             className={`anix-modal-tab${tab === 'new' ? ' active' : ''}`}
             onClick={() => setTab('new')}
           >
-            Create
+            {t('new_session.tab_create')}
           </button>
           <button
             type="button"
@@ -199,10 +201,10 @@ export function NewSessionModal({
             onClick={() => setTab('external')}
             disabled={host ? !host.acp_available : false}
             title={
-              host && !host.acp_available ? 'ACP bridge unavailable on host' : undefined
+              host && !host.acp_available ? t('new_session.acp_unavailable') : undefined
             }
           >
-            Load External (ACP)
+            {t('new_session.tab_external')}
           </button>
         </div>
 
@@ -214,7 +216,7 @@ export function NewSessionModal({
           {tab === 'new' ? (
             <>
               <div>
-                <label className="anix-field-label">Engine</label>
+                <label className="anix-field-label">{t('new_session.engine')}</label>
                 <div className="anix-engine-grid">
                   {ENGINES.map((eng) => {
                     const disabled = Boolean(eng.acp && host && !host.acp_available);
@@ -245,7 +247,7 @@ export function NewSessionModal({
               </div>
 
               <div>
-                <label className="anix-field-label">Model (optional)</label>
+                <label className="anix-field-label">{t('new_session.model_optional')}</label>
                 {engineModelChoices.length > 0 && !customModelMode ? (
                   <select
                     className="anix-modal-input"
@@ -260,13 +262,13 @@ export function NewSessionModal({
                       }
                     }}
                   >
-                    <option value="">Default (auto)</option>
+                    <option value="">{t('new_session.model_auto')}</option>
                     {engineModelChoices.map((opt) => (
                       <option key={opt.id} value={opt.id}>
                         {opt.label}
                       </option>
                     ))}
-                    <option value="__custom__">Custom model ID…</option>
+                    <option value="__custom__">{t('new_session.model_custom')}</option>
                   </select>
                 ) : (
                   <div style={{ display: 'flex', gap: 6 }}>
@@ -300,7 +302,7 @@ export function NewSessionModal({
               </div>
 
               <div>
-                <label className="anix-field-label">Workspace Directory</label>
+                <label className="anix-field-label">{t('new_session.workspace_dir')}</label>
                 <input
                   type="text"
                   className="anix-modal-input"
@@ -313,7 +315,7 @@ export function NewSessionModal({
 
               {engine !== 'native' && (
                 <div>
-                  <label className="anix-field-label">Resume ACP Session ID (optional)</label>
+                  <label className="anix-field-label">{t('new_session.resume_acp_id')}</label>
                   <input
                     type="text"
                     className="anix-modal-input"

@@ -41,6 +41,8 @@ export interface DisplayPrefs {
   expandThinkingByDefault: boolean;
   /** Expand tool execution cards by default (used in Detailed mode and expanded groups). */
   expandToolsByDefault: boolean;
+  /** Record local WebUI reading & attention spans (desktop + mobile/PWA) for Usage -> Attention. */
+  trackAttention: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
@@ -60,6 +62,7 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   showDevControls: true,
   expandThinkingByDefault: false,
   expandToolsByDefault: false,
+  trackAttention: true,
 };
 
 export const COMPACT_MODE_PATCH: Partial<DisplayPrefs> = {
@@ -191,6 +194,10 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
           : DEFAULT_DISPLAY_PREFS.showDevControls,
       expandThinkingByDefault,
       expandToolsByDefault,
+      trackAttention:
+        typeof parsed.trackAttention === 'boolean'
+          ? parsed.trackAttention
+          : DEFAULT_DISPLAY_PREFS.trackAttention,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;

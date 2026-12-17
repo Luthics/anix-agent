@@ -371,15 +371,15 @@ fn infer_agy_root(path: &Path) -> Option<&Path> {
     }
 }
 
-#[derive(Debug, Default)]
-struct AgyDbMeta {
-    title: Option<String>,
-    cwd: Option<String>,
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AgyDbMeta {
+    pub(crate) title: Option<String>,
+    pub(crate) cwd: Option<String>,
 }
 
 /// Bulk-load Antigravity conversation titles & workspace URIs from `conversation_summaries.db`
 /// in a single fast read-only `sqlite3 -json` invocation (gracefully skipped if `sqlite3` is absent).
-fn load_agy_db_summaries(db_path: &Path) -> HashMap<String, AgyDbMeta> {
+pub(crate) fn load_agy_db_summaries(db_path: &Path) -> HashMap<String, AgyDbMeta> {
     let mut out = HashMap::new();
     if !db_path.is_file() {
         return out;
@@ -609,7 +609,7 @@ fn scan_agy_file(path: &Path) -> Option<CachedTranscriptScan> {
     })
 }
 
-fn unwrap_agy_user_request(raw: &str) -> String {
+pub(crate) fn unwrap_agy_user_request(raw: &str) -> String {
     if let Some(start) = raw.find("<USER_REQUEST>") {
         let after = &raw[start + "<USER_REQUEST>".len()..];
         let body = match after.find("</USER_REQUEST>") {

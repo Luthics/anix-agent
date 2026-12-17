@@ -1756,6 +1756,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 tokio::spawn(async move {
                     crate::server::run_cluster_config_autosync_loop(sync_state, sync_stop).await;
                 });
+                let pull_state = internal_state.clone();
+                let pull_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_remote_subagent_pull_loop(pull_state, pull_stop).await;
+                });
             }
             let internal_app = build_router(internal_state);
             let _ = serve_with_bounded_shutdown(
@@ -2052,6 +2057,11 @@ fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
                     .unwrap_or_default();
                 println!("◈ restarted anix-agent daemon via {mode}{pid_str}");
                 return ExitCode::SUCCESS;
+            }
+            Err(err)
+                if info.backend == "systemd --user" && service::is_systemd_user_bus_error(&err) =>
+            {
+                eprintln!("warning: {err}; falling back to detached `anix-agent daemon`");
             }
             Err(err) => {
                 eprintln!("anix-agent daemon restart: {err}");

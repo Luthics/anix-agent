@@ -1,4 +1,7 @@
 import type {
+  AttentionIngestRequestDto,
+  AttentionIngestResultDto,
+  AttentionReportDto,
   ContextBreakdownDto,
   CreateSessionRequest,
   DiffResponse,
@@ -8,6 +11,9 @@ import type {
   HiveSendResponse,
   HiveStatusResponse,
   HostInfo,
+  LocaleListResponseDto,
+  LocalePackDto,
+  LocaleSummaryDto,
   NodeUsageStatsDto,
   SessionListItem,
   SessionSnapshot,
@@ -1283,4 +1289,99 @@ export function fetchNodeUsageStats(
   const qs = params.toString();
   const url = `${nodePrefix(nodeId)}/api/usage/stats${qs ? `?${qs}` : ''}`;
   return requestJson<NodeUsageStatsDto>(url, { timeoutMs: 25_000 });
+}
+
+export async function postAttentionPulse(
+  req: AttentionIngestRequestDto,
+  options?: { keepalive?: boolean },
+): Promise<AttentionIngestResultDto | null> {
+  const body = JSON.stringify(req);
+  if (options?.keepalive) {
+    try {
+      const res = await fetch('/api/attention/pulse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        credentials: 'same-origin',
+        keepalive: true,
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as AttentionIngestResultDto;
+    } catch {
+      return null;
+    }
+  }
+  return requestJson<AttentionIngestResultDto>('/api/attention/pulse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+    timeoutMs: 8_000,
+  });
+}
+
+export function fetchNodeAttentionReport(
+  nodeId: string | null,
+  options?: { rangeDays?: number; fromUnix?: number; toUnix?: number; limit?: number },
+): Promise<AttentionReportDto> {
+  const params = new URLSearchParams();
+  if (options?.rangeDays !== undefined) {
+    params.set('range_days', String(options.rangeDays));
+  }
+  if (options?.fromUnix !== undefined) {
+    params.set('from', String(Math.floor(options.fromUnix)));
+  }
+  if (options?.toUnix !== undefined) {
+    params.set('to', String(Math.floor(options.toUnix)));
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(Math.max(0, Math.floor(options.limit))));
+  }
+  const qs = params.toString();
+  const url = `${nodePrefix(nodeId)}/api/attention/spans${qs ? `?${qs}` : ''}`;
+  return requestJson<AttentionReportDto>(url, { timeoutMs: 15_000 });
+}
+
+export function clearNodeAttentionHistory(
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; removed_files: number }> {
+  return requestJson<{ ok: boolean; removed_files: number }>(
+    `${nodePrefix(nodeId)}/api/attention/spans`,
+    { method: 'DELETE', timeoutMs: 10_000 },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// External JSON Locale Packs (`/api/locales` — always served by local WebUI host)
+// ---------------------------------------------------------------------------
+
+export function fetchLocales(): Promise<LocaleListResponseDto> {
+  return requestJson<LocaleListResponseDto>('/api/locales', { timeoutMs: 8_000 });
+}
+
+export function fetchLocalePack(code: string): Promise<LocalePackDto> {
+  return requestJson<LocalePackDto>(`/api/locales/${encodeURIComponent(code)}`, {
+    timeoutMs: 8_000,
+  });
+}
+
+export function uploadLocalePack(
+  code: string,
+  pack: LocalePackDto,
+): Promise<{ ok: boolean; locale: LocaleSummaryDto }> {
+  return requestJson<{ ok: boolean; locale: LocaleSummaryDto }>(
+    `/api/locales/${encodeURIComponent(code)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pack),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function deleteLocalePack(code: string): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson<{ ok: boolean; removed: boolean }>(
+    `/api/locales/${encodeURIComponent(code)}`,
+    { method: 'DELETE', timeoutMs: 8_000 },
+  );
 }

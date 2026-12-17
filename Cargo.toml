@@ -17,7 +17,7 @@ members = [
 default-members = ["."]
 
 [workspace.package]
-version = "0.0.19"
+version = "0.0.20"
 
 [package]
 name = "anix-agent"
@@ -84,8 +84,7 @@ dbg_macro = "deny"
 lto = true
 codegen-units = 1
 strip = "symbols"
-# CRL cleanup hooks must be isolated with catch_unwind in production.
-panic = "unwind"
+panic = "abort"
 opt-level = "z"
 
 # Optimize pure-Rust post-quantum & AEAD hot paths for speed while keeping overall binary compact.

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use workbench_proto::{ApprovalPolicy, ServerEvent};
+use workbench_proto::{ApprovalPolicy, RemoteChildRef, ServerEvent, SnapshotOptions};
 
 use super::WorkbenchEngine;
 
@@ -73,10 +73,20 @@ impl WorkbenchEngine {
     }
 
     /// Return a structured delegation status snapshot for a managed Workbench session
-    /// (used by MCP `delegate` / `send` / `wait` / `cancel` and `anix-agent session wait`).
+    /// without stealing host focus or eagerly spawning an ACP worker
+    /// (used by MCP `delegate` / `send` / `wait` / `cancel`, `anix-agent session wait`,
+    /// and parent pull-watchers).
     pub fn session_delegation_status(&self, session_id: &str) -> Result<serde_json::Value, String> {
         let now = Instant::now();
-        let snap = self.open_or_get_session(session_id)?;
+        let snap = self.get_session_snapshot_no_focus(session_id, SnapshotOptions::default())?;
+        let (completion_seq, reply_seq) = {
+            let guard = self.lock_inner();
+            guard
+                .host
+                .session(&snap.session_id)
+                .map(|s| (s.meta.completion_seq, s.meta.reply_seq))
+                .unwrap_or((0, 0))
+        };
         let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
         let is_busy = main_w.is_some_and(|w| w.busy);
         let queued_count = main_w.map(|w| w.queued_prompts.len()).unwrap_or(0);
@@ -158,6 +168,8 @@ impl WorkbenchEngine {
             "summary": summary,
             "summary_id": summary_id,
             "last_exit_code": last_exit,
+            "completion_seq": completion_seq,
+            "reply_seq": reply_seq,
             "diffstat": diffstat,
             "has_pending_approval": !snap.pending_approvals.is_empty(),
             "pending_approvals": snap.pending_approvals,
@@ -193,5 +205,253 @@ impl WorkbenchEngine {
             queued_count,
             turns,
         ))
+    }
+
+    /// Persist a parent-side ownership record for a remote delegated subagent so the parent's
+    /// pull-watcher can observe approvals and completions via `Admin -> Worker` `GET /status`
+    /// without granting the worker any reverse write permission.
+    pub fn register_remote_child(
+        &self,
+        parent_session_id: &str,
+        node_id: &str,
+        child_session_id: &str,
+        initial_completion_seq: u64,
+        active: bool,
+    ) -> Result<(), String> {
+        let node = node_id.trim();
+        let child = child_session_id.trim();
+        if node.is_empty() || child.is_empty() {
+            return Err("node_id and child_session_id must not be empty".to_owned());
+        }
+        let mut guard = self.lock_inner();
+        let update_vec = |children: &mut Vec<RemoteChildRef>| {
+            if let Some(existing) = children
+                .iter_mut()
+                .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+            {
+                existing.last_completion_seq =
+                    existing.last_completion_seq.max(initial_completion_seq);
+                existing.active = active;
+            } else {
+                children.push(RemoteChildRef {
+                    node_id: node.to_owned(),
+                    session_id: child.to_owned(),
+                    last_completion_seq: initial_completion_seq,
+                    last_approval_id: None,
+                    active,
+                });
+            }
+        };
+        if let Some(sess) = guard.host.session_mut(parent_session_id) {
+            update_vec(&mut sess.meta.remote_children);
+            if sess.persisted {
+                self.persist_meta_sync(&sess.session_dir, &sess.meta);
+            }
+            return Ok(());
+        }
+        if let Some((dir, mut meta)) = guard.host.store.find_session(parent_session_id) {
+            update_vec(&mut meta.remote_children);
+            workbench_core::session::save_session_meta(&dir, &meta).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Err(format!("parent session `{parent_session_id}` not found"))
+    }
+
+    /// Re-arm active watching for a registered remote child (called after the parent sends a
+    /// follow-up prompt or resolves an approval on that remote child).
+    pub fn reactivate_remote_child(&self, node_id: &str, child_session_id: &str) {
+        let node = node_id.trim();
+        let child = child_session_id.trim();
+        if node.is_empty() || child.is_empty() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        let mut updated_open = false;
+        for (_, sess) in guard.host.sessions_iter_mut() {
+            if let Some(rc) = sess
+                .meta
+                .remote_children
+                .iter_mut()
+                .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+            {
+                rc.active = true;
+                rc.last_approval_id = None;
+                updated_open = true;
+                if sess.persisted {
+                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                }
+            }
+        }
+        if !updated_open {
+            for summary in guard.host.store.list_sessions() {
+                let mut meta = summary.meta;
+                if let Some(rc) = meta
+                    .remote_children
+                    .iter_mut()
+                    .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+                {
+                    rc.active = true;
+                    rc.last_approval_id = None;
+                    let _ = workbench_core::session::save_session_meta(&summary.session_dir, &meta);
+                }
+            }
+        }
+    }
+
+    /// Advance persisted parent-side consumption progress for a remote child AFTER a completion
+    /// or approval wakeup (or synchronous `/delegate`/`/send`/`/wait`) has been confirmed delivered.
+    pub fn advance_remote_child_progress(
+        &self,
+        parent_session_id: &str,
+        node_id: &str,
+        child_session_id: &str,
+        completion_seq: Option<u64>,
+        approval_id: Option<Option<String>>,
+        active: Option<bool>,
+    ) {
+        let node = node_id.trim();
+        let child = child_session_id.trim();
+        let mut guard = self.lock_inner();
+        let apply = |children: &mut Vec<RemoteChildRef>| -> bool {
+            let Some(rc) = children
+                .iter_mut()
+                .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+            else {
+                return false;
+            };
+            if let Some(seq) = completion_seq {
+                rc.last_completion_seq = rc.last_completion_seq.max(seq);
+            }
+            if let Some(apr) = approval_id.clone() {
+                rc.last_approval_id = apr;
+            }
+            if let Some(act) = active {
+                rc.active = act;
+            }
+            true
+        };
+        if let Some(sess) = guard.host.session_mut(parent_session_id) {
+            if apply(&mut sess.meta.remote_children) && sess.persisted {
+                self.persist_meta_sync(&sess.session_dir, &sess.meta);
+            }
+            return;
+        }
+        if let Some((dir, mut meta)) = guard.host.store.find_session(parent_session_id)
+            && apply(&mut meta.remote_children)
+        {
+            let _ = workbench_core::session::save_session_meta(&dir, &meta);
+        }
+    }
+
+    /// Advance consumption progress by `(node_id, child_session_id)` across whichever parent owns
+    /// that remote child (used when synchronous `/send?wait_s` or `/wait` already returned the
+    /// completed snapshot directly to the caller).
+    pub fn mark_remote_child_consumed(
+        &self,
+        node_id: &str,
+        child_session_id: &str,
+        completion_seq: u64,
+        active: bool,
+    ) {
+        let node = node_id.trim();
+        let child = child_session_id.trim();
+        if node.is_empty() || child.is_empty() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        let mut matched_open = false;
+        for (_, sess) in guard.host.sessions_iter_mut() {
+            if let Some(rc) = sess
+                .meta
+                .remote_children
+                .iter_mut()
+                .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+            {
+                rc.last_completion_seq = rc.last_completion_seq.max(completion_seq);
+                rc.active = active;
+                matched_open = true;
+                if sess.persisted {
+                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                }
+            }
+        }
+        if !matched_open {
+            for summary in guard.host.store.list_sessions() {
+                let mut meta = summary.meta;
+                if let Some(rc) = meta
+                    .remote_children
+                    .iter_mut()
+                    .find(|c| c.node_id.eq_ignore_ascii_case(node) && c.session_id == child)
+                {
+                    rc.last_completion_seq = rc.last_completion_seq.max(completion_seq);
+                    rc.active = active;
+                    let _ = workbench_core::session::save_session_meta(&summary.session_dir, &meta);
+                }
+            }
+        }
+    }
+
+    /// Stop watching a remote child (e.g., when detached, cancelled, or deleted).
+    pub fn unregister_remote_child(&self, node_id: &str, child_session_id: &str) {
+        let node = node_id.trim();
+        let child = child_session_id.trim();
+        if node.is_empty() || child.is_empty() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        let mut removed_open = false;
+        for (_, sess) in guard.host.sessions_iter_mut() {
+            let before = sess.meta.remote_children.len();
+            sess.meta
+                .remote_children
+                .retain(|c| !(c.node_id.eq_ignore_ascii_case(node) && c.session_id == child));
+            if sess.meta.remote_children.len() != before {
+                removed_open = true;
+                if sess.persisted {
+                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                }
+            }
+        }
+        if !removed_open {
+            for summary in guard.host.store.list_sessions() {
+                let mut meta = summary.meta;
+                let before = meta.remote_children.len();
+                meta.remote_children
+                    .retain(|c| !(c.node_id.eq_ignore_ascii_case(node) && c.session_id == child));
+                if meta.remote_children.len() != before {
+                    let _ = workbench_core::session::save_session_meta(&summary.session_dir, &meta);
+                }
+            }
+        }
+    }
+
+    /// List all active `(parent_session_id, RemoteChildRef)` entries across open sessions and
+    /// persisted `meta.json` parents (called on startup and by the pull-watcher).
+    pub fn list_active_remote_children(&self, include_disk: bool) -> Vec<(String, RemoteChildRef)> {
+        let guard = self.lock_inner();
+        let mut seen_parents = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (pid, sess) in guard.host.sessions_iter() {
+            seen_parents.insert(pid.clone());
+            for rc in &sess.meta.remote_children {
+                if rc.active {
+                    out.push((pid.clone(), rc.clone()));
+                }
+            }
+        }
+        if include_disk {
+            for summary in guard.host.store.list_sessions() {
+                let meta = summary.meta;
+                if seen_parents.contains(&meta.id) {
+                    continue;
+                }
+                for rc in meta.remote_children {
+                    if rc.active {
+                        out.push((meta.id.clone(), rc));
+                    }
+                }
+            }
+        }
+        out
     }
 }

@@ -487,17 +487,13 @@ pub(super) async fn api_send_session_message(
             .into_response();
     }
 
-    let next_hop = req.hop.saturating_add(1);
-    let formatted = if let Some(ref from_sid) = req
-        .from_session
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("[from session: {from_sid} | anix-hop: {next_hop}]\n{text}")
-    } else {
-        text.to_owned()
+    let prompt_origin =
+        resolve_send_prompt_origin(&state, &headers, req.from_session.as_deref(), req.hop);
+    let next_hop = match &prompt_origin {
+        workbench_proto::PromptOrigin::Agent { hop, .. } => *hop,
+        _ => 0,
     };
+    let clean_text = text.to_owned();
 
     let engine = state.engine.clone();
     let target_sid = id.clone();
@@ -516,15 +512,18 @@ pub(super) async fn api_send_session_message(
             .map(|(busy, steer, _queued, turns)| (busy, steer, turns))
             .unwrap_or((false, false, 0))
     };
-    let cmd = ClientCommand::SendPrompt {
+    let submission = workbench_host::PromptSubmission {
         session_id: id,
         worker_id: req.worker_id,
-        text: formatted,
+        text: clean_text,
         media_ids: req.media_ids,
         local_media: Vec::new(),
         delivery: requested_delivery,
     };
-    match tokio::task::spawn_blocking(move || engine.execute_command(cmd)).await {
+    let origin_for_submit = prompt_origin.clone();
+    match tokio::task::spawn_blocking(move || engine.submit_prompt(submission, origin_for_submit))
+        .await
+    {
         Ok(Ok(_)) => {
             if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
                 let _waiter = WaiterGuard::enter(&state.active_waiters, &target_sid);
@@ -1198,19 +1197,27 @@ pub(super) async fn api_delegate_session(
     );
     let eng_send = state.engine.clone();
     let sid_send = sid.clone();
+    let delegate_origin = workbench_proto::PromptOrigin::Agent {
+        node_id: parent_node.clone(),
+        session_id: parent_sid.clone(),
+        hop: 1,
+    };
     let send_res = tokio::task::spawn_blocking(move || {
-        eng_send.execute_command(ClientCommand::SendPrompt {
-            session_id: sid_send,
-            worker_id: None,
-            text: prompt_text,
-            media_ids: Vec::new(),
-            local_media: Vec::new(),
-            delivery: workbench_proto::PromptDelivery::Queue,
-        })
+        eng_send.submit_prompt(
+            workbench_host::PromptSubmission {
+                session_id: sid_send,
+                worker_id: Some("main".to_owned()),
+                text: prompt_text,
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: workbench_proto::PromptDelivery::Queue,
+            },
+            delegate_origin,
+        )
     })
     .await;
     match send_res {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(err)) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1219,6 +1226,29 @@ pub(super) async fn api_delegate_session(
                 .into_response();
         }
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+
+    if req.wait_s == Some(0) {
+        let eng_status = state.engine.clone();
+        let sid_status = sid.clone();
+        return match tokio::task::spawn_blocking(move || {
+            eng_status.session_delegation_status(&sid_status)
+        })
+        .await
+        {
+            Ok(Ok(mut snap)) => {
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("ok".to_owned(), serde_json::json!(true));
+                }
+                Json(snap).into_response()
+            }
+            Ok(Err(err)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "id": sid, "error": err })),
+            )
+                .into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        };
     }
 
     let wait_s = req.wait_s.unwrap_or(45).clamp(1, 120);

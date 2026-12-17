@@ -358,6 +358,7 @@ pub fn reconcile_cycle_end_turns(
 #[derive(Debug, Clone)]
 pub struct QueuedPrompt {
     pub id: String,
+    pub origin: workbench_proto::PromptOrigin,
     pub preview: String,
     pub display: String,
     pub media: Vec<workbench_proto::TimelineMedia>,
@@ -523,6 +524,7 @@ impl WorkerRuntime {
                 .map(|q| workbench_proto::QueuedPromptSnapshot {
                     id: q.id.clone(),
                     text: q.display.clone(),
+                    origin: q.origin.clone(),
                 })
                 .collect(),
             active_holds_count: self.handle.holds.len(),
@@ -1387,11 +1389,14 @@ impl SessionRuntime {
                                 notice,
                             ));
                         }
-                        out.patches.push(
-                            self.timeline.push_user_message_with_media(
-                                &worker_id, q.display, false, q.media,
-                            ),
-                        );
+                        out.patches
+                            .push(self.timeline.push_user_message_with_origin(
+                                &worker_id,
+                                q.display,
+                                Some(q.origin),
+                                false,
+                                q.media,
+                            ));
                     }
                 }
                 out.effects.push(RuntimeEffect::ResetTextStream {
@@ -1453,10 +1458,14 @@ impl SessionRuntime {
                             notice,
                         ));
                     }
-                    out.patches.push(
-                        self.timeline
-                            .push_user_message_with_media(&worker_id, q.display, true, q.media),
-                    );
+                    out.patches
+                        .push(self.timeline.push_user_message_with_origin(
+                            &worker_id,
+                            q.display,
+                            Some(q.origin),
+                            true,
+                            q.media,
+                        ));
                 }
                 let text =
                     format!("✉ [{worker_id}] steered +{count} inbox msg(s) into active cycle");
@@ -1952,13 +1961,14 @@ impl SessionRuntime {
                 let mut flushed_reasoning = String::new();
                 let mut reply_preview = String::new();
                 let is_focused = worker_id == self.focused_worker;
+                let mut was_compact_cycle = false;
                 if let Some(st) = self.workers.get_mut(&worker_id) {
                     cycle_elapsed = st.busy_since.map(|t| now.saturating_duration_since(t));
                     st.tps
                         .on_cycle_end(cycle_elapsed, cycle_usage.as_ref(), now);
                     reconcile_cycle_end_turns(&mut st.total_turns, &mut st.cycle_turns_seen, turns);
                     st.last_exit_code = Some(exit_code);
-                    let was_compact_cycle = st.compacting;
+                    was_compact_cycle = st.compacting;
                     st.handle.busy = false;
                     st.active_cycle_running = false;
                     st.busy_since = None;
@@ -2043,6 +2053,12 @@ impl SessionRuntime {
                     let produced_reply = turns > 0 || !reply_preview.is_empty();
                     if produced_reply {
                         self.meta.reply_seq = self.meta.reply_seq.saturating_add(1);
+                    }
+                    if !was_compact_cycle
+                        && !matches!(exit_code, 130 | -2)
+                        && (produced_reply || exit_code != 0)
+                    {
+                        self.meta.completion_seq = self.meta.completion_seq.saturating_add(1);
                     }
                     let fresh_preview = self
                         .workers
@@ -2244,11 +2260,19 @@ impl SessionRuntime {
                 if worker_id == "main" && exit_code != 0 {
                     let safe_leaf =
                         resolve_resumable_leaf(&self.meta.active_wal, self.meta.active_leaf);
+                    let mut persist_needed = false;
                     if safe_leaf != self.meta.active_leaf {
                         self.meta.active_leaf = safe_leaf;
                         if let Some(st) = self.workers.get_mut("main") {
                             st.handle.current_leaf = safe_leaf;
                         }
+                        persist_needed = true;
+                    }
+                    if !matches!(exit_code, 130 | -2) {
+                        self.meta.completion_seq = self.meta.completion_seq.saturating_add(1);
+                        persist_needed = true;
+                    }
+                    if persist_needed {
                         out.effects.push(RuntimeEffect::PersistMeta);
                     }
                 }
@@ -2339,6 +2363,7 @@ mod tests {
             last_context_tokens: None,
             last_context_max_tokens: None,
             reply_seq: 0,
+            completion_seq: 0,
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
@@ -2347,6 +2372,7 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            remote_children: Vec::new(),
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),
@@ -2498,6 +2524,7 @@ mod tests {
         let w = sess.workers.get_mut("main").unwrap();
         w.queued_prompts.push(QueuedPrompt {
             id: "ui_1".into(),
+            origin: workbench_proto::PromptOrigin::Human,
             preview: "first".into(),
             display: "first".into(),
             media: Vec::new(),
@@ -2505,6 +2532,7 @@ mod tests {
         });
         w.queued_prompts.push(QueuedPrompt {
             id: "ui_2".into(),
+            origin: workbench_proto::PromptOrigin::Human,
             preview: "steer now".into(),
             display: "steer now".into(),
             media: Vec::new(),
@@ -2560,6 +2588,7 @@ mod tests {
             .queued_prompts
             .push(QueuedPrompt {
                 id: "ui_hi2".into(),
+                origin: workbench_proto::PromptOrigin::Human,
                 preview: "hi2".into(),
                 display: "hi2".into(),
                 media: Vec::new(),
@@ -2761,6 +2790,7 @@ mod tests {
             st.awaiting_user_cycle = true;
             st.queued_prompts.push(QueuedPrompt {
                 id: "ui_after_compact".into(),
+                origin: workbench_proto::PromptOrigin::Human,
                 preview: "hi".into(),
                 display: "hi".into(),
                 media: Vec::new(),

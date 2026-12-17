@@ -12,8 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -1606,13 +1605,14 @@ pub(crate) fn append_internal_token_query(path_and_query: &str, token: Option<&s
 }
 
 /// Forward an already-authorized HTTP request to this node's local `anix-agent daemon` internal
-/// workbench socket, stripping hop-by-hop/auth headers and stamping `x-anix-verified-caller`.
+/// workbench socket, stripping hop-by-hop/auth headers, stamping `x-anix-verified-caller`, and
+/// preserving `x-anix-ingress: human` strictly for authenticated cluster `Admin` callers.
 pub(crate) async fn forward_to_local_workbench(
     web_sock: &std::path::Path,
     method: axum::http::Method,
     path_and_query: &str,
     src_headers: Vec<(HeaderName, HeaderValue)>,
-    verified_caller_id: &str,
+    verified_caller: &VerifiedCaller,
     body: Body,
 ) -> Result<hyper::Response<hyper::body::Incoming>, (StatusCode, String)> {
     let (stream, upstream_token) = connect_local_workbench(web_sock).await.map_err(|err| {
@@ -1644,9 +1644,29 @@ pub(crate) async fn forward_to_local_workbench(
         .parse::<Uri>()
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid workbench path".to_owned()))?;
 
+    let caller_is_admin = matches!(
+        verified_caller,
+        VerifiedCaller::LocalAdmin
+            | VerifiedCaller::RemoteNode {
+                role: hive_auth::NodeRole::Admin,
+                ..
+            }
+    );
+    let mut forwarded_human_ingress = false;
     let mut out_req = hyper::Request::builder().method(method).uri(upstream_uri);
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in src_headers {
+            if name.as_str().eq_ignore_ascii_case("x-anix-ingress") {
+                if caller_is_admin
+                    && val
+                        .to_str()
+                        .ok()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"))
+                {
+                    forwarded_human_ingress = true;
+                }
+                continue;
+            }
             if !is_hop_by_hop_header(&name)
                 && name != header::HOST
                 && name != header::AUTHORIZATION
@@ -1656,8 +1676,14 @@ pub(crate) async fn forward_to_local_workbench(
                 hdrs.append(name, val);
             }
         }
-        if let Ok(val) = HeaderValue::from_str(verified_caller_id) {
+        if let Ok(val) = HeaderValue::from_str(verified_caller.display_id()) {
             hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
+        }
+        if forwarded_human_ingress {
+            hdrs.insert(
+                HeaderName::from_static("x-anix-ingress"),
+                HeaderValue::from_static("human"),
+            );
         }
         if let Some(ref tok) = upstream_token
             && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
@@ -1708,10 +1734,7 @@ async fn handle_workbench_http(
         )
             .into_response();
     };
-    let verified_caller_id = caller_ext
-        .as_ref()
-        .map(|c| c.display_id().to_owned())
-        .unwrap_or_else(|| "local:admin".to_owned());
+    let verified_caller = caller_ext.unwrap_or(VerifiedCaller::LocalAdmin);
     let (parts, body) = req.into_parts();
     let path_and_query = match parts.uri.query() {
         Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
@@ -1727,7 +1750,7 @@ async fn handle_workbench_http(
         parts.method,
         &path_and_query,
         src_headers,
-        &verified_caller_id,
+        &verified_caller,
         body,
     )
     .await
@@ -1786,6 +1809,17 @@ async fn handle_workbench_ws(
     };
     let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
+    let human_ingress = matches!(
+        verified_caller,
+        VerifiedCaller::LocalAdmin
+            | VerifiedCaller::RemoteNode {
+                role: hive_auth::NodeRole::Admin,
+                ..
+            }
+    ) && headers
+        .get("x-anix-ingress")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"));
     let target = state.local_node_target();
     ws.on_upgrade(move |client_ws| {
         bridge_workbench_ws(
@@ -1793,6 +1827,7 @@ async fn handle_workbench_ws(
             upstream_stream,
             target_uri,
             verified_caller,
+            human_ingress,
             target,
             state,
         )
@@ -1804,12 +1839,28 @@ async fn bridge_workbench_ws(
     upstream_stream: WorkbenchUpstream,
     target_uri: String,
     caller: VerifiedCaller,
+    human_ingress: bool,
     target: Option<NodeTarget>,
     state: Arc<MeshSharedState>,
 ) {
     use tokio_tungstenite::tungstenite::Message as TungMsg;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
+    let Ok(mut ws_req) = target_uri.into_client_request() else {
+        return;
+    };
+    if let Ok(val) = HeaderValue::from_str(caller.display_id()) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-verified-caller"), val);
+    }
+    if human_ingress {
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
+    }
+    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(ws_req, upstream_stream).await
     else {
         return;
     };
@@ -2125,347 +2176,12 @@ async fn serve_mesh_tcp_connection(
     }
 }
 
-/// Extract `host:port` from `anixh://host:port[/...]`, `http://host:port[/...]`, or bare `host:port`.
-pub fn parse_mesh_host_port(endpoint: &str) -> Result<String, String> {
-    let trimmed = endpoint.trim();
-    let rest = trimmed
-        .strip_prefix("anixh://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let host_port = rest.split('/').next().unwrap_or("").trim();
-    let valid = host_port
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
-    if !valid {
-        return Err(format!(
-            "invalid hive mesh address `{endpoint}` (expected `anixh://host:port`)"
-        ));
-    }
-    Ok(host_port.to_string())
-}
-
-/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway.
-pub fn post_json(
-    endpoint: &str,
-    path: &str,
-    token: Option<&str>,
-    body: &[u8],
-    timeout_ms: u64,
-) -> Result<(u16, Vec<u8>), String> {
-    let host_port = parse_mesh_host_port(endpoint)?;
-    let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
-    let addr = host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("failed resolving `{host_port}`: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no socket address resolved for `{host_port}`"))?;
-
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("failed connecting to `{host_port}`: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    if let Some(tok) = token {
-        req.push_str(&format!("X-Hive-Token: {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-
-    let mut frame = Vec::with_capacity(req.len() + body.len());
-    frame.extend_from_slice(req.as_bytes());
-    frame.extend_from_slice(body);
-
-    stream
-        .write_all(&frame)
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed sending HTTP request to `{host_port}{path}`: {e}"))?;
-
-    let mut raw_resp = Vec::new();
-    stream
-        .read_to_end(&mut raw_resp)
-        .map_err(|e| format!("failed reading HTTP response from `{host_port}{path}`: {e}"))?;
-
-    let split_pos = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response from `{host_port}{path}`"))?;
-    let head = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("missing HTTP status from `{host_port}{path}`"))?;
-    let resp_body = raw_resp[split_pos + 4..].to_vec();
-    Ok((status, resp_body))
-}
-
-/// Send an HTTP/1.1 `POST` with JSON payload to a remote Hive gateway over pooled
-/// Keep-Alive `APQT/1` encrypted transport (strict PQ-only; never downgrades to plaintext).
-pub fn post_json_with_pq(
-    endpoint: &str,
-    path: &str,
-    _token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    body: &[u8],
-    timeout_ms: u64,
-) -> Result<(u16, Vec<u8>), String> {
-    let Some(cfg) = pq_cfg else {
-        return Err(
-            "post-quantum node identity not enrolled (run `anix-agent hive invite` or `anix-agent hive join <ticket>`)"
-                .to_owned(),
-        );
-    };
-    let host_port = parse_mesh_host_port(endpoint)?;
-    let timeout = Duration::from_millis(timeout_ms.clamp(500, 30_000));
-    if let Some(pool) = pq_pool {
-        return pool.request_json(&host_port, "POST", path, body, cfg, timeout);
-    }
-    let one_shot = PqClientPool::new();
-    one_shot.request_json(&host_port, "POST", path, body, cfg, timeout)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn post_typed_json_pq_ok<T: Serialize + ?Sized>(
-    endpoint: &str,
-    path: &str,
-    token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    body: &T,
-    timeout_ms: u64,
-    label: &str,
-) -> Result<(), String> {
-    let payload =
-        serde_json::to_vec(body).map_err(|e| format!("failed encoding {label} JSON: {e}"))?;
-    let (status, resp_body) =
-        post_json_with_pq(endpoint, path, token, pq_cfg, pq_pool, &payload, timeout_ms)?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{label} to `{endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ))
-    }
-}
-
-fn post_typed_json_expect<Req: Serialize, Resp: serde::de::DeserializeOwned>(
-    endpoint: &str,
-    path: &str,
-    req: &Req,
-    timeout_ms: u64,
-    label: &str,
-) -> Result<Resp, String> {
-    let payload =
-        serde_json::to_vec(req).map_err(|e| format!("failed encoding {label} JSON: {e}"))?;
-    let (status, resp_body) = post_json(endpoint, path, None, &payload, timeout_ms)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "{label} with `{endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ));
-    }
-    serde_json::from_slice::<Resp>(&resp_body)
-        .map_err(|e| format!("invalid {label} response from `{endpoint}`: {e}"))
-}
-
-/// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope` (PQ-aware).
-pub fn send_remote_envelope_pq(
-    endpoint: &str,
-    token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    envelope: &MaildirEnvelope,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    post_typed_json_pq_ok(
-        endpoint,
-        "/v1/envelope",
-        token,
-        pq_cfg,
-        pq_pool,
-        envelope,
-        timeout_ms,
-        "envelope delivery",
-    )
-}
-
-/// Deliver a routed envelope to a remote Hive gateway via `POST /v1/envelope`.
-pub fn send_remote_envelope(
-    endpoint: &str,
-    token: Option<&str>,
-    envelope: &MaildirEnvelope,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    send_remote_envelope_pq(endpoint, token, None, None, envelope, timeout_ms)
-}
-
-/// Deliver a correlated reply back to a remote Hive gateway via `POST /v1/reply` (PQ-aware).
-pub fn send_remote_reply_pq(
-    endpoint: &str,
-    token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    reply: &MaildirEnvelope,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    post_typed_json_pq_ok(
-        endpoint,
-        "/v1/reply",
-        token,
-        pq_cfg,
-        pq_pool,
-        reply,
-        timeout_ms,
-        "reply delivery",
-    )
-}
-
-/// Deliver a correlated reply back to a remote Hive gateway via `POST /v1/reply`.
-pub fn send_remote_reply(
-    endpoint: &str,
-    token: Option<&str>,
-    reply: &MaildirEnvelope,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    send_remote_reply_pq(endpoint, token, None, None, reply, timeout_ms)
-}
-
-/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware)
-/// using an explicit timeout (milliseconds).
-pub fn gossip_with_seed_pq_timeout(
-    seed_endpoint: &str,
-    token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    mine: &PeerAnnouncement,
-    timeout_ms: u64,
-) -> Result<PeerAnnouncement, String> {
-    let payload =
-        serde_json::to_vec(mine).map_err(|e| format!("failed encoding gossip JSON: {e}"))?;
-    let (status, resp_body) = post_json_with_pq(
-        seed_endpoint,
-        "/v1/gossip",
-        token,
-        pq_cfg,
-        pq_pool,
-        &payload,
-        timeout_ms,
-    )?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "gossip with `{seed_endpoint}` failed (HTTP {status}): {}",
-            String::from_utf8_lossy(&resp_body).trim()
-        ));
-    }
-    serde_json::from_slice::<PeerAnnouncement>(&resp_body)
-        .map_err(|e| format!("invalid gossip response from `{seed_endpoint}`: {e}"))
-}
-
-/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`, PQ-aware).
-pub fn gossip_with_seed_pq(
-    seed_endpoint: &str,
-    token: Option<&str>,
-    pq_cfg: Option<&PqServerConfig>,
-    pq_pool: Option<&PqClientPool>,
-    mine: &PeerAnnouncement,
-) -> Result<PeerAnnouncement, String> {
-    gossip_with_seed_pq_timeout(seed_endpoint, token, pq_cfg, pq_pool, mine, 5_000)
-}
-
-/// Perform a bidirectional gossip handshake with a seed gateway (`POST /v1/gossip`).
-pub fn gossip_with_seed(
-    seed_endpoint: &str,
-    token: Option<&str>,
-    mine: &PeerAnnouncement,
-) -> Result<PeerAnnouncement, String> {
-    gossip_with_seed_pq(seed_endpoint, token, None, None, mine)
-}
-
-/// Send an encrypted `EnrollRequest` to an inviting admin's `POST /v1/enroll` endpoint.
-pub fn enroll_with_seed(
-    seed_endpoint: &str,
-    req: &EnrollRequest,
-    timeout_ms: u64,
-) -> Result<hive_auth::EnrollResponse, String> {
-    post_typed_json_expect(seed_endpoint, "/v1/enroll", req, timeout_ms, "enrollment")
-}
-
-/// Send an encrypted `EnrollRequest` through a Blind-E2E Relay Hub (`POST /v1/relay/enroll/{node_id}`)
-/// when the inviting admin is behind NAT. The Relay cannot read the encrypted enrollment payload.
-pub fn enroll_via_relay(
-    relay_url: &str,
-    issuer_node_id: &str,
-    req: &EnrollRequest,
-    timeout_ms: u64,
-) -> Result<hive_auth::EnrollResponse, String> {
-    let path = format!("/v1/relay/enroll/{issuer_node_id}");
-    post_typed_json_expect(relay_url, &path, req, timeout_ms, "relay enrollment")
-}
-
-/// Push signed `SignedTrustRing` transitions to a peer (`POST /v1/trust`) over `APQT/1`.
-pub fn push_trust_to_peer(
-    peer_endpoint: &str,
-    pq_cfg: &PqServerConfig,
-    pq_pool: Option<&PqClientPool>,
-    updates: &[SignedTrustRing],
-) -> Result<(), String> {
-    post_typed_json_pq_ok(
-        peer_endpoint,
-        "/v1/trust",
-        None,
-        Some(pq_cfg),
-        pq_pool,
-        updates,
-        5_000,
-        "TrustRing push",
-    )
-}
-
-/// Push a signed `SignedCrl` revocation update to a peer (`POST /v1/crl`) over `APQT/1`.
-pub fn push_crl_to_peer(
-    peer_endpoint: &str,
-    pq_cfg: &PqServerConfig,
-    pq_pool: Option<&PqClientPool>,
-    crl: &SignedCrl,
-) -> Result<(), String> {
-    post_typed_json_pq_ok(
-        peer_endpoint,
-        "/v1/crl",
-        None,
-        Some(pq_cfg),
-        pq_pool,
-        crl,
-        5_000,
-        "CRL push",
-    )
-}
-
-/// Push a CA-signed cluster `SignedPolicy` update to a peer (`POST /v1/policy`) over `APQT/1`.
-pub fn push_policy_to_peer(
-    peer_endpoint: &str,
-    pq_cfg: &PqServerConfig,
-    pq_pool: Option<&PqClientPool>,
-    policy: &SignedPolicy,
-) -> Result<(), String> {
-    post_typed_json_pq_ok(
-        peer_endpoint,
-        "/v1/policy",
-        None,
-        Some(pq_cfg),
-        pq_pool,
-        policy,
-        5_000,
-        "policy push",
-    )
-}
+pub use crate::mesh_client::{
+    enroll_via_relay, enroll_with_seed, gossip_with_seed, gossip_with_seed_pq,
+    gossip_with_seed_pq_timeout, parse_mesh_host_port, post_json, post_json_with_pq,
+    push_crl_to_peer, push_policy_to_peer, push_trust_to_peer, send_remote_envelope,
+    send_remote_envelope_pq, send_remote_reply, send_remote_reply_pq,
+};
 
 /// Generate a ready-to-paste Markdown join guide for Windows/macOS/Linux peers.
 pub fn default_join_markdown(
@@ -2577,9 +2293,26 @@ mod tests {
             "100.64.0.1:19001"
         );
         assert_eq!(
+            parse_mesh_host_port("http://anix.agent.1e8d.com").unwrap(),
+            "anix.agent.1e8d.com:80"
+        );
+        assert_eq!(
+            parse_mesh_host_port("http://anix.agent.1e8d.com/v1/relay/enroll/mb3").unwrap(),
+            "anix.agent.1e8d.com:80"
+        );
+        assert_eq!(
+            parse_mesh_host_port("https://relay.example.com/path").unwrap(),
+            "relay.example.com:443"
+        );
+        assert_eq!(
             parse_mesh_host_port("https://relay.example.com:443/path").unwrap(),
             "relay.example.com:443"
         );
+        assert_eq!(
+            parse_mesh_host_port("http://[::1]/v1/health").unwrap(),
+            "[::1]:80"
+        );
+        assert!(parse_mesh_host_port("anixh://no-port.local").is_err());
         assert!(parse_mesh_host_port("   ").is_err());
 
         assert!(is_hop_by_hop_header(&header::CONNECTION));

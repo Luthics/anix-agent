@@ -783,10 +783,36 @@ fn os_service_restart() -> Result<(), String> {
     os_service_restart_for(&DAEMON_TARGET)
 }
 
+/// Whether a `systemctl --user` failure indicates the current background/root process has no
+/// reachable user D-Bus session (so callers should safely fall back to detached spawning).
+pub fn is_systemd_user_bus_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("d-bus") || lower.contains("connect to bus") || lower.contains("xdg_runtime_dir")
+}
+
 #[allow(dead_code)]
 fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "linux")]
+    if program == "systemctl" && args.contains(&"--user") {
+        // Headless daemon children (e.g. Fleet upgrades) often inherit neither `XDG_RUNTIME_DIR`
+        // nor `DBUS_SESSION_BUS_ADDRESS`. Populate them from `/run/user/<euid>` when present.
+        // SAFETY: `geteuid()` is always safe to call on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() && runtime_dir.is_dir() {
+            cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        }
+        let bus_path = runtime_dir.join("bus");
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && bus_path.exists() {
+            cmd.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", bus_path.display()),
+            );
+        }
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("failed running `{program}`: {e}"))?;
     if out.status.success() {
@@ -1708,14 +1734,25 @@ pub fn restart_web(
             return Ok((info.backend, st));
         }
         write_web_service_config(&spec.sock_path, &spec.to_service_config())?;
-        if refresh_service || web_os_service_needs_refresh(&spec.sock_path) {
-            let (svc, st) = install_web_os_service(spec)?;
-            return Ok((svc.backend, st));
+        let user_svc_res = if refresh_service || web_os_service_needs_refresh(&spec.sock_path) {
+            install_web_os_service(spec).map(|(svc, st)| (svc.backend, st))
+        } else {
+            let _ = stop_web(&spec.sock_path);
+            os_web_service_start().and_then(|()| {
+                wait_for_web_ready_excluding(&spec.sock_path, Duration::from_secs(6), &prev_pids)
+                    .map(|st| (info.backend, st))
+            })
+        };
+        match user_svc_res {
+            Ok(pair) => return Ok(pair),
+            Err(err) if info.backend == "systemd --user" && is_systemd_user_bus_error(&err) => {
+                eprintln!("warning: {err}; falling back to detached `anix-agent web`");
+                let _ = stop_web(&spec.sock_path);
+                let st = spawn_detached_web(spec)?;
+                return Ok(("detached (no user D-Bus)", st));
+            }
+            Err(err) => return Err(err),
         }
-        let _ = stop_web(&spec.sock_path);
-        os_web_service_start()?;
-        let st = wait_for_web_ready_excluding(&spec.sock_path, Duration::from_secs(6), &prev_pids)?;
-        return Ok((info.backend, st));
     }
     let _ = stop_web(&spec.sock_path);
     let st = spawn_detached_web(spec)?;
@@ -2004,5 +2041,12 @@ mod tests {
             Path::new("/usr/bin/anix-agent"),
             None
         ));
+        assert!(is_systemd_user_bus_error(
+            "`systemctl --user start anix-agent-web.service` failed: Failed to get D-Bus connection"
+        ));
+        assert!(is_systemd_user_bus_error(
+            "Failed to connect to bus: No medium found"
+        ));
+        assert!(!is_systemd_user_bus_error("Unit not found"));
     }
 }

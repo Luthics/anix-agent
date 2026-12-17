@@ -19,6 +19,7 @@ import {
 import type { WsStatus } from '../hooks/useWorkbench';
 import { formatAcpSessionTitle } from '../lib/acpProfiles';
 import { cleanSessionTitle, folderBaseName } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import type { SessionSnapshot } from '../types';
 
 export type InspectorTab = 'tree' | 'diff' | 'info' | 'hive' | 'device';
@@ -64,6 +65,7 @@ export function Header({
   onOpenSettings,
   onOpenCommandPalette,
 }: HeaderProps) {
+  const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
 
@@ -128,7 +130,7 @@ export function Header({
             ) : (
               <span
                 className="anix-crumb-current"
-                title="Click to rename session"
+                title={t('header.rename_tip')}
                 onClick={startEdit}
               >
                 {cleanTitle}
@@ -166,7 +168,7 @@ export function Header({
         {wsStatus !== 'connected' && (
           <span className="anix-header-badge warn">
             <WifiOff size={11} />
-            {wsStatus === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+            {wsStatus === 'connecting' ? t('header.connecting') : t('header.reconnecting')}
           </span>
         )}
       </div>
@@ -177,8 +179,8 @@ export function Header({
             type="button"
             className="anix-icon-btn"
             onClick={onOpenCommandPalette}
-            title="Command Palette (⌘K)"
-            aria-label="Global search and commands"
+            title={t('sidebar.command_palette_tip')}
+            aria-label={t('sidebar.command_palette_tip')}
           >
             <Search size={15} />
           </button>
@@ -187,11 +189,11 @@ export function Header({
             type="button"
             className="anix-cmdk-trigger"
             onClick={onOpenCommandPalette}
-            title="Cross-node Command Palette (⌘K / Ctrl+K)"
+            title={t('header.search_tip')}
           >
             <span className="anix-cmdk-trigger-left">
               <Search size={13} />
-              <span>Search…</span>
+              <span>{t('header.search')}</span>
             </span>
             <kbd className="anix-cmdk-kbd">⌘K</kbd>
           </button>
@@ -205,11 +207,7 @@ export function Header({
             className={`anix-icon-btn${isCompactMode ? ' active' : ''}`}
             onClick={onToggleCompactMode}
             aria-pressed={isCompactMode}
-            title={
-              isCompactMode
-                ? 'Compact Mode: ON — click for Standard view'
-                : 'Compact Mode: OFF — focus on results'
-            }
+            title={isCompactMode ? t('header.compact_on_tip') : t('header.compact_off_tip')}
           >
             <ListCollapse size={15} />
           </button>
@@ -217,7 +215,7 @@ export function Header({
             type="button"
             className="anix-icon-btn"
             onClick={onOpenSettings}
-            title="Node Settings (Providers, Agent Prefs & Hive Config)"
+            title={t('header.settings_tip')}
           >
             <Settings size={15} />
           </button>
@@ -225,7 +223,7 @@ export function Header({
             type="button"
             className="anix-icon-btn"
             onClick={onOpenSecurity}
-            title="Cluster Security, Certs, ACL & Browser Sessions"
+            title={t('header.security_tip')}
           >
             <ShieldCheck size={15} />
           </button>
@@ -235,8 +233,8 @@ export function Header({
             onClick={onOpenNotifications}
             title={
               unreadNotifications > 0
-                ? `Hive Reports (${unreadNotifications} unread)`
-                : 'Hive Reports & Notifications'
+                ? t('header.notifications_unread_tip', { count: unreadNotifications })
+                : t('header.notifications_tip')
             }
           >
             <Bell size={15} />
@@ -259,7 +257,7 @@ export function Header({
                 aria-selected={inspectorTab === 'device'}
                 className={`anix-inspector-rail-btn${inspectorTab === 'device' ? ' active' : ''}`}
                 onClick={() => onToggleInspector('device')}
-                title="Device Tools"
+                title={t('header.device_tools')}
               >
                 <Wrench size={14} />
               </button>
@@ -271,7 +269,7 @@ export function Header({
                 aria-selected={inspectorTab === 'tree'}
                 className={`anix-inspector-rail-btn${inspectorTab === 'tree' ? ' active' : ''}`}
                 onClick={() => onToggleInspector('tree')}
-                title="WAL DAG Tree (⌘J)"
+                title={t('header.wal_tree')}
               >
                 <GitBranch size={14} />
               </button>
@@ -284,7 +282,7 @@ export function Header({
                   aria-selected={inspectorTab === 'diff'}
                   className={`anix-inspector-rail-btn${inspectorTab === 'diff' ? ' active' : ''}`}
                   onClick={() => onToggleInspector('diff')}
-                  title="Git Diff"
+                  title={t('header.git_diff')}
                 >
                   <FileDiff size={14} />
                 </button>
@@ -294,7 +292,7 @@ export function Header({
                   aria-selected={inspectorTab === 'info'}
                   className={`anix-inspector-rail-btn${inspectorTab === 'info' ? ' active' : ''}`}
                   onClick={() => onToggleInspector('info')}
-                  title="Telemetry & Workers"
+                  title={t('header.telemetry')}
                 >
                   <Activity size={14} />
                 </button>
@@ -306,7 +304,7 @@ export function Header({
               aria-selected={inspectorTab === 'hive'}
               className={`anix-inspector-rail-btn${inspectorTab === 'hive' ? ' active' : ''}`}
               onClick={() => onToggleInspector('hive')}
-              title="Hive Mesh"
+              title={t('header.hive_mesh')}
             >
               <Network size={14} />
             </button>
@@ -331,9 +329,9 @@ export function Header({
           title={
             isMobile
               ? showDevControls
-                ? 'Inspect Tree / Diff / Info / Hive'
-                : 'Inspect Hive'
-              : 'Toggle Right Sidebar (⌘J)'
+                ? t('header.inspect_mobile_all')
+                : t('header.inspect_mobile_hive')
+              : t('header.toggle_inspector')
           }
         >
           <PanelRight size={isMobile ? 18 : 15} />

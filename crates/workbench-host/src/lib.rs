@@ -8,5 +8,5 @@ pub mod engine;
 pub mod hitl_bridge;
 
 pub use attach::{HostSocket, serve};
-pub use engine::{EngineConfig, StoredMedia, WorkbenchEngine};
+pub use engine::{EngineConfig, PromptSubmission, StoredMedia, WorkbenchEngine};
 pub use hitl_bridge::{HitlApprovalBridge, HitlError};

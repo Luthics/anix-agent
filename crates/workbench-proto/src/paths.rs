@@ -463,6 +463,108 @@ fn walk_workspace_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Strin
     }
 }
 
+/// Decode raw child-process stdout/stderr bytes into UTF-8 text.
+///
+/// Uses a zero-copy UTF-8 fast path; on Windows, non-UTF-8 lines emitted by legacy OEM/ANSI
+/// console tools (`cmd.exe`, `ping`, `ipconfig`, PowerShell 5.1 parse errors on CP936/CP932/CP949)
+/// are decoded line-by-line via Win32 `MultiByteToWideChar` (`CP_OEMCP` -> `CP_ACP`) instead of
+/// replacing every CJK character with U+FFFD.
+pub fn decode_process_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        decode_windows_process_output(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Prepend UTF-8 console/pipe encoding setup for PowerShell `-Command` invocations so Windows
+/// PowerShell 5.1 does not emit CP936/OEM bytes or ASCII-mangle piped UTF-8 output.
+pub fn wrap_powershell_utf8_command(cmd_str: &str) -> String {
+    format!(
+        "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
+         $ProgressPreference = 'SilentlyContinue'\r\n\
+         {cmd_str}"
+    )
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    // SAFETY: `bytes` is a valid non-empty slice of `len` bytes; passing null/0 queries required UTF-16 length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has length `needed` UTF-16 code units as queried above.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+#[cfg(windows)]
+fn decode_windows_process_output(bytes: &[u8]) -> String {
+    const CP_ACP: u32 = 0;
+    const CP_OEMCP: u32 = 1;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            out.push_str(s);
+        } else if let Some(s) = decode_windows_codepage(chunk, CP_OEMCP, MB_ERR_INVALID_CHARS)
+            .or_else(|| decode_windows_codepage(chunk, CP_ACP, MB_ERR_INVALID_CHARS))
+            .or_else(|| decode_windows_codepage(chunk, CP_OEMCP, 0))
+        {
+            out.push_str(&s);
+        } else {
+            out.push_str(&String::from_utf8_lossy(chunk));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +683,17 @@ mod tests {
         assert_eq!(files, vec!["src/main.rs".to_owned()]);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn process_output_and_powershell_utf8_wrapper_handle_unicode() {
+        assert_eq!(
+            decode_process_output("中文测试 123\r\n".as_bytes()),
+            "中文测试 123\r\n"
+        );
+        let wrapped = wrap_powershell_utf8_command("Write-Output '你好'");
+        assert!(wrapped.contains("[Console]::OutputEncoding"));
+        assert!(wrapped.contains("UTF8Encoding"));
+        assert!(wrapped.ends_with("\r\nWrite-Output '你好'"));
     }
 }

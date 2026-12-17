@@ -521,17 +521,82 @@ pub fn normalize_tool_call(name: &str, cmd: &str, input: Option<&str>) -> ToolCa
 
     // If a structured JSON tool call failed shell detection (no command field, non-shell keys),
     // do not mislabel a generic ACP kind like `execute` as a shell command.
-    let category = if parsed_obj.is_some() && is_shell_tool_name(name) {
+    let mut category = if parsed_obj.is_some() && is_shell_tool_name(name) {
         ToolCategory::Tools
     } else {
         classify_tool_name(name, false)
     };
+    if category == ToolCategory::Read && has_inline_image_path_target(cmd, parsed_obj) {
+        category = ToolCategory::ReadImage;
+    }
 
     ToolCallMeta {
         category,
         summary: explicit_summary,
         detail: None,
     }
+}
+
+fn is_inline_raster_image_path(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let Some((_, ext)) = clean.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
+    )
+}
+
+fn has_inline_image_path_target(cmd: &str, parsed_obj: Option<&Map<String, Value>>) -> bool {
+    if is_inline_raster_image_path(cmd) {
+        return true;
+    }
+    let Some(obj) = parsed_obj else {
+        return false;
+    };
+    for (k, v) in obj {
+        let lk = k.to_ascii_lowercase();
+        let is_path_key = matches!(
+            lk.as_str(),
+            "path"
+                | "file_path"
+                | "filepath"
+                | "absolute_path"
+                | "absolutepath"
+                | "target_file"
+                | "file"
+                | "filename"
+                | "image_path"
+                | "imagepath"
+                | "uri"
+                | "paths"
+                | "files"
+                | "images"
+        );
+        if !is_path_key {
+            continue;
+        }
+        match v {
+            Value::String(s) if is_inline_raster_image_path(s) => return true,
+            Value::Array(arr)
+                if arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(is_inline_raster_image_path) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Unwrap structured JSON shell output objects (`{ stdout, stderr, output }`) into readable
@@ -1257,5 +1322,25 @@ mod tests {
         .expect("preview");
         assert!(preview.contains("Inspect canvas"));
         assert!(!preview.starts_with("{code"));
+    }
+
+    #[test]
+    fn read_file_targeting_raster_image_classifies_as_read_image() {
+        let png_in = json!({ "Path": "/tmp/axen_landing_now.png" }).to_string();
+        let meta = normalize_tool_call("read_file", "/tmp/axen_landing_now.png", Some(&png_in));
+        assert_eq!(meta.category, ToolCategory::ReadImage);
+
+        let rs_in = json!({ "Path": "/tmp/main.rs" }).to_string();
+        assert_eq!(
+            normalize_tool_call("read_file", "/tmp/main.rs", Some(&rs_in)).category,
+            ToolCategory::Read
+        );
+
+        // SVG stays regular Read (never auto-treated as safe inline raster image).
+        let svg_in = json!({ "Path": "/tmp/logo.svg" }).to_string();
+        assert_eq!(
+            normalize_tool_call("read_file", "/tmp/logo.svg", Some(&svg_in)).category,
+            ToolCategory::Read
+        );
     }
 }

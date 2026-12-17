@@ -44,6 +44,7 @@ import {
   folderBaseName,
 } from '../lib/format';
 import { isLightNode, isOnlineWorkbenchGateway } from '../lib/lightNode';
+import { useI18n } from '../lib/i18n';
 import {
   buildSidebarTree,
   EMPTY_PROJECT_ORDER,
@@ -199,6 +200,7 @@ export function Sidebar({
   activeLightNodeId = null,
   onSelectLightNode,
 }: SidebarProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [, setTimeTick] = useState(0);
   useEffect(() => {
@@ -827,12 +829,12 @@ export function Sidebar({
             </span>
           </span>
           <span className="anix-triage-meta-right">
-            {s.has_pending_approval && <span className="anix-triage-pill error">approval</span>}
+            {s.has_pending_approval && <span className="anix-triage-pill error">{t('sidebar.pill_approval')}</span>}
             {!s.has_pending_approval && s.has_pending_elicitation && (
-              <span className="anix-triage-pill warn">input</span>
+              <span className="anix-triage-pill warn">{t('sidebar.pill_input')}</span>
             )}
             {!s.has_pending_approval && !s.has_pending_elicitation && s.is_busy && (
-              <span className="anix-triage-pill success">running</span>
+              <span className="anix-triage-pill success">{t('sidebar.pill_running')}</span>
             )}
             <span className="anix-triage-time">{fmtRelativeTime(s.updated_at)}</span>
           </span>
@@ -854,7 +856,7 @@ export function Sidebar({
           <button
             type="button"
             className="anix-rail-btn anix-rail-toggle"
-            title="Expand sidebar (⌘B)"
+            title={t('sidebar.expand')}
             onClick={onToggleCollapse}
           >
             <span className="anix-rail-mark">
@@ -869,7 +871,7 @@ export function Sidebar({
         <button
           type="button"
           className={`anix-rail-btn${activeView === 'chat' ? ' active' : ''}`}
-          title="Chat Workbench (⌘1)"
+          title={t('sidebar.chat_workbench_tip')}
           onClick={() => onChangeView('chat')}
         >
           <MessageSquare size={17} />
@@ -878,7 +880,7 @@ export function Sidebar({
         <button
           type="button"
           className={`anix-rail-btn${activeView === 'hive' ? ' active' : ''}`}
-          title={`Hive Mesh Topology (⌘2 · ${hiveOnlineCount} online)`}
+          title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
           style={{ marginTop: 4 }}
           onClick={() => onChangeView('hive')}
         >
@@ -888,7 +890,7 @@ export function Sidebar({
         <button
           type="button"
           className={`anix-rail-btn${activeView === 'usage' ? ' active' : ''}`}
-          title="Token Usage Analytics (⌘3)"
+          title={t('sidebar.usage_analytics_tip')}
           style={{ marginTop: 4 }}
           onClick={() => onChangeView('usage')}
         >
@@ -898,7 +900,7 @@ export function Sidebar({
         <button
           type="button"
           className="anix-rail-btn"
-          title="New Session"
+          title={t('new_session.title')}
           style={{ marginTop: 8 }}
           onClick={() => {
             onChangeView('chat');
@@ -912,7 +914,7 @@ export function Sidebar({
         <button
           type="button"
           className="anix-rail-btn"
-          title="Command Palette (⌘K)"
+          title={t('sidebar.command_palette_tip')}
           style={{ marginTop: 4 }}
           onClick={onOpenCommandPalette}
         >
@@ -924,7 +926,7 @@ export function Sidebar({
         <button
           type="button"
           className="anix-rail-btn"
-          title={`Appearance: ${themePref} (click to cycle)`}
+          title={t('sidebar.appearance_cycle', { theme: themePref })}
           onClick={cycleTheme}
         >
           {themePref === 'light' ? (
@@ -962,8 +964,10 @@ export function Sidebar({
               className={`anix-triage-toggle-btn${sidebarViewMode === 'priority' ? ' active' : ''}`}
               title={
                 sidebarViewMode === 'priority'
-                  ? 'Switch to Project Folder view'
-                  : `Switch to Priority Inbox view${priorityCount > 0 ? ` (${priorityCount} active)` : ''}`
+                  ? t('sidebar.switch_projects_view')
+                  : priorityCount > 0
+                    ? t('sidebar.switch_priority_view_active', { count: priorityCount })
+                    : t('sidebar.switch_priority_view')
               }
               aria-pressed={sidebarViewMode === 'priority'}
               onClick={() =>
@@ -980,7 +984,7 @@ export function Sidebar({
             <button
               type="button"
               className="anix-icon-btn"
-              title={isMobile ? 'Close menu' : 'Collapse sidebar (⌘B)'}
+              title={isMobile ? t('sidebar.close_menu') : t('sidebar.collapse')}
               onClick={isMobile ? onCloseMobile : onToggleCollapse}
             >
               {isMobile ? <X size={17} /> : <PanelLeft size={15} />}
@@ -999,10 +1003,10 @@ export function Sidebar({
                 onChangeView('chat');
                 if (isMobile) onCloseMobile();
               }}
-              title="Chat Workbench (⌘1)"
+              title={t('sidebar.chat_workbench_tip')}
             >
               <MessageSquare size={13} />
-              <span>Chat</span>
+              <span>{t('nav.chat')}</span>
             </button>
             <button
               type="button"
@@ -1013,10 +1017,10 @@ export function Sidebar({
                 onChangeView('hive');
                 if (isMobile) onCloseMobile();
               }}
-              title="Hive Mesh Topology (⌘2)"
+              title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
             >
               <Network size={13} />
-              <span>Hive</span>
+              <span>{t('nav.hive')}</span>
               {hiveOnlineCount > 0 && (
                 <span className="anix-mode-badge">
                   <span className="anix-mode-badge-dot" aria-hidden="true" />
@@ -1033,10 +1037,10 @@ export function Sidebar({
                 onChangeView('usage');
                 if (isMobile) onCloseMobile();
               }}
-              title="Token Usage Analytics (⌘3)"
+              title={t('sidebar.usage_analytics_tip')}
             >
               <BarChart3 size={13} />
-              <span>Usage</span>
+              <span>{t('nav.usage')}</span>
             </button>
           </div>
 
@@ -1057,7 +1061,7 @@ export function Sidebar({
           >
             <span className="anix-new-session-main">
               <SquarePen size={14} strokeWidth={1.85} />
-              <span>New session</span>
+              <span>{t('sidebar.new_session')}</span>
             </span>
             <Plus size={13} className="anix-new-session-plus" aria-hidden="true" />
           </button>
@@ -1082,12 +1086,12 @@ export function Sidebar({
               >
                 {workbenchGateways.length > 1 && (
                   <option value="__all__">
-                    All nodes ({workbenchGateways.length} online)
+                    {t('sidebar.all_nodes_online', { count: workbenchGateways.length })}
                   </option>
                 )}
                 {workbenchGateways.map((gw) => (
                   <option key={gw.id} value={gw.id}>
-                    {gw.is_local ? `${gw.id} (This computer)` : gw.id}
+                    {gw.is_local ? `${gw.id} (${t('common.this_computer')})` : gw.id}
                   </option>
                 ))}
               </select>
@@ -1122,11 +1126,7 @@ export function Sidebar({
               ref={searchInputRef}
               type="text"
               className="anix-search-input"
-              placeholder={
-                isAllNodesScope
-                  ? 'Filter nodes & sessions…'
-                  : 'Filter sessions…'
-              }
+              placeholder={t('sidebar.filter_placeholder')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -1593,12 +1593,12 @@ export function Sidebar({
         </div>
 
         <div className="anix-sidebar-footer">
-          <div className="anix-segmented" role="radiogroup" aria-label="Appearance">
+          <div className="anix-segmented" role="radiogroup" aria-label={t('sidebar.appearance_aria')}>
             {(
               [
-                ['light', Sun, 'Light'],
-                ['dark', Moon, 'Dark'],
-                ['system', Monitor, 'Auto'],
+                ['light', Sun, t('sidebar.theme_light')],
+                ['dark', Moon, t('sidebar.theme_dark')],
+                ['system', Monitor, t('sidebar.theme_auto')],
               ] as const
             ).map(([val, Icon, label]) => (
               <button

@@ -672,6 +672,7 @@ impl Workbench {
                     if was_busy {
                         st.queued_prompts.push(crate::workbench::QueuedPrompt {
                             id: msg_id,
+                            origin: workbench_proto::PromptOrigin::Human,
                             preview: truncate_single_line(&effective_display, 64),
                             display: effective_display.clone(),
                             media: Vec::new(),
@@ -728,8 +729,8 @@ impl Workbench {
                 .output()
             {
                 Ok(out) => {
-                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let err_s = String::from_utf8_lossy(&out.stderr);
+                    let mut combined = workbench_proto::decode_process_output(&out.stdout);
+                    let err_s = workbench_proto::decode_process_output(&out.stderr);
                     if !err_s.is_empty() {
                         if !combined.is_empty() && !combined.ends_with('\n') {
                             combined.push('\n');
@@ -885,6 +886,7 @@ impl Workbench {
                             let preview = truncate_single_line(&format!("! {}", res.cmd), 64);
                             st.queued_prompts.push(crate::workbench::QueuedPrompt {
                                 id: msg_id,
+                                origin: workbench_proto::PromptOrigin::Human,
                                 preview: preview.clone(),
                                 display: preview,
                                 media: Vec::new(),

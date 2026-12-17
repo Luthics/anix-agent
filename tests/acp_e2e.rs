@@ -523,10 +523,16 @@ fn bridge_streams_trace_fd_and_delegates_approvals_over_uds() {
         reader.read_line(&mut line).expect("read approval req");
         let req: Value = serde_json::from_str(line.trim()).expect("valid approval req json");
         assert_eq!(req["worker_id"], "main");
-        assert!(req["cmd"].as_str().is_some_and(|c| c.contains("echo hi")));
+        let requested_cmd = req["cmd"].as_str().expect("approval req cmd");
+        assert!(requested_cmd.contains("echo hi"));
+        assert_eq!(req["editable"], Value::Bool(false));
         let mut writer = stream;
+        let reply = serde_json::json!({
+            "decision": "allow",
+            "cmd": requested_cmd,
+        });
         writer
-            .write_all(b"{\"decision\":\"allow\",\"cmd\":\"echo hi\"}\n")
+            .write_all(format!("{reply}\n").as_bytes())
             .expect("write allow");
         writer.flush().expect("flush");
     });

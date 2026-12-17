@@ -277,6 +277,59 @@ mod light_node_tests {
         assert!(is_compressible_content_type("text/css"));
     }
 
+    #[tokio::test]
+    async fn precompressed_web_assets_negotiate_gzip_and_plain_cleanly() {
+        let mut gz_hdrs = HeaderMap::new();
+        gz_hdrs.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip, deflate"),
+        );
+        assert!(request_accepts_gzip(&gz_hdrs));
+
+        let mut no_gz_hdrs = HeaderMap::new();
+        no_gz_hdrs.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, identity"),
+        );
+        assert!(!request_accepts_gzip(&no_gz_hdrs));
+
+        let build_id = embedded_ui_build_id();
+        assert_ne!(build_id, "dev", "web/dist/index.html must be embedded");
+        assert!(
+            build_id.starts_with("index-") && build_id.ends_with(".js"),
+            "unexpected build id: {build_id}"
+        );
+
+        // Serving an embedded JS bundle to a gzip-capable browser returns precompressed bytes.
+        let resp_gz = serve_ui_asset(None, build_id, &gz_hdrs);
+        assert_eq!(resp_gz.status(), StatusCode::OK);
+        assert_eq!(
+            resp_gz.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("gzip"))
+        );
+        assert_eq!(
+            resp_gz.headers().get(header::VARY),
+            Some(&HeaderValue::from_static("Accept-Encoding"))
+        );
+        let gz_bytes = axum::body::to_bytes(resp_gz.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("read gzip asset");
+        assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b]);
+
+        // Serving the same asset to a non-gzip client transparently gunzips to exact raw bytes.
+        let resp_plain = serve_ui_asset(None, build_id, &no_gz_hdrs);
+        assert_eq!(resp_plain.status(), StatusCode::OK);
+        assert!(resp_plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_bytes = axum::body::to_bytes(resp_plain.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("read plain asset");
+        assert!(plain_bytes.len() > gz_bytes.len() * 2);
+        assert_eq!(
+            gunzip_bytes(&gz_bytes).as_deref(),
+            Some(plain_bytes.as_ref())
+        );
+    }
+
     #[test]
     fn query_bool_flags_accept_numeric_and_standard_values() {
         let q1: Query<ReadFileQuery> = Query::try_from_uri(
@@ -738,5 +791,105 @@ mod light_node_tests {
         record_delivered_completion_wakeup(&delivered, "s-child", &turn5);
         let stored = delivered.lock().unwrap().get("s-child").cloned();
         assert_eq!(completion_wakeup_dedup_key(&turn5, stored.as_ref()), None);
+    }
+
+    #[test]
+    fn send_prompt_origin_stamping_prevents_spoofing_and_tracks_remote_completion_seq() {
+        let tmp =
+            std::env::temp_dir().join(format!("ax-web-orig-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_anix = tmp.join("fake-anix");
+        std::fs::write(&fake_anix, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let engine = workbench_host::WorkbenchEngine::start(workbench_host::EngineConfig {
+            cwd: tmp.clone(),
+            anix_bin: Some(fake_anix),
+            acp_bin: None,
+            config_file: None,
+            base_shell: None,
+            sandbox: None,
+            mode: Some(workbench_proto::ApprovalPolicy::Ask),
+        })
+        .expect("start engine");
+        let state = AppState {
+            engine,
+            auth_required: false,
+            local_ipc: true,
+            web_auth: Arc::new(hive_auth::WebAuthManager::open(None)),
+            internal_ipc_token: None,
+            dev_ui_dir: None,
+            hive: None,
+            host_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            shutdown_notify: None,
+            active_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+        };
+
+        // 1. Direct local IPC (`host.web.sock`, MCP/CLI) without `x-anix-ingress: human` -> Agent.
+        let bare_hdrs = HeaderMap::new();
+        assert_eq!(
+            resolve_send_prompt_origin(&state, &bare_hdrs, None, 0),
+            workbench_proto::PromptOrigin::Agent {
+                node_id: None,
+                session_id: None,
+                hop: 1,
+            }
+        );
+
+        // 2. Trusted WebUI proxy (`x-anix-ingress: human`) with no cross-session fields -> Human.
+        let mut human_hdrs = HeaderMap::new();
+        human_hdrs.insert("x-anix-ingress", HeaderValue::from_static("human"));
+        assert_eq!(
+            resolve_send_prompt_origin(&state, &human_hdrs, None, 0),
+            workbench_proto::PromptOrigin::Human
+        );
+
+        // 3. Even with `x-anix-ingress: human`, explicit `from_session` forces Agent provenance.
+        assert_eq!(
+            resolve_send_prompt_origin(&state, &human_hdrs, Some("s-caller"), 0),
+            workbench_proto::PromptOrigin::Agent {
+                node_id: None,
+                session_id: Some("s-caller".into()),
+                hop: 1,
+            }
+        );
+
+        // 4. Remote caller trying to spoof another node's prefix in `from_session` gets pinned
+        //    strictly to cryptographically verified `x-anix-verified-caller`.
+        let mut remote_hdrs = HeaderMap::new();
+        remote_hdrs.insert(
+            "x-anix-verified-caller",
+            HeaderValue::from_static("real-admin"),
+        );
+        assert_eq!(
+            resolve_send_prompt_origin(&state, &remote_hdrs, Some("spoofed-node:s-42"), 1),
+            workbench_proto::PromptOrigin::Agent {
+                node_id: Some("real-admin".into()),
+                session_id: Some("s-42".into()),
+                hop: 2,
+            }
+        );
+
+        // 5. `remote_completion_seq` strictly reads persisted `completion_seq` (no legacy fallback).
+        assert_eq!(
+            remote_completion_seq(
+                &serde_json::json!({ "completion_seq": 5, "reply_seq": 4, "turns": 3 })
+            ),
+            5
+        );
+        assert_eq!(
+            remote_completion_seq(&serde_json::json!({ "reply_seq": 4, "turns": 3 })),
+            0
+        );
+        assert_eq!(
+            remote_completion_seq(&serde_json::json!({ "status": "error", "turns": 0 })),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

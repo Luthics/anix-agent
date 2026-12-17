@@ -738,6 +738,8 @@ impl TerminalManager {
         } else {
             cmd.current_dir(default_cwd);
         }
+        #[cfg(windows)]
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         for e in env {
             cmd.env(&e.name, &e.value);
         }
@@ -782,7 +784,7 @@ impl TerminalManager {
         }
         let text = {
             let guard = term.output.lock().unwrap_or_else(|e| e.into_inner());
-            String::from_utf8_lossy(&guard).into_owned()
+            workbench_proto::decode_process_output(&guard)
         };
         let trunc = *term.truncated.lock().unwrap_or_else(|e| e.into_inner());
         let mut res = json!({

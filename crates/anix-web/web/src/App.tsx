@@ -27,6 +27,7 @@ import {
   testNodeProviders,
   type NotificationRecordDto,
 } from './api';
+import { useAttentionTracker } from './hooks/useAttentionTracker';
 import { useClusterSessions } from './hooks/useClusterSessions';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import { copyTextToClipboard } from './lib/clipboard';
@@ -302,6 +303,50 @@ export function App() {
       window.removeEventListener('focus', syncReadIfVisible);
     };
   }, [authRequired, activeView, activeLightNodeId, snapshot?.session_id, sessions, markRead]);
+
+  // Track real human attention (reading, composing, reviewing approvals, browsing) on both
+  // desktop browsers and mobile Safari / Chrome / PWA.
+  const activeAttentionSessionMeta = useMemo(() => {
+    const sid = switchingSessionId ?? snapshot?.session_id ?? null;
+    if (!sid) return null;
+    return sessions.find((s) => s.id === sid) ?? null;
+  }, [sessions, switchingSessionId, snapshot?.session_id]);
+
+  const activeAttentionBackend = useMemo(() => {
+    const raw =
+      activeAttentionSessionMeta?.acp_profile ??
+      activeAttentionSessionMeta?.import_source ??
+      snapshot?.import_source ??
+      null;
+    if (raw && raw.trim()) return raw.trim().toLowerCase();
+    return snapshot?.session_id ? 'anix' : null;
+  }, [activeAttentionSessionMeta, snapshot?.import_source, snapshot?.session_id]);
+
+  useAttentionTracker({
+    enabled: displayPrefs.trackAttention,
+    authRequired,
+    isMobile,
+    view: activeLightNodeId !== null ? 'iot' : activeView,
+    nodeId: activeView === 'chat' ? activeNodeId : activeView === 'usage' ? usageNodeId : null,
+    sessionId:
+      activeView === 'chat' && activeLightNodeId === null
+        ? (switchingSessionId ?? snapshot?.session_id ?? null)
+        : null,
+    sessionTitle:
+      activeView === 'chat' && activeLightNodeId === null && snapshot?.title
+        ? cleanSessionTitle(snapshot.title, '')
+        : null,
+    cwd:
+      activeView === 'chat' && activeLightNodeId === null
+        ? (snapshot?.cwd ?? activeAttentionSessionMeta?.cwd ?? null)
+        : null,
+    backend: activeView === 'chat' && activeLightNodeId === null ? activeAttentionBackend : null,
+    hasPendingAction:
+      activeView === 'chat' &&
+      activeLightNodeId === null &&
+      ((snapshot?.pending_approvals?.length ?? 0) > 0 ||
+        (snapshot?.pending_elicitations?.length ?? 0) > 0),
+  });
 
   // Dynamic browser tab title `(N) ... · Anix` + live favicon unread/approval badge dot.
   useEffect(() => {
@@ -1179,6 +1224,9 @@ export function App() {
             selectedNodeId={usageNodeId}
             onSelectNodeId={setUsageNodeId}
             onOpenSession={handleOpenAgentSession}
+            trackAttention={displayPrefs.trackAttention}
+            onToggleTrackAttention={(enabled) => updateDisplayPrefs({ trackAttention: enabled })}
+            onToast={pushToast}
           />
         </main>
       ) : activeLightNode ? (

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use workbench_proto::ApprovalPolicy;
+use workbench_proto::{ApprovalPolicy, RemoteChildRef};
 
 const BUILTIN_DEFAULT_AGENT: &str = "\
 #!/usr/bin/env anix
@@ -67,6 +67,11 @@ pub struct SessionMeta {
     /// Bounded O(1) per session inside `meta.json` (zero unbounded growth).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub reply_seq: u64,
+    /// Monotonic counter incremented on every terminal non-compact, non-SIGINT cycle end
+    /// (including errors with zero assistant text) so parent pull-watchers deduplicate reliably
+    /// across restarts without missing error completions.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub completion_seq: u64,
     /// Last `reply_seq` acknowledged as read by any connected client (WebUI / TUI).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub read_seq: u64,
@@ -91,6 +96,9 @@ pub struct SessionMeta {
     /// Parent git repository root used to safely clean up a managed worktree on session delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_repo_root: Option<PathBuf>,
+    /// Remote delegated child subagents owned by this parent session (watched via Admin->Worker pull).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_children: Vec<RemoteChildRef>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -749,6 +757,7 @@ impl SessionStore {
             last_context_tokens: None,
             last_context_max_tokens: None,
             reply_seq: 0,
+            completion_seq: 0,
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
@@ -757,6 +766,7 @@ impl SessionStore {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            remote_children: Vec::new(),
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2306,6 +2316,7 @@ mod tests {
             last_context_tokens: None,
             last_context_max_tokens: None,
             reply_seq: 0,
+            completion_seq: 0,
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
@@ -2314,6 +2325,7 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            remote_children: Vec::new(),
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

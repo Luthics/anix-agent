@@ -97,6 +97,7 @@ pub(super) fn is_safe_inline_image_ext(path: &std::path::Path) -> Option<&'stati
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
+        Some("avif") => Some("image/avif"),
         Some("bmp") => Some("image/bmp"),
         Some("ico") => Some("image/x-icon"),
         _ => None,
@@ -420,6 +421,7 @@ pub(super) struct WsInitParams {
     since_seq: Option<u64>,
     opts: SnapshotOptions,
     compress: bool,
+    prompt_origin: workbench_proto::PromptOrigin,
 }
 
 pub(super) async fn ws_handler(
@@ -432,6 +434,16 @@ pub(super) async fn ws_handler(
     if let Err(resp) = check_auth(&state, &headers, q_tok) {
         return resp;
     }
+    let (verified_caller, is_remote) = verified_audit_caller(&state, &headers);
+    let prompt_origin = if is_trusted_human_ingress(&state, &headers) {
+        workbench_proto::PromptOrigin::Human
+    } else {
+        workbench_proto::PromptOrigin::Agent {
+            node_id: is_remote.then_some(verified_caller),
+            session_id: None,
+            hop: 1,
+        }
+    };
     let limit_turns = params
         .get("limit_turns")
         .and_then(|s| s.parse::<usize>().ok())
@@ -451,6 +463,7 @@ pub(super) async fn ws_handler(
             slim,
         },
         compress,
+        prompt_origin,
     };
     ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, init))
 }
@@ -473,6 +486,7 @@ pub(super) async fn handle_ws_client(
     let mut subscribed_session: Option<String> = init.session_id;
     let mut last_opts = init.opts;
     let compress = init.compress;
+    let prompt_origin = init.prompt_origin;
 
     let init_sid = subscribed_session
         .clone()
@@ -623,8 +637,9 @@ pub(super) async fn handle_ws_client(
                             }
                             Ok(cmd) => {
                                 let eng_cmd = engine.clone();
+                                let ws_origin = prompt_origin.clone();
                                 let res = tokio::task::spawn_blocking(move || {
-                                    eng_cmd.execute_command(cmd)
+                                    eng_cmd.execute_command_with_origin(cmd, ws_origin)
                                 })
                                 .await;
                                 match res {

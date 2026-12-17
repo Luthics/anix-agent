@@ -26,10 +26,15 @@ import {
 import { resolveMediaUrl } from '../api';
 import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs';
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
-import { fmtBytes, fmtDuration, fmtTokens, shortModelLabel } from '../lib/format';
-import { renderMarkdownHtml } from '../lib/markdown';
+import { fmtBytes, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
+import { useI18n } from '../lib/i18n';
+import { renderMarkdownHtml, resolveMarkdownImageSrc } from '../lib/markdown';
 import { hydrateRichContent } from '../lib/richRender';
-import { parseStructuredArgs } from '../lib/toolArgs';
+import {
+  extractToolImagePaths,
+  isBoilerplateImageReadOutput,
+  parseStructuredArgs,
+} from '../lib/toolArgs';
 import {
   findProjectedRowIndexForItem,
   liveLabelForCategory,
@@ -429,15 +434,20 @@ const AssistantRow = memo(function AssistantRow({
 
 const ToolCallRow = memo(function ToolCallRow({
   item,
+  nodeId,
+  sessionId,
   open,
   onToggle,
   onHydrateItem,
 }: {
   item: Extract<TimelineItem, { kind: 'tool_call' }>;
+  nodeId?: string | null;
+  sessionId?: string | null;
   open: boolean;
   onToggle: () => void;
   onHydrateItem?: (id: string) => void | Promise<void>;
 }) {
+  const { t } = useI18n();
   const failed = item.exit_code != null && item.exit_code !== 0;
   const meta = item.meta ?? null;
   const shellDetail = meta?.detail?.type === 'shell' ? meta.detail : null;
@@ -462,6 +472,27 @@ const ToolCallRow = memo(function ToolCallRow({
     () => (open && !planDetail && !shellDetail ? parseStructuredArgs(item.input) : null),
     [open, planDetail, shellDetail, item.input],
   );
+  const imagePaths = useMemo(
+    () =>
+      open && !item.running && !planDetail && !shellDetail ? extractToolImagePaths(item) : [],
+    [open, item, planDetail, shellDetail],
+  );
+  const resolvedImages = useMemo(
+    () =>
+      imagePaths
+        .map((path) => ({
+          path,
+          src: resolveMarkdownImageSrc(path, { nodeId, sessionId }),
+        }))
+        .filter((entry) => entry.src.length > 0),
+    [imagePaths, nodeId, sessionId],
+  );
+  const [failedImageSrcs, setFailedImageSrcs] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setFailedImageSrcs(new Set());
+  }, [item.id, nodeId, sessionId]);
+  const hasVisibleImage = resolvedImages.some((img) => !failedImageSrcs.has(img.src));
+  const hideBoilerplateOut = hasVisibleImage && isBoilerplateImageReadOutput(displayOutput);
   const needsHydrate = !item.running && (item.omitted_bytes ?? 0) > 0;
   const hasDetail = Boolean(
     shellDetail || planDetail || inputText || displayOutput.trim().length > 0 || needsHydrate,
@@ -604,7 +635,53 @@ const ToolCallRow = memo(function ToolCallRow({
               </div>
             )
           )}
-          {displayOutput.trim().length > 0 && (!planDetail || failed) && (
+          {resolvedImages.length > 0 && (
+            <div className="anix-tool-io-section anix-tool-media-section">
+              <span className="anix-tool-io-label">IMG</span>
+              <div className="anix-tool-media-grid">
+                {resolvedImages.map((img) => {
+                  const isMissing = failedImageSrcs.has(img.src);
+                  const base = folderBaseName(img.path) || img.path;
+                  return (
+                    <div key={img.src} className="anix-tool-media-item">
+                      {isMissing ? (
+                        <div className="anix-tool-media-missing">
+                          <Image size={13} style={{ flexShrink: 0 }} />
+                          <span>{t('timeline.image_unavailable', { path: img.path })}</span>
+                        </div>
+                      ) : (
+                        <>
+                          <img
+                            src={img.src}
+                            alt={base}
+                            className="anix-tool-media-img"
+                            loading="lazy"
+                            onError={() => {
+                              setFailedImageSrcs((prev) => {
+                                if (prev.has(img.src)) return prev;
+                                const next = new Set(prev);
+                                next.add(img.src);
+                                return next;
+                              });
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="anix-tool-media-caption"
+                            data-file-path={encodeURIComponent(img.path)}
+                            title={img.path}
+                          >
+                            {base}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {displayOutput.trim().length > 0 && (!planDetail || failed) && !hideBoilerplateOut && (
             <div className="anix-tool-io-section">
               <span className="anix-tool-io-label">OUT</span>
               <pre className="anix-tool-io-pre">{displayOutput}</pre>
@@ -652,12 +729,77 @@ const TimelineRow = memo(function TimelineRow({
   onInspectCompaction?: () => void;
   onHydrateItem?: (id: string) => void | Promise<void>;
 }) {
+  const { t } = useI18n();
   switch (item.kind) {
-    case 'user_message':
+    case 'user_message': {
+      const origin = item.origin;
+      if (origin && origin.kind === 'agent') {
+        const refParts = [origin.node_id, origin.session_id].filter(Boolean).join(':');
+        const label = refParts ? `${t('timeline.badge_agent')} · ${refParts}` : t('timeline.badge_agent');
+        return (
+          <div className="anix-origin-row">
+            <div className="anix-origin-card agent">
+              <div className="anix-origin-head">
+                <span className="anix-origin-badge agent">
+                  <Bot size={12.5} />
+                  <span>{label}</span>
+                </span>
+                {item.steering && <span className="anix-origin-pill">{t('timeline.steered')}</span>}
+                <div className="anix-origin-spacer" />
+                <CopyIconButton text={item.text} title={t('timeline.copy_agent_message')} />
+              </div>
+              {item.text && <div className="anix-origin-body">{item.text}</div>}
+            </div>
+          </div>
+        );
+      }
+      if (origin && origin.kind === 'subagent') {
+        const childRef = origin.node_id ? `${origin.node_id}:${origin.session_id}` : origin.session_id;
+        const isApproval = origin.event === 'approval_required';
+        const firstLine =
+          item.text
+            .split('\n')
+            .map((l) => l.trim())
+            .find((l) => l && !l.startsWith('[Subagent ')) || '';
+        const showBody = isApproval || expanded;
+        return (
+          <div className="anix-origin-row">
+            <div className={`anix-origin-card ${isApproval ? 'approval' : 'subagent'}`}>
+              <div className="anix-origin-head">
+                <button
+                  type="button"
+                  className="anix-origin-toggle"
+                  onClick={() => onToggleExpanded(item.id)}
+                  aria-expanded={showBody}
+                >
+                  {showBody ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span className={`anix-origin-badge ${isApproval ? 'approval' : 'subagent'}`}>
+                    {isApproval ? <ShieldAlert size={12.5} /> : <Check size={12.5} />}
+                    <span>
+                      {isApproval
+                        ? `${t('timeline.badge_approval')} · ${childRef}`
+                        : `${t('timeline.badge_subagent')} · ${childRef}`}
+                    </span>
+                  </span>
+                </button>
+                {item.steering && <span className="anix-origin-pill">{t('timeline.steered')}</span>}
+                {!showBody && firstLine && (
+                  <span className="anix-origin-preview" title={firstLine}>
+                    {firstLine}
+                  </span>
+                )}
+                <div className="anix-origin-spacer" />
+                <CopyIconButton text={item.text} title={t('timeline.copy_subagent_event')} />
+              </div>
+              {showBody && item.text && <div className="anix-origin-body">{item.text}</div>}
+            </div>
+          </div>
+        );
+      }
       return (
         <div className="anix-user-row">
           <div className="anix-user-bubble">
-            {item.steering && <div className="anix-user-steer-tag">Steered</div>}
+            {item.steering && <div className="anix-user-steer-tag">{t('timeline.steered')}</div>}
             {item.media && item.media.length > 0 && (
               <div className="anix-user-media-grid">
                 {item.media.map((m) => {
@@ -689,6 +831,7 @@ const TimelineRow = memo(function TimelineRow({
           </div>
         </div>
       );
+    }
     case 'reasoning':
       return (
         <ReasoningRow
@@ -720,6 +863,8 @@ const TimelineRow = memo(function TimelineRow({
       return (
         <ToolCallRow
           item={item}
+          nodeId={nodeId}
+          sessionId={sessionId}
           open={expanded}
           onToggle={() => onToggleExpanded(item.id)}
           onHydrateItem={onHydrateItem}
@@ -1098,7 +1243,7 @@ export function Timeline({
     }
 
     // 6. Click inline image -> fullscreen lightbox
-    const img = rawEl.closest<HTMLImageElement>('.anix-assistant-body img');
+    const img = rawEl.closest<HTMLImageElement>('.anix-assistant-body img, .anix-tool-media-img');
     if (img && img.src) {
       setLightbox({ kind: 'image', src: img.src, alt: img.alt || undefined });
     }

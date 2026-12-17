@@ -740,12 +740,12 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                 media_attachments.extend(env.headers.media.iter().cloned());
                 let body = env.body.trim();
                 if !body.is_empty() {
-                    let is_interactive_user = trace.is_attached()
-                        && env.headers.from.as_deref().is_some_and(|f| {
-                            f.eq_ignore_ascii_case("user") || f.eq_ignore_ascii_case("anix-agent")
-                        });
+                    let is_daemon_managed = trace.is_attached()
+                        && env.headers.from.as_deref().is_some_and(
+                            workbench_proto::PromptOrigin::is_daemon_managed_maildir_from,
+                        );
                     if let Some(ref from) = env.headers.from
-                        && !is_interactive_user
+                        && !is_daemon_managed
                     {
                         prompt_sections.push(format!("[from: {from}]\n{body}"));
                     } else {
@@ -1264,13 +1264,12 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     media.extend(env.headers.media.iter().cloned());
                     let body = env.body.trim();
                     if !body.is_empty() {
-                        let is_interactive_user = trace_attached
-                            && env.headers.from.as_deref().is_some_and(|f| {
-                                f.eq_ignore_ascii_case("user")
-                                    || f.eq_ignore_ascii_case("anix-agent")
-                            });
+                        let is_daemon_managed = trace_attached
+                            && env.headers.from.as_deref().is_some_and(
+                                workbench_proto::PromptOrigin::is_daemon_managed_maildir_from,
+                            );
                         if let Some(ref from) = env.headers.from
-                            && !is_interactive_user
+                            && !is_daemon_managed
                         {
                             sections.push(format!("[from: {from}]\n{body}"));
                         } else {

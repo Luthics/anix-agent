@@ -93,10 +93,9 @@ pub fn has_immediate_steer_signal(dir: &Path) -> bool {
 /// Claim pending non-config prompts requested for immediate steering (and consume any
 /// `Anix-Control: steer_queued` signals) from `<dir>/new/` into `<dir>/cur/` in FIFO order.
 ///
-/// - If `Anix-Control: steer_queued` carries specific target message ID(s) in its body (and no
-///   wildcard empty `steer_queued` or direct `Anix-X-Delivery: steer` envelope is present), ONLY
-///   those matching queued prompt(s) are claimed — sibling queued prompts remain untouched in `new/`.
-/// - Otherwise all pending non-config prompts are claimed in FIFO order.
+/// - An empty `Anix-Control: steer_queued` claims all pending non-config prompts.
+/// - Targeted `Anix-Control: steer_queued` IDs and direct `Anix-X-Delivery: steer` envelopes
+///   are claimed without sweeping up unrelated sibling `Anix-X-Delivery: queue` prompts.
 /// - Pure `set_config` envelopes always remain untouched in `<dir>/new/`.
 pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
     let new_dir = dir.join("new");
@@ -144,26 +143,23 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
             } else {
                 target_ids.extend(ids);
             }
-        } else if is_explicit_steer_delivery(&parsed) {
-            wildcard_steer = true;
         }
         parsed_entries.push((src, fname, parsed));
     }
 
-    let targeted_only = !wildcard_steer && !target_ids.is_empty();
     let mut out = Vec::new();
     for (src, fname, parsed) in parsed_entries {
         let is_ctrl = is_steer_queued_control(&parsed);
-        let should_claim = if is_ctrl {
+        let should_claim = if is_ctrl || wildcard_steer || is_explicit_steer_delivery(&parsed) {
             true
-        } else if targeted_only {
+        } else if !target_ids.is_empty() {
             parsed
                 .headers
                 .message_id
                 .as_deref()
                 .is_some_and(|id| target_ids.contains(id.trim()))
         } else {
-            true
+            false
         };
         if !should_claim {
             continue;
@@ -352,6 +348,43 @@ mod tests {
         let remaining = drain_new(&dir).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].headers.message_id.as_deref(), Some("ui_q1"));
+
+        // Direct `Anix-X-Delivery: steer` (e.g. subagent wakeup) claims ONLY itself and preserves
+        // any sibling `Anix-X-Delivery: queue` human prompt waiting in `new/`.
+        let queued_human = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("ui_q_human".into()),
+                from: Some("user".into()),
+                extra: [("delivery".into(), "queue".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            body: "do this after current turn".into(),
+        };
+        let subagent_steer = MaildirEnvelope {
+            headers: MaildirHeaders {
+                message_id: Some("sub_done_1".into()),
+                from: Some("anix-origin:subagent|event=completed|sid=s-child".into()),
+                extra: [("delivery".into(), "steer".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            body: "[Subagent Turn Completed]".into(),
+        };
+        deliver(&dir, &queued_human).unwrap();
+        deliver(&dir, &subagent_steer).unwrap();
+        assert!(has_immediate_steer_signal(&dir));
+        let steer_only = drain_immediate_steers(&dir).unwrap();
+        assert_eq!(steer_only.len(), 1);
+        assert_eq!(
+            steer_only[0].headers.message_id.as_deref(),
+            Some("sub_done_1")
+        );
+        assert!(!has_immediate_steer_signal(&dir));
+        let kept_human = drain_new(&dir).unwrap();
+        assert_eq!(kept_human.len(), 1);
+        assert_eq!(
+            kept_human[0].headers.message_id.as_deref(),
+            Some("ui_q_human")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

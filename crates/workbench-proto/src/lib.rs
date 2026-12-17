@@ -25,19 +25,20 @@ pub use local_ipc::{
 };
 pub use paths::{
     anix_agent_cache_dir, anix_agent_config_dir, anix_agent_state_dir, decode_file_uri,
-    deliver_maildir_bytes, discover_home_dir, ensure_dir_0700, ensure_maildir, expand_tilde,
-    is_executable_file, resolve_anix_agent_bin, resolve_anix_bin, resolve_command_on_path,
-    resolve_exe_candidate, scan_workspace_files, shell_quote, strip_frontmatter,
-    truncate_single_line, write_file_atomic_0600, xdg_cache_root, xdg_config_root, xdg_data_root,
-    xdg_state_root,
+    decode_process_output, deliver_maildir_bytes, discover_home_dir, ensure_dir_0700,
+    ensure_maildir, expand_tilde, is_executable_file, resolve_anix_agent_bin, resolve_anix_bin,
+    resolve_command_on_path, resolve_exe_candidate, scan_workspace_files, shell_quote,
+    strip_frontmatter, truncate_single_line, wrap_powershell_utf8_command, write_file_atomic_0600,
+    xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
 };
 pub use protocol::{
     ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,
     CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto,
-    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, QueuedPromptSnapshot,
-    ServerEvent, SessionListItem, SessionSnapshot, UploadedMediaDto, WalTreeNodeDto,
-    WalTreeResponse, WorkerSnapshot, is_active_delegate_activity, is_active_mcp_tool_activity,
-    is_delegated_session_item, resolve_active_mcp_caller_session_id,
+    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, PromptOrigin,
+    QueuedPromptSnapshot, RemoteChildRef, ServerEvent, SessionListItem, SessionSnapshot,
+    SubagentEvent, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
+    extract_framed_prompt, format_model_prompt, is_active_delegate_activity,
+    is_active_mcp_tool_activity, is_delegated_session_item, resolve_active_mcp_caller_session_id,
     resolve_delegated_parent_session_id,
 };
 pub use time::{

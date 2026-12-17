@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::PlanStep;
+use crate::{PlanStep, PromptOrigin};
 
 /// Canonical semantic category for a tool call (computed once by daemon, consumed by WebUI & TUI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -114,6 +114,9 @@ pub enum TimelineItemKind {
     UserMessage {
         worker_id: String,
         text: String,
+        /// Authoritative daemon-stamped provenance (`None` for legacy/imported history).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<PromptOrigin>,
         #[serde(default)]
         steering: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

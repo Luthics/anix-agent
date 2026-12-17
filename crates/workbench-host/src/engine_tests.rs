@@ -128,6 +128,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         last_context_tokens: Some(42_000),
         last_context_max_tokens: Some(1_048_576),
         reply_seq: 1,
+        completion_seq: 1,
         read_seq: 1,
         last_preview: None,
         parent_session_id: None,
@@ -136,6 +137,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         workspace_mode: Some("direct".into()),
         worktree_branch: None,
         worktree_repo_root: None,
+        remote_children: Vec::new(),
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -173,4 +175,138 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_origin() {
+    let tmp = std::env::temp_dir().join(format!("ax-orig-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let fake_anix = tmp.join("fake-anix");
+    // Sleep briefly without draining inbox so we can inspect the delivered Maildir envelope on disk.
+    std::fs::write(&fake_anix, "#!/bin/sh\nsleep 5\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_anix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+
+    let human_sid = engine.active_session_id();
+    let bg = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            background: true,
+            ..Default::default()
+        })
+        .expect("create bg session");
+    let bg_sid = bg.session_id.clone();
+    assert_eq!(engine.active_session_id(), human_sid);
+
+    // Mark background session as having an unread reply (`reply_seq=2, read_seq=1`).
+    {
+        let mut guard = engine.lock_inner();
+        let sess = guard.host.session_mut(&bg_sid).unwrap();
+        sess.meta.reply_seq = 2;
+        sess.meta.read_seq = 1;
+    }
+
+    // 1. `session_delegation_status` must NOT steal host focus.
+    let status = engine
+        .session_delegation_status(&bg_sid)
+        .expect("delegation status");
+    assert_eq!(engine.active_session_id(), human_sid);
+    assert_eq!(status["id"], bg_sid);
+    assert_eq!(status["reply_seq"], 2);
+
+    // 2. Agent prompt to background session must NOT steal focus, advance `read_seq`, or rename
+    //    `"New session"`, while framing the Maildir payload and preserving clean display text.
+    let agent_origin = workbench_proto::PromptOrigin::Agent {
+        node_id: Some("peer-node".into()),
+        session_id: Some("s-caller".into()),
+        hop: 2,
+    };
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: bg_sid.clone(),
+                worker_id: None,
+                text: "/review check this".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: workbench_proto::PromptDelivery::Queue,
+            },
+            agent_origin.clone(),
+        )
+        .expect("submit agent prompt");
+
+    assert_eq!(engine.active_session_id(), human_sid);
+    let (title, read_seq, inbox_dir, first_msg) = {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&bg_sid).unwrap();
+        (
+            sess.meta.title.clone(),
+            sess.meta.read_seq,
+            sess.main_inbox_dir(),
+            sess.timeline.items().last().cloned(),
+        )
+    };
+    assert_eq!(title, "New session");
+    assert_eq!(read_seq, 1, "agent prompt must not mark session read");
+    assert!(matches!(
+        first_msg.map(|i| i.kind),
+        Some(workbench_proto::TimelineItemKind::UserMessage { text, origin, .. })
+            if text == "/review check this" && origin.as_ref() == Some(&agent_origin)
+    ));
+
+    // Verify Maildir envelope has daemon-stamped `Anix-From` and framed `[Anix Agent Message]`.
+    let new_dir = inbox_dir.join("new");
+    let raw_maildir = std::fs::read_dir(&new_dir)
+        .unwrap()
+        .flatten()
+        .find_map(|e| std::fs::read_to_string(e.path()).ok())
+        .expect("maildir file written");
+    assert!(raw_maildir.contains(&format!("Anix-From: {}", agent_origin.to_maildir_from())));
+    assert!(raw_maildir.contains("[Anix Agent Message]"));
+    assert!(raw_maildir.contains("/review check this"));
+
+    // 3. Parent-side RemoteChildRef persistence roundtrip.
+    engine
+        .register_remote_child(&human_sid, "worker-a", "s-remote-1", 0, true)
+        .expect("register remote child");
+    let active = engine.list_active_remote_children(false);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0, human_sid);
+    assert_eq!(active[0].1.node_id, "worker-a");
+    assert_eq!(active[0].1.session_id, "s-remote-1");
+
+    engine.advance_remote_child_progress(
+        &human_sid,
+        "worker-a",
+        "s-remote-1",
+        Some(3),
+        Some(None),
+        Some(false),
+    );
+    assert!(engine.list_active_remote_children(false).is_empty());
+
+    engine.reactivate_remote_child("worker-a", "s-remote-1");
+    let reactivated = engine.list_active_remote_children(false);
+    assert_eq!(reactivated.len(), 1);
+    assert_eq!(reactivated[0].1.last_completion_seq, 3);
+
+    engine.unregister_remote_child("worker-a", "s-remote-1");
+    assert!(engine.list_active_remote_children(false).is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

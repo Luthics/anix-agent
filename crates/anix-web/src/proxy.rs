@@ -203,15 +203,16 @@ async fn proxy_auth_status(State(state): State<ProxyState>, headers: HeaderMap) 
         .into_response()
 }
 
-async fn proxy_ui_index(State(state): State<ProxyState>) -> Response {
-    crate::server::serve_ui_index(state.dev_ui_dir.as_deref())
+async fn proxy_ui_index(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
+    crate::server::serve_ui_index(state.dev_ui_dir.as_deref(), &headers)
 }
 
 async fn proxy_ui_asset(
     State(state): State<ProxyState>,
+    headers: HeaderMap,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    crate::server::serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
+    crate::server::serve_ui_asset(state.dev_ui_dir.as_deref(), &path, &headers)
 }
 
 fn append_upstream_token_query(path_and_query: &str, upstream_token: Option<&str>) -> String {
@@ -258,7 +259,17 @@ async fn bridge_websocket(
     target_uri: String,
     client_gz: bool,
 ) {
-    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(&target_uri, upstream_stream).await
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let Ok(mut ws_req) = target_uri.into_client_request() else {
+        return;
+    };
+    // Authenticated browser WebSocket proxied by `anix-agent web` carries trusted human ingress.
+    ws_req.headers_mut().insert(
+        HeaderName::from_static("x-anix-ingress"),
+        HeaderValue::from_static("human"),
+    );
+    let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(ws_req, upstream_stream).await
     else {
         return;
     };
@@ -329,7 +340,7 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
         && !path.starts_with("/ws")
         && path != "/join.md"
     {
-        return crate::server::serve_ui_index(state.dev_ui_dir.as_deref());
+        return crate::server::serve_ui_index(state.dev_ui_dir.as_deref(), req.headers());
     }
     if path.starts_with("/api/")
         && !is_public_auth_path(path)
@@ -385,10 +396,16 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
                 && name != header::HOST
                 && name != header::AUTHORIZATION
                 && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
             {
                 hdrs.append(name.clone(), val.clone());
             }
         }
+        // Browser HTTP requests authenticated by `anix-agent web` carry trusted human ingress.
+        hdrs.insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
         if let Some(ref tok) = upstream_token
             && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
         {

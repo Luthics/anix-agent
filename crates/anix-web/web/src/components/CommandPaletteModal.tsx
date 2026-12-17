@@ -40,6 +40,7 @@ import {
   folderBaseName,
 } from '../lib/format';
 import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
+import { useI18n } from '../lib/i18n';
 import type { GlobalMeshNode } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
@@ -170,6 +171,7 @@ export function CommandPaletteModal({
   onToggleCompactMode,
   onChangeTranscriptMode,
 }: CommandPaletteModalProps) {
+  const { t } = useI18n();
   const [rawQuery, setRawQuery] = useState('');
   const [manualScope, setManualScope] = useState<PaletteScope>('all');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -587,7 +589,7 @@ export function CommandPaletteModal({
             ? 'Restore step previews, telemetry pills, and developer inspector controls'
             : 'Fold work steps, hide noisy telemetry pills, and simplify header chrome',
           icon: <ListCollapse size={15} />,
-          searchText: 'compact mode minimal focus results clean fold hide steps jingjian 精简',
+          searchText: 'compact mode minimal focus results clean fold hide steps',
           onSelect: () => runAndClose(onToggleCompactMode),
         },
         ...(transcriptMode !== 'detailed'
@@ -767,7 +769,7 @@ export function CommandPaletteModal({
             type="text"
             value={rawQuery}
             onChange={(e) => setRawQuery(e.target.value)}
-            placeholder="Jump to any session, node, capability, or action… (! attention, @ nodes, > actions)"
+            placeholder={t('cmdk.placeholder')}
             autoComplete="off"
             spellCheck={false}
           />
@@ -808,7 +810,17 @@ export function CommandPaletteModal({
                   inputRef.current?.focus();
                 }}
               >
-                <span>{sc.label}</span>
+                <span>
+                  {sc.id === 'all'
+                    ? t('cmdk.scope_all')
+                    : sc.id === 'attention'
+                      ? t('cmdk.scope_attention')
+                      : sc.id === 'sessions'
+                        ? t('cmdk.scope_sessions')
+                        : sc.id === 'nodes'
+                          ? t('cmdk.scope_nodes')
+                          : t('cmdk.scope_actions')}
+                </span>
                 {sc.id === 'attention' && attentionCount > 0 && (
                   <span className="anix-cmdk-scope-count">{attentionCount}</span>
                 )}

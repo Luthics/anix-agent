@@ -2278,7 +2278,7 @@ async fn handle_incoming_tunnel_http(
         http_method,
         &path_and_query,
         src_headers,
-        caller.display_id(),
+        &caller,
         axum::body::Body::from(body_bytes),
     )
     .await
@@ -2369,7 +2369,21 @@ async fn handle_incoming_tunnel_ws(
     };
     let authed_pq = append_internal_token_query(&pq, upstream_token.as_deref());
     let ws_url = format!("ws://localhost{authed_pq}");
-    let (ws_stream, _) = match tokio_tungstenite::client_async(ws_url, stream).await {
+    let mut ws_req =
+        match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+        {
+            Ok(r) => r,
+            Err(err) => {
+                send_open_err(format!("invalid local workbench WS request: {err}"));
+                return;
+            }
+        };
+    if let Ok(val) = HeaderValue::from_str(caller.display_id()) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-verified-caller"), val);
+    }
+    let (ws_stream, _) = match tokio_tungstenite::client_async(ws_req, stream).await {
         Ok(pair) => pair,
         Err(err) => {
             send_open_err(format!("local workbench WS handshake failed: {err}"));

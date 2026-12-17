@@ -190,6 +190,14 @@ impl WorkbenchHost {
         self.sessions.keys().map(String::as_str).collect()
     }
 
+    pub fn sessions_iter(&self) -> impl Iterator<Item = (&String, &SessionRuntime)> {
+        self.sessions.iter()
+    }
+
+    pub fn sessions_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut SessionRuntime)> {
+        self.sessions.iter_mut()
+    }
+
     pub fn open_session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -569,6 +577,7 @@ mod tests {
             last_context_tokens: None,
             last_context_max_tokens: None,
             reply_seq: 0,
+            completion_seq: 0,
             read_seq: 0,
             last_preview: None,
             parent_session_id: None,
@@ -577,6 +586,7 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            remote_children: Vec::new(),
         };
         if let Some(p) = acp_profile {
             meta.provider = Some(format!("acp:{p}"));

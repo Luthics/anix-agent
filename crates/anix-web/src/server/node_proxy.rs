@@ -206,6 +206,7 @@ pub(super) fn build_proxy_upstream_request(
     src_headers: &HeaderMap,
     addr: &str,
     token: Option<&str>,
+    human_ingress: bool,
     body: Body,
 ) -> Option<hyper::Request<Body>> {
     let mut out_req = hyper::Request::builder()
@@ -217,9 +218,17 @@ pub(super) fn build_proxy_upstream_request(
                 && name != header::HOST
                 && name != header::AUTHORIZATION
                 && name.as_str() != "x-hive-token"
+                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
             {
                 hdrs.append(name.clone(), val.clone());
             }
+        }
+        if human_ingress {
+            hdrs.insert(
+                HeaderName::from_static("x-anix-ingress"),
+                HeaderValue::from_static("human"),
+            );
         }
         if let Ok(hv) = HeaderValue::from_str(addr) {
             hdrs.insert(header::HOST, hv);
@@ -256,8 +265,38 @@ pub(super) async fn api_node_http_proxy(
             .into_response();
     };
 
+    let clean_rest_peek = rest.trim_start_matches('/');
+    if req.method() == hyper::Method::POST && clean_rest_peek == "api/sessions/delegate" {
+        return handle_proxied_remote_delegate(&state, hive, &node_id, req.into_body()).await;
+    }
+
+    let lifecycle_op = parse_remote_session_lifecycle_op(req.method(), clean_rest_peek)
+        .map(|(sid, op)| (sid.to_owned(), op));
+    let _remote_waiter = lifecycle_op.as_ref().and_then(|(sid, op)| {
+        matches!(
+            op,
+            RemoteSessionLifecycleOp::Send | RemoteSessionLifecycleOp::Wait
+        )
+        .then(|| WaiterGuard::enter(&state.active_waiters, &format!("{node_id}:{sid}")))
+    });
+
+    let resp = api_node_http_proxy_inner(&state, hive, &node_id, &rest, req).await;
+    if let Some((child_sid, op)) = lifecycle_op {
+        apply_remote_session_lifecycle_after_response(&state, &node_id, &child_sid, op, resp).await
+    } else {
+        resp
+    }
+}
+
+async fn api_node_http_proxy_inner(
+    state: &AppState,
+    hive: &HiveWebState,
+    node_id: &str,
+    rest: &str,
+    req: Request,
+) -> Response {
     let shared = Arc::clone(&hive.mesh_shared);
-    let target_node = node_id.clone();
+    let target_node = node_id.to_owned();
     let direct_addr = tokio::task::spawn_blocking(move || {
         anix_hive::resolve_node_http_addr(&shared, &target_node)
     })
@@ -267,7 +306,7 @@ pub(super) async fn api_node_http_proxy(
     let relay_fallback = hive
         .mesh_shared
         .relay_client()
-        .filter(|r| r.has_peer(&node_id));
+        .filter(|r| r.has_peer(node_id));
 
     if direct_addr.is_none() && relay_fallback.is_none() {
         return (
@@ -281,6 +320,7 @@ pub(super) async fn api_node_http_proxy(
     }
 
     let (parts, body) = req.into_parts();
+    let human_ingress = is_trusted_human_ingress(state, &parts.headers);
     let clean_rest = rest.trim_start_matches('/');
     let query_str = parts.uri.query().map(ToOwned::to_owned);
 
@@ -312,7 +352,7 @@ pub(super) async fn api_node_http_proxy(
         let sender_res = match pooled_sender {
             Some(s) => Ok(s),
             None => {
-                connect_direct_http_sender(&node_id, addr, connect_timeout, pq_cfg.clone()).await
+                connect_direct_http_sender(node_id, addr, connect_timeout, pq_cfg.clone()).await
             }
         };
 
@@ -324,6 +364,7 @@ pub(super) async fn api_node_http_proxy(
                     &parts.headers,
                     addr,
                     hive_token.as_deref(),
+                    human_ingress,
                     body,
                 ) else {
                     return (StatusCode::INTERNAL_SERVER_ERROR, "proxy build failed")
@@ -335,7 +376,7 @@ pub(super) async fn api_node_http_proxy(
                     Err(_err) if used_pooled && is_idempotent_empty => {
                         // Pooled keep-alive connection was closed remotely; retry once on a fresh socket.
                         match connect_direct_http_sender(
-                            &node_id,
+                            node_id,
                             addr,
                             connect_timeout,
                             pq_cfg.clone(),
@@ -349,6 +390,7 @@ pub(super) async fn api_node_http_proxy(
                                     &parts.headers,
                                     addr,
                                     hive_token.as_deref(),
+                                    human_ingress,
                                     Body::empty(),
                                 ) else {
                                     return (
@@ -365,10 +407,11 @@ pub(super) async fn api_node_http_proxy(
                                     // Body was empty for GET/HEAD; fall back to relay directly.
                                     return relay_http_fallback(
                                         relay,
-                                        &node_id,
+                                        node_id,
                                         &parts,
                                         clean_rest,
                                         query_str.as_deref(),
+                                        human_ingress,
                                         Vec::new(),
                                     )
                                     .await;
@@ -434,10 +477,11 @@ pub(super) async fn api_node_http_proxy(
         };
         return relay_http_fallback(
             relay,
-            &node_id,
+            node_id,
             &parts,
             clean_rest,
             query_str.as_deref(),
+            human_ingress,
             body_bytes,
         )
         .await;
@@ -459,9 +503,10 @@ pub(super) async fn relay_http_fallback(
     parts: &axum::http::request::Parts,
     clean_rest: &str,
     query_str: Option<&str>,
+    human_ingress: bool,
     body_bytes: Vec<u8>,
 ) -> Response {
-    let fwd_headers: Vec<(String, String)> = parts
+    let mut fwd_headers: Vec<(String, String)> = parts
         .headers
         .iter()
         .filter(|(name, _)| {
@@ -469,6 +514,8 @@ pub(super) async fn relay_http_fallback(
                 && *name != header::HOST
                 && *name != header::AUTHORIZATION
                 && name.as_str() != "x-hive-token"
+                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
         })
         .filter_map(|(k, v)| {
             v.to_str()
@@ -476,9 +523,20 @@ pub(super) async fn relay_http_fallback(
                 .map(|vs| (k.as_str().to_owned(), vs.to_owned()))
         })
         .collect();
+    if human_ingress {
+        fwd_headers.push(("x-anix-ingress".to_owned(), "human".to_owned()));
+    }
     let path_and_query = match query_str {
         Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
         _ => format!("/{clean_rest}"),
+    };
+    let relay_timeout = if clean_rest == "api/sessions/delegate"
+        || clean_rest.ends_with("/wait")
+        || clean_rest.ends_with("/send")
+    {
+        Duration::from_secs(145)
+    } else {
+        Duration::from_secs(30)
     };
     match relay
         .tunnel_http(
@@ -487,7 +545,7 @@ pub(super) async fn relay_http_fallback(
             path_and_query,
             fwd_headers,
             body_bytes,
-            Duration::from_secs(30),
+            relay_timeout,
         )
         .await
     {
@@ -571,6 +629,11 @@ pub(super) async fn ws_node_proxy_handler(
                 .join("&")
         })
         .filter(|q| !q.is_empty());
+    let human_ingress = !state.local_ipc
+        || headers
+            .get("x-anix-ingress")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"));
     ws.on_upgrade(move |client_ws| {
         bridge_remote_node_ws(
             client_ws,
@@ -578,6 +641,7 @@ pub(super) async fn ws_node_proxy_handler(
             direct_addr,
             forward_query,
             client_gz,
+            human_ingress,
             hive_token,
             pq_cfg,
             relay_fallback,
@@ -592,6 +656,7 @@ pub(super) async fn bridge_remote_node_ws(
     direct_addr: Option<String>,
     forward_query: Option<String>,
     client_gz: bool,
+    human_ingress: bool,
     hive_token: Option<String>,
     pq_cfg: Option<Arc<hive_auth::PqServerConfig>>,
     relay_fallback: Option<anix_hive::RelayClientHandle>,
@@ -604,6 +669,12 @@ pub(super) async fn bridge_remote_node_ws(
             None => format!("ws://{addr}/v1/workbench/ws"),
         };
         if let Ok(mut req) = ws_url.into_client_request() {
+            if human_ingress {
+                req.headers_mut().insert(
+                    HeaderName::from_static("x-anix-ingress"),
+                    HeaderValue::from_static("human"),
+                );
+            }
             if pq_cfg.is_none()
                 && let Some(ref tok) = hive_token
             {

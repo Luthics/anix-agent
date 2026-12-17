@@ -21,13 +21,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 #[cfg(test)]
 use hive_wire::device::NodeCapabilityAction;
 use hive_wire::device::{NodeDescribeSchema, ToolInvokeRequest, ToolInvokeResponse};
-use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use workbench_core::cluster_config::{
     AgentFileUpdateRequest, AnixConfigUpdateRequest, ClusterConfigBundle, ClusterConfigMeta,
@@ -52,9 +52,50 @@ use crate::fleet;
 
 const HOST_CACHE_TTL: Duration = Duration::from_secs(3);
 
-#[derive(Embed)]
-#[folder = "web/dist"]
-struct WebAssets;
+mod web_assets {
+    include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+}
+
+fn gunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut dec = GzDecoder::new(data);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn read_embedded_asset_raw(path: &str) -> Option<Vec<u8>> {
+    let asset = web_assets::get_embedded_asset(path)?;
+    if asset.gzipped {
+        gunzip_bytes(asset.bytes)
+    } else {
+        Some(asset.bytes.to_vec())
+    }
+}
+
+pub(crate) fn request_accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ae| {
+            ae.split(',').any(|part| {
+                let mut segs = part.split(';');
+                let enc = segs.next().unwrap_or("").trim();
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                for param in segs {
+                    if let Some((k, v)) = param.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().ok() == Some(0.0)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+        })
+}
 
 #[derive(Clone, Debug)]
 pub struct HiveWebState {
@@ -335,6 +376,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/external-sessions", get(api_external_sessions))
         .route("/api/usage/stats", get(api_usage_stats))
         .route(
+            "/api/attention/pulse",
+            post(api_attention_pulse).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/attention/spans",
+            get(api_attention_spans).delete(api_attention_clear),
+        )
+        .route("/api/locales", get(api_list_locales))
+        .route(
+            "/api/locales/{code}",
+            get(api_get_locale)
+                .put(api_put_locale)
+                .delete(api_delete_locale)
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
             "/api/sessions",
             get(api_list_sessions).post(api_create_session),
         )
@@ -424,19 +481,7 @@ fn is_compressible_content_type(ct: &str) -> bool {
 }
 
 pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Response {
-    let accepts_gzip = req
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ae| {
-            ae.split(',').any(|part| {
-                part.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("gzip")
-            })
-        });
+    let accepts_gzip = request_accepts_gzip(req.headers());
     let is_upgrade = req.headers().contains_key(header::UPGRADE);
     let resp = next.run(req).await;
     if !accepts_gzip || is_upgrade {
@@ -516,8 +561,8 @@ pub(crate) fn embedded_ui_build_id() -> &'static str {
     static BUILD_ID: OnceLock<String> = OnceLock::new();
     BUILD_ID.get_or_init(|| {
         use sha2::{Digest, Sha256};
-        if let Some(file) = WebAssets::get("index.html") {
-            if let Ok(html) = std::str::from_utf8(file.data.as_ref())
+        if let Some(raw) = read_embedded_asset_raw("index.html") {
+            if let Ok(html) = std::str::from_utf8(&raw)
                 && let Some(start) = html.find("/assets/index-")
             {
                 let rest = &html[start + "/assets/".len()..];
@@ -528,7 +573,7 @@ pub(crate) fn embedded_ui_build_id() -> &'static str {
                     }
                 }
             }
-            let hash = Sha256::digest(file.data.as_ref());
+            let hash = Sha256::digest(&raw);
             let mut hex = String::with_capacity(12);
             for b in &hash[..6] {
                 hex.push_str(&format!("{b:02x}"));
@@ -540,49 +585,56 @@ pub(crate) fn embedded_ui_build_id() -> &'static str {
     })
 }
 
-fn serve_embedded_file(path: &str, immutable: bool) -> Option<Response> {
-    let file = WebAssets::get(path)?;
+fn serve_embedded_file(path: &str, immutable: bool, headers: &HeaderMap) -> Option<Response> {
+    let asset = web_assets::get_embedded_asset(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let (body, serve_gzip) = if asset.gzipped {
+        if request_accepts_gzip(headers) {
+            (Body::from(asset.bytes), true)
+        } else {
+            (Body::from(gunzip_bytes(asset.bytes)?), false)
+        }
+    } else {
+        (Body::from(asset.bytes), false)
+    };
+
+    let mut resp = Response::new(body);
+    let hdrs = resp.headers_mut();
     if immutable {
-        return Some(
-            (
-                [
-                    (header::CONTENT_TYPE, mime.as_ref().to_owned()),
-                    (
-                        header::CACHE_CONTROL,
-                        "public, max-age=31536000, immutable".to_owned(),
-                    ),
-                ],
-                file.data.into_owned(),
-            )
-                .into_response(),
+        if let Ok(ct) = HeaderValue::from_str(mime.as_ref()) {
+            hdrs.insert(header::CONTENT_TYPE, ct);
+        }
+        hdrs.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
+    } else {
+        if let Ok(ct) = HeaderValue::from_str(&format!("{}; charset=utf-8", mime.as_ref())) {
+            hdrs.insert(header::CONTENT_TYPE, ct);
+        }
+        hdrs.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+        );
+        hdrs.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        hdrs.insert(header::EXPIRES, HeaderValue::from_static("0"));
+        if let Ok(build_val) = HeaderValue::from_str(embedded_ui_build_id()) {
+            hdrs.insert(HeaderName::from_static("x-anix-ui-build"), build_val);
+        }
     }
-    Some(
-        (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    format!("{}; charset=utf-8", mime.as_ref()),
-                ),
-                (
-                    header::CACHE_CONTROL,
-                    "no-store, no-cache, must-revalidate, max-age=0".to_owned(),
-                ),
-                (header::PRAGMA, "no-cache".to_owned()),
-                (header::EXPIRES, "0".to_owned()),
-                (
-                    HeaderName::from_static("x-anix-ui-build"),
-                    embedded_ui_build_id().to_owned(),
-                ),
-            ],
-            file.data.into_owned(),
-        )
-            .into_response(),
-    )
+    if asset.gzipped {
+        hdrs.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if serve_gzip {
+            hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+    }
+    Some(resp)
 }
 
-pub(crate) fn serve_ui_index(dev_ui_dir: Option<&std::path::Path>) -> Response {
+pub(crate) fn serve_ui_index(
+    dev_ui_dir: Option<&std::path::Path>,
+    headers: &HeaderMap,
+) -> Response {
     if let Some(dir) = dev_ui_dir
         && let Ok(bytes) = std::fs::read(dir.join("index.html"))
     {
@@ -600,11 +652,15 @@ pub(crate) fn serve_ui_index(dev_ui_dir: Option<&std::path::Path>) -> Response {
         )
             .into_response();
     }
-    serve_embedded_file("index.html", false)
+    serve_embedded_file("index.html", false, headers)
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "missing web/dist/index.html").into_response())
 }
 
-pub(crate) fn serve_ui_asset(dev_ui_dir: Option<&std::path::Path>, path: &str) -> Response {
+pub(crate) fn serve_ui_asset(
+    dev_ui_dir: Option<&std::path::Path>,
+    path: &str,
+    headers: &HeaderMap,
+) -> Response {
     if path.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
@@ -615,20 +671,24 @@ pub(crate) fn serve_ui_asset(dev_ui_dir: Option<&std::path::Path>, path: &str) -
         let mime = mime_guess::from_path(&rel).first_or_octet_stream();
         return ([(header::CONTENT_TYPE, mime.as_ref().to_owned())], bytes).into_response();
     }
-    serve_embedded_file(&rel, true)
+    serve_embedded_file(&rel, true, headers)
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
 }
 
-async fn serve_index(State(state): State<AppState>) -> Response {
-    serve_ui_index(state.dev_ui_dir.as_deref())
+async fn serve_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_ui_index(state.dev_ui_dir.as_deref(), &headers)
 }
 
-async fn serve_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
-    serve_ui_asset(state.dev_ui_dir.as_deref(), &path)
+async fn serve_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    serve_ui_asset(state.dev_ui_dir.as_deref(), &path, &headers)
 }
 
-async fn serve_spa_fallback(State(state): State<AppState>) -> Response {
-    serve_index(State(state)).await
+async fn serve_spa_fallback(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_index(State(state), headers).await
 }
 
 async fn api_internal_shutdown(
@@ -679,27 +739,31 @@ async fn api_host(
     }
 }
 
+mod attention;
 mod auth;
 mod config;
 mod files_ws;
 mod fleet_api;
 mod hive;
 mod light_node;
+mod locales;
 mod node_proxy;
 mod sessions;
 #[cfg(test)]
 mod tests;
 mod wakeup;
 
+use attention::*;
 use auth::*;
 use config::*;
 use files_ws::*;
 use fleet_api::*;
 use hive::*;
 use light_node::*;
+use locales::*;
 use node_proxy::*;
 use sessions::*;
 use wakeup::*;
 
 pub use config::run_cluster_config_autosync_loop;
-pub use wakeup::run_delegated_parent_wakeup_loop;
+pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};

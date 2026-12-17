@@ -250,6 +250,12 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/fleet/push-upgrade", Method::POST, false),
     ("/api/external-sessions", Method::GET, true),
     ("/api/usage/stats", Method::GET, true),
+    ("/api/attention/pulse", Method::POST, true),
+    ("/api/attention/spans", Method::GET, true),
+    ("/api/locales", Method::GET, true),
+    ("/api/locales/{code}", Method::GET, true),
+    ("/api/locales/{code}", Method::PUT, false),
+    ("/api/locales/{code}", Method::DELETE, true),
     ("/api/sessions", Method::GET, true),
     ("/api/sessions/delegate", Method::POST, false),
     ("/api/sessions/{id}", Method::GET, true),
@@ -876,4 +882,266 @@ async fn fleet_upgrade_endpoints_reject_traversal_and_invalid_digests() {
         .await
         .unwrap();
     assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn attention_pulse_and_spans_roundtrip_and_clear() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+    let now = workbench_proto::time::now_unix_secs();
+
+    // Submit an active reading pulse followed by a closing pulse 30s later (offline span batch + live pulse).
+    let ingest_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/attention/pulse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "spans": [{
+                            "start": now - 90,
+                            "end": now - 30,
+                            "source": "webui",
+                            "client_id": "mobile-safari-1",
+                            "device": "mobile",
+                            "kind": "reading",
+                            "view": "chat",
+                            "session_id": "sess-read-1",
+                            "session_title": "Mobile reading test",
+                            "backend": "anix"
+                        }],
+                        "pulse": {
+                            "ts": now - 20,
+                            "source": "webui",
+                            "client_id": "desk-chrome-1",
+                            "device": "desktop",
+                            "kind": "composing",
+                            "view": "chat",
+                            "session_id": "sess-read-1",
+                            "session_title": "Mobile reading test",
+                            "active": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status(), StatusCode::OK);
+    let ingest_body = ingest_resp.into_body().collect().await.unwrap().to_bytes();
+    let ingest_json: serde_json::Value = serde_json::from_slice(&ingest_body).unwrap();
+    assert_eq!(ingest_json["ok"], true);
+    assert_eq!(ingest_json["accepted_pulse"], true);
+    assert_eq!(ingest_json["persisted_spans"], 1);
+
+    // Close the live desktop pulse 15s later.
+    let close_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/attention/pulse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "pulse": {
+                            "ts": now - 5,
+                            "source": "webui",
+                            "client_id": "desk-chrome-1",
+                            "device": "desktop",
+                            "kind": "composing",
+                            "view": "chat",
+                            "session_id": "sess-read-1",
+                            "session_title": "Mobile reading test",
+                            "active": false
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_resp.status(), StatusCode::OK);
+
+    // Query report and verify mobile + desktop aggregation.
+    let spans_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/attention/spans?range_days=7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spans_resp.status(), StatusCode::OK);
+    let spans_body = spans_resp.into_body().collect().await.unwrap().to_bytes();
+    let report: serde_json::Value = serde_json::from_slice(&spans_body).unwrap();
+    assert_eq!(report["total_secs"], 75);
+    assert_eq!(report["mobile_secs"], 60);
+    assert_eq!(report["desktop_secs"], 15);
+    assert_eq!(report["active_sessions"], 1);
+    assert_eq!(report["spans"].as_array().map(Vec::len), Some(2));
+
+    // Delete clears local attention shards cleanly.
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/attention/spans")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let after_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/attention/spans?range_days=7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_body = after_resp.into_body().collect().await.unwrap().to_bytes();
+    let after: serde_json::Value = serde_json::from_slice(&after_body).unwrap();
+    assert_eq!(after["total_secs"], 0);
+}
+
+#[tokio::test]
+async fn locales_api_roundtrip_and_rejects_invalid_codes() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+
+    // Initially empty.
+    let list0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/locales")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list0.status(), StatusCode::OK);
+    let list0_json: serde_json::Value =
+        serde_json::from_slice(&list0.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list0_json["locales"].as_array().map(Vec::len), Some(0));
+
+    // Reject reserved built-in codes and path traversal.
+    for bad in ["en", "auto", "..evil", ".hidden"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/locales/{bad}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nav.chat":"对话"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "code `{bad}` must fail"
+        );
+    }
+
+    // Install zh-CN pack atomically.
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/locales/zh-CN")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "code": "zh-CN",
+                        "name": "简体中文",
+                        "version": 1,
+                        "messages": {
+                            "nav.chat": "对话",
+                            "nav.usage": "用量"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    // Fetch list and pack back.
+    let list1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/locales")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list1_json: serde_json::Value =
+        serde_json::from_slice(&list1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list1_json["locales"][0]["code"], "zh-CN");
+    assert_eq!(list1_json["locales"][0]["name"], "简体中文");
+    assert_eq!(list1_json["locales"][0]["key_count"], 2);
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/locales/zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let pack: serde_json::Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pack["messages"]["nav.chat"], "对话");
+
+    // Delete cleanly removes pack.
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/locales/zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let gone = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/locales/zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }

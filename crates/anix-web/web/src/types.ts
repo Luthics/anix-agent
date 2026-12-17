@@ -78,9 +78,25 @@ export interface ActiveToolSnapshot {
   category?: ToolCategory;
 }
 
+export type PromptOrigin =
+  | { kind: 'human' }
+  | {
+      kind: 'agent';
+      node_id?: string | null;
+      session_id?: string | null;
+      hop?: number;
+    }
+  | {
+      kind: 'subagent';
+      node_id?: string | null;
+      session_id: string;
+      event: 'completed' | 'approval_required';
+    };
+
 export interface QueuedPromptSnapshot {
   id: string;
   text: string;
+  origin: PromptOrigin;
 }
 
 export interface ActiveSubagentSnapshot {
@@ -200,6 +216,7 @@ export type TimelineItem =
       kind: 'user_message';
       worker_id: string;
       text: string;
+      origin?: PromptOrigin | null;
       steering?: boolean;
       media?: TimelineMedia[];
     })
@@ -755,4 +772,109 @@ export interface NodeUsageStatsDto {
   longest_streak: number;
   scanned_files: number;
   cache_hits: number;
+}
+
+export type AttentionDevice = 'desktop' | 'mobile';
+export type AttentionKind = 'reading' | 'composing' | 'reviewing' | 'browsing';
+
+export interface AttentionPulseDto {
+  ts: number;
+  source?: string;
+  client_id: string;
+  device: AttentionDevice;
+  kind: AttentionKind;
+  view: string;
+  node_id?: string | null;
+  session_id?: string | null;
+  session_title?: string | null;
+  cwd?: string | null;
+  backend?: string | null;
+  active: boolean;
+}
+
+export interface AttentionSpanDto {
+  start: number;
+  end: number;
+  activated_at?: number | null;
+  source: string;
+  client_id: string;
+  device: AttentionDevice;
+  kind: AttentionKind;
+  view: string;
+  node_id?: string | null;
+  session_id?: string | null;
+  session_title?: string | null;
+  cwd?: string | null;
+  backend?: string | null;
+}
+
+export interface AttentionIngestRequestDto {
+  pulse?: AttentionPulseDto | null;
+  spans?: AttentionSpanDto[];
+}
+
+export interface AttentionIngestResultDto {
+  ok: boolean;
+  accepted_pulse: boolean;
+  persisted_spans: number;
+  open_clients: number;
+}
+
+export interface AttentionSessionRankDto {
+  session_id: string;
+  node_id?: string | null;
+  title: string;
+  cwd?: string | null;
+  backend?: string | null;
+  total_secs: number;
+  reading_secs: number;
+  composing_secs: number;
+  reviewing_secs: number;
+  desktop_secs: number;
+  mobile_secs: number;
+  visits: number;
+  first_seen: number;
+  last_seen: number;
+}
+
+export interface AttentionReportDto {
+  node_id: string;
+  generated_at: string;
+  from_unix: number;
+  to_unix: number;
+  range_days?: number | null;
+  total_secs: number;
+  raw_secs: number;
+  desktop_secs: number;
+  mobile_secs: number;
+  by_kind: Record<string, number>;
+  context_switches: number;
+  avg_focus_secs: number;
+  longest_focus_secs: number;
+  active_sessions: number;
+  top_sessions: AttentionSessionRankDto[];
+  total_spans?: number;
+  truncated?: boolean;
+  spans: AttentionSpanDto[];
+}
+
+export interface LocaleSummaryDto {
+  code: string;
+  name: string;
+  version: number;
+  key_count: number;
+  updated_at: string;
+}
+
+export interface LocaleListResponseDto {
+  ok: boolean;
+  locales_dir: string;
+  locales: LocaleSummaryDto[];
+}
+
+export interface LocalePackDto {
+  code: string;
+  name: string;
+  version: number;
+  messages: Record<string, string>;
 }

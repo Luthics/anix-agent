@@ -7,12 +7,16 @@ import {
   Menu,
   RefreshCw,
 } from 'lucide-react';
-import { fetchNodeUsageStats } from '../api';
+import { fetchNodeAttentionReport, fetchNodeUsageStats } from '../api';
+import { AttentionPanel } from './AttentionPanel';
 import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
+import { deduplicateAttentionSpans, fmtDuration } from '../lib/attentionMath';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { fmtRelativeTime } from '../lib/format';
+import { cleanSessionTitle, fmtRelativeTime } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import type {
+  AttentionReportDto,
   DailyUsagePointDto,
   GlobalMeshNode,
   ModelUsageBucketDto,
@@ -30,9 +34,13 @@ interface UsageDashboardProps {
   selectedNodeId: string | null; // null => All Hive
   onSelectNodeId: (nodeId: string | null) => void;
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
+  trackAttention: boolean;
+  onToggleTrackAttention: (enabled: boolean) => void;
+  onToast?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type RangeKey = '7d' | '30d' | '90d' | 'all';
+type UsageSectionKey = 'tokens' | 'attention';
+type RangeKey = '1d' | '7d' | '30d' | '90d' | 'all';
 type CurrencyKey = 'USD' | 'CNY';
 type GroupByKey = 'backend' | 'model' | 'node';
 type ChartMetricKey = 'tokens' | 'spend';
@@ -132,6 +140,7 @@ function fmtMoney(usd: number, currency: CurrencyKey, usdToCny: number): string 
 }
 
 function rangeToDays(range: RangeKey): number | undefined {
+  if (range === '1d') return 1;
   if (range === '7d') return 7;
   if (range === '30d') return 30;
   if (range === '90d') return 90;
@@ -205,13 +214,21 @@ export function UsageDashboard({
   selectedNodeId,
   onSelectNodeId,
   onOpenSession,
+  trackAttention,
+  onToggleTrackAttention,
+  onToast,
 }: UsageDashboardProps) {
+  const { t } = useI18n();
+  const [section, setSection] = useState<UsageSectionKey>('tokens');
   const [range, setRange] = useState<RangeKey>('30d');
   const [includeExternal, setIncludeExternal] = useState<boolean>(true);
   const [currency, setCurrency] = useState<CurrencyKey>('USD');
   const [groupBy, setGroupBy] = useState<GroupByKey>('backend');
   const [chartMetric, setChartMetric] = useState<ChartMetricKey>('tokens');
   const [nodeStates, setNodeStates] = useState<Record<string, NodeFetchState>>({});
+  const [attentionStates, setAttentionStates] = useState<
+    Record<string, { loading: boolean; report: AttentionReportDto | null; error: boolean }>
+  >({});
   const [refreshTick, setRefreshTick] = useState(0);
   const [hoveredBarIdx, setHoveredBarIdx] = useState<number | null>(null);
   const [hoveredHeatDay, setHoveredHeatDay] = useState<{
@@ -224,6 +241,7 @@ export function UsageDashboard({
   } | null>(null);
   const [copiedRestart, setCopiedRestart] = useState(false);
   const fetchSeqRef = useRef(0);
+  const attnSeqRef = useRef(0);
 
   // Deduplicated gateway targets (local host + all online full Hive gateways, excluding IoT light nodes).
   const targetNodes = useMemo(() => {
@@ -334,6 +352,46 @@ export function UsageDashboard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetNodesKey, range, includeExternal, refreshTick]);
 
+  // Fan-out parallel fetch for attention spans so switching Tokens <-> Attention is instant with no UI shift.
+  useEffect(() => {
+    const seq = ++attnSeqRef.current;
+    const days = rangeToDays(range);
+
+    setAttentionStates((prev) => {
+      const next: Record<
+        string,
+        { loading: boolean; report: AttentionReportDto | null; error: boolean }
+      > = {};
+      for (const n of targetNodes) {
+        next[n.nodeId] = {
+          loading: true,
+          report: prev[n.nodeId]?.report ?? null,
+          error: false,
+        };
+      }
+      return next;
+    });
+
+    for (const n of targetNodes) {
+      fetchNodeAttentionReport(n.isLocal ? null : n.nodeId, { rangeDays: days })
+        .then((report) => {
+          if (attnSeqRef.current !== seq) return;
+          setAttentionStates((prev) => ({
+            ...prev,
+            [n.nodeId]: { loading: false, report, error: false },
+          }));
+        })
+        .catch(() => {
+          if (attnSeqRef.current !== seq) return;
+          setAttentionStates((prev) => ({
+            ...prev,
+            [n.nodeId]: { loading: false, report: null, error: true },
+          }));
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetNodesKey, range, refreshTick]);
+
   // Clear machine grouping when drilling down into a single machine.
   useEffect(() => {
     if (selectedNodeId && groupBy === 'node') {
@@ -363,8 +421,66 @@ export function UsageDashboard({
     [targetNodes, nodeStates],
   );
 
-  const anyLoading = nodeList.some((n) => n.loading);
-  const syncedCount = nodeList.filter((n) => n.stats !== null).length;
+  const anyLoading =
+    section === 'attention'
+      ? targetNodes.some((n) => attentionStates[n.nodeId]?.loading)
+      : nodeList.some((n) => n.loading);
+  const syncedCount =
+    section === 'attention'
+      ? targetNodes.filter((n) => attentionStates[n.nodeId]?.report != null).length
+      : nodeList.filter((n) => n.stats !== null).length;
+
+  const attentionTabDurations = useMemo(() => {
+    const allSpans: Array<AttentionReportDto['spans'][number] & { _host: string }> = [];
+    for (const n of targetNodes) {
+      const report = attentionStates[n.nodeId]?.report;
+      if (!report) continue;
+      for (const s of report.spans || []) {
+        const host = s.node_id && s.node_id.trim() ? s.node_id.trim() : n.nodeId;
+        allSpans.push({ ...s, _host: host });
+      }
+    }
+    const allSecs = deduplicateAttentionSpans(allSpans).reduce(
+      (acc, s) => acc + Math.max(0, s.end - s.start),
+      0,
+    );
+    const byNode = new Map<string, number>();
+    for (const n of targetNodes) {
+      const nodeSpans = allSpans.filter((s) => s._host === n.nodeId);
+      const secs = deduplicateAttentionSpans(nodeSpans).reduce(
+        (acc, s) => acc + Math.max(0, s.end - s.start),
+        0,
+      );
+      byNode.set(n.nodeId, secs);
+    }
+    return { allSecs, byNode };
+  }, [targetNodes, attentionStates]);
+
+  const filteredAttentionReports = useMemo(() => {
+    const out: Array<{ nodeId: string; isLocal: boolean; report: AttentionReportDto }> = [];
+    for (const n of targetNodes) {
+      const report = attentionStates[n.nodeId]?.report;
+      if (!report) continue;
+      if (!selectedNodeId) {
+        out.push({ nodeId: n.nodeId, isLocal: n.isLocal, report });
+        continue;
+      }
+      // Include spans recorded directly on the selected node AND spans recorded on other gateways
+      // while viewing sessions hosted on `selectedNodeId`.
+      const matchingSpans = (report.spans || []).filter((s) => {
+        const spanHost = s.node_id && s.node_id.trim() ? s.node_id.trim() : n.nodeId;
+        return spanHost === selectedNodeId;
+      });
+      if (n.nodeId === selectedNodeId || matchingSpans.length > 0) {
+        out.push({
+          nodeId: n.nodeId,
+          isLocal: n.isLocal,
+          report: { ...report, spans: matchingSpans },
+        });
+      }
+    }
+    return out;
+  }, [targetNodes, attentionStates, selectedNodeId]);
 
   // Aggregate either all synced Hive nodes or the selected single machine.
   const viewData = useMemo(() => {
@@ -552,13 +668,15 @@ export function UsageDashboard({
   // Daily bar chart series (supports both Token breakdown and Spend mode).
   const trendChart = useMemo(() => {
     const daysCount =
-      range === '7d'
-        ? 7
-        : range === '30d'
-          ? 30
-          : range === '90d'
-            ? 90
-            : Math.min(90, Math.max(14, viewData.dailyMap.size));
+      range === '1d'
+        ? 1
+        : range === '7d'
+          ? 7
+          : range === '30d'
+            ? 30
+            : range === '90d'
+              ? 90
+              : Math.min(90, Math.max(14, viewData.dailyMap.size));
     const dateList =
       range === 'all' && viewData.dailyMap.size > 0
         ? Array.from(viewData.dailyMap.keys()).sort().slice(-90)
@@ -834,47 +952,32 @@ export function UsageDashboard({
             </div>
 
             <div className="anix-usage-controls">
-              <div className="anix-usage-seg" role="group" aria-label="Source scope">
+              <div className="anix-usage-seg" role="group" aria-label="Analytics section">
                 <button
                   type="button"
-                  className={`anix-usage-seg-btn${includeExternal ? ' active' : ''}`}
-                  onClick={() => setIncludeExternal(true)}
-                  title="Include standalone Codex, Claude Code, Antigravity & DeepSeek Harness histories (deduplicated)"
+                  className={`anix-usage-seg-btn${section === 'tokens' ? ' active' : ''}`}
+                  onClick={() => setSection('tokens')}
                 >
-                  All Agents
+                  {t('usage.tab_tokens')}
                 </button>
                 <button
                   type="button"
-                  className={`anix-usage-seg-btn${!includeExternal ? ' active' : ''}`}
-                  onClick={() => setIncludeExternal(false)}
-                  title="Only sessions managed directly by Anix"
+                  className={`anix-usage-seg-btn${section === 'attention' ? ' active' : ''}`}
+                  onClick={() => setSection('attention')}
                 >
-                  Anix
+                  {t('usage.tab_attention')}
                 </button>
               </div>
 
               <div className="anix-usage-seg" role="group" aria-label="Time range">
-                {(['7d', '30d', '90d', 'all'] as const).map((rk) => (
+                {(['1d', '7d', '30d', '90d', 'all'] as const).map((rk) => (
                   <button
                     key={rk}
                     type="button"
                     className={`anix-usage-seg-btn${range === rk ? ' active' : ''}`}
                     onClick={() => setRange(rk)}
                   >
-                    {rk === 'all' ? 'All' : rk.toUpperCase()}
-                  </button>
-                ))}
-              </div>
-
-              <div className="anix-usage-seg" role="group" aria-label="Currency">
-                {(['USD', 'CNY'] as const).map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`anix-usage-seg-btn${currency === c ? ' active' : ''}`}
-                    onClick={() => setCurrency(c)}
-                  >
-                    {c === 'USD' ? '$' : '¥'}
+                    {rk === 'all' ? t('usage.range_all') : rk.toUpperCase()}
                   </button>
                 ))}
               </div>
@@ -884,7 +987,11 @@ export function UsageDashboard({
                 className="anix-usage-refresh-btn"
                 onClick={handleRefresh}
                 disabled={anyLoading}
-                title="Refresh cluster usage"
+                title={
+                  section === 'attention'
+                    ? t('usage.refresh_attention_tip')
+                    : t('usage.refresh_tokens_tip')
+                }
               >
                 <RefreshCw size={13} className={anyLoading ? 'anix-spin' : undefined} />
               </button>
@@ -900,20 +1007,28 @@ export function UsageDashboard({
               className={`anix-usage-tab${selectedNodeId === null ? ' active' : ''}`}
               onClick={() => onSelectNodeId(null)}
             >
-              <span>All Hive</span>
+              <span>{t('usage.all_hive')}</span>
               <span className="anix-usage-tab-num">
-                {fmtCompact(
-                  nodeList.reduce(
-                    (acc, n) => acc + (n.stats ? totalTokens(n.stats.totals) : 0),
-                    0,
-                  ),
-                )}
+                {section === 'attention'
+                  ? fmtDuration(attentionTabDurations.allSecs)
+                  : fmtCompact(
+                      nodeList.reduce(
+                        (acc, n) => acc + (n.stats ? totalTokens(n.stats.totals) : 0),
+                        0,
+                      ),
+                    )}
               </span>
             </button>
             {nodeList.map((n) => {
               const active = selectedNodeId === n.nodeId;
+              const attnSt = attentionStates[n.nodeId];
+              const isAttn = section === 'attention';
+              const nodeLoading = isAttn ? Boolean(attnSt?.loading) : n.loading;
               const nodeTok = n.stats ? totalTokens(n.stats.totals) : null;
-              const unavailable = !n.loading && n.error !== null;
+              const nodeAttnSecs = attentionTabDurations.byNode.get(n.nodeId) ?? null;
+              const unavailable = isAttn
+                ? !nodeLoading && Boolean(attnSt?.error) && (nodeAttnSecs ?? 0) === 0
+                : !n.loading && n.error !== null;
               return (
                 <button
                   key={n.nodeId}
@@ -924,17 +1039,27 @@ export function UsageDashboard({
                   onClick={() => onSelectNodeId(n.nodeId)}
                   title={
                     unavailable
-                      ? `${n.nodeId}: ${n.error}`
+                      ? isAttn
+                        ? `${n.nodeId}: attention telemetry unavailable`
+                        : `${n.nodeId}: ${n.error}`
                       : `${n.nodeId}${n.os ? ` (${n.os}/${n.arch || ''})` : ''}`
                   }
                 >
                   <span
                     className={`anix-usage-tab-dot${
-                      n.loading ? ' loading' : unavailable ? ' warn' : ' ok'
+                      nodeLoading ? ' loading' : unavailable ? ' warn' : ' ok'
                     }`}
                   />
                   <span>{n.nodeId}</span>
-                  {nodeTok !== null ? (
+                  {isAttn ? (
+                    unavailable ? (
+                      <span className="anix-usage-tab-num">—</span>
+                    ) : !nodeLoading || attnSt?.report != null || (nodeAttnSecs ?? 0) > 0 ? (
+                      <span className="anix-usage-tab-num">
+                        {fmtDuration(nodeAttnSecs ?? 0)}
+                      </span>
+                    ) : null
+                  ) : nodeTok !== null ? (
                     <span className="anix-usage-tab-num">{fmtCompact(nodeTok)}</span>
                   ) : unavailable ? (
                     <span className="anix-usage-tab-num">—</span>
@@ -945,7 +1070,10 @@ export function UsageDashboard({
           </nav>
 
           {/* Compact inline banner when local or remote daemons are on older builds */}
-          {selectedNodeState && !selectedNodeState.loading && selectedNodeState.error ? (
+          {section === 'tokens' &&
+          selectedNodeState &&
+          !selectedNodeState.loading &&
+          selectedNodeState.error ? (
             <div className="anix-usage-banner">
               <span className="anix-usage-banner-text">
                 <strong>{selectedNodeState.nodeId}</strong> hasn&apos;t exposed{' '}
@@ -965,7 +1093,7 @@ export function UsageDashboard({
                 </button>
               )}
             </div>
-          ) : !selectedNodeId && unavailableNodes.length > 0 ? (
+          ) : section === 'tokens' && !selectedNodeId && unavailableNodes.length > 0 ? (
             <div className="anix-usage-banner">
               <span className="anix-usage-banner-text">
                 {localUnavailable && (
@@ -998,8 +1126,64 @@ export function UsageDashboard({
             </div>
           ) : null}
 
-          {/* ROW 1: Asymmetric 2-Col Bento — Hero (Metrics + Burn Chart) | Right Rail (Composition + Machines) */}
-          <div className="anix-usage-bento-top">
+          {section === 'attention' ? (
+            <AttentionPanel
+              reports={filteredAttentionReports}
+              selectedNodeId={selectedNodeId}
+              loading={anyLoading}
+              trackAttention={trackAttention}
+              onToggleTrackAttention={onToggleTrackAttention}
+              onOpenSession={onOpenSession}
+              onRefresh={handleRefresh}
+              onToast={onToast}
+            />
+          ) : (
+            <>
+              {/* Matching section toolbar so switching Tokens <-> Attention keeps zero layout shift */}
+              <div className="anix-attn-toolbar">
+                <div className="anix-attn-toolbar-left">
+                  <div className="anix-usage-seg" role="group" aria-label="Source scope">
+                    <button
+                      type="button"
+                      className={`anix-usage-seg-btn${includeExternal ? ' active' : ''}`}
+                      onClick={() => setIncludeExternal(true)}
+                      title="Include standalone Codex, Claude Code, Antigravity & DeepSeek Harness histories (deduplicated)"
+                    >
+                      All Agents
+                    </button>
+                    <button
+                      type="button"
+                      className={`anix-usage-seg-btn${!includeExternal ? ' active' : ''}`}
+                      onClick={() => setIncludeExternal(false)}
+                      title="Only sessions managed directly by Anix"
+                    >
+                      Anix
+                    </button>
+                  </div>
+                  <span className="anix-attn-toolbar-hint">
+                    {includeExternal
+                      ? 'Deduplicated across Anix + standalone Codex, Claude Code, Antigravity & DSH'
+                      : 'Only sessions managed directly by Anix'}
+                  </span>
+                </div>
+                <div className="anix-attn-toolbar-right">
+                  <div className="anix-usage-seg" role="group" aria-label="Currency">
+                    {(['USD', 'CNY'] as const).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`anix-usage-seg-btn${currency === c ? ' active' : ''}`}
+                        onClick={() => setCurrency(c)}
+                      >
+                        {c === 'USD' ? '$' : '¥'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* ROW 1: Asymmetric 2-Col Bento — Hero (Metrics + Burn Chart) | Right Rail (Composition + Machines) */}
+              <div className="anix-usage-bento-top">
             <section className="anix-usage-surface anix-usage-hero">
               <div className="anix-usage-metric-strip">
                 <button
@@ -1007,7 +1191,7 @@ export function UsageDashboard({
                   className={`anix-usage-metric-cell is-clickable${chartMetric === 'tokens' ? ' active' : ''}`}
                   onClick={() => setChartMetric('tokens')}
                 >
-                  <span className="anix-usage-metric-lbl">Total Tokens</span>
+                  <span className="anix-usage-metric-lbl">{t('usage.total_tokens')}</span>
                   <span className="anix-usage-metric-val">{fmtCompact(grandTotal)}</span>
                   <span className="anix-usage-metric-sub">
                     {fmtCompact(viewData.totals.input_tokens)} in ·{' '}
@@ -1020,7 +1204,7 @@ export function UsageDashboard({
                   className={`anix-usage-metric-cell is-clickable${chartMetric === 'spend' ? ' active' : ''}`}
                   onClick={() => setChartMetric('spend')}
                 >
-                  <span className="anix-usage-metric-lbl">Est. Spend</span>
+                  <span className="anix-usage-metric-lbl">{t('usage.estimated_spend')}</span>
                   <span className="anix-usage-metric-val">
                     {fmtMoney(viewData.totals.cost_usd, currency, viewData.usdToCny)}
                   </span>
@@ -1032,7 +1216,7 @@ export function UsageDashboard({
                 </button>
 
                 <div className="anix-usage-metric-cell">
-                  <span className="anix-usage-metric-lbl">Cache Hit</span>
+                  <span className="anix-usage-metric-lbl">{t('usage.cache_efficiency')}</span>
                   <span className="anix-usage-metric-val">{cacheHitRate.toFixed(1)}%</span>
                   <span className="anix-usage-metric-sub">
                     {estCacheSavedUsd > 0.01
@@ -1587,7 +1771,7 @@ export function UsageDashboard({
                     {viewData.byModel.length === 0 && (
                       <tr>
                         <td colSpan={4} className="anix-usage-empty">
-                          No model data in this window
+                          {t('usage.no_models')}
                         </td>
                       </tr>
                     )}
@@ -1598,14 +1782,15 @@ export function UsageDashboard({
 
             <section className="anix-usage-surface anix-usage-table-card">
               <div className="anix-usage-panel-head">
-                <span className="anix-usage-panel-title">Top Sessions</span>
-                <span className="anix-usage-meta-mono">by total tokens</span>
+                <span className="anix-usage-panel-title">{t('usage.top_sessions')}</span>
+                <span className="anix-usage-meta-mono">{t('usage.by_total_tokens')}</span>
               </div>
 
               <div className="anix-usage-sessions">
                 {viewData.topSessions.slice(0, 10).map((s) => {
                   const tok = totalTokens(s.usage);
                   const openable = Boolean(s.anix_session_id);
+                  const displayTitle = cleanSessionTitle(s.title, s.id);
                   return (
                     <div
                       key={`${s.nodeId}:${s.backend}:${s.id}`}
@@ -1617,8 +1802,8 @@ export function UsageDashboard({
                       }}
                       title={
                         openable
-                          ? `Open session in Chat Workbench (${s.nodeId})`
-                          : `${s.title} (${s.backend} on ${s.nodeId})`
+                          ? t('usage.open_session_tip', { node: s.nodeId })
+                          : `${displayTitle} (${s.backend} on ${s.nodeId})`
                       }
                     >
                       <span
@@ -1626,7 +1811,7 @@ export function UsageDashboard({
                         style={{ background: colorForBackend(s.backend) }}
                       />
                       <div className="anix-usage-session-body">
-                        <span className="anix-usage-session-title">{s.title}</span>
+                        <span className="anix-usage-session-title">{displayTitle}</span>
                         <span className="anix-usage-session-meta">
                           <span>{BACKEND_LABELS[s.backend] || s.backend}</span>
                           {!selectedNodeId && (
@@ -1658,11 +1843,13 @@ export function UsageDashboard({
                   );
                 })}
                 {viewData.topSessions.length === 0 && (
-                  <div className="anix-usage-empty">No sessions in this window</div>
+                  <div className="anix-usage-empty">{t('usage.no_sessions')}</div>
                 )}
               </div>
             </section>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>

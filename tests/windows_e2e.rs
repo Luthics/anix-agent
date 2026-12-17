@@ -213,6 +213,7 @@ fn worker_handle_streams_anix_trace_events_over_windows_named_pipe() {
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let spec = WorkerSpec {
         id: "main".into(),
+        session_id: "s-win-e2e".into(),
         anix_bin,
         self_exe: Some(anix_agent_bin()),
         agent_path: agent,

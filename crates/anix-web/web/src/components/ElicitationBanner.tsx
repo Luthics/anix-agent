@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { HelpCircle } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 import type { ElicitationDecision, ElicitationSummary } from '../types';
 
 interface ElicitationBannerProps {
@@ -103,6 +104,7 @@ export function parseSchemaFields(summary: ElicitationSummary): ParsedField[] {
 }
 
 export function ElicitationBanner({ elicitations, onResolve }: ElicitationBannerProps) {
+  const { t } = useI18n();
   const front = elicitations[0];
   const fields = useMemo(() => (front ? parseSchemaFields(front) : []), [front]);
 
@@ -201,7 +203,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
                       type="text"
                       className="anix-modal-input"
                       style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
-                      placeholder="Other / custom answer (optional)…"
+                      placeholder={t('elicitation.other_placeholder')}
                       value={otherValues[field.otherKey] ?? ''}
                       onChange={(e) => {
                         const ok = field.otherKey!;
@@ -243,7 +245,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
                       type="text"
                       className="anix-modal-input"
                       style={{ height: 32, fontSize: 12.5, marginTop: 2 }}
-                      placeholder="Other / custom answer (optional)…"
+                      placeholder={t('elicitation.other_placeholder')}
                       value={otherValues[field.otherKey] ?? ''}
                       onChange={(e) => {
                         const ok = field.otherKey!;
@@ -261,7 +263,7 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
                     checked={Boolean(values[field.key])}
                     onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
                   />
-                  <span>{values[field.key] ? 'Yes' : 'No'}</span>
+                  <span>{values[field.key] ? t('common.yes') : t('common.no')}</span>
                 </label>
               )}
 
@@ -287,17 +289,17 @@ export function ElicitationBanner({ elicitations, onResolve }: ElicitationBanner
             className="anix-btn-ghost"
             onClick={() => onResolve(front.elicitation_id, { action: 'cancel' })}
           >
-            Cancel
+            {t('common.cancel')}
           </button>
           <button
             type="button"
             className="anix-btn-ghost danger"
             onClick={() => onResolve(front.elicitation_id, { action: 'decline' })}
           >
-            Decline
+            {t('elicitation.decline')}
           </button>
           <button type="button" className="anix-btn-primary" onClick={handleSubmit}>
-            Submit answer
+            {t('elicitation.submit')}
           </button>
         </div>
       </div>

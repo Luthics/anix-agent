@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::import::{
-    AGY_APP_DATA_DIRS, open_maybe_zstd_reader, resolve_codex_home, resolve_dsh_home,
+    AGY_APP_DATA_DIRS, AgyDbMeta, load_agy_db_summaries, open_maybe_zstd_reader,
+    resolve_codex_home, resolve_dsh_home, unwrap_agy_user_request,
 };
 use crate::models::{ModelsCacheFile, ModelsFile};
 use crate::pricing::{convert_currency, now_unix_secs, parse_rfc3339_unix};
@@ -192,6 +193,81 @@ struct CachedClaudeJsonEntry {
 static CLAUDE_JSON_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedClaudeJsonEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[derive(Debug, Clone)]
+struct CachedAgyDbEntry {
+    sig: (u64, u128),
+    summaries: HashMap<String, AgyDbMeta>,
+}
+
+static AGY_DB_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedAgyDbEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone)]
+struct AnixAcpLink {
+    anix_session_id: String,
+    title: Option<String>,
+    updated_at: String,
+}
+
+fn load_agy_db_summaries_cached(db_path: &Path) -> HashMap<String, AgyDbMeta> {
+    let Some(sig) = file_sig(db_path) else {
+        return HashMap::new();
+    };
+    if let Ok(guard) = AGY_DB_CACHE.lock()
+        && let Some(entry) = guard.get(db_path)
+        && entry.sig == sig
+    {
+        return entry.summaries.clone();
+    }
+    let summaries = load_agy_db_summaries(db_path);
+    if let Ok(mut guard) = AGY_DB_CACHE.lock() {
+        guard.insert(
+            db_path.to_path_buf(),
+            CachedAgyDbEntry {
+                sig,
+                summaries: summaries.clone(),
+            },
+        );
+    }
+    summaries
+}
+
+fn insert_anix_acp_link(
+    map: &mut HashMap<(String, String), AnixAcpLink>,
+    backend: String,
+    ext_id: String,
+    meta: &SessionMeta,
+) {
+    let candidate = AnixAcpLink {
+        anix_session_id: meta.id.clone(),
+        title: clean_anix_session_title(&meta.title),
+        updated_at: meta.updated_at.clone(),
+    };
+    let key = (backend, ext_id);
+    let replace = match map.get(&key) {
+        None => true,
+        Some(prev) => {
+            (candidate.title.is_some(), candidate.updated_at.as_str())
+                > (prev.title.is_some(), prev.updated_at.as_str())
+        }
+    };
+    if replace {
+        map.insert(key, candidate);
+    }
+}
+
+fn apply_anix_acp_link(
+    map: &HashMap<(String, String), AnixAcpLink>,
+    key: &(String, String),
+    parsed: &mut ParsedSessionFile,
+) -> Option<String> {
+    let link = map.get(key)?;
+    if let Some(ref title) = link.title {
+        parsed.title = title.clone();
+    }
+    Some(link.anix_session_id.clone())
+}
+
 fn file_sig(path: &Path) -> Option<(u64, u128)> {
     let meta = fs::metadata(path).ok()?;
     let mtime_ns = meta
@@ -263,10 +339,10 @@ pub fn collect_node_usage_stats(
     let mut cache_hits = 0usize;
 
     // 1. Collect all Anix-managed sessions under `sessions_root`.
-    // Map `(backend, external_session_id) -> anix_session_id` so external files link back to their
-    // Anix session and we never double-count the same conversation across `acp-bridge.jsonl` and
-    // external disk transcripts.
-    let mut anix_link_map: HashMap<(String, String), String> = HashMap::new();
+    // Map `(backend, acp_session_id) -> AnixAcpLink` strictly for ACP-managed sessions (never
+    // imported snapshots) so external transcripts link back to their Anix ACP session, inherit its
+    // Anix title, and never double-count against `acp-bridge.jsonl`.
+    let mut anix_acp_links: HashMap<(String, String), AnixAcpLink> = HashMap::new();
     let mut anix_sessions: Vec<(SessionMeta, Option<ParsedSessionFile>)> = Vec::new();
 
     if let Ok(proj_rd) = fs::read_dir(sessions_root) {
@@ -295,20 +371,15 @@ pub fn collect_node_usage_stats(
                     if let Some(ref ext_id) = meta.acp_session_id
                         && !ext_id.trim().is_empty()
                     {
-                        anix_link_map
-                            .insert((backend.clone(), ext_id.trim().to_owned()), meta.id.clone());
-                    }
-                    if let (Some(src), Some(ext_id)) =
-                        (&meta.import_source, &meta.external_session_id)
-                        && !ext_id.trim().is_empty()
-                    {
-                        anix_link_map.insert(
-                            (normalize_backend_name(src), ext_id.trim().to_owned()),
-                            meta.id.clone(),
+                        insert_anix_acp_link(
+                            &mut anix_acp_links,
+                            backend.clone(),
+                            ext_id.trim().to_owned(),
+                            &meta,
                         );
                     }
                     let bp = sdir.join("acp-bridge.jsonl");
-                    let parsed = if bp.is_file() {
+                    let mut parsed = if bp.is_file() {
                         let m_clone = meta.clone();
                         let b_clone = backend.clone();
                         load_cached(&bp, &mut scanned_files, &mut cache_hits, |p| {
@@ -332,24 +403,22 @@ pub fn collect_node_usage_stats(
                     } else {
                         None
                     };
+                    // Refresh title from live `meta.json` even on `FILE_CACHE` hit so renames
+                    // apply immediately and `[acp:...]` prefixes stay clean.
+                    if let Some(ref mut p) = parsed
+                        && let Some(clean) = clean_anix_session_title(&meta.title)
+                    {
+                        p.title = clean;
+                    }
                     anix_sessions.push((meta, parsed));
                 } else {
                     // Native Anix WAL session
-                    if let (Some(src), Some(ext_id)) =
-                        (&meta.import_source, &meta.external_session_id)
-                        && !ext_id.trim().is_empty()
-                    {
-                        anix_link_map.insert(
-                            (normalize_backend_name(src), ext_id.trim().to_owned()),
-                            meta.id.clone(),
-                        );
-                    }
                     let wal_path = if meta.active_wal.is_file() {
                         meta.active_wal.clone()
                     } else {
                         sdir.join("wal").join("session.wal.jsonl")
                     };
-                    let parsed = if wal_path.is_file() {
+                    let mut parsed = if wal_path.is_file() {
                         let m_clone = meta.clone();
                         load_cached(&wal_path, &mut scanned_files, &mut cache_hits, |p| {
                             parse_native_wal_file(p, &m_clone)
@@ -357,6 +426,11 @@ pub fn collect_node_usage_stats(
                     } else {
                         None
                     };
+                    if let Some(ref mut p) = parsed
+                        && let Some(clean) = clean_anix_session_title(&meta.title)
+                    {
+                        p.title = clean;
+                    }
                     anix_sessions.push((meta, parsed));
                 }
             }
@@ -371,10 +445,13 @@ pub fn collect_node_usage_stats(
         // 2a. Antigravity (`~/.gemini/antigravity[-cli]/brain/*/transcript.jsonl`)
         let mut seen_agy: HashSet<String> = HashSet::new();
         for dir_name in AGY_APP_DATA_DIRS {
-            let brain = home_dir.join(".gemini").join(dir_name).join("brain");
+            let agy_root = home_dir.join(".gemini").join(dir_name);
+            let brain = agy_root.join("brain");
             let Ok(rd) = fs::read_dir(&brain) else {
                 continue;
             };
+            let db_summaries =
+                load_agy_db_summaries_cached(&agy_root.join("conversation_summaries.db"));
             for entry in rd.flatten() {
                 let d = entry.path();
                 if !d.is_dir() {
@@ -390,11 +467,23 @@ pub fn collect_node_usage_stats(
                 if !tp.is_file() {
                     continue;
                 }
-                if let Some(parsed) = load_cached(&tp, &mut scanned_files, &mut cache_hits, |p| {
-                    parse_agy_transcript_file(p, conv_id, &d)
-                }) {
+                if let Some(mut parsed) =
+                    load_cached(&tp, &mut scanned_files, &mut cache_hits, |p| {
+                        parse_agy_transcript_file(p, conv_id, &d)
+                    })
+                {
+                    if let Some(db_meta) = db_summaries.get(&parsed.session_id) {
+                        if let Some(ref db_title) = db_meta.title
+                            && !db_title.trim().is_empty()
+                        {
+                            parsed.title = truncate_title(db_title);
+                        }
+                        if parsed.cwd.is_none() && db_meta.cwd.is_some() {
+                            parsed.cwd = db_meta.cwd.clone();
+                        }
+                    }
                     let key = ("agy".to_owned(), parsed.session_id.clone());
-                    let linked = anix_link_map.get(&key).cloned();
+                    let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut parsed);
                     covered_external_keys.insert(key);
                     external_sessions.push((parsed, linked));
                 }
@@ -443,7 +532,7 @@ pub fn collect_node_usage_stats(
                     parsed.title = t.clone();
                 }
                 let key = ("codex".to_owned(), parsed.session_id.clone());
-                let linked = anix_link_map.get(&key).cloned();
+                let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut parsed);
                 covered_external_keys.insert(key);
                 external_sessions.push((parsed, linked));
             }
@@ -458,7 +547,7 @@ pub fn collect_node_usage_stats(
         let mut seen_claude: HashSet<String> = HashSet::new();
         let mut covered_claude_dates: HashSet<String> = HashSet::new();
         for fp in claude_files {
-            if let Some(parsed) = load_cached(&fp, &mut scanned_files, &mut cache_hits, |p| {
+            if let Some(mut parsed) = load_cached(&fp, &mut scanned_files, &mut cache_hits, |p| {
                 parse_claude_transcript_file(p)
             }) {
                 if !seen_claude.insert(parsed.session_id.clone()) {
@@ -475,7 +564,7 @@ pub fn collect_node_usage_stats(
                     }
                 }
                 let key = ("claude".to_owned(), parsed.session_id.clone());
-                let linked = anix_link_map.get(&key).cloned();
+                let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut parsed);
                 covered_external_keys.insert(key);
                 external_sessions.push((parsed, linked));
             }
@@ -510,7 +599,7 @@ pub fn collect_node_usage_stats(
         // surviving `.jsonl` files and `stats-cache.json` dates).
         let recovered_claude_json =
             load_claude_json_cached(home_dir, &mut scanned_files, &mut cache_hits);
-        for sess in recovered_claude_json {
+        for mut sess in recovered_claude_json {
             if seen_claude.contains(&sess.session_id) {
                 continue;
             }
@@ -521,7 +610,7 @@ pub fn collect_node_usage_stats(
             }
             seen_claude.insert(sess.session_id.clone());
             let key = ("claude".to_owned(), sess.session_id.clone());
-            let linked = anix_link_map.get(&key).cloned();
+            let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut sess);
             covered_external_keys.insert(key);
             external_sessions.push((sess, linked));
         }
@@ -538,14 +627,16 @@ pub fn collect_node_usage_stats(
                 if fp.extension().and_then(|s| s.to_str()) != Some("json") || !fp.is_file() {
                     continue;
                 }
-                if let Some(parsed) = load_cached(&fp, &mut scanned_files, &mut cache_hits, |p| {
-                    parse_dsh_projcache_file(p, home_dir)
-                }) {
+                if let Some(mut parsed) =
+                    load_cached(&fp, &mut scanned_files, &mut cache_hits, |p| {
+                        parse_dsh_projcache_file(p, home_dir)
+                    })
+                {
                     if !seen_dsh.insert(parsed.session_id.clone()) {
                         continue;
                     }
                     let key = ("dsh".to_owned(), parsed.session_id.clone());
-                    let linked = anix_link_map.get(&key).cloned();
+                    let linked = apply_anix_acp_link(&anix_acp_links, &key, &mut parsed);
                     covered_external_keys.insert(key);
                     external_sessions.push((parsed, linked));
                 }
@@ -1005,9 +1096,9 @@ fn parse_agy_transcript_file(
         match v.get("type").and_then(Value::as_str) {
             Some("USER_INPUT") if first_user.is_none() => {
                 if let Some(c) = v.get("content").and_then(Value::as_str)
-                    && !c.trim().is_empty()
+                    && let Some(clean) = clean_prompt_title(c)
                 {
-                    first_user = Some(truncate_title(c));
+                    first_user = Some(clean);
                 }
             }
             Some("PLANNER_RESPONSE") => {
@@ -1149,9 +1240,12 @@ fn parse_codex_rollout_file(path: &Path) -> Option<ParsedSessionFile> {
                     for b in arr {
                         if let Some(t) = b.get("text").and_then(Value::as_str) {
                             let s = t.trim();
-                            if !s.is_empty() && !s.starts_with('<') && !s.starts_with("# AGENTS.md")
+                            if !s.is_empty()
+                                && !s.starts_with('<')
+                                && !s.starts_with("# AGENTS.md")
+                                && let Some(clean) = clean_prompt_title(s)
                             {
-                                first_prompt = Some(truncate_title(s));
+                                first_prompt = Some(clean);
                                 break;
                             }
                         }
@@ -1233,7 +1327,10 @@ fn parse_claude_transcript_file(path: &Path) -> Option<ParsedSessionFile> {
         .unwrap_or("claude")
         .to_owned();
     let mut cwd: Option<String> = None;
-    let mut title: Option<String> = None;
+    let mut custom_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut last_prompt: Option<String> = None;
     let mut latest = file_mtime_secs(path);
     // Claude Code emits multiple JSONL rows with the same `message.id` (thinking / text / tool_use
     // blocks). Keep the highest-token (final) usage snapshot per `message.id` to avoid either
@@ -1247,8 +1344,12 @@ fn parse_claude_transcript_file(path: &Path) -> Option<ParsedSessionFile> {
             continue;
         }
         let want = trimmed.contains("\"usage\"")
+            || trimmed.contains("\"custom-title\"")
             || trimmed.contains("\"ai-title\"")
-            || (title.is_none() && trimmed.contains("\"last-prompt\""));
+            || trimmed.contains("\"last-prompt\"")
+            || (first_user.is_none()
+                && (trimmed.contains("\"type\":\"user\"")
+                    || trimmed.contains("\"type\": \"user\"")));
         if !want {
             continue;
         }
@@ -1266,12 +1367,42 @@ fn parse_claude_transcript_file(path: &Path) -> Option<ParsedSessionFile> {
         {
             cwd = Some(c.to_owned());
         }
-        if v.get("type").and_then(Value::as_str) == Some("ai-title")
-            && let Some(t) = v.get("aiTitle").and_then(Value::as_str)
-            && !t.trim().is_empty()
-        {
-            title = Some(truncate_title(t));
-            continue;
+        match v.get("type").and_then(Value::as_str) {
+            Some("custom-title") => {
+                if let Some(t) = v.get("customTitle").and_then(Value::as_str)
+                    && let Some(clean) = clean_prompt_title(t)
+                {
+                    custom_title = Some(clean);
+                }
+                continue;
+            }
+            Some("ai-title") => {
+                if let Some(t) = v.get("aiTitle").and_then(Value::as_str)
+                    && let Some(clean) = clean_prompt_title(t)
+                {
+                    ai_title = Some(clean);
+                }
+                continue;
+            }
+            Some("last-prompt") => {
+                if let Some(t) = v.get("lastPrompt").and_then(Value::as_str)
+                    && let Some(clean) = clean_prompt_title(t)
+                {
+                    last_prompt = Some(clean);
+                }
+                continue;
+            }
+            Some("user")
+                if first_user.is_none()
+                    && v.get("isMeta").and_then(Value::as_bool) != Some(true) =>
+            {
+                if let Some(raw_text) = extract_claude_user_text(&v)
+                    && let Some(clean) = clean_prompt_title(&raw_text)
+                {
+                    first_user = Some(clean);
+                }
+            }
+            _ => {}
         }
         let Some(msg) = v.get("message") else {
             continue;
@@ -1342,13 +1473,17 @@ fn parse_claude_transcript_file(path: &Path) -> Option<ParsedSessionFile> {
     } else {
         session_id.clone()
     };
-    let effective_title = title.unwrap_or_else(|| {
-        if is_subagent {
-            format!("Claude subagent ({file_stem})")
-        } else {
-            session_id
-        }
-    });
+    let effective_title = custom_title
+        .or(ai_title)
+        .or(first_user)
+        .or(last_prompt)
+        .unwrap_or_else(|| {
+            if is_subagent {
+                format!("Claude subagent ({file_stem})")
+            } else {
+                session_id
+            }
+        });
     Some(ParsedSessionFile {
         session_id: effective_id,
         title: effective_title,
@@ -1889,6 +2024,92 @@ fn truncate_title(raw: &str) -> String {
     workbench_proto::truncate_single_line(raw, 72)
 }
 
+/// Strip leading `[acp:...]` / `[sub]` / profile tags from an Anix session title and return `None`
+/// for empty or generic `"New session"` placeholders so drafts never mask real session titles.
+fn clean_anix_session_title(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    loop {
+        if s.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("[acp:"))
+            && let Some(end) = s.find(']')
+        {
+            s = s[end + 1..].trim_start();
+            continue;
+        }
+        let mut stripped_tag = false;
+        for tag in ["[sub]", "[codex]", "[claude]", "[agy]", "[dsh]", "[gemini]"] {
+            if s.get(..tag.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(tag))
+            {
+                s = s[tag.len()..].trim_start();
+                stripped_tag = true;
+                break;
+            }
+        }
+        if !stripped_tag {
+            break;
+        }
+    }
+    let clean = truncate_title(s);
+    if clean.is_empty()
+        || clean.eq_ignore_ascii_case("new session")
+        || clean.eq_ignore_ascii_case("untitled")
+        || clean.eq_ignore_ascii_case("untitled session")
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Normalize raw prompt text from external transcripts into a readable single-line title:
+/// unwraps Antigravity `<USER_REQUEST>`, Anix structured prompt framing, and filters XML metadata.
+fn clean_prompt_title(raw: &str) -> Option<String> {
+    let unwrapped = unwrap_agy_user_request(raw);
+    let body = match workbench_proto::extract_framed_prompt(&unwrapped) {
+        Some((_, inner)) => inner,
+        None => unwrapped,
+    };
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Skip synthetic IDE/system XML tags (`<ide_opened_file>`, `<local-command-caveat>`,
+    // `<system-reminder>`, `<CONTEXT_SUMMARY>`, etc.).
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "<ide_",
+        "<local-command-",
+        "<command-message>",
+        "<system-reminder>",
+        "<context_summary>",
+        "<additional_metadata>",
+        "<environment_context>",
+    ] {
+        if lower.starts_with(prefix) {
+            return None;
+        }
+    }
+    let clean = truncate_title(trimmed);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn extract_claude_user_text(v: &Value) -> Option<String> {
+    let content = v.get("message").and_then(|m| m.get("content"))?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = block.get("text").and_then(Value::as_str)
+                && clean_prompt_title(t).is_some()
+            {
+                return Some(t.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn unix_secs_to_date(secs: i64) -> String {
     workbench_proto::unix_secs_to_date(secs)
 }
@@ -1941,14 +2162,15 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let sessions_root = tmp.join("anix_sessions");
 
-        // 1. Anix-managed ACP session wrapping an AGY conversation (should dedup against external AGY)
+        // 1. Anix-managed ACP session wrapping an AGY conversation (should dedup against external AGY
+        //    AND override external `<USER_REQUEST>` title with cleaned Anix ACP title)
         let agy_conv = "11111111-2222-3333-4444-555555555555";
         let anix_agy_dir = sessions_root.join("proj-a").join("s-anix-agy");
         fs::create_dir_all(&anix_agy_dir).unwrap();
         fs::write(
             anix_agy_dir.join("meta.json"),
             format!(
-                r#"{{"id":"s-anix-agy","title":"AGY chat","cwd":"/tmp","created_at":"2026-12-10T10:00:00Z","updated_at":"2026-12-10T10:05:00Z","agent_path":"/tmp/agent.md","acp_profile":"agy","acp_session_id":"{agy_conv}","active_wal":"/tmp/none","approval_policy":"ask"}}"#
+                r#"{{"id":"s-anix-agy","title":"[acp:agy] anix-agent 主仓","cwd":"/tmp","created_at":"2026-12-10T10:00:00Z","updated_at":"2026-12-10T10:05:00Z","agent_path":"/tmp/agent.md","acp_profile":"agy","acp_session_id":"{agy_conv}","active_wal":"/tmp/none","approval_policy":"ask"}}"#
             ),
         )
         .unwrap();
@@ -1967,7 +2189,7 @@ mod tests {
         fs::write(
             agy_dir.join("transcript.jsonl"),
             [
-                r#"{"type":"USER_INPUT","content":"Check usage stats"}"#,
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nCheck usage stats\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}"#,
                 r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:00Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":5000,"output_tokens":200}"#,
                 r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-11T11:00:00Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":9000,"output_tokens":300}"#,
             ]
@@ -1975,9 +2197,39 @@ mod tests {
         )
         .unwrap();
 
-        // 2. External Codex rollout with cumulative token_count deltas
+        // 1b. Standalone external AGY transcript (no Anix ACP link): must strip `<USER_REQUEST>`
+        let agy_ext_conv = "22222222-3333-4444-5555-666666666666";
+        let agy_ext_dir = tmp
+            .join(".gemini/antigravity-cli/brain")
+            .join(agy_ext_conv)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&agy_ext_dir).unwrap();
+        fs::write(
+            agy_ext_dir.join("transcript.jsonl"),
+            [
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\n排查外部对话标题\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nts\n</ADDITIONAL_METADATA>"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-11T12:00:00Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":50}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // 2. External Codex rollout + imported (non-ACP) native Anix copy: imported copy MUST NOT
+        //    override external Codex title or hijack `anix_session_id`.
+        let anix_imp_dir = sessions_root.join("proj-a").join("s-imported-codex");
+        fs::create_dir_all(&anix_imp_dir).unwrap();
+        fs::write(
+            anix_imp_dir.join("meta.json"),
+            r#"{"id":"s-imported-codex","title":"Imported Copy Name","cwd":"/tmp","created_at":"2026-12-11T09:00:00Z","updated_at":"2026-12-11T09:10:00Z","agent_path":"/tmp/agent.md","import_source":"codex","external_session_id":"cx-thread-1","active_wal":"/tmp/none","approval_policy":"ask"}"#,
+        )
+        .unwrap();
         let codex_dir = tmp.join(".codex/sessions/2026/12/11");
         fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            tmp.join(".codex/session_index.jsonl"),
+            r#"{"id":"cx-thread-1","thread_name":"Codex 原生标题","updated_at":"2026-12-11T09:05:00Z"}"#,
+        )
+        .unwrap();
         fs::write(
             codex_dir.join("rollout-2026-12-11-cx1.jsonl"),
             [
@@ -1985,6 +2237,20 @@ mod tests {
                 r#"{"timestamp":"2026-12-11T09:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
                 r#"{"timestamp":"2026-12-11T09:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":6000,"output_tokens":400,"reasoning_output_tokens":100,"total_tokens":10400}}}}"#,
                 r#"{"timestamp":"2026-12-11T09:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":15000,"cached_input_tokens":10000,"output_tokens":700,"reasoning_output_tokens":150,"total_tokens":15700}}}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // 2b. External Claude transcript without `ai-title` (must extract `last-prompt` / first user, not UUID)
+        let claude_dir = tmp.join(".claude/projects/demo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("cl-uuid-1234.jsonl"),
+            [
+                r#"{"type":"user","sessionId":"cl-uuid-1234","cwd":"/tmp","message":{"role":"user","content":"<local-command-caveat>ignore</local-command-caveat>"}}"#,
+                r#"{"type":"assistant","sessionId":"cl-uuid-1234","timestamp":"2026-12-11T10:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":200,"output_tokens":100}}}"#,
+                r#"{"type":"last-prompt","sessionId":"cl-uuid-1234","lastPrompt":"查看当前系统剩余内存"}"#,
             ]
             .join("\n"),
         )
@@ -1999,25 +2265,62 @@ mod tests {
         )
         .unwrap();
 
-        // Full mode (`include_external = true`): AGY deduped (15500 in, 500 out), Codex (15000 in, 700 out), DSH (10000 in, 500 out)
+        // Full mode (`include_external = true`): AGY deduped (15500+100 in, 500+50 out), Codex (15000 in, 700 out), Claude (200 in, 100 out), DSH (10000 in, 500 out)
         let full = collect_node_usage_stats("test-node", &tmp, &sessions_root, None, true);
-        assert_eq!(full.totals.input_tokens, 15_500 + 15_000 + 10_000);
-        assert_eq!(full.totals.output_tokens, 500 + 700 + 500);
+        assert_eq!(full.totals.input_tokens, 15_600 + 15_000 + 200 + 10_000);
+        assert_eq!(full.totals.output_tokens, 550 + 700 + 100 + 500);
         assert_eq!(full.totals.cached_tokens, 14_000 + 10_000 + 8_000);
-        assert_eq!(full.totals.sessions, 3);
+        assert_eq!(full.totals.sessions, 5);
         assert!(full.totals.cost_usd > 0.0);
+
         let agy_rank = full
             .top_sessions
             .iter()
-            .find(|s| s.backend == "agy")
-            .expect("agy session ranked");
+            .find(|s| s.id == agy_conv)
+            .expect("agy ACP session ranked");
         assert_eq!(agy_rank.anix_session_id.as_deref(), Some("s-anix-agy"));
+        assert_eq!(agy_rank.title, "anix-agent 主仓");
 
-        // Anix-only mode (`include_external = false`): only `acp-bridge.jsonl` turn (6000 in, 200 out)
+        let agy_ext_rank = full
+            .top_sessions
+            .iter()
+            .find(|s| s.id == agy_ext_conv)
+            .expect("standalone agy session ranked");
+        assert_eq!(agy_ext_rank.anix_session_id, None);
+        assert_eq!(agy_ext_rank.title, "排查外部对话标题");
+
+        let codex_rank = full
+            .top_sessions
+            .iter()
+            .find(|s| s.id == "cx-thread-1")
+            .expect("codex session ranked");
+        assert_eq!(codex_rank.anix_session_id, None);
+        assert_eq!(codex_rank.title, "Codex 原生标题");
+
+        let claude_rank = full
+            .top_sessions
+            .iter()
+            .find(|s| s.id == "cl-uuid-1234")
+            .expect("claude session ranked");
+        assert_eq!(claude_rank.title, "查看当前系统剩余内存");
+
+        // Anix-only mode (`include_external = false`): only `acp-bridge.jsonl` turn (6000 in, 200 out) with clean title
         let anix_only = collect_node_usage_stats("test-node", &tmp, &sessions_root, None, false);
         assert_eq!(anix_only.totals.input_tokens, 6_000);
         assert_eq!(anix_only.totals.output_tokens, 200);
         assert_eq!(anix_only.totals.sessions, 1);
+        assert_eq!(anix_only.top_sessions[0].title, "anix-agent 主仓");
+
+        // Placeholder ACP title (`[acp:agy] New session`) must NOT override a real external title.
+        assert_eq!(clean_anix_session_title("[acp:agy] New session"), None);
+        assert_eq!(
+            clean_anix_session_title("中文对话"),
+            Some("中文对话".into())
+        );
+        assert_eq!(
+            clean_anix_session_title("[acp:codex] [sub] 审查代码"),
+            Some("审查代码".into())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

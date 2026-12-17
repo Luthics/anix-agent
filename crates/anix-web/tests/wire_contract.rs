@@ -134,6 +134,7 @@ fn build_canonical_wire_fixture() -> Value {
             kind: TimelineItemKind::UserMessage {
                 worker_id: "main".to_owned(),
                 text: "Run harness checks".to_owned(),
+                origin: Some(workbench_proto::PromptOrigin::Human),
                 steering: false,
                 media: Vec::new(),
             },
@@ -244,6 +245,7 @@ fn build_canonical_wire_fixture() -> Value {
             queued_prompts: vec![QueuedPromptSnapshot {
                 id: "q-1".to_owned(),
                 text: "Next follow-up".to_owned(),
+                origin: workbench_proto::PromptOrigin::Human,
             }],
             active_holds_count: 0,
             active_subagents_count: 0,

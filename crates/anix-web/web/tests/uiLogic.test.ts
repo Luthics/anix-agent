@@ -16,7 +16,14 @@ import {
   isCompactModeEnabled,
   parseDisplayPrefs,
 } from '../src/hooks/useDisplayPrefs';
-import type { ElicitationSummary, GlobalMeshView, SessionListItem } from '../src/types';
+import {
+  deduplicateAttentionSpans,
+  fmtDuration,
+  fmtLocalClockRange,
+  splitSpansByLocalDay,
+  summarizeAttentionSpans,
+} from '../src/lib/attentionMath';
+import type { AttentionSpanDto, ElicitationSummary, GlobalMeshView, SessionListItem } from '../src/types';
 
 function sess(overrides: Partial<SessionListItem> = {}): SessionListItem {
   return {
@@ -265,5 +272,133 @@ describe('HiveCanvas topology helpers', () => {
     expect(pos.mac).toBeDefined();
     expect(pos['cdn-01']).toBeDefined();
     expect(pos['agent-1']).toBeDefined();
+  });
+});
+
+describe('AttentionPanel pure math', () => {
+  const mkSpan = (overrides: Partial<AttentionSpanDto> = {}): AttentionSpanDto => ({
+    start: 1_797_400_000,
+    end: 1_797_400_120,
+    source: 'webui',
+    client_id: 'desk-1',
+    device: 'desktop',
+    kind: 'reading',
+    view: 'chat',
+    node_id: null,
+    session_id: 's1',
+    session_title: 'Session 1',
+    cwd: '/tmp/proj',
+    backend: 'anix',
+    ...overrides,
+  });
+
+  test('deduplicateAttentionSpans enforces 1.0x ceiling via Last-Active-Wins', () => {
+    const t0 = 1_797_400_000;
+    const deduped = deduplicateAttentionSpans([
+      mkSpan({ start: t0, end: t0 + 180, client_id: 'desk-1', device: 'desktop', session_id: 's1' }),
+      mkSpan({
+        start: t0 + 60,
+        end: t0 + 120,
+        client_id: 'mob-1',
+        device: 'mobile',
+        kind: 'reviewing',
+        session_id: 's2',
+      }),
+    ]);
+    expect(deduped.length).toBe(3);
+    const total = deduped.reduce((acc, s) => acc + (s.end - s.start), 0);
+    expect(total).toBe(180);
+    expect(deduped[0]).toMatchObject({ start: t0, end: t0 + 60, device: 'desktop' });
+    expect(deduped[1]).toMatchObject({ start: t0 + 60, end: t0 + 120, device: 'mobile' });
+    expect(deduped[2]).toMatchObject({ start: t0 + 120, end: t0 + 180, device: 'desktop' });
+  });
+
+  test('deduplicateAttentionSpans respects activated_at across checkpoints and never inflates gaps', () => {
+    const t0 = 1_797_400_000;
+    // Desktop started at t0 and emitted a 5-min checkpoint chunk [300..400] with activated_at=t0.
+    // Mobile genuinely activated later at t0+250..t0+350 -> mobile must own [250..350].
+    const deduped = deduplicateAttentionSpans([
+      mkSpan({ start: t0, end: t0 + 300, activated_at: t0, client_id: 'desk-1', device: 'desktop', session_id: 's1' }),
+      mkSpan({ start: t0 + 300, end: t0 + 400, activated_at: t0, client_id: 'desk-1', device: 'desktop', session_id: 's1' }),
+      mkSpan({ start: t0 + 250, end: t0 + 350, activated_at: t0 + 250, client_id: 'mob-1', device: 'mobile', session_id: 's2' }),
+    ]);
+    const mobSecs = deduped
+      .filter((s) => s.device === 'mobile')
+      .reduce((a, s) => a + (s.end - s.start), 0);
+    const deskSecs = deduped
+      .filter((s) => s.device === 'desktop')
+      .reduce((a, s) => a + (s.end - s.start), 0);
+    expect(mobSecs).toBe(100);
+    expect(deskSecs).toBe(300);
+
+    // A 2s gap between same-context spans must not be bridged into fake extra seconds.
+    const gapped = summarizeAttentionSpans(
+      [
+        mkSpan({ start: t0, end: t0 + 20 }),
+        mkSpan({ start: t0 + 22, end: t0 + 42 }),
+      ],
+      480,
+    );
+    expect(gapped.rawSecs).toBe(40);
+    expect(gapped.totalSecs).toBe(40);
+  });
+
+  test('splitSpansByLocalDay accurately splits across local midnight (UTC+8)', () => {
+    // 2026-12-16 15:45:00Z == 2026-12-16 23:45:00 UTC+8
+    // 2026-12-16 16:20:00Z == 2026-12-17 00:20:00 UTC+8
+    const start = Math.floor(Date.parse('2026-12-16T15:45:00Z') / 1000);
+    const end = Math.floor(Date.parse('2026-12-16T16:20:00Z') / 1000);
+    const blocks = splitSpansByLocalDay([mkSpan({ start, end, device: 'mobile' })], 480);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0].date).toBe('2026-12-16');
+    expect(blocks[0].startMin).toBe(23 * 60 + 45);
+    expect(blocks[0].endMin).toBe(24 * 60);
+    expect(blocks[0].durationSecs).toBe(15 * 60);
+
+    expect(blocks[1].date).toBe('2026-12-17');
+    expect(blocks[1].startMin).toBe(0);
+    expect(blocks[1].endMin).toBe(20);
+    expect(blocks[1].durationSecs).toBe(20 * 60);
+
+    expect(fmtLocalClockRange(start, end, 480)).toBe('23:45 – 00:20');
+  });
+
+  test('summarizeAttentionSpans computes hourly rhythm, switches, and focus blocks', () => {
+    // 2026-12-16 21:00..21:10 UTC+8 reading s1 (desktop), 21:10..21:15 composing s1 (desktop),
+    // then 21:15..21:25 reviewing s2 (mobile).
+    const t0 = Math.floor(Date.parse('2026-12-16T13:00:00Z') / 1000); // 21:00 UTC+8
+    const summary = summarizeAttentionSpans(
+      [
+        mkSpan({ start: t0, end: t0 + 600, device: 'desktop', kind: 'reading', session_id: 's1' }),
+        mkSpan({
+          start: t0 + 600,
+          end: t0 + 900,
+          device: 'desktop',
+          kind: 'composing',
+          session_id: 's1',
+        }),
+        mkSpan({
+          start: t0 + 900,
+          end: t0 + 1500,
+          device: 'mobile',
+          kind: 'reviewing',
+          session_id: 's2',
+          session_title: 'Approve PR',
+        }),
+      ],
+      480,
+    );
+    expect(summary.totalSecs).toBe(1500);
+    expect(summary.desktopSecs).toBe(900);
+    expect(summary.mobileSecs).toBe(600);
+    expect(summary.byKind.reading).toBe(600);
+    expect(summary.byKind.composing).toBe(300);
+    expect(summary.byKind.reviewing).toBe(600);
+    expect(summary.contextSwitches).toBe(1);
+    expect(summary.longestFocusSecs).toBe(900); // s1 reading + composing merged
+    expect(summary.hourly[21].totalSecs).toBe(1500);
+    expect(summary.topSessions[0].session_id).toBe('s1');
+    expect(fmtDuration(1500)).toBe('25m');
+    expect(fmtDuration(5400)).toBe('1h 30m');
   });
 });

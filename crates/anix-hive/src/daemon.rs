@@ -2721,7 +2721,7 @@ fn read_bounded_stream<R: std::io::Read>(mut r: R, limit: usize) -> (String, boo
             Err(_) => break,
         }
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    (workbench_proto::decode_process_output(&buf), truncated)
 }
 
 fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
@@ -2749,15 +2749,31 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     let started = Instant::now();
 
     let mut cmd = if cfg!(windows) {
-        match req.shell.as_deref() {
-            Some("cmd") => {
+        match req.shell.as_deref().map(str::trim) {
+            Some(sh) if sh.eq_ignore_ascii_case("cmd") || sh.eq_ignore_ascii_case("cmd.exe") => {
                 let mut c = Command::new("cmd");
-                c.arg("/C").arg(cmd_str);
+                c.arg("/D").arg("/C").arg(cmd_str);
+                c
+            }
+            Some(sh) if sh.eq_ignore_ascii_case("pwsh") || sh.eq_ignore_ascii_case("pwsh.exe") => {
+                let mut c = Command::new("pwsh");
+                c.arg("-NoProfile")
+                    .arg("-NonInteractive")
+                    .arg("-Command")
+                    .arg(workbench_proto::wrap_powershell_utf8_command(cmd_str));
+                c
+            }
+            Some(sh) if sh.eq_ignore_ascii_case("bash") || sh.eq_ignore_ascii_case("sh") => {
+                let mut c = Command::new(sh);
+                c.arg("-c").arg(cmd_str);
                 c
             }
             _ => {
                 let mut c = Command::new("powershell");
-                c.arg("-NoProfile").arg("-Command").arg(cmd_str);
+                c.arg("-NoProfile")
+                    .arg("-NonInteractive")
+                    .arg("-Command")
+                    .arg(workbench_proto::wrap_powershell_utf8_command(cmd_str));
                 c
             }
         }
@@ -2767,6 +2783,9 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
         c.arg("-c").arg(cmd_str);
         c
     };
+    if cfg!(windows) {
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    }
 
     if let Some(ref dir) = req.cwd {
         let trimmed_dir = dir.trim();

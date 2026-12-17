@@ -26,6 +26,11 @@ describe('Rust <-> TypeScript wire contract', () => {
     expect(snapshot.session_id).toBe('s-root-01');
     expect(snapshot.workers[0]?.plan_steps).toHaveLength(2);
     expect(snapshot.workers[0]?.queued_prompts?.[0]?.text).toBe('Next follow-up');
+    expect(snapshot.workers[0]?.queued_prompts?.[0]?.origin).toEqual({ kind: 'human' });
+    const firstItem = snapshot.timeline.items[0];
+    expect(firstItem?.kind === 'user_message' ? firstItem.origin : null).toEqual({
+      kind: 'human',
+    });
 
     expect(events[0]?.type).toBe('host_changed');
     expect(events[1]?.type).toBe('sessions_changed');

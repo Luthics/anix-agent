@@ -4,6 +4,7 @@ pub mod cli;
 pub mod crawler;
 pub mod daemon;
 pub mod maildir;
+mod mesh_client;
 pub mod mesh_http;
 pub mod net;
 pub mod notifications;

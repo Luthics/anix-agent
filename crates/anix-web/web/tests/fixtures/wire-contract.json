@@ -163,6 +163,9 @@
         {
           "id": "item-1",
           "kind": "user_message",
+          "origin": {
+            "kind": "human"
+          },
           "seq": 1,
           "steering": false,
           "text": "Run harness checks",
@@ -259,6 +262,9 @@
         "queued_prompts": [
           {
             "id": "q-1",
+            "origin": {
+              "kind": "human"
+            },
             "text": "Next follow-up"
           }
         ],

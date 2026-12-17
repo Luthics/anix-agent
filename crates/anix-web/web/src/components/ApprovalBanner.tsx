@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Maximize2, Minimize2, ShieldAlert } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 import type { ApprovalDecision, ApprovalSummary } from '../types';
 
 interface ApprovalBannerProps {
@@ -8,6 +9,7 @@ interface ApprovalBannerProps {
 }
 
 export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
+  const { t } = useI18n();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editedCmd, setEditedCmd] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -76,7 +78,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 }}
               />
               <span className="anix-approval-editor-hint">
-                Cmd/Ctrl+Enter to run · Esc to cancel
+                {t('approval.editor_hint')}
               </span>
             </>
           ) : (
@@ -92,14 +94,14 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 className="anix-btn-ghost"
                 onClick={() => setEditingId(null)}
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="button"
                 className="anix-btn-primary"
                 onClick={submitEdited}
               >
-                Run edited
+                {t('approval.run_edited')}
               </button>
             </>
           ) : (
@@ -111,7 +113,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                   onResolve(front.approval_id, { action: 'deny', reason: 'Denied by user in WebUI' })
                 }
               >
-                Deny
+                {t('approval.deny')}
               </button>
               {front.editable !== false && (
                 <button
@@ -122,7 +124,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                     setEditingId(front.approval_id);
                   }}
                 >
-                  Edit
+                  {t('common.edit')}
                 </button>
               )}
               {front.always_allow_bin && (
@@ -132,14 +134,14 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                     className="anix-btn-ghost"
                     onClick={() => onResolve(front.approval_id, { action: 'allow_always_session' })}
                   >
-                    Allow `{front.always_allow_bin}` (session)
+                    {t('approval.allow_bin_session', { bin: front.always_allow_bin })}
                   </button>
                   <button
                     type="button"
                     className="anix-btn-ghost"
                     onClick={() => onResolve(front.approval_id, { action: 'allow_always_persistent' })}
                   >
-                    Always
+                    {t('approval.always')}
                   </button>
                 </>
               )}
@@ -148,7 +150,7 @@ export function ApprovalBanner({ approvals, onResolve }: ApprovalBannerProps) {
                 className="anix-btn-primary"
                 onClick={() => onResolve(front.approval_id, { action: 'allow_once' })}
               >
-                Allow once
+                {t('approval.allow_once')}
               </button>
             </>
           )}

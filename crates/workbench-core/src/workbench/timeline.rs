@@ -457,13 +457,14 @@ impl TimelineProjection {
         self.active_tools.clear();
         for entry in entries {
             match entry {
-                ReplayEntry::User { text } => {
+                ReplayEntry::User { text, origin } => {
                     let id = self.next_id("msg");
                     self.append_item(
                         id,
                         TimelineItemKind::UserMessage {
                             worker_id: worker_id.to_owned(),
                             text: text.clone(),
+                            origin: origin.clone(),
                             steering: false,
                             media: Vec::new(),
                         },
@@ -612,38 +613,7 @@ impl TimelineProjection {
         let old_tools = std::mem::take(&mut self.active_tools);
 
         for (role, text) in messages {
-            let (prefix, kind) = match role.as_str() {
-                "user" => (
-                    "msg",
-                    TimelineItemKind::UserMessage {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        steering: false,
-                        media: Vec::new(),
-                    },
-                ),
-                "reasoning" => (
-                    "reason",
-                    TimelineItemKind::Reasoning {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        streaming: false,
-                        omitted_bytes: None,
-                    },
-                ),
-                _ => (
-                    "msg",
-                    TimelineItemKind::AssistantMessage {
-                        worker_id: worker_id.to_owned(),
-                        text: text.clone(),
-                        streaming: false,
-                        model: None,
-                        provider: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                    },
-                ),
-            };
+            let (prefix, kind) = build_replay_item_kind(worker_id, role, text);
             let id = self.next_id(prefix);
             self.append_item_inner(id, kind, false);
         }
@@ -946,7 +916,13 @@ impl TimelineProjection {
         text: impl Into<String>,
         steering: bool,
     ) -> TimelinePatch {
-        self.push_user_message_with_media(worker_id, text, steering, Vec::new())
+        self.push_user_message_with_origin(
+            worker_id,
+            text,
+            Some(workbench_proto::PromptOrigin::Human),
+            steering,
+            Vec::new(),
+        )
     }
 
     pub fn push_user_message_with_media(
@@ -956,12 +932,30 @@ impl TimelineProjection {
         steering: bool,
         media: Vec<TimelineMedia>,
     ) -> TimelinePatch {
+        self.push_user_message_with_origin(
+            worker_id,
+            text,
+            Some(workbench_proto::PromptOrigin::Human),
+            steering,
+            media,
+        )
+    }
+
+    pub fn push_user_message_with_origin(
+        &mut self,
+        worker_id: &str,
+        text: impl Into<String>,
+        origin: Option<workbench_proto::PromptOrigin>,
+        steering: bool,
+        media: Vec<TimelineMedia>,
+    ) -> TimelinePatch {
         let id = self.next_id("msg");
         let (_, patch) = self.append_item(
             id,
             TimelineItemKind::UserMessage {
                 worker_id: worker_id.to_owned(),
                 text: text.into(),
+                origin,
                 steering,
                 media,
             },
@@ -1891,7 +1885,11 @@ pub fn slim_timeline_item(item: &TimelineItem) -> TimelineItem {
 }
 
 fn normalize_replay_user_text(s: &str) -> String {
-    s.replace("\r\n", "\n").trim().to_owned()
+    let raw = match workbench_proto::extract_framed_prompt(s) {
+        Some((_, clean)) => clean,
+        None => s.to_owned(),
+    };
+    raw.replace("\r\n", "\n").trim().to_owned()
 }
 
 fn match_trailing_user_anchor(local: &[&str], replay: &[&str]) -> Option<usize> {
@@ -1937,15 +1935,22 @@ fn build_replay_item_kind(
     text: &str,
 ) -> (&'static str, TimelineItemKind) {
     match role {
-        "user" => (
-            "msg",
-            TimelineItemKind::UserMessage {
-                worker_id: worker_id.to_owned(),
-                text: text.to_owned(),
-                steering: false,
-                media: Vec::new(),
-            },
-        ),
+        "user" => {
+            let (origin, clean_text) = match workbench_proto::extract_framed_prompt(text) {
+                Some((orig, clean)) => (Some(orig), clean),
+                None => (None, text.to_owned()),
+            };
+            (
+                "msg",
+                TimelineItemKind::UserMessage {
+                    worker_id: worker_id.to_owned(),
+                    text: clean_text,
+                    origin,
+                    steering: false,
+                    media: Vec::new(),
+                },
+            )
+        }
         "reasoning" => (
             "reason",
             TimelineItemKind::Reasoning {
@@ -2055,7 +2060,10 @@ mod tests {
         let reset = tl.seed_from_wal_replay(
             "main",
             &[
-                ReplayEntry::User { text: "hi".into() },
+                ReplayEntry::User {
+                    text: "hi".into(),
+                    origin: Some(workbench_proto::PromptOrigin::Human),
+                },
                 ReplayEntry::Thought {
                     text: "thinking".into(),
                 },
@@ -2522,5 +2530,48 @@ mod tests {
                 .iter()
                 .all(|p| matches!(p, TimelinePatch::Append { .. }))
         );
+    }
+
+    #[test]
+    fn merge_acp_replay_tail_matches_framed_agent_and_subagent_prompts_without_duplicating() {
+        let mut tl = TimelineProjection::new();
+        let agent_origin = workbench_proto::PromptOrigin::Agent {
+            node_id: Some("worker-1".into()),
+            session_id: Some("s-caller".into()),
+            hop: 1,
+        };
+        tl.push_user_message_with_origin(
+            "main",
+            "please inspect tests",
+            Some(agent_origin.clone()),
+            false,
+            Vec::new(),
+        );
+        tl.push_text_delta("main", "done inspecting");
+        tl.finalize_assistant("main");
+
+        let sub_origin = workbench_proto::PromptOrigin::Subagent {
+            node_id: Some("worker-1".into()),
+            session_id: "s-child".into(),
+            event: workbench_proto::SubagentEvent::Completed,
+        };
+        let framed_agent =
+            workbench_proto::format_model_prompt(&agent_origin, "please inspect tests");
+        let framed_sub = workbench_proto::format_model_prompt(&sub_origin, "all checks green");
+
+        let replay = vec![
+            ("user".into(), framed_agent),
+            ("assistant".into(), "done inspecting".into()),
+            ("user".into(), framed_sub),
+            ("assistant".into(), "acknowledged".into()),
+        ];
+        let patches = tl.merge_acp_replay_tail("main", &replay);
+        // Only the genuinely new subagent turn (user + assistant) is appended, with decoded origin.
+        assert_eq!(patches.len(), 2);
+        assert!(matches!(
+            &tl.items()[2].kind,
+            TimelineItemKind::UserMessage { text, origin, .. }
+                if text == "all checks green" && origin.as_ref() == Some(&sub_origin)
+        ));
     }
 }
