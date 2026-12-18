@@ -380,6 +380,7 @@ enum PendingMethod {
     SessionNew,
     SessionLoad,
     SessionResume,
+    SessionFork,
     SessionSetModel,
     SessionSetConfigOption,
     SessionPrompt,
@@ -394,6 +395,7 @@ impl PendingMethod {
             Self::SessionNew => "session/new",
             Self::SessionLoad => "session/load",
             Self::SessionResume => "session/resume",
+            Self::SessionFork => "session/fork",
             Self::SessionSetModel => "session/set_model",
             Self::SessionSetConfigOption => "session/set_config_option",
             Self::SessionPrompt => "session/prompt",
@@ -546,6 +548,23 @@ impl AcpClient {
             "mcpServers": mcp_servers,
         });
         let line = encode_request_line(&id, "session/resume", params)?;
+        Ok((id, line))
+    }
+
+    /// Encode a `session/fork` request frame (ACP `sessionCapabilities.fork`).
+    pub fn encode_session_fork(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerSpec],
+    ) -> Result<(RpcId, String), CodecError> {
+        let id = self.alloc_id(PendingMethod::SessionFork);
+        let params = json!({
+            "sessionId": session_id,
+            "cwd": cwd,
+            "mcpServers": mcp_servers,
+        });
+        let line = encode_request_line(&id, "session/fork", params)?;
         Ok((id, line))
     }
 
@@ -799,9 +818,10 @@ fn dispatch_line(
                         raw: result,
                     });
                 }
-                Some(PendingMethod::SessionNew) => {
+                Some(PendingMethod::SessionNew | PendingMethod::SessionFork) => {
                     let session_id = result
                         .get("sessionId")
+                        .or_else(|| result.get("session_id"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();

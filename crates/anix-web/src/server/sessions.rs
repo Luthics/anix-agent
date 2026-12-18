@@ -412,6 +412,67 @@ pub(super) async fn api_mark_session_read(
     }
 }
 
+pub(super) async fn api_mark_session_unread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.mark_session_unread(&id)).await {
+        Ok(Ok(changed)) => {
+            Json(serde_json::json!({ "ok": true, "changed": changed })).into_response()
+        }
+        Ok(Err(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ForkSessionApiRequest {
+    #[serde(default)]
+    leaf_id: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+pub(super) async fn api_fork_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<ForkSessionApiRequest>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let engine = state.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        engine.fork_session(&id, req.leaf_id, req.title.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(msg)) => {
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 pub(super) async fn api_send_session_message(
     State(state): State<AppState>,
     headers: HeaderMap,

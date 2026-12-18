@@ -502,6 +502,8 @@ pub fn build_router(state: AppState) -> Router {
             get(api_session_timeline_item),
         )
         .route("/api/sessions/{id}/read", post(api_mark_session_read))
+        .route("/api/sessions/{id}/unread", post(api_mark_session_unread))
+        .route("/api/sessions/{id}/fork", post(api_fork_session))
         .route("/api/sessions/{id}/send", post(api_send_session_message))
         .route("/api/sessions/{id}/steer", post(api_steer_session_queued))
         .route(

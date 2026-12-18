@@ -75,6 +75,9 @@ pub struct SessionMeta {
     /// Last `reply_seq` acknowledged as read by any connected client (WebUI / TUI).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub read_seq: u64,
+    /// Explicit user "Mark as unread" flag (cleared on `mark_session_read` or next human prompt).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manually_unread: bool,
     /// Bounded (~140-char) plain-text snippet of the latest assistant reply (O(1) storage in `meta.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_preview: Option<String>,
@@ -108,10 +111,15 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl SessionMeta {
-    /// Returns `true` when the main worker has produced a reply not yet acknowledged as read.
+    /// Returns `true` when the main worker has produced an unacknowledged reply or the user
+    /// explicitly marked this session as unread.
     pub fn has_unread(&self) -> bool {
-        self.reply_seq > self.read_seq
+        self.manually_unread || self.reply_seq > self.read_seq
     }
 }
 
@@ -759,6 +767,7 @@ impl SessionStore {
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,
+            manually_unread: false,
             last_preview: None,
             parent_session_id: None,
             parent_node: None,
@@ -2318,6 +2327,7 @@ mod tests {
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,
+            manually_unread: false,
             last_preview: None,
             parent_session_id: None,
             parent_node: None,

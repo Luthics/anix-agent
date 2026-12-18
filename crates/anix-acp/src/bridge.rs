@@ -349,6 +349,12 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         .or_else(|| init.agent_capabilities.get("session_capabilities"))
         .and_then(|sc| sc.get("resume"))
         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let supports_fork = init
+        .agent_capabilities
+        .get("sessionCapabilities")
+        .or_else(|| init.agent_capabilities.get("session_capabilities"))
+        .and_then(|sc| sc.get("fork"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
     let supports_restore = supports_load || supports_resume;
     let steering_mode = NativeSteeringMode::detect(&init, &opts.name);
     let supports_native_steer = steering_mode.supports_native_steer();
@@ -568,6 +574,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "mode_options": session_opts.mode_options,
             "supports_load_session": supports_restore,
             "supports_native_steer": supports_native_steer,
+            "supports_fork": supports_fork,
             "available_commands": last_announced_commands,
             "context": latest_context,
         }),
@@ -767,6 +774,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 "mode_options": session_opts.mode_options,
                                 "supports_load_session": supports_restore,
                                 "supports_native_steer": supports_native_steer,
+                                "supports_fork": supports_fork,
                                 "available_commands": last_announced_commands,
                                 "context": latest_context,
                             }),
@@ -1373,6 +1381,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "available_thought_levels": session_opts.available_thought_levels,
                             "supports_load_session": supports_restore,
                             "supports_native_steer": supports_native_steer,
+                            "supports_fork": supports_fork,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),
@@ -1428,6 +1437,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             "available_thought_levels": session_opts.available_thought_levels,
                             "supports_load_session": supports_restore,
                             "supports_native_steer": supports_native_steer,
+                            "supports_fork": supports_fork,
                             "available_commands": last_announced_commands,
                             "context": latest_context,
                         }),

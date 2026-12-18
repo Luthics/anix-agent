@@ -1296,6 +1296,43 @@ impl AcpProcess {
         Err("ACP server exited before completing session/new".to_owned())
     }
 
+    /// Fork an existing ACP session (`session/fork`, advertised via `sessionCapabilities.fork`).
+    pub fn fork_session(
+        &mut self,
+        source_session_id: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+    ) -> Result<SessionInitReport, String> {
+        let cwd_str = self.cwd.display().to_string();
+        let (req_id, line) = self
+            .codec
+            .encode_session_fork(source_session_id, &cwd_str, mcp_servers)
+            .map_err(|e| e.to_string())?;
+        self.write_line(&line)?;
+
+        let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+        let mut cancel_sent = false;
+        while let Some(ev) = self.next_event(deadline, None, None, &mut cancel_sent)? {
+            match ev {
+                AcpEvent::SessionCreated {
+                    id,
+                    session_id,
+                    raw,
+                } if id == req_id => {
+                    if session_id.trim().is_empty() {
+                        return Err("ACP session/fork returned empty sessionId".to_owned());
+                    }
+                    return Ok(SessionInitReport { session_id, raw });
+                }
+                AcpEvent::ResponseError { id, error, .. } if id == req_id => {
+                    return Err(format_rpc_error("session/fork", &error));
+                }
+                other => self.handle_side_event(&other)?,
+            }
+        }
+        Err("ACP server exited before completing session/fork".to_owned())
+    }
+
     /// Resume an existing ACP session (`session/load`).
     pub fn load_session(
         &mut self,

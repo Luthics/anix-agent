@@ -175,6 +175,9 @@ pub struct AcpRunStartMeta {
     /// Whether the ACP backend supports native lossless mid-turn steering (never via `session/cancel`).
     #[serde(default)]
     pub supports_native_steer: bool,
+    /// Whether the ACP backend advertises `sessionCapabilities.fork` (`session/fork`).
+    #[serde(default)]
+    pub supports_fork: bool,
     /// Native slash commands advertised by the ACP backend (e.g. `goal`, `plan`, `compact`, `boost`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<String>,
@@ -254,15 +257,17 @@ impl BackendCapabilities {
     /// Construct capabilities for an ACP-bridged session.
     pub fn for_acp(profile: impl Into<String>, external_session_id: Option<String>) -> Self {
         let profile = profile.into();
-        let default_steer = matches!(
-            profile.trim().to_ascii_lowercase().as_str(),
-            "agy" | "codex" | "claude"
-        );
+        let lower = profile.trim().to_ascii_lowercase();
+        let default_steer = matches!(lower.as_str(), "agy" | "codex" | "claude");
+        let default_fork = external_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && matches!(lower.as_str(), "agy" | "codex");
         Self {
             kind: BackendKind::Acp { profile },
             supports_wal_tree: false,
             supports_rewind: false,
-            supports_fork: false,
+            supports_fork: default_fork,
             supports_compact: false,
             supports_worktree_isolation: false,
             available_models: Vec::new(),
@@ -386,6 +391,7 @@ impl BackendCapabilities {
             self.supports_load_session = true;
         }
         self.supports_native_steer = meta.supports_native_steer;
+        self.supports_fork = meta.supports_fork;
         if !meta.available_commands.is_empty() {
             self.available_commands = meta.available_commands.clone();
             if self
@@ -488,6 +494,7 @@ mod tests {
             ],
             supports_load_session: true,
             supports_native_steer: true,
+            supports_fork: true,
             available_commands: vec!["goal".into(), "compact".into()],
         });
 
@@ -580,6 +587,7 @@ mod tests {
             mode_options: Vec::new(),
             supports_load_session: true,
             supports_native_steer: true,
+            supports_fork: false,
             available_commands: Vec::new(),
         });
         acp.apply_cached_acp_models(

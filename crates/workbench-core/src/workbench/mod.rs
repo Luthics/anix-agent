@@ -579,6 +579,7 @@ mod tests {
             reply_seq: 0,
             completion_seq: 0,
             read_seq: 0,
+            manually_unread: false,
             last_preview: None,
             parent_session_id: None,
             parent_node: None,

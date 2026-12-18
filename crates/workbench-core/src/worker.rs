@@ -1301,6 +1301,10 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     .get("supports_native_steer")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let supports_fork = f
+                    .get("supports_fork")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let available_commands: Vec<String> = f
                     .get("available_commands")
                     .and_then(Value::as_array)
@@ -1321,6 +1325,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                     || !mode_options.is_empty()
                     || supports_load_session
                     || supports_native_steer
+                    || supports_fork
                     || !available_commands.is_empty()
                 {
                     Some(Box::new(AcpRunStartMeta {
@@ -1335,6 +1340,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                         mode_options,
                         supports_load_session,
                         supports_native_steer,
+                        supports_fork,
                         available_commands,
                     }))
                 } else {

@@ -131,6 +131,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         reply_seq: 1,
         completion_seq: 1,
         read_seq: 1,
+        manually_unread: false,
         last_preview: None,
         parent_session_id: None,
         parent_node: None,
@@ -469,6 +470,7 @@ fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch()
                         mode_options: Vec::new(),
                         supports_load_session: true,
                         supports_native_steer: true,
+                        supports_fork: true,
                         available_commands: Vec::new(),
                     })),
                 },
@@ -730,6 +732,32 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
             (1, "check   the\nfailing test  ".to_owned()),
             (2, String::new()),
         ]
+    );
+
+    // 5. Mark as unread sets manually_unread -> list_sessions reports has_unread = true,
+    //    and mark_session_read clears it cleanly.
+    assert!(engine.mark_session_unread(&sid).expect("mark unread"));
+    assert!(
+        engine
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == sid)
+            .expect("session listed")
+            .has_unread
+    );
+    assert!(
+        !engine
+            .mark_session_unread(&sid)
+            .expect("mark unread idempotent")
+    );
+    assert!(engine.mark_session_read(&sid).expect("mark read"));
+    assert!(
+        !engine
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == sid)
+            .expect("session listed")
+            .has_unread
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

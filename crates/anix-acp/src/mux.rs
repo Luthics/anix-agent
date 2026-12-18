@@ -167,6 +167,9 @@ enum PendingTarget {
         session_id: String,
         tx: Option<mpsc::SyncSender<Value>>,
     },
+    InternalFork {
+        tx: mpsc::SyncSender<Value>,
+    },
 }
 
 struct MuxState {
@@ -774,6 +777,85 @@ impl MuxServer {
         st.loaded_sessions.remove(session_id);
     }
 
+    /// Synchronously invoke `session/fork` on the shared upstream without disturbing ownership
+    /// of the source session, returning the newly forked ACP session ID.
+    fn fork_session_sync(
+        &self,
+        source_session_id: &str,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let default_init_params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": true, "writeTextFile": false },
+                "terminal": false,
+            },
+            "clientInfo": {
+                "name": "anix-acp-mux",
+                "title": "Anix ACP Multiplexer",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        });
+        let init_result = self.ensure_upstream_initialized(&default_init_params)?;
+        if !upstream_supports_session_fork(Some(&init_result)) {
+            return Err(format!(
+                "ACP backend `{}` does not advertise `sessionCapabilities.fork`",
+                self.spec.profile
+            ));
+        }
+        let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let (stdin_tx, req_id, rx) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(stdin_tx) = st.upstream.as_ref().map(|u| u.stdin_tx.clone()) else {
+                return Err("shared ACP upstream is not running".to_owned());
+            };
+            let req_id = st.next_upstream_id;
+            st.next_upstream_id += 1;
+            let (tx, rx) = mpsc::sync_channel::<Value>(1);
+            st.pending_c2u
+                .insert(req_id, PendingTarget::InternalFork { tx });
+            (stdin_tx, req_id, rx)
+        };
+
+        let fork_req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/fork",
+            "params": {
+                "sessionId": source_session_id,
+                "cwd": canonical_cwd.display().to_string(),
+                "mcpServers": [],
+            },
+        });
+        stdin_tx
+            .send(format!("{fork_req}\n"))
+            .map_err(|_| "failed sending session/fork to shared ACP upstream".to_owned())?;
+        let resp = rx.recv_timeout(timeout).map_err(|_| {
+            let mut st = self.state.lock().unwrap();
+            st.pending_c2u.remove(&req_id);
+            "timed out waiting for ACP session/fork response".to_owned()
+        })?;
+        if let Some(err) = resp.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ACP session/fork failed");
+            return Err(format!("ACP session/fork error: {msg}"));
+        }
+        let new_sid = resp
+            .get("result")
+            .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "ACP session/fork returned empty sessionId".to_owned())?
+            .to_owned();
+        // Release the newly created handle if supported so the forked session's bridge attaches cleanly.
+        self.close_session_sync(&new_sid, SESSION_CLOSE_TIMEOUT);
+        Ok(new_sid)
+    }
+
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         {
@@ -788,6 +870,14 @@ impl MuxServer {
 }
 
 fn upstream_supports_session_close(init_result: Option<&Value>) -> bool {
+    upstream_has_session_capability(init_result, "close")
+}
+
+fn upstream_supports_session_fork(init_result: Option<&Value>) -> bool {
+    upstream_has_session_capability(init_result, "fork")
+}
+
+fn upstream_has_session_capability(init_result: Option<&Value>, cap: &str) -> bool {
     let Some(res) = init_result else {
         return false;
     };
@@ -799,7 +889,7 @@ fn upstream_supports_session_close(init_result: Option<&Value>) -> bool {
     };
     caps.get("sessionCapabilities")
         .or_else(|| caps.get("session_capabilities"))
-        .and_then(|sc| sc.get("close"))
+        .and_then(|sc| sc.get(cap))
         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
@@ -838,6 +928,9 @@ fn route_upstream_message(state: &Arc<Mutex<MuxState>>, mut msg: Value) {
                 if let Some(tx) = tx {
                     let _ = tx.try_send(msg);
                 }
+            }
+            Some(PendingTarget::InternalFork { tx }) => {
+                let _ = tx.try_send(msg);
             }
             Some(PendingTarget::Client {
                 client_id,
@@ -1107,6 +1200,97 @@ impl AcpMuxPool {
         for srv in servers {
             srv.close_session_sync(sid, SESSION_CLOSE_TIMEOUT);
         }
+    }
+
+    /// Fork an existing ACP session via `session/fork` (ACP `sessionCapabilities.fork`), using
+    /// the shared mux pool when multiplexed or a short-lived dedicated ACP process otherwise.
+    pub fn fork_session(
+        &self,
+        profile: &str,
+        source_acp_session_id: &str,
+        mode: Option<&str>,
+        session_cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let src_sid = source_acp_session_id.trim();
+        if src_sid.is_empty() {
+            return Err("cannot fork ACP session without an external session ID".to_owned());
+        }
+        if is_multiplex_env_enabled()
+            && let Some((mux_key, spec, upstream_cwd)) =
+                Self::resolve_mux_launch(profile, Some(src_sid), mode, Some(session_cwd))?
+        {
+            let spawn_cwd = upstream_cwd.as_deref().unwrap_or(&self.default_cwd);
+            let _ = self.ensure_mux_for_command(
+                &mux_key,
+                &spec.command,
+                spec.args,
+                spawn_cwd,
+                default_idle_sleep(),
+            )?;
+            let safe_key: String = mux_key
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let srv = {
+                let guard = self.servers.lock().unwrap();
+                guard.get(&safe_key).cloned()
+            }
+            .ok_or_else(|| format!("ACP mux `{safe_key}` unavailable"))?;
+            return srv.fork_session_sync(src_sid, session_cwd, timeout);
+        }
+
+        // Non-multiplexed profile (e.g. `claude`) or multiplexing disabled: run a one-shot ACP process.
+        let mut spec = profiles::load_profile(profile)?;
+        if let Some(app_dir) = profiles::detect_agy_app_data_dir_override(profile, Some(src_sid))
+            && !spec
+                .args
+                .iter()
+                .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
+        {
+            spec.args.push("--app-data-dir".to_owned());
+            spec.args.push(app_dir.to_owned());
+        }
+        let mut proc = crate::client::AcpProcess::spawn(
+            &spec.command,
+            &spec.args,
+            session_cwd,
+            crate::client::PermissionPolicy::ReadOnly,
+            false,
+            false,
+            false,
+        )?;
+        let caps = acp_codec::ClientCapabilities {
+            fs: acp_codec::FsCapabilities {
+                read_text_file: true,
+                write_text_file: false,
+            },
+            terminal: false,
+            elicitation: None,
+        };
+        let init = proc.initialize(caps, timeout)?;
+        let supports_fork = init
+            .agent_capabilities
+            .get("sessionCapabilities")
+            .or_else(|| init.agent_capabilities.get("session_capabilities"))
+            .and_then(|sc| sc.get("fork"))
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+        if !supports_fork {
+            proc.shutdown();
+            return Err(format!(
+                "ACP backend `{}` does not advertise `sessionCapabilities.fork`",
+                spec.name
+            ));
+        }
+        let forked = proc.fork_session(src_sid, &[], timeout);
+        proc.shutdown();
+        forked.map(|r| r.session_id)
     }
 
     /// Low-level helper to ensure a shared mux listener for an arbitrary command (used both by

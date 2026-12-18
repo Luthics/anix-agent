@@ -3002,16 +3002,18 @@ impl WorkbenchEngine {
         let changed = {
             let mut guard = self.lock_inner();
             if let Some(sess) = guard.host.session_mut(session_id) {
-                if sess.meta.read_seq < sess.meta.reply_seq {
+                if sess.meta.read_seq < sess.meta.reply_seq || sess.meta.manually_unread {
                     sess.meta.read_seq = sess.meta.reply_seq;
+                    sess.meta.manually_unread = false;
                     sess.persist_meta_if_materialized();
                     true
                 } else {
                     false
                 }
             } else if let Some((dir, mut meta)) = guard.host.store.find_session(session_id) {
-                if meta.read_seq < meta.reply_seq {
+                if meta.read_seq < meta.reply_seq || meta.manually_unread {
                     meta.read_seq = meta.reply_seq;
+                    meta.manually_unread = false;
                     workbench_core::session::save_session_meta(&dir, &meta)
                         .map_err(|e| format!("failed saving session read state: {e}"))?;
                     true
@@ -3026,6 +3028,289 @@ impl WorkbenchEngine {
             self.emit(ServerEvent::SessionsChanged);
         }
         Ok(changed)
+    }
+
+    /// Explicitly flag a session as unread (`manually_unread = true`) and broadcast
+    /// `SessionsChanged` so every connected client shows the unread indicator until revisited.
+    pub fn mark_session_unread(&self, session_id: &str) -> Result<bool, String> {
+        let changed = {
+            let mut guard = self.lock_inner();
+            if let Some(sess) = guard.host.session_mut(session_id) {
+                if !sess.meta.has_unread() {
+                    sess.meta.manually_unread = true;
+                    sess.persist_meta_if_materialized();
+                    true
+                } else {
+                    false
+                }
+            } else if let Some((dir, mut meta)) = guard.host.store.find_session(session_id) {
+                if !meta.has_unread() {
+                    meta.manually_unread = true;
+                    workbench_core::session::save_session_meta(&dir, &meta)
+                        .map_err(|e| format!("failed saving session unread state: {e}"))?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                return Err(format!("session `{session_id}` not found"));
+            }
+        };
+        if changed {
+            self.emit(ServerEvent::SessionsChanged);
+        }
+        Ok(changed)
+    }
+
+    /// Fork a session into a brand-new independent Workbench session, preserving the original.
+    ///
+    /// - **Native `anix`**: forks the WAL lineage up to `leaf_id` (or the current active leaf)
+    ///   using `anix fork` into a fresh session directory and seeds timeline replay immediately.
+    /// - **ACP** (`agy`, `codex`, or any backend advertising `sessionCapabilities.fork`): calls
+    ///   ACP `session/fork`, binds the returned external session ID to a fresh Workbench session,
+    ///   and copies `timeline.jsonl` so rendered history appears instantaneously.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        leaf_id: Option<u64>,
+        title: Option<&str>,
+    ) -> Result<SessionSnapshot, String> {
+        let canonical_src = self.ensure_session_loaded(source_session_id)?;
+
+        let (
+            src_title,
+            src_cwd,
+            src_model,
+            src_provider,
+            src_effort,
+            src_policy,
+            src_dir,
+            src_wal,
+            src_leaf,
+            src_acp_profile,
+            src_acp_session_id,
+            src_acp_mode,
+            src_supports_fork,
+            src_last_preview,
+            src_last_ctx_tokens,
+            src_last_ctx_max,
+            anix_bin,
+            acp_mux_pool,
+            store_clone,
+            agent_path,
+            always_allowed,
+        ) = {
+            let guard = self.lock_inner();
+            let sess = guard
+                .host
+                .session(&canonical_src)
+                .ok_or_else(|| format!("session `{source_session_id}` not found"))?;
+            let (wal, leaf) = sess
+                .focused()
+                .map(|w| (w.handle.spec.wal_path.clone(), w.handle.current_leaf))
+                .unwrap_or_else(|| (sess.meta.active_wal.clone(), sess.meta.active_leaf));
+            let agent_path = guard
+                .host
+                .store
+                .resolve_agent_path(None)
+                .map_err(|e| e.to_string())?;
+            let always_allowed: HashSet<String> = guard
+                .host
+                .agent_config
+                .always_allowed_commands
+                .iter()
+                .cloned()
+                .collect();
+            (
+                sess.meta.title.clone(),
+                sess.meta.cwd.clone(),
+                sess.meta.model.clone(),
+                sess.meta.provider.clone(),
+                sess.meta.reasoning_effort.clone(),
+                sess.approvals.policy,
+                sess.session_dir.clone(),
+                wal,
+                leaf,
+                sess.meta.acp_profile.clone(),
+                sess.meta
+                    .acp_session_id
+                    .clone()
+                    .or_else(|| sess.capabilities.external_session_id.clone()),
+                sess.meta.acp_mode.clone(),
+                sess.capabilities.supports_fork,
+                sess.meta.last_preview.clone(),
+                sess.meta.last_context_tokens,
+                sess.meta.last_context_max_tokens,
+                guard.host.anix_bin.clone(),
+                Arc::clone(&guard.acp_mux_pool),
+                guard.host.store.clone(),
+                agent_path,
+                always_allowed,
+            )
+        };
+
+        let forked_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let base = src_title.trim();
+                if base.starts_with("Fork: ") {
+                    base.to_owned()
+                } else {
+                    format!("Fork: {base}")
+                }
+            });
+
+        if let Some(prof) = src_acp_profile {
+            if !src_supports_fork && !matches!(prof.to_ascii_lowercase().as_str(), "agy" | "codex")
+            {
+                return Err(format!(
+                    "ACP backend `{prof}` does not advertise `session/fork` support"
+                ));
+            }
+            let ext_id = src_acp_session_id.ok_or_else(|| {
+                "cannot fork ACP session before its first turn has established an external session ID"
+                    .to_owned()
+            })?;
+            // Perform ACP `session/fork` RPC without holding the engine mutex.
+            let new_ext_id = acp_mux_pool.fork_session(
+                &prof,
+                &ext_id,
+                src_acp_mode.as_deref(),
+                &src_cwd,
+                Duration::from_secs(45),
+            )?;
+
+            let (new_dir, mut new_meta) = store_clone
+                .create_session(
+                    agent_path,
+                    src_model.clone(),
+                    src_provider.clone(),
+                    src_policy,
+                )
+                .map_err(|e| format!("failed creating forked session directory: {e}"))?;
+            new_meta.cwd = src_cwd;
+            new_meta.title = forked_title;
+            new_meta.reasoning_effort = src_effort;
+            new_meta.acp_profile = Some(prof.clone());
+            new_meta.acp_session_id = Some(new_ext_id);
+            new_meta.acp_mode = src_acp_mode;
+            new_meta.last_preview = src_last_preview;
+            new_meta.last_context_tokens = src_last_ctx_tokens;
+            new_meta.last_context_max_tokens = src_last_ctx_max;
+            save_session_meta(&new_dir, &new_meta)
+                .map_err(|e| format!("failed saving forked session metadata: {e}"))?;
+
+            let src_journal =
+                src_dir.join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE);
+            let dst_journal =
+                new_dir.join(workbench_core::workbench::timeline::TIMELINE_JOURNAL_FILE);
+            let copied_journal =
+                src_journal.is_file() && std::fs::copy(&src_journal, &dst_journal).is_ok();
+
+            let new_id = new_meta.id.clone();
+            let draft_model = new_meta.model.clone().unwrap_or_else(|| prof.clone());
+            let draft_provider = format!("acp:{prof}");
+            let mut runtime = SessionRuntime::new(
+                new_dir,
+                new_meta,
+                true,
+                draft_model,
+                draft_provider,
+                256_000,
+                src_policy,
+                always_allowed,
+                !copied_journal,
+            );
+            runtime.timeline.push_notice(
+                NoticeSeverity::Success,
+                Some("main"),
+                format!("⎇ Forked ACP session from {canonical_src}"),
+            );
+
+            let snap = {
+                let mut guard = self.lock_inner();
+                let models_cache = guard.host.models_cache.clone();
+                seed_acp_capabilities_from_cache(&mut runtime, &models_cache);
+                guard.host.open_session(runtime, true);
+                let sess = guard.host.session(&new_id).unwrap();
+                sess.snapshot(Instant::now())
+            };
+            self.emit(ServerEvent::SessionsChanged);
+            return Ok(snap);
+        }
+
+        // Native `anix` session fork: fork WAL lineage into a brand-new independent session.
+        if !src_wal.is_file() {
+            return Err("cannot fork: session has no WAL history yet".to_owned());
+        }
+        let (new_dir, mut new_meta) = store_clone
+            .create_session(
+                agent_path,
+                src_model.clone(),
+                src_provider.clone(),
+                src_policy,
+            )
+            .map_err(|e| format!("failed creating forked session directory: {e}"))?;
+        let new_wal = new_meta.active_wal.clone();
+        if let Err(err) = run_anix_fork(&anix_bin, &src_wal, leaf_id.or(src_leaf), &new_wal) {
+            let _ = std::fs::remove_dir_all(&new_dir);
+            return Err(format!("failed forking WAL: {err}"));
+        }
+        new_meta.cwd = src_cwd;
+        new_meta.title = forked_title;
+        new_meta.reasoning_effort = src_effort;
+        new_meta.active_leaf = None;
+        save_session_meta(&new_dir, &new_meta)
+            .map_err(|e| format!("failed saving forked session metadata: {e}"))?;
+
+        let new_id = new_meta.id.clone();
+        let replay = load_recent_replay(&new_wal, None, 200);
+        let snap = {
+            let mut guard = self.lock_inner();
+            let (cfg_model, cfg_provider, draft_max) = guard.host.store.preview_agent_defaults(
+                &new_meta.agent_path,
+                new_meta.model.as_deref(),
+                new_meta.provider.as_deref(),
+                &guard.host.configured_providers,
+            );
+            let draft_model = new_meta
+                .model
+                .clone()
+                .or(cfg_model)
+                .unwrap_or_else(|| "default".into());
+            let draft_provider = new_meta
+                .provider
+                .clone()
+                .or(cfg_provider)
+                .unwrap_or_else(|| "-".into());
+            let mut runtime = SessionRuntime::new(
+                new_dir,
+                new_meta,
+                true,
+                draft_model,
+                draft_provider,
+                draft_max,
+                src_policy,
+                always_allowed,
+                false,
+            );
+            runtime.timeline.seed_from_wal_replay("main", &replay);
+            runtime.timeline.push_notice(
+                NoticeSeverity::Success,
+                Some("main"),
+                match leaf_id {
+                    Some(lid) => format!("⎇ Forked from {canonical_src} (leaf #{lid})"),
+                    None => format!("⎇ Forked from {canonical_src}"),
+                },
+            );
+            guard.host.open_session(runtime, true);
+            let sess = guard.host.session(&new_id).unwrap();
+            sess.snapshot(Instant::now())
+        };
+        self.emit(ServerEvent::SessionsChanged);
+        Ok(snap)
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
