@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,14 +14,11 @@ use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt, stream};
 use hive_auth::{PairingStatus, WebAuthManager, connect_pq_async, ct_eq};
 #[cfg(test)]
@@ -51,51 +47,6 @@ use crate::engine::WorkbenchEngine;
 use crate::fleet;
 
 const HOST_CACHE_TTL: Duration = Duration::from_secs(3);
-
-mod web_assets {
-    include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
-}
-
-fn gunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let mut dec = GzDecoder::new(data);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out).ok()?;
-    Some(out)
-}
-
-fn read_embedded_asset_raw(path: &str) -> Option<Vec<u8>> {
-    let asset = web_assets::get_embedded_asset(path)?;
-    if asset.gzipped {
-        gunzip_bytes(asset.bytes)
-    } else {
-        Some(asset.bytes.to_vec())
-    }
-}
-
-pub(crate) fn request_accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ae| {
-            ae.split(',').any(|part| {
-                let mut segs = part.split(';');
-                let enc = segs.next().unwrap_or("").trim();
-                if !enc.eq_ignore_ascii_case("gzip") {
-                    return false;
-                }
-                for param in segs {
-                    if let Some((k, v)) = param.split_once('=')
-                        && k.trim().eq_ignore_ascii_case("q")
-                        && v.trim().parse::<f32>().ok() == Some(0.0)
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-        })
-}
 
 #[derive(Clone, Debug)]
 pub struct HiveWebState {
@@ -517,6 +468,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/detach", post(api_detach_session))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
+        .route("/api/workflows", get(api_list_workflows))
+        .route("/api/workflows/run", post(api_run_workflow))
+        .route("/api/workflows/runs", get(api_list_workflow_runs))
+        .route("/api/workflows/runs/{id}", get(api_get_workflow_run))
+        .route(
+            "/api/workflows/runs/{id}/answer",
+            post(api_answer_workflow_run),
+        )
+        .route(
+            "/api/workflows/runs/{id}/resume",
+            post(api_resume_workflow_run),
+        )
+        .route(
+            "/api/workflows/runs/{id}/cancel",
+            post(api_cancel_workflow_run),
+        )
+        .route("/api/workflows/triggers", post(api_toggle_workflow_trigger))
+        .route(
+            "/api/workflows/hooks/{slug}",
+            post(api_workflow_webhook).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/api/diff", get(api_diff))
         .route("/api/files", get(api_files))
         .route("/api/file", get(api_read_file))
@@ -536,106 +508,8 @@ pub fn build_router(state: AppState) -> Router {
     router.layer(middleware::from_fn(gzip_response_middleware))
 }
 
-const HTTP_GZIP_MIN_BYTES: usize = 1024;
-const HTTP_GZIP_MAX_BYTES: usize = 32 * 1024 * 1024;
-const WS_GZIP_MIN_BYTES: usize = 4096;
-
 fn parse_bool_param(val: Option<&str>) -> bool {
     matches!(val, Some("1" | "true" | "yes" | "on"))
-}
-
-fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
-    enc.write_all(raw).ok()?;
-    let gz = enc.finish().ok()?;
-    (gz.len() + 32 < raw.len()).then_some(gz)
-}
-
-pub(crate) fn encode_ws_outgoing(text: String, compress: bool) -> Message {
-    if compress
-        && text.len() >= WS_GZIP_MIN_BYTES
-        && let Some(gz) = gzip_bytes(text.as_bytes())
-    {
-        return Message::Binary(gz.into());
-    }
-    Message::Text(text.into())
-}
-
-fn is_compressible_content_type(ct: &str) -> bool {
-    let mime = ct.split(';').next().unwrap_or("").trim();
-    if mime.is_empty() {
-        return true;
-    }
-    if mime.eq_ignore_ascii_case("text/event-stream") {
-        return false;
-    }
-    mime.starts_with("text/")
-        || mime.eq_ignore_ascii_case("application/json")
-        || mime.eq_ignore_ascii_case("application/javascript")
-        || mime.eq_ignore_ascii_case("application/xml")
-        || mime.eq_ignore_ascii_case("image/svg+xml")
-        || mime.ends_with("+json")
-        || mime.ends_with("+xml")
-}
-
-pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Response {
-    let accepts_gzip = request_accepts_gzip(req.headers());
-    let is_upgrade = req.headers().contains_key(header::UPGRADE);
-    let resp = next.run(req).await;
-    if !accepts_gzip || is_upgrade {
-        return resp;
-    }
-    let status = resp.status();
-    if status == StatusCode::SWITCHING_PROTOCOLS
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED
-        || status.is_informational()
-    {
-        return resp;
-    }
-    if resp.headers().contains_key(header::CONTENT_ENCODING) {
-        return resp;
-    }
-    if let Some(ct) = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        && !is_compressible_content_type(ct)
-    {
-        return resp;
-    }
-    if let Some(cl) = resp
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        && !(HTTP_GZIP_MIN_BYTES..=HTTP_GZIP_MAX_BYTES).contains(&cl)
-    {
-        return resp;
-    }
-
-    let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, HTTP_GZIP_MAX_BYTES).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    if bytes.len() < HTTP_GZIP_MIN_BYTES {
-        return Response::from_parts(parts, Body::from(bytes));
-    }
-    let Some(gz) = gzip_bytes(&bytes) else {
-        return Response::from_parts(parts, Body::from(bytes));
-    };
-    parts
-        .headers
-        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    parts
-        .headers
-        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if let Ok(len_val) = HeaderValue::from_str(&gz.len().to_string()) {
-        parts.headers.insert(header::CONTENT_LENGTH, len_val);
-    } else {
-        parts.headers.remove(header::CONTENT_LENGTH);
-    }
-    Response::from_parts(parts, Body::from(gz))
 }
 
 pub(super) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -653,140 +527,6 @@ pub(super) fn require_hive(state: &AppState) -> Result<&HiveWebState, Response> 
             "embedded Hive is not active on this node",
         )
     })
-}
-
-pub(crate) fn embedded_ui_build_id() -> &'static str {
-    static BUILD_ID: OnceLock<String> = OnceLock::new();
-    BUILD_ID.get_or_init(|| {
-        use sha2::{Digest, Sha256};
-        if let Some(raw) = read_embedded_asset_raw("index.html") {
-            if let Ok(html) = std::str::from_utf8(&raw)
-                && let Some(start) = html.find("/assets/index-")
-            {
-                let rest = &html[start + "/assets/".len()..];
-                if let Some(end) = rest.find(".js") {
-                    let asset = &rest[..end + 3];
-                    if asset.len() <= 48 && !asset.contains('"') && !asset.contains(' ') {
-                        return asset.to_owned();
-                    }
-                }
-            }
-            let hash = Sha256::digest(&raw);
-            let mut hex = String::with_capacity(12);
-            for b in &hash[..6] {
-                hex.push_str(&format!("{b:02x}"));
-            }
-            hex
-        } else {
-            "dev".to_owned()
-        }
-    })
-}
-
-fn serve_embedded_file(path: &str, immutable: bool, headers: &HeaderMap) -> Option<Response> {
-    let asset = web_assets::get_embedded_asset(path)?;
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let (body, serve_gzip) = if asset.gzipped {
-        if request_accepts_gzip(headers) {
-            (Body::from(asset.bytes), true)
-        } else {
-            (Body::from(gunzip_bytes(asset.bytes)?), false)
-        }
-    } else {
-        (Body::from(asset.bytes), false)
-    };
-
-    let mut resp = Response::new(body);
-    let hdrs = resp.headers_mut();
-    if immutable {
-        if let Ok(ct) = HeaderValue::from_str(mime.as_ref()) {
-            hdrs.insert(header::CONTENT_TYPE, ct);
-        }
-        hdrs.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
-    } else {
-        if let Ok(ct) = HeaderValue::from_str(&format!("{}; charset=utf-8", mime.as_ref())) {
-            hdrs.insert(header::CONTENT_TYPE, ct);
-        }
-        hdrs.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
-        );
-        hdrs.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-        hdrs.insert(header::EXPIRES, HeaderValue::from_static("0"));
-        if let Ok(build_val) = HeaderValue::from_str(embedded_ui_build_id()) {
-            hdrs.insert(HeaderName::from_static("x-anix-ui-build"), build_val);
-        }
-    }
-    if asset.gzipped {
-        hdrs.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        if serve_gzip {
-            hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        }
-    }
-    Some(resp)
-}
-
-pub(crate) fn serve_ui_index(
-    dev_ui_dir: Option<&std::path::Path>,
-    headers: &HeaderMap,
-) -> Response {
-    if let Some(dir) = dev_ui_dir
-        && let Ok(bytes) = std::fs::read(dir.join("index.html"))
-    {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (
-                    header::CACHE_CONTROL,
-                    "no-store, no-cache, must-revalidate, max-age=0",
-                ),
-                (header::PRAGMA, "no-cache"),
-                (header::EXPIRES, "0"),
-            ],
-            bytes,
-        )
-            .into_response();
-    }
-    serve_embedded_file("index.html", false, headers)
-        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "missing web/dist/index.html").into_response())
-}
-
-pub(crate) fn serve_ui_asset(
-    dev_ui_dir: Option<&std::path::Path>,
-    path: &str,
-    headers: &HeaderMap,
-) -> Response {
-    if path.contains("..") {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-    }
-    let rel = format!("assets/{path}");
-    if let Some(dir) = dev_ui_dir
-        && let Ok(bytes) = std::fs::read(dir.join(&rel))
-    {
-        let mime = mime_guess::from_path(&rel).first_or_octet_stream();
-        return ([(header::CONTENT_TYPE, mime.as_ref().to_owned())], bytes).into_response();
-    }
-    serve_embedded_file(&rel, true, headers)
-        .unwrap_or_else(|| (StatusCode::NOT_FOUND, "asset not found").into_response())
-}
-
-async fn serve_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    serve_ui_index(state.dev_ui_dir.as_deref(), &headers)
-}
-
-async fn serve_asset(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(path): Path<String>,
-) -> Response {
-    serve_ui_asset(state.dev_ui_dir.as_deref(), &path, &headers)
-}
-
-async fn serve_spa_fallback(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    serve_index(State(state), headers).await
 }
 
 async fn api_internal_shutdown(
@@ -837,6 +577,7 @@ async fn api_host(
     }
 }
 
+mod assets;
 mod attention;
 mod auth;
 mod config;
@@ -850,7 +591,9 @@ mod sessions;
 #[cfg(test)]
 mod tests;
 mod wakeup;
+mod workflows;
 
+pub(crate) use assets::*;
 use attention::*;
 use auth::*;
 use config::*;
@@ -862,6 +605,10 @@ use locales::*;
 use node_proxy::*;
 use sessions::*;
 use wakeup::*;
+use workflows::*;
 
 pub use config::run_cluster_config_autosync_loop;
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};
+pub use workflows::{
+    handle_hive_workflow_trigger, install_workflow_hitl_resolver, run_workflow_supervisor_loop,
+};

@@ -9,6 +9,7 @@ license = "Apache-2.0"
 [dependencies]
 hive-wire = { path = "../hive-wire" }
 anix-hive = { path = "../anix-hive" }
+anix-workflow = { path = "../anix-workflow" }
 anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"

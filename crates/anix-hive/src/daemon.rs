@@ -187,6 +187,26 @@ impl Default for DaemonConfig {
 }
 
 /// Stateful gateway runner that can be stepped deterministically in tests or run as a daemon loop.
+/// Verified request handed to an attached `cap://wf.<node>` workflow trigger handler
+/// after `hive-auth` ACL verification succeeds.
+#[derive(Debug, Clone)]
+pub struct WorkflowTriggerRequest {
+    pub caller: VerifiedCaller,
+    pub body: String,
+    pub trace_id: String,
+    pub envelope_idempotency_key: Option<String>,
+}
+
+type WorkflowTriggerFn = Arc<dyn Fn(WorkflowTriggerRequest) -> (i32, String) + Send + Sync>;
+
+struct WorkflowTriggerHook(WorkflowTriggerFn);
+
+impl std::fmt::Debug for WorkflowTriggerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkflowTriggerHook(..)")
+    }
+}
+
 #[derive(Debug)]
 pub struct HiveGateway {
     cfg: DaemonConfig,
@@ -250,6 +270,8 @@ pub struct HiveGateway {
     exec_done_rx: mpsc::Receiver<LocalExecCompletion>,
     /// Optional builtin Agent Spawner capability (`cap://spawn.<node_id>` / `cap://spawn.agent`).
     spawner: Option<AgentSpawner>,
+    /// Optional builtin Durable Workflow trigger capability (`cap://wf.<node_id>`).
+    workflow_trigger: Option<WorkflowTriggerHook>,
     self_revision: u64,
     recent_events: VecDeque<RouteEventRecord>,
     event_seq: u64,
@@ -497,6 +519,7 @@ impl HiveGateway {
             exec_done_tx,
             exec_done_rx,
             spawner: None,
+            workflow_trigger: None,
             self_revision: 1,
             recent_events: VecDeque::new(),
             event_seq: 0,
@@ -528,6 +551,18 @@ impl HiveGateway {
         self.refresh_self_announcement();
         self.publish_topology();
         Ok(())
+    }
+
+    /// Attach a local workflow trigger handler for `cap://wf.<node_id>`.
+    /// Never advertises individual workflow names via Mesh gossip.
+    pub fn attach_workflow_trigger<F>(&mut self, handler: F)
+    where
+        F: Fn(WorkflowTriggerRequest) -> (i32, String) + Send + Sync + 'static,
+    {
+        self.workflow_trigger = Some(WorkflowTriggerHook(Arc::new(handler)));
+        self.self_revision = self.self_revision.saturating_add(1);
+        self.refresh_self_announcement();
+        self.publish_topology();
     }
 
     pub fn router(&self) -> &HiveRouter {
@@ -1295,6 +1330,61 @@ impl HiveGateway {
                 *topology_changed = true;
                 return;
             }
+
+            // 4. Builtin durable workflow trigger (`cap://wf.<self>`).
+            //    Never matches bare `cap://wf.<name>` so workflow names stay private and cannot
+            //    route to arbitrary peers; Layer 2 (`workflows.toml` `hive.allow`) and Layer 3
+            //    (`$ANIX_WF_INPUT_FILE` + `max_policy` clamping) are enforced by the handler.
+            let self_wf = format!("wf.{node_lower}");
+            if let Some(ref wf_hook) = self.workflow_trigger
+                && !is_self_excluded
+                && cap_lower == self_wf
+            {
+                let orig_id = envelope.message_id().to_string();
+                let reply_to = envelope.headers.reply_to.clone();
+                let env_idem = envelope
+                    .headers
+                    .extra
+                    .get(KEY_IDEMPOTENCY_KEY)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let req = WorkflowTriggerRequest {
+                    caller: caller.clone(),
+                    body: envelope.body.clone(),
+                    trace_id: trace_id.clone(),
+                    envelope_idempotency_key: env_idem,
+                };
+                let (exit_code, reply_body) = (wf_hook.0)(req);
+                self.record_event(
+                    "local_self",
+                    meta.target.to_uri(),
+                    Some(self.cfg.node_id.clone()),
+                    Some(exit_code),
+                    format!("builtin=workflow msg={orig_id} trace={trace_id}"),
+                );
+                let from_node = self.cfg.node_id.clone();
+                self.complete_idempotent_request(
+                    &orig_id,
+                    exit_code,
+                    &reply_body,
+                    exit_code == 0,
+                    &from_node,
+                );
+                if let Some(ref rt) = reply_to {
+                    self.deliver_reply_to_with_fallback(
+                        rt,
+                        &orig_id,
+                        &from_node,
+                        exit_code,
+                        &reply_body,
+                        Some(&trace_id),
+                        MessageKind::Reply,
+                        caller_node_for_reply.as_deref(),
+                    );
+                }
+                *topology_changed = true;
+                return;
+            }
         }
 
         let now_ms = self.now_ms();
@@ -1667,6 +1757,9 @@ impl HiveGateway {
         if self.spawner.is_some() {
             caps.insert("spawn.agent".into());
             caps.insert(format!("spawn.{node_lower}"));
+        }
+        if self.workflow_trigger.is_some() {
+            caps.insert(format!("wf.{node_lower}"));
         }
         let mut known_peers: Vec<KnownPeerHint> = Vec::new();
         for st in self.router.peer_states() {

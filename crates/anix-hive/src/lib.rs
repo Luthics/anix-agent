@@ -20,7 +20,7 @@ pub use crawler::{
     is_edge_device_peer, is_light_iot_peer, normalize_host_port, resolve_node_http_addr,
     subscribe_upstream_sse, subscribe_upstream_sse_pq,
 };
-pub use daemon::{DaemonConfig, HiveGateway};
+pub use daemon::{DaemonConfig, HiveGateway, WorkflowTriggerRequest};
 pub use hive_auth;
 pub use hive_router::{
     Endpoint, HiveRouter, LogicalTarget, MaildirEnvelope, MaildirHeaders, MatchKind, PeerCard,

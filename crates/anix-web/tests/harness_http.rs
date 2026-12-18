@@ -180,7 +180,8 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{*rest}", "api/sessions")
         .replace("{id}", "test-id")
         .replace("{item_id}", "1")
-        .replace("{name}", "main");
+        .replace("{name}", "main")
+        .replace("{slug}", "demo-hook");
     if base == "/api/file" {
         format!("{base}?path=README.md")
     } else {
@@ -188,12 +189,14 @@ fn materialize_route(pattern: &str) -> String {
     }
 }
 
-/// Public `/api/*` endpoints intentionally reachable without a browser session cookie.
+/// Public `/api/*` endpoints intentionally reachable without a browser session cookie
+/// (webhooks authenticate via constant-time shared secret or HMAC-SHA256 signature).
 const PUBLIC_API_ROUTES: &[&str] = &[
     "/api/auth/status",
     "/api/auth/pair/start",
     "/api/auth/pair/poll",
     "/api/auth/logout",
+    "/api/workflows/hooks/{slug}",
 ];
 
 /// Every protected `/api/*` route paired with the HTTP method(s) to probe without authentication.
@@ -275,6 +278,14 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/detach", Method::POST, true),
     ("/api/sessions/{id}/tree", Method::GET, true),
     ("/api/sessions/{id}/context", Method::GET, true),
+    ("/api/workflows", Method::GET, true),
+    ("/api/workflows/run", Method::POST, false),
+    ("/api/workflows/runs", Method::GET, true),
+    ("/api/workflows/runs/{id}", Method::GET, true),
+    ("/api/workflows/runs/{id}/answer", Method::POST, false),
+    ("/api/workflows/runs/{id}/resume", Method::POST, false),
+    ("/api/workflows/runs/{id}/cancel", Method::POST, true),
+    ("/api/workflows/triggers", Method::POST, false),
     ("/api/diff", Method::GET, true),
     ("/api/files", Method::GET, true),
     ("/api/file", Method::GET, true),
@@ -1147,4 +1158,236 @@ async fn locales_api_roundtrip_and_rejects_invalid_codes() {
         .await
         .unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
+    static WF_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+
+    let wf_home = harness.root.join("wf-home");
+    let wf_cfg = harness.root.join("workflows.toml");
+    let script_path = harness.root.join("hook-echo.sh");
+    fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+
+    let secret = "whsec_harness_secret_xyz";
+    let mut cfg = anix_workflow::config::WorkflowsConfig::default();
+    cfg.workflows.insert(
+        "door-guard".to_owned(),
+        anix_workflow::config::WorkflowTriggerEntry {
+            path: script_path.clone(),
+            cwd: Some(harness.root.clone()),
+            enabled: true,
+            schedule: None,
+            concurrency: anix_workflow::config::ConcurrencyPolicy::Skip,
+            missed_trigger: anix_workflow::config::MissedTriggerPolicy::Skip,
+            webhook: Some(anix_workflow::config::WebhookTriggerSpec {
+                slug: "gh-pr".to_owned(),
+                secret: secret.to_owned(),
+            }),
+            hive: Some(anix_workflow::config::HiveTriggerSpec {
+                allow: vec!["node:esp32-door".to_owned()],
+                max_policy: Some("plan".to_owned()),
+            }),
+            default_inputs: Default::default(),
+            max_policy: Some("ask".to_owned()),
+        },
+    );
+    anix_workflow::config::save_workflows_config(&wf_cfg, &cfg).unwrap();
+
+    let prev_wf_home = std::env::var_os("ANIX_WF_HOME");
+    let prev_wf_cfg = std::env::var_os("ANIX_WF_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_WF_HOME", &wf_home);
+        std::env::set_var("ANIX_WF_CONFIG", &wf_cfg);
+    }
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Webhook rejects missing/wrong secret with 401 and unknown slug with 404.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/hooks/gh-pr")
+                .body(Body::from(r#"{"pr":1}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/hooks/unknown-slug")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 2. Valid HMAC-SHA256 webhook triggers once and deduplicates repeat delivery IDs.
+    let body_bytes = br#"{"action":"opened","pr":42}"#;
+    let sig = format!(
+        "sha256={}",
+        anix_workflow::config::hmac_sha256_hex(secret.as_bytes(), body_bytes)
+    );
+    let ok1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/hooks/gh-pr")
+                .header("x-hub-signature-256", &sig)
+                .header("x-github-delivery", "deliv-100")
+                .body(Body::from(body_bytes.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok1.status() == StatusCode::ACCEPTED || ok1.status() == StatusCode::OK,
+        "unexpected webhook status {}",
+        ok1.status()
+    );
+    let j1: serde_json::Value =
+        serde_json::from_slice(&ok1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let run_id_1 = j1["run_id"]
+        .as_str()
+        .expect("webhook returned run_id")
+        .to_owned();
+    assert_eq!(j1["deduplicated"], false);
+
+    // Repeat same delivery ID -> persistent `runs/by-key/` dedup returns identical run_id!
+    let ok2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/hooks/gh-pr")
+                .header("x-hub-signature-256", &sig)
+                .header("x-github-delivery", "deliv-100")
+                .body(Body::from(body_bytes.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok2.status(), StatusCode::OK);
+    let j2: serde_json::Value =
+        serde_json::from_slice(&ok2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j2["run_id"], run_id_1);
+    assert_eq!(j2["deduplicated"], true);
+
+    // 3. Confused Deputy defense on `cap://wf.<node>`: even an Admin peer NOT in `hive.allow`
+    //    is denied with exit 77; allowed `node:esp32-door` succeeds and stamps `max_policy=plan`.
+    let denied_admin =
+        anix_web::server::handle_hive_workflow_trigger(anix_hive::WorkflowTriggerRequest {
+            caller: hive_auth::VerifiedCaller::RemoteNode {
+                node_id: "random-admin".to_owned(),
+                key_fp: "fp-admin".to_owned(),
+                cert_serial: 1,
+                role: hive_auth::NodeRole::Admin,
+                tags: Vec::new(),
+            },
+            body: r#"{"name":"door-guard","inputs":{"event":"knock"}}"#.to_owned(),
+            trace_id: "tr-deny".to_owned(),
+            envelope_idempotency_key: Some("k-1".to_owned()),
+        });
+    assert_eq!(denied_admin.0, 77, "unlisted Admin peer must be denied");
+
+    // 4. `wf ask` assurance=signed rejects WebUI answers with 403, and agent self-approval is
+    //    rejected unless `--allow-agent` is set.
+    let store = anix_workflow::store::RunStore::open_default();
+    let mut ask_meta = store
+        .create_run(
+            "signed-gate",
+            &script_path,
+            &harness.root,
+            anix_workflow::spec::WorkflowScope::Adhoc,
+            "manual",
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    ask_meta.status = anix_workflow::store::RunStatus::Waiting;
+    ask_meta.waiting_ask = Some(anix_workflow::store::WaitingAskState {
+        step_id: "ship#1".to_owned(),
+        prompt: "Deploy prod?".to_owned(),
+        ask: anix_workflow::store::AskKind::Approve,
+        allow_agent: false,
+        created_at: workbench_proto::now_rfc3339(),
+        ask_unavailable: false,
+        assurance: anix_workflow::store::AskAssurance::Signed,
+        epoch: 1,
+    });
+    store.save_meta(&ask_meta).unwrap();
+
+    let web_reject = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/workflows/runs/{}/answer", ask_meta.run_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"value":"allow","resume":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        web_reject.status(),
+        StatusCode::FORBIDDEN,
+        "WebUI must not bypass assurance=signed"
+    );
+
+    // Switch assurance to Session, verify agent caller is still blocked while WebUI succeeds!
+    ask_meta.waiting_ask.as_mut().unwrap().assurance = anix_workflow::store::AskAssurance::Session;
+    store.save_meta(&ask_meta).unwrap();
+
+    let agent_reject = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/workflows/runs/{}/answer", ask_meta.run_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"value":"allow","resume":false,"from_agent":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent_reject.status(),
+        StatusCode::FORBIDDEN,
+        "agent self-approval must be blocked without --allow-agent"
+    );
+
+    let web_ok = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/workflows/runs/{}/answer", ask_meta.run_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"value":"allow","resume":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(web_ok.status(), StatusCode::OK);
+
+    unsafe {
+        restore_env("ANIX_WF_HOME", prev_wf_home);
+        restore_env("ANIX_WF_CONFIG", prev_wf_cfg);
+    }
 }

@@ -8,13 +8,19 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 
 use crate::ask::{AskOptions, answer_waiting_ask, run_ask, run_stop};
+use crate::config::{
+    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, WebhookTriggerSpec, WorkflowTriggerEntry,
+    default_workflows_config_path, ensure_local_human_admin_cli, generate_webhook_secret,
+    load_workflows_config, save_workflows_config, validate_webhook_slug,
+};
 use crate::runner::{
     ResumeOptions, RunOptions, cancel_workflow, resume_workflow, run_internal_attempt,
     run_new_workflow,
 };
-use crate::spec::discover_workflows;
+use crate::spec::{discover_workflows, resolve_workflow_target};
 use crate::step::{StepOptions, run_step};
-use crate::store::RunStore;
+use crate::store::{AskAssurance, RunStore};
+use crate::wait::{WaitOptions, run_wait};
 
 #[derive(Debug, Args)]
 pub struct WfCliArgs {
@@ -165,12 +171,78 @@ pub enum WfCommand {
         /// Allow a parent orchestrating agent to resolve this gate (disabled by default).
         #[arg(long = "allow-agent")]
         allow_agent: bool,
+        /// Minimum assurance tier required (`signed` | `session` | `any`, default `session`).
+        #[arg(long = "assurance", default_value = "session")]
+        assurance: String,
         /// Force process-tree suspend immediately instead of prompting on local TTY.
         #[arg(long = "suspend")]
         suspend: bool,
         /// Human-facing question text.
         #[arg(required = true, num_args = 1..)]
         prompt: Vec<String>,
+    },
+    /// [Inside workflow script] Durable timer wait (`--for 30m` or `--until 2026-12-19T09:00:00Z`).
+    Wait {
+        /// Stable step key (`[A-Za-z0-9._-]`, max 64 chars, no `#`).
+        key: String,
+        /// Relative wait duration (e.g. `30s`, `15m`, `2h`, `1d`).
+        #[arg(long = "for")]
+        duration: Option<String>,
+        /// Absolute RFC 3339 UTC timestamp (e.g. `2026-12-19T09:00:00Z`).
+        #[arg(long = "until")]
+        until: Option<String>,
+        /// Force immediate process-tree suspend even for short waits (`<= 60s`).
+        #[arg(long = "suspend")]
+        suspend: bool,
+    },
+    /// [LocalAdmin only] Enable/configure cron, webhook, or Hive triggers in `~/.config/anix/workflows.toml`.
+    Enable {
+        /// Workflow name or script path to register.
+        target: String,
+        /// Override registered trigger name (defaults to workflow name).
+        #[arg(long = "name")]
+        name: Option<String>,
+        /// 5-field UTC cron schedule (e.g. `"0 9 * * 1-5"`).
+        #[arg(long = "schedule")]
+        schedule: Option<String>,
+        /// Register an inbound HTTP webhook slug (`/api/workflows/hooks/<slug>`).
+        #[arg(long = "webhook")]
+        webhook: Option<String>,
+        /// Optional explicit webhook secret (auto-generated `whsec_...` when omitted).
+        #[arg(long = "webhook-secret")]
+        webhook_secret: Option<String>,
+        /// Allow remote Hive callers (`node:<id>`, `tag:<tag>`, `role:<role>`, repeatable).
+        #[arg(long = "hive-allow")]
+        hive_allow: Vec<String>,
+        /// Maximum agent approval policy permitted when triggered (`plan` | `ask` | `auto`).
+        #[arg(long = "max-policy")]
+        max_policy: Option<String>,
+        /// Concurrency overlap policy (`skip` | `queue` | `replace`, default `skip`).
+        #[arg(long = "concurrency", default_value = "skip")]
+        concurrency: String,
+        /// Explicit working directory when triggered automatically.
+        #[arg(long = "cwd")]
+        cwd: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// [LocalAdmin only] Disable or remove a workflow trigger in `~/.config/anix/workflows.toml`.
+    Disable {
+        /// Registered workflow trigger name.
+        name: String,
+        /// Permanently remove the entry instead of marking `enabled = false`.
+        #[arg(long = "remove")]
+        remove: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// List centralized workflow triggers configured in `~/.config/anix/workflows.toml`.
+    Triggers {
+        /// Emit machine-readable JSON (webhook secrets are redacted).
+        #[arg(long = "json")]
+        json: bool,
     },
     /// [Inside workflow script] Halt the workflow cleanly as completed or failed (`--fail`).
     Stop {
@@ -260,17 +332,64 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             choices,
             schema,
             allow_agent,
+            assurance,
             suspend,
             prompt,
-        } => run_ask(AskOptions {
+        } => {
+            let assurance = match AskAssurance::parse_str(&assurance) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("anix-agent wf ask: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_ask(AskOptions {
+                key,
+                approve,
+                choices,
+                schema_file: schema,
+                allow_agent,
+                assurance,
+                suspend,
+                prompt: prompt.join(" "),
+            })
+        }
+        WfCommand::Wait {
             key,
-            approve,
-            choices,
-            schema_file: schema,
-            allow_agent,
+            duration,
+            until,
             suspend,
-            prompt: prompt.join(" "),
+        } => run_wait(WaitOptions {
+            key,
+            duration,
+            until,
+            suspend,
         }),
+        WfCommand::Enable {
+            target,
+            name,
+            schedule,
+            webhook,
+            webhook_secret,
+            hive_allow,
+            max_policy,
+            concurrency,
+            cwd,
+            json,
+        } => run_enable(
+            &target,
+            name,
+            schedule,
+            webhook,
+            webhook_secret,
+            hive_allow,
+            max_policy,
+            &concurrency,
+            cwd,
+            json,
+        ),
+        WfCommand::Disable { name, remove, json } => run_disable(&name, remove, json),
+        WfCommand::Triggers { json } => run_triggers(json),
         WfCommand::Stop { fail, reason } => {
             let text = reason.join(" ");
             run_stop(fail, (!text.trim().is_empty()).then_some(text))
@@ -323,7 +442,11 @@ fn run_ls(all: bool, as_json: bool) -> ExitCode {
     } else {
         for r in &runs {
             let extra = if let Some(ref ask) = r.waiting_ask {
-                format!("  [waiting: {}]", ask.step_id)
+                format!("  [waiting ask: {}]", ask.step_id)
+            } else if let Some(due) = r.waiting_until_unix {
+                format!("  [waiting timer: unix={due}]")
+            } else if r.queued {
+                "  [queued]".to_owned()
             } else if let Some(ref drift) = r.drift {
                 format!("  [drift: {}]", drift.step_id)
             } else {
@@ -379,12 +502,18 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
                         "duration_ms": s.duration_ms,
                         "argv": s.argv,
                     }))
+                } else if let Some(a) = index.resolved_asks.get(sid) {
+                    Some(serde_json::json!({
+                        "step_id": a.step_id,
+                        "kind": "ask",
+                        "answer": a.answer,
+                    }))
                 } else {
-                    index.resolved_asks.get(sid).map(|a| {
+                    index.completed_waits.get(sid).map(|wake_at| {
                         serde_json::json!({
-                            "step_id": a.step_id,
-                            "kind": "ask",
-                            "answer": a.answer,
+                            "step_id": sid,
+                            "kind": "wait",
+                            "wake_at_unix": wake_at,
                         })
                     })
                 }
@@ -412,11 +541,25 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
         println!("  reason: {reason}");
     }
     if let Some(ref ask) = meta.waiting_ask {
-        println!("  waiting ask `{}`: {}", ask.step_id, ask.prompt);
+        println!(
+            "  waiting ask `{}` (assurance={}): {}",
+            ask.step_id,
+            ask.assurance.as_str(),
+            ask.prompt
+        );
         println!(
             "  tip: anix-agent wf answer {} <value> --resume",
             meta.run_id
         );
+    }
+    if let Some(due) = meta.waiting_until_unix {
+        println!(
+            "  waiting timer `{}` until unix={due}",
+            meta.waiting_wait_step_id.as_deref().unwrap_or("wait")
+        );
+    }
+    if !meta.linked_sessions.is_empty() {
+        println!("  linked sessions: {}", meta.linked_sessions.join(", "));
     }
     if let Some(ref drift) = meta.drift {
         println!("  drift at `{}`:", drift.step_id);
@@ -436,6 +579,8 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
                 );
             } else if let Some(a) = index.resolved_asks.get(sid) {
                 println!("    [?] {:<20} answer={}", a.step_id, a.answer);
+            } else if let Some(due) = index.completed_waits.get(sid) {
+                println!("    [◷] {:<20} woke_at={due}", sid);
             }
         }
     }
@@ -556,6 +701,282 @@ fn run_gc(keep_days: u64, keep_max: usize, dry_run: bool) -> ExitCode {
         );
     } else {
         println!("◈ gc removed {} terminal run(s)", removed.len());
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_enable(
+    target: &str,
+    name_override: Option<String>,
+    schedule: Option<String>,
+    webhook: Option<String>,
+    webhook_secret: Option<String>,
+    hive_allow: Vec<String>,
+    max_policy: Option<String>,
+    concurrency_raw: &str,
+    cwd_override: Option<PathBuf>,
+    as_json: bool,
+) -> ExitCode {
+    if let Err(err) = ensure_local_human_admin_cli() {
+        eprintln!("anix-agent wf enable: {err}");
+        return ExitCode::from(77);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let discovered = match resolve_workflow_target(target, &cwd) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("anix-agent wf enable: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let concurrency = match ConcurrencyPolicy::parse_str(concurrency_raw) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent wf enable: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(ref cron) = schedule
+        && let Err(err) = CronExpr::parse(cron)
+    {
+        eprintln!("anix-agent wf enable: {err}");
+        return ExitCode::from(2);
+    }
+    if let Some(ref mp) = max_policy {
+        let low = mp.trim().to_ascii_lowercase();
+        if !matches!(low.as_str(), "plan" | "ask" | "auto") {
+            eprintln!("anix-agent wf enable: invalid `--max-policy {mp}` (expected plan|ask|auto)");
+            return ExitCode::from(2);
+        }
+    }
+
+    let cfg_path = default_workflows_config_path();
+    let mut cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent wf enable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let reg_name = name_override.unwrap_or_else(|| discovered.name.clone());
+    let existing = cfg.workflows.get(&reg_name).cloned();
+
+    let webhook_spec = match webhook {
+        Some(raw_slug) => {
+            let slug = match validate_webhook_slug(&raw_slug) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("anix-agent wf enable: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let secret = webhook_secret
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.webhook.as_ref())
+                        .filter(|w| w.slug == slug)
+                        .map(|w| w.secret.clone())
+                })
+                .unwrap_or_else(generate_webhook_secret);
+            Some(WebhookTriggerSpec { slug, secret })
+        }
+        None => existing.as_ref().and_then(|e| e.webhook.clone()),
+    };
+
+    let hive_spec = if !hive_allow.is_empty() {
+        Some(HiveTriggerSpec {
+            allow: hive_allow,
+            max_policy: max_policy.clone().or_else(|| Some("ask".to_owned())),
+        })
+    } else {
+        existing.as_ref().and_then(|e| e.hive.clone())
+    };
+
+    let canonical_script = fs::canonicalize(&discovered.path).unwrap_or(discovered.path);
+    let entry = WorkflowTriggerEntry {
+        path: canonical_script,
+        cwd: cwd_override
+            .or_else(|| existing.as_ref().and_then(|e| e.cwd.clone()))
+            .or(Some(cwd)),
+        enabled: true,
+        schedule: schedule.or_else(|| existing.as_ref().and_then(|e| e.schedule.clone())),
+        concurrency,
+        missed_trigger: existing
+            .as_ref()
+            .map(|e| e.missed_trigger)
+            .unwrap_or_default(),
+        webhook: webhook_spec.clone(),
+        hive: hive_spec,
+        default_inputs: existing
+            .as_ref()
+            .map(|e| e.default_inputs.clone())
+            .unwrap_or_default(),
+        max_policy: max_policy.or_else(|| existing.as_ref().and_then(|e| e.max_policy.clone())),
+    };
+    cfg.workflows.insert(reg_name.clone(), entry.clone());
+    if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+        eprintln!("anix-agent wf enable: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "name": reg_name,
+                "config_path": cfg_path,
+                "entry": entry,
+            })
+        );
+    } else {
+        println!(
+            "◈ enabled workflow trigger `{reg_name}` in {}",
+            cfg_path.display()
+        );
+        if let Some(ref cron) = entry.schedule {
+            println!(
+                "  schedule (UTC): {cron} (concurrency={})",
+                entry.concurrency.as_str()
+            );
+        }
+        if let Some(ref wh) = webhook_spec {
+            println!("  webhook path:   POST /api/workflows/hooks/{}", wh.slug);
+            println!("  webhook secret: {}", wh.secret);
+        }
+        if let Some(ref hv) = entry.hive {
+            println!(
+                "  hive trigger:   cap://wf.<node> allow=[{}] max_policy={}",
+                hv.allow.join(", "),
+                hv.max_policy.as_deref().unwrap_or("ask")
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_disable(name: &str, remove: bool, as_json: bool) -> ExitCode {
+    if let Err(err) = ensure_local_human_admin_cli() {
+        eprintln!("anix-agent wf disable: {err}");
+        return ExitCode::from(77);
+    }
+    let cfg_path = default_workflows_config_path();
+    let mut cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent wf disable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let found = if remove {
+        cfg.workflows.remove(name).is_some()
+    } else if let Some(entry) = cfg.workflows.get_mut(name) {
+        entry.enabled = false;
+        true
+    } else {
+        false
+    };
+    if !found {
+        eprintln!(
+            "anix-agent wf disable: trigger `{name}` not found in {}",
+            cfg_path.display()
+        );
+        return ExitCode::from(2);
+    }
+    if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+        eprintln!("anix-agent wf disable: {err}");
+        return ExitCode::FAILURE;
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": true, "name": name, "removed": remove, "enabled": false })
+        );
+    } else if remove {
+        println!(
+            "◈ removed workflow trigger `{name}` from {}",
+            cfg_path.display()
+        );
+    } else {
+        println!(
+            "◈ disabled workflow trigger `{name}` in {}",
+            cfg_path.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_triggers(as_json: bool) -> ExitCode {
+    let cfg_path = default_workflows_config_path();
+    let cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("anix-agent wf triggers: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if as_json {
+        let items: Vec<serde_json::Value> = cfg
+            .workflows
+            .iter()
+            .map(|(name, e)| {
+                serde_json::json!({
+                    "name": name,
+                    "path": e.path,
+                    "cwd": e.cwd,
+                    "enabled": e.enabled,
+                    "schedule": e.schedule,
+                    "concurrency": e.concurrency,
+                    "missed_trigger": e.missed_trigger,
+                    "webhook_slug": e.webhook.as_ref().map(|w| &w.slug),
+                    "hive": e.hive,
+                    "max_policy": e.max_policy,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "config_path": cfg_path,
+                "triggers": items,
+            }))
+            .unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "◈ centralized workflow triggers ({}, {}):",
+        cfg.workflows.len(),
+        cfg_path.display()
+    );
+    if cfg.workflows.is_empty() {
+        println!(
+            "  (none — register with `anix-agent wf enable <workflow> --schedule ... --webhook ...`)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (name, e) in &cfg.workflows {
+        let state = if e.enabled { "enabled" } else { "disabled" };
+        let mut modes = Vec::new();
+        if let Some(ref cron) = e.schedule {
+            modes.push(format!("cron=`{cron}`"));
+        }
+        if let Some(ref wh) = e.webhook {
+            modes.push(format!("webhook=/api/workflows/hooks/{}", wh.slug));
+        }
+        if let Some(ref hv) = e.hive {
+            modes.push(format!("hive=[{}]", hv.allow.join(",")));
+        }
+        println!(
+            "  {:<22} [{:<8}]  {}  {}",
+            name,
+            state,
+            e.path.display(),
+            modes.join("  ")
+        );
     }
     ExitCode::SUCCESS
 }

@@ -463,6 +463,9 @@ pub enum SessionAction {
         /// Optional workflow step key tag (defaults to `$ANIX_WF_STEP_KEY`).
         #[arg(long = "step-key", value_name = "STEP_KEY")]
         step_key: Option<String>,
+        /// Validate final reply as JSON against a JSON Schema file (implies `--wait`, with 1 automatic repair turn).
+        #[arg(long = "output-schema", value_name = "FILE")]
+        output_schema: Option<PathBuf>,
         /// Emit structured machine-readable JSON (`status`, `exit`, `final_text`, `leaf_id_before`, `leaf_id_after`, `usage`).
         #[arg(long = "json")]
         json: bool,
@@ -537,6 +540,20 @@ pub enum SessionAction {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Fork a session cleanly from the current or specified WAL leaf (for isolated workflow retries/branches).
+    Fork {
+        /// Source session ID or unique prefix (e.g. `s-7130`).
+        id: String,
+        /// Optional WAL leaf node ID to branch from (defaults to current head leaf).
+        #[arg(long = "leaf")]
+        leaf: Option<u64>,
+        /// Optional title for the forked session.
+        #[arg(long = "title")]
+        title: Option<String>,
+        /// Output raw JSON snapshot.
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 /// Entry point for `anix-agent session`.
@@ -565,6 +582,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             stdin,
             run_id,
             step_key,
+            output_schema,
             json,
             message,
         } => {
@@ -588,6 +606,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
                 message_id.as_deref(),
                 run_id.as_deref(),
                 step_key.as_deref(),
+                output_schema.as_deref(),
                 json,
                 &text,
             )
@@ -639,6 +658,12 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             run_session_wait(&web_sock, node, &id, timeout, json)
         }
         SessionAction::Cancel { id, json } => run_session_cancel(&web_sock, node, &id, json),
+        SessionAction::Fork {
+            id,
+            leaf,
+            title,
+            json,
+        } => run_session_fork(&web_sock, node, &id, leaf, title.as_deref(), json),
     }
 }
 
@@ -935,9 +960,33 @@ fn run_session_send(
     message_id: Option<&str>,
     run_id: Option<&str>,
     step_key: Option<&str>,
+    output_schema_path: Option<&Path>,
     as_json: bool,
     message: &str,
 ) -> ExitCode {
+    let parsed_schema = match output_schema_path {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    eprintln!(
+                        "anix-agent session send: invalid JSON Schema in `{}`: {err}",
+                        path.display()
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "anix-agent session send: failed reading `--output-schema` `{}`: {err}",
+                    path.display()
+                );
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
         Ok(id) => id,
         Err(err) => {
@@ -960,82 +1009,332 @@ fn run_session_send(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or(env_self);
-    let wait_s = wait.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
+    // `--output-schema` always requires waiting for the final reply so it can be validated.
+    let wait_s = wait
+        .or_else(|| parsed_schema.as_ref().map(|_| 300))
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(1, 1800));
     let wf_run_id = resolve_wf_tag(run_id, "ANIX_WF_RUN_ID");
     let wf_step_key = resolve_wf_tag(step_key, "ANIX_WF_STEP_KEY");
     let clean_mid = message_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let payload = serde_json::json!({
-        "text": message,
-        "from_session": from_session,
-        "title": title,
-        "notify": notify,
-        "hop": hop,
-        "delivery": if steer { "steer" } else { "queue" },
-        "wait_s": wait_s,
-        "message_id": clean_mid,
-        "workflow_run_id": wf_run_id,
-        "workflow_step_key": wf_step_key,
-    })
-    .to_string();
-    let path = format!("{}/api/sessions/{sid}/send", session_api_prefix(node));
-    let ipc_timeout = wait_s.map_or(15, |s| s.saturating_add(30));
-    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), ipc_timeout) {
-        Ok((200, body)) => {
-            if wait_s.is_some() {
-                if as_json {
-                    println!("{body}");
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                        return exit_code_for_waited_turn(&v);
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(reply) = v
-                        .get("final_text")
-                        .or_else(|| v.get("summary"))
-                        .and_then(serde_json::Value::as_str)
-                        && !reply.is_empty()
-                    {
-                        println!("{reply}");
-                    } else if v.get("status").and_then(serde_json::Value::as_str) == Some("running")
-                    {
-                        eprintln!("anix-agent session send: timed out waiting for session `{sid}`");
-                    } else if v
-                        .get("has_pending_approval")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                    {
-                        eprintln!(
-                            "anix-agent session send: session `{sid}` is waiting for human approval"
-                        );
-                    }
-                    return exit_code_for_waited_turn(&v);
-                }
-                println!("{body}");
-                return ExitCode::SUCCESS;
-            }
-            println!("{body}");
-            ExitCode::SUCCESS
+
+    let effective_message = if let Some(ref schema) = parsed_schema {
+        let compact = serde_json::to_string(schema).unwrap_or_default();
+        format!(
+            "{message}\n\n[Output Schema Contract]\nReturn ONLY a single valid JSON value matching this JSON Schema (no prose or markdown outside the JSON):\n{compact}"
+        )
+    } else {
+        message.to_owned()
+    };
+
+    let send_turn = |text: &str, mid: Option<&str>| -> Result<(u16, String), String> {
+        let payload = serde_json::json!({
+            "text": text,
+            "from_session": from_session,
+            "title": title,
+            "notify": notify,
+            "hop": hop,
+            "delivery": if steer { "steer" } else { "queue" },
+            "wait_s": wait_s,
+            "message_id": mid,
+            "workflow_run_id": wf_run_id,
+            "workflow_step_key": wf_step_key,
+        })
+        .to_string();
+        let path = format!("{}/api/sessions/{sid}/send", session_api_prefix(node));
+        let ipc_timeout = wait_s.map_or(15, |s| s.saturating_add(30));
+        local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), ipc_timeout)
+    };
+
+    let (status, mut body) = match send_turn(&effective_message, clean_mid.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("anix-agent session send: {err}");
+            return ExitCode::FAILURE;
         }
-        Ok((status, body)) => {
+    };
+    if status != 200 {
+        if as_json {
+            println!("{body}");
+        } else {
+            eprintln!("anix-agent session send failed (HTTP {status}): {body}");
+        }
+        return if status == 409 {
+            ExitCode::from(2)
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if wait_s.is_none() {
+        println!("{body}");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut parsed_resp = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("{body}");
+            return ExitCode::SUCCESS;
+        }
+    };
+
+    // Enforce `--output-schema` when the turn finished cleanly, with up to 1 automatic repair turn.
+    if let Some(ref schema) = parsed_schema {
+        let initial_exit = exit_code_for_waited_turn(&parsed_resp);
+        if initial_exit != ExitCode::SUCCESS {
             if as_json {
                 println!("{body}");
             } else {
-                eprintln!("anix-agent session send failed (HTTP {status}): {body}");
+                eprintln!(
+                    "anix-agent session send: turn did not complete cleanly before schema validation"
+                );
             }
-            if status == 409 {
-                ExitCode::from(2)
-            } else {
-                ExitCode::FAILURE
+            return initial_exit;
+        }
+
+        let validate_reply = |resp: &serde_json::Value| -> Result<serde_json::Value, String> {
+            let reply = resp
+                .get("final_text")
+                .or_else(|| resp.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let json_val = extract_json_from_reply(reply)?;
+            validate_json_against_schema(&json_val, schema, "$")?;
+            Ok(json_val)
+        };
+
+        let validated = match validate_reply(&parsed_resp) {
+            Ok(val) => Ok(val),
+            Err(first_err) => {
+                // Attempt 1 idempotent repair turn.
+                let repair_prompt = format!(
+                    "Your previous response did not satisfy the required JSON Schema: {first_err}\n\
+                     Reply ONLY with a corrected valid JSON value matching the schema (no markdown fences or commentary)."
+                );
+                let repair_mid = clean_mid.as_deref().map(|m| format!("{m}:schema-repair-1"));
+                match send_turn(&repair_prompt, repair_mid.as_deref()) {
+                    Ok((200, repair_body)) => {
+                        body = repair_body;
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                            parsed_resp = v;
+                            let r_exit = exit_code_for_waited_turn(&parsed_resp);
+                            if r_exit != ExitCode::SUCCESS {
+                                if as_json {
+                                    println!("{body}");
+                                }
+                                return r_exit;
+                            }
+                            validate_reply(&parsed_resp)
+                        } else {
+                            Err("repair turn returned non-JSON response envelope".to_owned())
+                        }
+                    }
+                    Ok((st, err_body)) => Err(format!("repair turn HTTP {st}: {err_body}")),
+                    Err(err) => Err(format!("repair turn failed: {err}")),
+                }
+            }
+        };
+
+        match validated {
+            Ok(structured) => {
+                if as_json {
+                    if let Some(obj) = parsed_resp.as_object_mut() {
+                        obj.insert("structured_output".to_owned(), structured);
+                    }
+                    println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
+                } else {
+                    println!("{}", serde_json::to_string(&structured).unwrap_or_default());
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                if as_json {
+                    if let Some(obj) = parsed_resp.as_object_mut() {
+                        obj.insert("schema_error".to_owned(), serde_json::json!(err));
+                    }
+                    println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
+                } else {
+                    eprintln!("anix-agent session send: --output-schema validation failed: {err}");
+                }
+                return ExitCode::from(2);
             }
         }
-        Err(err) => {
-            eprintln!("anix-agent session send: {err}");
-            ExitCode::FAILURE
+    }
+
+    if as_json {
+        println!("{body}");
+        return exit_code_for_waited_turn(&parsed_resp);
+    }
+    if let Some(reply) = parsed_resp
+        .get("final_text")
+        .or_else(|| parsed_resp.get("summary"))
+        .and_then(serde_json::Value::as_str)
+        && !reply.is_empty()
+    {
+        println!("{reply}");
+    } else if parsed_resp
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        == Some("running")
+    {
+        eprintln!("anix-agent session send: timed out waiting for session `{sid}`");
+    } else if parsed_resp
+        .get("has_pending_approval")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        eprintln!("anix-agent session send: session `{sid}` is waiting for human approval");
+    }
+    exit_code_for_waited_turn(&parsed_resp)
+}
+
+/// Extract a JSON value from an assistant reply (accepting bare JSON or a fenced ```json block).
+fn extract_json_from_reply(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(val);
+    }
+    if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        let rest = &after[body_start..];
+        if let Some(end) = rest.find("```") {
+            let candidate = rest[..end].trim();
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                return Ok(val);
+            }
         }
+    }
+    // Fallback: locate outermost `{...}` or `[...]`.
+    if let (Some(a), Some(b)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && a < b
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[a..=b])
+    {
+        return Ok(val);
+    }
+    if let (Some(a), Some(b)) = (trimmed.find('['), trimmed.rfind(']'))
+        && a < b
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[a..=b])
+    {
+        return Ok(val);
+    }
+    Err("reply did not contain valid JSON".to_owned())
+}
+
+/// Pure-Rust JSON Schema validator covering `type`, `required`, `properties`, `items`, `enum`,
+/// `const`, `minLength`/`maxLength`, and `minimum`/`maximum` (zero extra crates).
+fn validate_json_against_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(expected_const) = obj.get("const")
+        && value != expected_const
+    {
+        return Err(format!("{path}: expected constant {expected_const}"));
+    }
+    if let Some(allowed) = obj.get("enum").and_then(serde_json::Value::as_array)
+        && !allowed.iter().any(|v| v == value)
+    {
+        return Err(format!("{path}: value {value} is not in allowed enum"));
+    }
+    if let Some(ty) = obj.get("type") {
+        let types: Vec<&str> = match ty {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        if !types.is_empty() && !types.iter().any(|t| json_matches_type(value, t)) {
+            return Err(format!(
+                "{path}: expected type {:?}, got {}",
+                types,
+                json_type_name(value)
+            ));
+        }
+    }
+    if let Some(s) = value.as_str() {
+        let len = s.chars().count();
+        if let Some(min_l) = obj.get("minLength").and_then(serde_json::Value::as_u64)
+            && (len as u64) < min_l
+        {
+            return Err(format!("{path}: string length {len} < minLength {min_l}"));
+        }
+        if let Some(max_l) = obj.get("maxLength").and_then(serde_json::Value::as_u64)
+            && (len as u64) > max_l
+        {
+            return Err(format!("{path}: string length {len} > maxLength {max_l}"));
+        }
+    }
+    if let Some(num) = value.as_f64() {
+        if let Some(min_v) = obj.get("minimum").and_then(serde_json::Value::as_f64)
+            && num < min_v
+        {
+            return Err(format!("{path}: number {num} < minimum {min_v}"));
+        }
+        if let Some(max_v) = obj.get("maximum").and_then(serde_json::Value::as_f64)
+            && num > max_v
+        {
+            return Err(format!("{path}: number {num} > maximum {max_v}"));
+        }
+    }
+    if let Some(map) = value.as_object() {
+        if let Some(req) = obj.get("required").and_then(serde_json::Value::as_array) {
+            for r in req.iter().filter_map(|v| v.as_str()) {
+                if !map.contains_key(r) {
+                    return Err(format!("{path}: missing required property `{r}`"));
+                }
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+            for (k, prop_schema) in props {
+                if let Some(child_val) = map.get(k) {
+                    validate_json_against_schema(child_val, prop_schema, &format!("{path}.{k}"))?;
+                }
+            }
+        }
+    }
+    if let Some(arr) = value.as_array()
+        && let Some(item_schema) = obj.get("items")
+    {
+        for (i, item) in arr.iter().enumerate() {
+            validate_json_against_schema(item, item_schema, &format!("{path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn json_matches_type(value: &serde_json::Value, ty: &str) -> bool {
+    match ty {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "integer" => {
+            value.as_i64().is_some()
+                || value.as_u64().is_some()
+                || value.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        _ => true,
+    }
+}
+
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
     }
 }
 
@@ -1218,6 +1517,51 @@ fn run_session_cancel(
         }
         Err(err) => {
             eprintln!("anix-agent session cancel: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_session_fork(
+    web_sock: &Path,
+    node: Option<&str>,
+    raw_id: &str,
+    leaf_id: Option<u64>,
+    title: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("anix-agent session fork: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let payload = serde_json::json!({
+        "leaf_id": leaf_id,
+        "title": title,
+    })
+    .to_string();
+    let path = format!("{}/api/sessions/{sid}/fork", session_api_prefix(node));
+    match local_web_ipc_json(web_sock, "POST", &path, Some(&payload)) {
+        Ok((status, body)) if status < 300 => {
+            if as_json {
+                println!("{body}");
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(new_id) = v.get("id").and_then(serde_json::Value::as_str)
+            {
+                println!("{new_id}");
+            } else {
+                println!("{body}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((status, body)) => {
+            eprintln!("anix-agent session fork: HTTP {status}: {}", body.trim());
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("anix-agent session fork: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1658,6 +2002,7 @@ fn start_embedded_daemon_hive(
             eprintln!("  warn: builtin Hive spawner unavailable ({err})");
         }
     }
+    gw.attach_workflow_trigger(crate::server::handle_hive_workflow_trigger);
 
     let mut threads = Vec::new();
     let stop_gw = Arc::clone(shutdown);
@@ -1923,6 +2268,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
         eprintln!("  press Ctrl+C to stop");
 
         if let Some((listener, internal_token)) = bound_internal {
+            crate::server::install_workflow_hitl_resolver(&web_engine);
             web_engine.set_host_web_sock(web_sock_run.clone());
             if let Some(ref hs) = daemon_hive_for_web {
                 hs.mesh_shared.set_workbench_web_sock(web_sock_run.clone());
@@ -1956,6 +2302,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 tokio::spawn(async move {
                     crate::server::run_delegated_parent_wakeup_loop(wakeup_state, wakeup_stop)
                         .await;
+                });
+                let wf_state = internal_state.clone();
+                let wf_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_workflow_supervisor_loop(wf_state, wf_stop).await;
                 });
             }
             if internal_state.hive.is_some() {
@@ -2514,5 +2865,28 @@ mod web_auth_tests {
             }
             _ => panic!("expected daemon"),
         }
+    }
+
+    #[test]
+    fn output_schema_extraction_and_validation_work_cleanly() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["verdict", "score"],
+            "properties": {
+                "verdict": { "type": "string", "enum": ["ship", "hold"] },
+                "score": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "issues": { "type": "array", "items": { "type": "string" } }
+            }
+        });
+        let fenced =
+            "Here is the verdict:\n```json\n{\"verdict\":\"ship\",\"score\":95,\"issues\":[]}\n```";
+        let extracted = extract_json_from_reply(fenced).expect("extracts fenced JSON");
+        assert!(validate_json_against_schema(&extracted, &schema, "$").is_ok());
+
+        let bad_enum = serde_json::json!({"verdict": "maybe", "score": 95});
+        assert!(validate_json_against_schema(&bad_enum, &schema, "$").is_err());
+
+        let missing_req = serde_json::json!({"verdict": "ship"});
+        assert!(validate_json_against_schema(&missing_req, &schema, "$").is_err());
     }
 }

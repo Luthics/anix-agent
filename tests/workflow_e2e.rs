@@ -302,4 +302,123 @@ fi
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn wf_wait_suspends_cleanly_and_enable_refuses_agent_context() {
+        let tmp =
+            std::env::temp_dir().join(format!("anix-wf-e2e-m2m3-{}", Uuid::new_v4().simple()));
+        let wf_home = tmp.join("wf-home");
+        let wf_cfg = tmp.join("workflows.toml");
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let agent = bin();
+
+        let script = work.join("timer.sh");
+        write_exec_script(
+            &script,
+            &format!(
+                r#"#!/usr/bin/env sh
+set -eu
+ANIX="{agent}"
+"$ANIX" wf step before -- sh -c 'echo before >> "{work}/trace.log"; echo b'
+"$ANIX" wf wait cooldown --for 1s --suspend
+"$ANIX" wf step after -- sh -c 'echo after >> "{work}/trace.log"; echo a'
+"#,
+                agent = agent.display(),
+                work = work.display(),
+            ),
+        );
+
+        // 1. Run suspends at `wf wait --suspend` (exit 75) without running `after`.
+        let out1 = Command::new(&agent)
+            .args(["wf", "run", "--json"])
+            .arg(&script)
+            .env("ANIX_WF_HOME", &wf_home)
+            .output()
+            .unwrap();
+        assert_eq!(out1.status.code(), Some(75));
+        let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+        let run_id = j1["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(j1["status"], "waiting");
+
+        // Wait 1.2s, complete due wait via store API (same path daemon supervisor uses), then resume!
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let store = anix_workflow::store::RunStore::from_root(wf_home.join("runs"));
+        assert!(
+            anix_workflow::wait::complete_due_wait(&store, &run_id).unwrap(),
+            "due timer must complete cleanly"
+        );
+
+        let out2 = Command::new(&agent)
+            .args(["wf", "resume", &run_id, "--json"])
+            .env("ANIX_WF_HOME", &wf_home)
+            .output()
+            .unwrap();
+        assert!(out2.status.success());
+        let trace = fs::read_to_string(work.join("trace.log")).unwrap();
+        let lines: Vec<&str> = trace.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["before", "after"],
+            "`before` must replay from cache without re-running after timer wake"
+        );
+
+        // 2. `wf enable` inside an agent session MUST be rejected (exit 77).
+        let blocked = Command::new(&agent)
+            .args([
+                "wf",
+                "enable",
+                "--schedule",
+                "0 9 * * *",
+                "--webhook",
+                "ci-hook",
+            ])
+            .arg(&script)
+            .env("ANIX_WF_CONFIG", &wf_cfg)
+            .env("ANIX_SESSION_ID", "s-agent-untrusted")
+            .output()
+            .unwrap();
+        assert_eq!(blocked.status.code(), Some(77));
+        assert!(!wf_cfg.exists());
+
+        // 3. Local human admin `wf enable` writes config; `wf triggers --json` redacts secret.
+        let allowed = Command::new(&agent)
+            .args([
+                "wf",
+                "enable",
+                "--schedule",
+                "0 9 * * *",
+                "--webhook",
+                "ci-hook",
+                "--hive-allow",
+                "node:esp32-s3",
+                "--json",
+            ])
+            .arg(&script)
+            .env("ANIX_WF_CONFIG", &wf_cfg)
+            .env_remove("ANIX_SESSION_ID")
+            .env_remove("ANIX_WF_RUN_ID")
+            .env_remove("ANIX_AGENT")
+            .output()
+            .unwrap();
+        assert!(
+            allowed.status.success(),
+            "wf enable failed: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        let triggers = Command::new(&agent)
+            .args(["wf", "triggers", "--json"])
+            .env("ANIX_WF_CONFIG", &wf_cfg)
+            .output()
+            .unwrap();
+        assert!(triggers.status.success());
+        let trig_str = String::from_utf8_lossy(&triggers.stdout);
+        assert!(trig_str.contains("ci-hook"));
+        assert!(
+            !trig_str.contains("whsec_"),
+            "wf triggers --json must never leak webhook secret"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

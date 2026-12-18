@@ -1,0 +1,564 @@
+//! Centralized workflow trigger registry (`~/.config/anix/workflows.toml`), pure-Rust 5-field
+//! Cron parser/matcher, Webhook constant-time secret/HMAC-SHA256 verifier, and Hive caller
+//! allowlist matcher.
+//!
+//! Security invariant: repository scripts in `./.anix/workflows/` are ALWAYS manual-run only.
+//! Cron, Webhook, and remote Hive (`cap://wf.<node>`) triggers may ONLY be enabled in this
+//! centralized config file by the local human administrator (`LocalAdmin`, never via MCP/agent).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::ENV_WF_RUN_ID;
+
+pub const WORKFLOWS_CONFIG_VERSION: u32 = 1;
+pub const ENV_WF_CONFIG: &str = "ANIX_WF_CONFIG";
+
+/// Overlap control when a scheduled/webhook/Hive trigger fires while a previous run of the
+/// same workflow is still active (`running` or `waiting`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcurrencyPolicy {
+    /// Drop the new trigger when an active run already exists (default, prevents stampedes).
+    #[default]
+    Skip,
+    /// Allow at most 1 pending queued trigger behind the active run.
+    Queue,
+    /// Cancel the active run and start the new one immediately.
+    Replace,
+}
+
+impl ConcurrencyPolicy {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "skip" => Ok(Self::Skip),
+            "queue" => Ok(Self::Queue),
+            "replace" | "cancel_previous" => Ok(Self::Replace),
+            other => Err(format!(
+                "invalid concurrency policy `{other}` (expected `skip`, `queue`, or `replace`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Queue => "queue",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+/// Behavior for cron triggers missed while the daemon was offline or laptop asleep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissedTriggerPolicy {
+    /// Never flood missed ticks on wake (default).
+    #[default]
+    Skip,
+    /// Run at most once if one or more ticks were missed while offline.
+    CatchUpOnce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookTriggerSpec {
+    pub slug: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiveTriggerSpec {
+    /// Explicit caller selectors (`node:<id>`, `tag:<tag>`, `role:admin`, `role:worker`, `*`).
+    /// Empty list denies all remote Hive callers (fail-closed, even for Admin peers!).
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Maximum approval policy permitted for any agent session created/driven by this remote run
+    /// (`plan` | `ask` | `auto`; defaults to `ask` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_policy: Option<String>,
+}
+
+/// Centralized trigger registration for one workflow inside `~/.config/anix/workflows.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTriggerEntry {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional 5-field cron expression (`minute hour dom mon dow`, evaluated in UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub concurrency: ConcurrencyPolicy,
+    #[serde(default)]
+    pub missed_trigger: MissedTriggerPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookTriggerSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hive: Option<HiveTriggerSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_inputs: BTreeMap<String, String>,
+    /// Optional max policy cap for automated (cron/webhook) runs as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_policy: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowsConfig {
+    #[serde(default = "default_cfg_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub workflows: BTreeMap<String, WorkflowTriggerEntry>,
+}
+
+fn default_cfg_version() -> u32 {
+    WORKFLOWS_CONFIG_VERSION
+}
+
+impl Default for WorkflowsConfig {
+    fn default() -> Self {
+        Self {
+            version: WORKFLOWS_CONFIG_VERSION,
+            workflows: BTreeMap::new(),
+        }
+    }
+}
+
+/// Resolve centralized `workflows.toml` path (`$ANIX_WF_CONFIG` or `~/.config/anix/workflows.toml`).
+pub fn default_workflows_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var(ENV_WF_CONFIG)
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    workbench_proto::xdg_config_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("anix")
+        .join("workflows.toml")
+}
+
+pub fn load_workflows_config(path: &Path) -> Result<WorkflowsConfig, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorkflowsConfig::default());
+        }
+        Err(err) => return Err(format!("failed reading `{}`: {err}", path.display())),
+    };
+    let cfg: WorkflowsConfig =
+        toml::from_str(&raw).map_err(|e| format!("invalid TOML in `{}`: {e}", path.display()))?;
+    if cfg.version > WORKFLOWS_CONFIG_VERSION {
+        return Err(format!(
+            "unsupported workflows.toml version {} (max supported: {WORKFLOWS_CONFIG_VERSION})",
+            cfg.version
+        ));
+    }
+    Ok(cfg)
+}
+
+pub fn save_workflows_config(path: &Path, cfg: &WorkflowsConfig) -> Result<(), String> {
+    let raw =
+        toml::to_string_pretty(cfg).map_err(|e| format!("failed encoding workflows.toml: {e}"))?;
+    workbench_proto::write_file_atomic_0600(path, raw.as_bytes())
+        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+}
+
+/// Guard ensuring `wf enable` / `wf disable` are invoked directly by a local human admin,
+/// NEVER from inside an AI agent subprocess or workflow step (blocking prompt-injection backdoors).
+pub fn ensure_local_human_admin_cli() -> Result<(), String> {
+    for forbidden in ["ANIX_SESSION_ID", ENV_WF_RUN_ID, "ANIX_AGENT"] {
+        if std::env::var(forbidden)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err(format!(
+                "refusing trigger mutation inside agent/workflow context (`{forbidden}` is set); triggers may only be enabled directly by the local human administrator"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a webhook slug (`[a-z0-9._-]`, 1..=64 chars).
+pub fn validate_webhook_slug(raw: &str) -> Result<String, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.len() > 64 {
+        return Err("webhook slug must be 1..=64 characters".to_owned());
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid webhook slug `{raw}`: only `[a-z0-9._-]` are allowed"
+        ));
+    }
+    Ok(s)
+}
+
+/// Generate a random 32-byte hex webhook secret (`whsec_...`).
+pub fn generate_webhook_secret() -> String {
+    format!(
+        "whsec_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Constant-time byte slice equality check.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Compute lowercase hex HMAC-SHA256 (RFC 2104) using `sha2::Sha256` with zero extra crates.
+pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(secret);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let mac = outer.finalize();
+
+    let mut out = String::with_capacity(mac.len() * 2);
+    for b in mac {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Verify inbound webhook authentication via either:
+/// 1. Direct shared secret (`X-Anix-Webhook-Secret` or `Authorization: Bearer <secret>`), or
+/// 2. GitHub/Gitea-compatible `X-Hub-Signature-256: sha256=<hex>` HMAC-SHA256 over the raw body.
+pub fn verify_webhook_auth(
+    expected_secret: &str,
+    bearer_or_header_secret: Option<&str>,
+    hub_sig_256: Option<&str>,
+    raw_body: &[u8],
+) -> bool {
+    if expected_secret.is_empty() {
+        return false;
+    }
+    if let Some(provided) = bearer_or_header_secret
+        && ct_eq(provided.trim().as_bytes(), expected_secret.as_bytes())
+    {
+        return true;
+    }
+    if let Some(sig_hdr) = hub_sig_256
+        && let Some(hex_sig) = sig_hdr.trim().strip_prefix("sha256=")
+    {
+        let expected_mac = hmac_sha256_hex(expected_secret.as_bytes(), raw_body);
+        return ct_eq(
+            hex_sig.to_ascii_lowercase().as_bytes(),
+            expected_mac.as_bytes(),
+        );
+    }
+    false
+}
+
+/// Match an authenticated Hive caller against explicit workflow `hive.allow` selectors
+/// (`node:<id>`, `tag:<tag>`, `role:<admin|worker|readonly>`, or `*`).
+pub fn matches_hive_allowlist(
+    allow: &[String],
+    caller_node: &str,
+    caller_role: &str,
+    caller_tags: &[String],
+) -> bool {
+    for raw in allow {
+        let sel = raw.trim();
+        if sel == "*" {
+            return true;
+        }
+        if let Some(node) = sel.strip_prefix("node:")
+            && node.trim().eq_ignore_ascii_case(caller_node)
+        {
+            return true;
+        }
+        if let Some(role) = sel.strip_prefix("role:")
+            && role.trim().eq_ignore_ascii_case(caller_role)
+        {
+            return true;
+        }
+        if let Some(tag) = sel.strip_prefix("tag:")
+            && caller_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tag.trim()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a human-friendly duration string (`30s`, `5m`, `2h`, `1d`, or bare seconds) into seconds.
+pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("duration must not be empty".to_owned());
+    }
+    let (num_part, mult) = if let Some(n) = s.strip_suffix("ms") {
+        let ms: u64 = n
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{raw}`"))?;
+        return Ok((ms.saturating_add(999)) / 1000);
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let val: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration `{raw}` (examples: `30s`, `5m`, `2h`, `1d`)"))?;
+    val.checked_mul(mult)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("duration `{raw}` must be positive and bounded"))
+}
+
+/// Pure-Rust 5-field Cron expression (`minute hour dom month dow`, UTC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronExpr {
+    minutes: u64, // bits 0..=59
+    hours: u32,   // bits 0..=23
+    doms: u32,    // bits 1..=31
+    months: u16,  // bits 1..=12
+    dows: u8,     // bits 0..=6 (0 = Sunday)
+    dom_wild: bool,
+    dow_wild: bool,
+}
+
+impl CronExpr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let fields: Vec<&str> = raw.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(format!(
+                "invalid cron `{raw}`: expected 5 fields (`minute hour dom month dow`)"
+            ));
+        }
+        let minutes = parse_cron_field(fields[0], 0, 59, false)?;
+        let hours = parse_cron_field(fields[1], 0, 23, false)? as u32;
+        let dom_wild = fields[2] == "*";
+        let doms = parse_cron_field(fields[2], 1, 31, false)? as u32;
+        let months = parse_cron_field(fields[3], 1, 12, false)? as u16;
+        let dow_wild = fields[4] == "*";
+        let dows = parse_cron_field(fields[4], 0, 6, true)? as u8;
+        Ok(Self {
+            minutes,
+            hours,
+            doms,
+            months,
+            dows,
+            dom_wild,
+            dow_wild,
+        })
+    }
+
+    /// Returns `true` when the UTC minute represented by `unix_secs` satisfies this expression.
+    pub fn matches_unix_utc(&self, unix_secs: i64) -> bool {
+        let days = unix_secs.div_euclid(86_400);
+        let rem = unix_secs.rem_euclid(86_400);
+        let hour = (rem / 3600) as u32;
+        let minute = ((rem % 3600) / 60) as u32;
+        let (_y, month, dom) = workbench_proto::time::civil_from_days(days);
+        // 1970-01-01 was Thursday (dow = 4 where Sunday = 0).
+        let dow = (days + 4).rem_euclid(7) as u32;
+
+        if (self.minutes & (1u64 << minute)) == 0 {
+            return false;
+        }
+        if (self.hours & (1u32 << hour)) == 0 {
+            return false;
+        }
+        if (self.months & (1u16 << month)) == 0 {
+            return false;
+        }
+        let dom_ok = (self.doms & (1u32 << dom)) != 0;
+        let dow_ok = (self.dows & (1u8 << dow)) != 0;
+        if self.dom_wild && self.dow_wild {
+            true
+        } else if self.dom_wild {
+            dow_ok
+        } else if self.dow_wild {
+            dom_ok
+        } else {
+            // Standard Vixie cron: if both dom and dow are restricted, match EITHER.
+            dom_ok || dow_ok
+        }
+    }
+}
+
+fn parse_cron_field(
+    field: &str,
+    min: u32,
+    max: u32,
+    allow_seven_as_zero: bool,
+) -> Result<u64, String> {
+    let mut mask: u64 = 0;
+    for part in field.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(format!("empty cron segment in `{field}`"));
+        }
+        let (range_part, step) = match p.split_once('/') {
+            Some((r, s)) => {
+                let st: u32 = s
+                    .parse()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid cron step `{s}` in `{field}`"))?;
+                (r, st)
+            }
+            None => (p, 1),
+        };
+        let (start, end) = if range_part == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let sa = parse_cron_num(a, min, max, allow_seven_as_zero)?;
+            let sb = parse_cron_num(b, min, max, allow_seven_as_zero)?;
+            if sa > sb {
+                return Err(format!("invalid cron range `{range_part}` in `{field}`"));
+            }
+            (sa, sb)
+        } else {
+            let single = parse_cron_num(range_part, min, max, allow_seven_as_zero)?;
+            if p.contains('/') {
+                (single, max)
+            } else {
+                (single, single)
+            }
+        };
+        let mut cur = start;
+        while cur <= end {
+            mask |= 1u64 << cur;
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if mask == 0 {
+        return Err(format!("cron field `{field}` matched no values"));
+    }
+    Ok(mask)
+}
+
+fn parse_cron_num(raw: &str, min: u32, max: u32, allow_seven_as_zero: bool) -> Result<u32, String> {
+    let mut v: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid cron number `{raw}`"))?;
+    if allow_seven_as_zero && v == 7 {
+        v = 0;
+    }
+    if v < min || v > max {
+        return Err(format!("cron value {v} out of range {min}..={max}"));
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_parser_and_utc_matcher_handle_steps_ranges_and_dow() {
+        let expr = CronExpr::parse("*/15 9-17 * * 1-5").unwrap();
+        // 2026-12-18 is Friday (dow=5). 09:30 UTC matches; 09:31 and 08:00 do not.
+        let fri_0930 = workbench_proto::parse_rfc3339_unix("2026-12-18T09:30:00Z").unwrap();
+        let fri_0931 = workbench_proto::parse_rfc3339_unix("2026-12-18T09:31:00Z").unwrap();
+        let sat_0930 = workbench_proto::parse_rfc3339_unix("2026-12-19T09:30:00Z").unwrap();
+        assert!(expr.matches_unix_utc(fri_0930));
+        assert!(!expr.matches_unix_utc(fri_0931));
+        assert!(!expr.matches_unix_utc(sat_0930));
+
+        // 7 == Sunday alias.
+        let sun = CronExpr::parse("0 0 * * 7").unwrap();
+        let sun_0000 = workbench_proto::parse_rfc3339_unix("2026-12-20T00:00:00Z").unwrap();
+        assert!(sun.matches_unix_utc(sun_0000));
+        assert!(CronExpr::parse("bad cron").is_err());
+    }
+
+    #[test]
+    fn webhook_hmac_and_direct_secret_verify_cleanly() {
+        let secret = "whsec_test_secret_123";
+        let body = br#"{"action":"opened","number":42}"#;
+        let sig = format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), body));
+        assert!(verify_webhook_auth(secret, Some(secret), None, body));
+        assert!(verify_webhook_auth(secret, None, Some(&sig), body));
+        assert!(!verify_webhook_auth(secret, Some("wrong"), None, body));
+        assert!(!verify_webhook_auth(
+            secret,
+            None,
+            Some("sha256=deadbeef"),
+            body
+        ));
+    }
+
+    #[test]
+    fn hive_allowlist_matches_node_tag_role_and_fails_closed_when_empty() {
+        assert!(!matches_hive_allowlist(&[], "esp32-door", "admin", &[]));
+        let allow = vec!["node:esp32-door".into(), "tag:sensor".into()];
+        assert!(matches_hive_allowlist(&allow, "esp32-door", "worker", &[]));
+        assert!(matches_hive_allowlist(
+            &allow,
+            "esp32-temp",
+            "worker",
+            &["sensor".into()]
+        ));
+        assert!(!matches_hive_allowlist(
+            &allow,
+            "random-admin",
+            "admin",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn duration_parser_supports_common_units() {
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("5m").unwrap(), 300);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1d").unwrap(), 86_400);
+        assert!(parse_duration_secs("0s").is_err());
+    }
+}

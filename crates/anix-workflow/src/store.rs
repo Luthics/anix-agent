@@ -54,6 +54,44 @@ pub enum AskKind {
     Schema { schema: serde_json::Value },
 }
 
+/// Minimum verification tier required to resolve a paused `wf ask` gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskAssurance {
+    /// Only a P-256 signed Android HITL receipt may resolve this gate.
+    Signed,
+    /// Authenticated local WebUI/TUI/CLI human session (or HITL) may resolve this gate (default).
+    #[default]
+    Session,
+    /// Any configured channel (WebUI/TUI/CLI/HITL/Feishu) may resolve this gate.
+    Any,
+}
+
+impl AskAssurance {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "signed" | "hitl" => Ok(Self::Signed),
+            "session" | "ui" => Ok(Self::Session),
+            "any" | "channel" => Ok(Self::Any),
+            other => Err(format!(
+                "invalid ask assurance `{other}` (expected `signed`, `session`, or `any`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Signed => "signed",
+            Self::Session => "session",
+            Self::Any => "any",
+        }
+    }
+}
+
+fn default_ask_epoch() -> u64 {
+    1
+}
+
 /// Persisted state for a paused `wf ask` waiting on human decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingAskState {
@@ -64,6 +102,10 @@ pub struct WaitingAskState {
     pub created_at: String,
     #[serde(default)]
     pub ask_unavailable: bool,
+    #[serde(default)]
+    pub assurance: AskAssurance,
+    #[serde(default = "default_ask_epoch")]
+    pub epoch: u64,
 }
 
 /// Diagnostic details recorded when replay encounters a changed `argv_hash` or stdin hash.
@@ -109,6 +151,33 @@ pub struct RunMeta {
     pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_until_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_wait_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_notified_status: Option<String>,
+    #[serde(default)]
+    pub queued: bool,
+}
+
+/// Optional extra parameters when creating a workflow run (parent session, policy cap,
+/// remote Hive caller, raw webhook/Hive JSON payload, or queued concurrency slot).
+#[derive(Debug, Clone, Default)]
+pub struct CreateRunOptions {
+    pub parent_session_id: Option<String>,
+    pub max_policy: Option<String>,
+    pub caller_node: Option<String>,
+    pub raw_input_payload: Option<Vec<u8>>,
+    pub queued: bool,
 }
 
 /// Single append-only record written to `steps.jsonl`.
@@ -164,6 +233,13 @@ pub enum JournalEntry {
         answer: String,
         ts: String,
     },
+    WaitCompleted {
+        step_id: String,
+        step_key: String,
+        ordinal: u64,
+        wake_at_unix: i64,
+        ts: String,
+    },
 }
 
 impl JournalEntry {
@@ -173,7 +249,8 @@ impl JournalEntry {
             Self::StepStarted { step_id, .. }
             | Self::StepFinished { step_id, .. }
             | Self::StepFailed { step_id, .. }
-            | Self::AskResolved { step_id, .. } => Some(step_id.as_str()),
+            | Self::AskResolved { step_id, .. }
+            | Self::WaitCompleted { step_id, .. } => Some(step_id.as_str()),
         }
     }
 }
@@ -183,6 +260,7 @@ impl JournalEntry {
 pub struct ReplayIndex {
     pub finished_steps: BTreeMap<String, CommittedStep>,
     pub resolved_asks: BTreeMap<String, CommittedAsk>,
+    pub completed_waits: BTreeMap<String, i64>,
     /// Steps that recorded `StepStarted` without a subsequent `StepFinished` or `StepFailed`.
     pub incomplete_steps: BTreeMap<String, Vec<String>>,
     /// Ordered list of committed step IDs for drift truncation & status display.
@@ -308,6 +386,43 @@ impl RunStore {
         self.artifacts_dir(run_id).join("stderr.log")
     }
 
+    pub fn by_key_dir(&self) -> PathBuf {
+        self.root.join("by-key")
+    }
+
+    /// Look up a previously created run ID bound to a persistent dedup scope key
+    /// (`runs/by-key/<sha256>.json`). Returns `None` if no binding exists or the run was GC'd.
+    pub fn lookup_run_by_key(&self, dedup_scope_key: &str) -> Option<String> {
+        let digest = crate::sha256_hex(dedup_scope_key.as_bytes());
+        let path = self.by_key_dir().join(format!("{digest}.json"));
+        let raw = fs::read_to_string(&path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let run_id = val.get("run_id")?.as_str()?.to_owned();
+        if self.meta_path(&run_id).is_file() {
+            Some(run_id)
+        } else {
+            let _ = fs::remove_file(&path);
+            None
+        }
+    }
+
+    /// Persist a durable deduplication mapping from `dedup_scope_key` to `run_id`.
+    pub fn bind_run_by_key(&self, dedup_scope_key: &str, run_id: &str) -> Result<(), String> {
+        let dir = self.by_key_dir();
+        ensure_dir_0700(&dir)
+            .map_err(|e| format!("failed creating by-key dir `{}`: {e}", dir.display()))?;
+        let digest = crate::sha256_hex(dedup_scope_key.as_bytes());
+        let path = dir.join(format!("{digest}.json"));
+        let payload = serde_json::json!({
+            "run_id": run_id,
+            "created_at": workbench_proto::now_rfc3339(),
+        });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| format!("failed encoding by-key mapping: {e}"))?;
+        workbench_proto::write_file_atomic_0600(&path, &bytes)
+            .map_err(|e| format!("failed writing by-key mapping: {e}"))
+    }
+
     /// Create a fresh run directory, snapshot the workflow script, persist `inputs.json`,
     /// initialize `steps.jsonl` with a versioned header, and save `meta.json`.
     #[allow(clippy::too_many_arguments)]
@@ -320,6 +435,30 @@ impl RunStore {
         trigger_kind: &str,
         inputs: BTreeMap<String, String>,
         metadata: WorkflowMetadata,
+    ) -> Result<RunMeta, String> {
+        self.create_run_with_options(
+            name,
+            script_path,
+            cwd,
+            scope,
+            trigger_kind,
+            inputs,
+            metadata,
+            CreateRunOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_run_with_options(
+        &self,
+        name: &str,
+        script_path: &Path,
+        cwd: &Path,
+        scope: WorkflowScope,
+        trigger_kind: &str,
+        inputs: BTreeMap<String, String>,
+        metadata: WorkflowMetadata,
+        opts: CreateRunOptions,
     ) -> Result<RunMeta, String> {
         let short = &Uuid::new_v4().simple().to_string()[..10];
         let run_id = format!("wfr-{short}");
@@ -352,13 +491,14 @@ impl RunStore {
         }
 
         // Persist inputs as JSON file (`$ANIX_WF_INPUT_FILE`).
-        let inputs_json = serde_json::to_string_pretty(&inputs)
-            .map_err(|e| format!("failed encoding inputs: {e}"))?;
-        workbench_proto::write_file_atomic_0600(
-            &self.inputs_file_path(&run_id),
-            inputs_json.as_bytes(),
-        )
-        .map_err(|e| format!("failed writing inputs.json: {e}"))?;
+        let input_bytes = if let Some(raw) = opts.raw_input_payload {
+            raw
+        } else {
+            serde_json::to_vec_pretty(&inputs)
+                .map_err(|e| format!("failed encoding inputs: {e}"))?
+        };
+        workbench_proto::write_file_atomic_0600(&self.inputs_file_path(&run_id), &input_bytes)
+            .map_err(|e| format!("failed writing inputs.json: {e}"))?;
 
         let now = workbench_proto::now_rfc3339();
         let header = JournalEntry::Header {
@@ -368,11 +508,16 @@ impl RunStore {
         };
         self.append_journal_locked(&run_id, &header)?;
 
+        let status = if opts.queued {
+            RunStatus::Waiting
+        } else {
+            RunStatus::Running
+        };
         let meta = RunMeta {
             journal_version: JOURNAL_VERSION,
             run_id: run_id.clone(),
             name: name.to_owned(),
-            status: RunStatus::Running,
+            status,
             script_path: script_path.to_path_buf(),
             cwd: cwd.to_path_buf(),
             scope,
@@ -388,9 +533,55 @@ impl RunStore {
             drift: None,
             stop_reason: None,
             exit_code: None,
+            parent_session_id: opts.parent_session_id,
+            max_policy: opts.max_policy,
+            caller_node: opts.caller_node,
+            waiting_until_unix: None,
+            waiting_wait_step_id: None,
+            linked_sessions: Vec::new(),
+            parent_notified_status: None,
+            queued: opts.queued,
         };
         self.save_meta(&meta)?;
         Ok(meta)
+    }
+
+    /// Associate a Workbench session ID with a workflow run for WebUI deep-linking & approval bubble-up.
+    pub fn link_session(&self, run_id: &str, session_id: &str) -> Result<(), String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(());
+        }
+        let _jlock = self.lock_journal(run_id)?;
+        let mut meta = self.load_meta(run_id)?;
+        if !meta.linked_sessions.iter().any(|s| s == sid) {
+            meta.linked_sessions.push(sid.to_owned());
+            meta.updated_at = workbench_proto::now_rfc3339();
+            self.save_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    /// Increment the waiting ask epoch (used on daemon restart / HITL re-issue so stale receipts fail).
+    pub fn bump_ask_epoch(&self, run_id: &str) -> Result<Option<WaitingAskState>, String> {
+        let _jlock = self.lock_journal(run_id)?;
+        let mut meta = self.load_meta(run_id)?;
+        let Some(ref mut ask) = meta.waiting_ask else {
+            return Ok(None);
+        };
+        ask.epoch = ask.epoch.saturating_add(1);
+        let updated = ask.clone();
+        meta.updated_at = workbench_proto::now_rfc3339();
+        self.save_meta(&meta)?;
+        Ok(Some(updated))
+    }
+
+    /// Record the last lifecycle marker delivered to `parent_session_id` to prevent duplicate wakeups.
+    pub fn record_parent_notified(&self, run_id: &str, marker: &str) -> Result<(), String> {
+        let _jlock = self.lock_journal(run_id)?;
+        let mut meta = self.load_meta(run_id)?;
+        meta.parent_notified_status = Some(marker.to_owned());
+        self.save_meta(&meta)
     }
 
     /// Refresh `script.snapshot` from `meta.script_path` (explicit `wf resume --reload`).
@@ -578,6 +769,16 @@ impl RunStore {
                             answer: answer.clone(),
                         },
                     );
+                }
+                JournalEntry::WaitCompleted {
+                    step_id,
+                    wake_at_unix,
+                    ..
+                } => {
+                    if !idx.completed_waits.contains_key(step_id) {
+                        idx.step_order.push(step_id.clone());
+                    }
+                    idx.completed_waits.insert(step_id.clone(), *wake_at_unix);
                 }
             }
             idx.entries.push(entry);
@@ -794,6 +995,19 @@ impl RunStore {
         if !dry_run {
             for id in &to_remove {
                 let _ = fs::remove_dir_all(self.run_dir(id));
+            }
+            // Prune stale persistent dedup keys pointing to removed runs.
+            if let Ok(rd) = fs::read_dir(self.by_key_dir()) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if let Ok(raw) = fs::read_to_string(&path)
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(rid) = val.get("run_id").and_then(|v| v.as_str())
+                        && !self.meta_path(rid).is_file()
+                    {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
             }
         }
         to_remove

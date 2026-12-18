@@ -39,7 +39,7 @@ impl HitlApprovalBridge {
                             Ok(Ok(_)) if mesh.pq_config().is_none_or(|pq| !Arc::ptr_eq(&self.verifier, &pq.verifier)) => continue,
                             Ok(Ok((caller, receipt))) => match self.verify_and_consume(&caller, &receipt) {
                                 Ok(command) => {
-                                    if engine.execute_command(command).is_err() {
+                                    if engine.resolve_hitl_signed_command(command).is_err() {
                                         eprintln!("HITL could not resolve approval");
                                     }
                                 }

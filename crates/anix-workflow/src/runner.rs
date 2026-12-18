@@ -1,18 +1,25 @@
 //! Workflow runner (`wf run`, `wf resume`, `wf cancel`) with process-tree suspension,
 //! detached background execution, drift dry-run inspection, and unused-cache warnings.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
+use serde::Serialize;
+
+use crate::config::{ConcurrencyPolicy, WorkflowTriggerEntry};
 use crate::proc_tree::{ManagedChild, is_pid_alive, kill_pid_tree, open_append_0600};
-use crate::spec::{resolve_inputs, resolve_script_invocation, resolve_workflow_target};
+use crate::spec::{
+    WorkflowScope, parse_workflow_metadata, resolve_inputs, resolve_script_invocation,
+    resolve_workflow_target,
+};
 use crate::step::is_risky_step_argv;
-use crate::store::{RunMeta, RunStatus, RunStore};
+use crate::store::{CreateRunOptions, RunMeta, RunStatus, RunStore};
 use crate::{
     ENV_WF_ATTEMPT_ID, ENV_WF_DEPTH, ENV_WF_DIR, ENV_WF_FROM_DRIFT, ENV_WF_HOME, ENV_WF_INPUT_FILE,
-    ENV_WF_RUN_ID, ENV_WF_RUNNER_ACTIVE, ENV_WF_TRIGGER_KIND, MAX_WF_DEPTH,
+    ENV_WF_MAX_POLICY, ENV_WF_RUN_ID, ENV_WF_RUNNER_ACTIVE, ENV_WF_TRIGGER_KIND, MAX_WF_DEPTH,
 };
 
 #[derive(Debug, Clone)]
@@ -76,7 +83,15 @@ pub fn run_new_workflow(opts: RunOptions) -> ExitCode {
     };
 
     let store = RunStore::open_default();
-    let meta = match store.create_run(
+    let parent_session_id = std::env::var("ANIX_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let inherited_max_policy = std::env::var(ENV_WF_MAX_POLICY)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let meta = match store.create_run_with_options(
         &discovered.name,
         &discovered.path,
         &cwd,
@@ -84,6 +99,13 @@ pub fn run_new_workflow(opts: RunOptions) -> ExitCode {
         "manual",
         resolved_inputs,
         discovered.metadata,
+        CreateRunOptions {
+            parent_session_id,
+            max_policy: inherited_max_policy,
+            caller_node: None,
+            raw_input_payload: None,
+            queued: false,
+        },
     ) {
         Ok(m) => m,
         Err(err) => {
@@ -266,6 +288,9 @@ pub fn cancel_workflow(raw_run_id: &str, as_json: bool) -> ExitCode {
     }
     meta.status = RunStatus::Cancelled;
     meta.waiting_ask = None;
+    meta.waiting_until_unix = None;
+    meta.waiting_wait_step_id = None;
+    meta.queued = false;
     meta.exit_code = Some(130);
     meta.updated_at = workbench_proto::now_rfc3339();
     let _ = store.save_meta(&meta);
@@ -280,23 +305,35 @@ pub fn cancel_workflow(raw_run_id: &str, as_json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn spawn_detached_runner(
+/// Outcome of firing an automated or remote trigger (`cron`, `webhook`, `hive`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggerOutcome {
+    pub run_id: Option<String>,
+    pub status: String,
+    pub deduplicated: bool,
+    pub queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_pid: Option<u32>,
+}
+
+/// Spawn a detached `anix-agent wf run-internal <run_id>` process and return its PID.
+pub fn spawn_detached_run_process(
     store: &RunStore,
     meta: &RunMeta,
     from_drift: bool,
-    as_json: bool,
-) -> ExitCode {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("anix-agent wf: failed resolving current executable: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+) -> Result<u32, String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed resolving current executable: {err}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("wf").arg("run-internal").arg(&meta.run_id);
     if from_drift {
         cmd.arg("--from-drift");
+    }
+    // Preserve explicit store root when running in tests or custom `$ANIX_WF_HOME`.
+    if let Some(parent) = store.runs_root().parent() {
+        cmd.env(ENV_WF_HOME, parent);
     }
     let log_file = open_append_0600(&store.stderr_log_path(&meta.run_id)).ok();
     let err_stdio = log_file
@@ -311,8 +348,187 @@ fn spawn_detached_runner(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
-    match cmd.spawn() {
-        Ok(child) => {
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("failed launching detached runner: {err}"))?;
+    Ok(child.id())
+}
+
+/// Shared execution path for cron, webhook, and remote Hive (`cap://wf.<node>`) triggers.
+/// Enforces persistent `runs/by-key/` deduplication, `ConcurrencyPolicy` (`skip`/`queue` cap 1/`replace`),
+/// untrusted input isolation (`$ANIX_WF_INPUT_FILE`), and `max_policy` clamping metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn trigger_workflow_run(
+    store: &RunStore,
+    workflow_name: &str,
+    entry: &WorkflowTriggerEntry,
+    trigger_kind: &str,
+    extra_inputs: BTreeMap<String, String>,
+    raw_input_payload: Option<Vec<u8>>,
+    caller_node: Option<String>,
+    dedup_scope_key: Option<&str>,
+    max_policy_override: Option<String>,
+) -> Result<TriggerOutcome, String> {
+    if let Some(dk) = dedup_scope_key
+        && let Some(existing_id) = store.lookup_run_by_key(dk)
+    {
+        let status = store
+            .load_meta(&existing_id)
+            .map(|m| m.status.as_str().to_owned())
+            .unwrap_or_else(|_| "unknown".to_owned());
+        return Ok(TriggerOutcome {
+            run_id: Some(existing_id),
+            status,
+            deduplicated: true,
+            queued: false,
+            skipped_reason: None,
+            runner_pid: None,
+        });
+    }
+
+    if !entry.path.is_file() {
+        return Err(format!(
+            "workflow script `{}` not found on disk",
+            entry.path.display()
+        ));
+    }
+    let raw_script = std::fs::read_to_string(&entry.path)
+        .map_err(|e| format!("failed reading `{}`: {e}", entry.path.display()))?;
+    let metadata = parse_workflow_metadata(&raw_script);
+
+    // Check active / already-queued runs for this workflow name.
+    let existing = store.list_runs();
+    let active: Vec<RunMeta> = existing
+        .iter()
+        .filter(|m| {
+            m.name == workflow_name
+                && (m.status == RunStatus::Running || (m.status == RunStatus::Waiting && !m.queued))
+        })
+        .cloned()
+        .collect();
+    let already_queued = existing
+        .iter()
+        .any(|m| m.name == workflow_name && m.status == RunStatus::Waiting && m.queued);
+
+    let mut create_queued = false;
+    if !active.is_empty() {
+        match entry.concurrency {
+            ConcurrencyPolicy::Skip => {
+                return Ok(TriggerOutcome {
+                    run_id: None,
+                    status: "skipped".to_owned(),
+                    deduplicated: false,
+                    queued: false,
+                    skipped_reason: Some("concurrency_skip_active_run".to_owned()),
+                    runner_pid: None,
+                });
+            }
+            ConcurrencyPolicy::Queue => {
+                if already_queued {
+                    return Ok(TriggerOutcome {
+                        run_id: None,
+                        status: "skipped".to_owned(),
+                        deduplicated: false,
+                        queued: false,
+                        skipped_reason: Some("concurrency_queue_full".to_owned()),
+                        runner_pid: None,
+                    });
+                }
+                create_queued = true;
+            }
+            ConcurrencyPolicy::Replace => {
+                for mut prev in active {
+                    if let Some(pid) = prev.runner_pid.take()
+                        && is_pid_alive(pid)
+                    {
+                        kill_pid_tree(pid);
+                    }
+                    prev.status = RunStatus::Cancelled;
+                    prev.waiting_ask = None;
+                    prev.waiting_until_unix = None;
+                    prev.waiting_wait_step_id = None;
+                    prev.queued = false;
+                    prev.stop_reason = Some(format!("replaced by {trigger_kind} trigger"));
+                    prev.exit_code = Some(130);
+                    prev.updated_at = workbench_proto::now_rfc3339();
+                    let _ = store.save_meta(&prev);
+                }
+            }
+        }
+    }
+
+    let mut inputs = entry.default_inputs.clone();
+    for (k, v) in extra_inputs {
+        inputs.insert(k, v);
+    }
+    let cwd = entry
+        .cwd
+        .clone()
+        .or_else(|| entry.path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Clamp `max_policy`: remote Hive defaults to `ask` unless explicitly configured.
+    let max_policy = max_policy_override
+        .or_else(|| entry.max_policy.clone())
+        .or_else(|| {
+            if trigger_kind == "hive" {
+                Some("ask".to_owned())
+            } else {
+                None
+            }
+        });
+
+    let meta = store.create_run_with_options(
+        workflow_name,
+        &entry.path,
+        &cwd,
+        WorkflowScope::User,
+        trigger_kind,
+        inputs,
+        metadata,
+        CreateRunOptions {
+            parent_session_id: None,
+            max_policy,
+            caller_node,
+            raw_input_payload,
+            queued: create_queued,
+        },
+    )?;
+
+    if let Some(dk) = dedup_scope_key {
+        let _ = store.bind_run_by_key(dk, &meta.run_id);
+    }
+
+    if create_queued {
+        return Ok(TriggerOutcome {
+            run_id: Some(meta.run_id),
+            status: "queued".to_owned(),
+            deduplicated: false,
+            queued: true,
+            skipped_reason: None,
+            runner_pid: None,
+        });
+    }
+
+    let pid = spawn_detached_run_process(store, &meta, false)?;
+    Ok(TriggerOutcome {
+        run_id: Some(meta.run_id),
+        status: "running".to_owned(),
+        deduplicated: false,
+        queued: false,
+        skipped_reason: None,
+        runner_pid: Some(pid),
+    })
+}
+
+fn spawn_detached_runner(
+    store: &RunStore,
+    meta: &RunMeta,
+    from_drift: bool,
+    as_json: bool,
+) -> ExitCode {
+    match spawn_detached_run_process(store, meta, from_drift) {
+        Ok(pid) => {
             if as_json {
                 println!(
                     "{}",
@@ -322,21 +538,19 @@ fn spawn_detached_runner(
                         "name": meta.name,
                         "status": "running",
                         "detached": true,
-                        "runner_pid": child.id(),
+                        "runner_pid": pid,
                     })
                 );
             } else {
                 println!(
                     "◈ started detached workflow `{}` (run_id={}, pid={})",
-                    meta.name,
-                    meta.run_id,
-                    child.id()
+                    meta.name, meta.run_id, pid
                 );
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("anix-agent wf: failed launching detached runner: {err}");
+            eprintln!("anix-agent wf: {err}");
             ExitCode::FAILURE
         }
     }
@@ -364,6 +578,9 @@ fn execute_run_attempt(
     meta.attempt_seq = meta.attempt_seq.saturating_add(1);
     let attempt_id = format!("att-{}", meta.attempt_seq);
     meta.status = RunStatus::Running;
+    meta.queued = false;
+    meta.waiting_until_unix = None;
+    meta.waiting_wait_step_id = None;
     meta.runner_pid = Some(std::process::id());
     meta.drift = None;
     meta.stop_reason = None;
@@ -406,6 +623,11 @@ fn execute_run_attempt(
         && !home.trim().is_empty()
     {
         cmd.env(ENV_WF_HOME, home);
+    }
+    if let Some(ref max_policy) = meta.max_policy
+        && !max_policy.trim().is_empty()
+    {
+        cmd.env(ENV_WF_MAX_POLICY, max_policy.trim());
     }
     if from_drift {
         cmd.env(ENV_WF_FROM_DRIFT, "1");
@@ -503,6 +725,23 @@ fn execute_run_attempt(
                     eprintln!(
                         "◈ workflow `{}` paused waiting for `{step_label}` — answer with:\n  anix-agent wf answer {} <value> --resume",
                         final_meta.run_id, final_meta.run_id
+                    );
+                }
+                ExitCode::from(75)
+            }
+            "suspend_wait" => {
+                final_meta.status = RunStatus::Waiting;
+                final_meta.exit_code = Some(75);
+                let _ = store.save_meta(&final_meta);
+                if !as_json {
+                    let step_label = sig.step_id.as_deref().unwrap_or("wait");
+                    let due = final_meta
+                        .waiting_until_unix
+                        .map(|t| format!("unix={t}"))
+                        .unwrap_or_else(|| "scheduled".to_owned());
+                    eprintln!(
+                        "◈ workflow `{}` suspended on timer `{step_label}` ({due}); daemon supervisor will resume automatically when due",
+                        final_meta.run_id
                     );
                 }
                 ExitCode::from(75)

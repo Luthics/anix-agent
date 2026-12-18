@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::store::{AskKind, ControlSignal, JournalEntry, RunStatus, RunStore, WaitingAskState};
+use crate::store::{
+    AskAssurance, AskKind, ControlSignal, JournalEntry, RunStatus, RunStore, WaitingAskState,
+};
 use crate::{
     ENV_WF_ATTEMPT_ID, ENV_WF_RUN_ID, ENV_WF_RUNNER_ACTIVE, ENV_WF_STEP_KEY, sanitize_display_text,
     sha256_hex, validate_step_key,
@@ -24,8 +26,52 @@ pub struct AskOptions {
     pub choices: Option<String>,
     pub schema_file: Option<PathBuf>,
     pub allow_agent: bool,
+    pub assurance: AskAssurance,
     pub suspend: bool,
     pub prompt: String,
+}
+
+/// Caller provenance checked against `WaitingAskState.assurance` and `allow_agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerCallerKind {
+    LocalCli,
+    WebUi,
+    SignedHitl,
+    Channel,
+    Agent,
+}
+
+/// Enforce `allow_agent` and `AskAssurance` (`signed` / `session` / `any`).
+pub fn validate_answer_authority(
+    waiting: &WaitingAskState,
+    caller: AnswerCallerKind,
+) -> Result<(), String> {
+    if caller == AnswerCallerKind::Agent && !waiting.allow_agent {
+        return Err(
+            "agent/subagent callers may not self-approve `wf ask` gates unless the workflow explicitly passes `--allow-agent`"
+                .to_owned(),
+        );
+    }
+    match waiting.assurance {
+        AskAssurance::Signed => {
+            if caller != AnswerCallerKind::SignedHitl {
+                return Err(
+                    "this `wf ask` gate requires `assurance=signed` (Android HITL P-256 signed receipt)"
+                        .to_owned(),
+                );
+            }
+        }
+        AskAssurance::Session => {
+            if caller == AnswerCallerKind::Channel {
+                return Err(
+                    "this `wf ask` gate requires `assurance=session` (WebUI/TUI/CLI/HITL); external chat channels may only notify"
+                        .to_owned(),
+                );
+            }
+        }
+        AskAssurance::Any => {}
+    }
+    Ok(())
 }
 
 fn build_ask_kind(opts: &AskOptions) -> Result<AskKind, String> {
@@ -301,6 +347,8 @@ pub fn run_ask(opts: AskOptions) -> ExitCode {
             allow_agent: opts.allow_agent,
             created_at: now,
             ask_unavailable,
+            assurance: opts.assurance,
+            epoch: 1,
         });
         let _ = store.save_meta(&meta);
     }
@@ -328,11 +376,13 @@ pub fn run_ask(opts: AskOptions) -> ExitCode {
     ExitCode::from(75)
 }
 
-/// Resolve a paused `WaitingAskState` on `run_id` and record `AskResolved` in `steps.jsonl`.
-pub fn answer_waiting_ask(
+/// Resolve a paused `WaitingAskState` on `run_id` and record `AskResolved` in `steps.jsonl`,
+/// checking caller assurance and agent self-approval policy.
+pub fn answer_waiting_ask_checked(
     store: &RunStore,
     raw_run_id: &str,
     raw_value: &str,
+    caller: AnswerCallerKind,
 ) -> Result<(String, String, String), String> {
     let run_id = store.resolve_run_id(raw_run_id)?;
     let _jlock = store.lock_journal(&run_id)?;
@@ -343,6 +393,7 @@ pub fn answer_waiting_ask(
             meta.status.as_str()
         ));
     };
+    validate_answer_authority(&waiting, caller)?;
     let validated = validate_ask_answer(&waiting.ask, raw_value)?;
     let (step_key, ordinal) = waiting
         .step_id
@@ -373,6 +424,24 @@ pub fn answer_waiting_ask(
     meta.updated_at = workbench_proto::now_rfc3339();
     store.save_meta(&meta)?;
     Ok((run_id, waiting.step_id, validated))
+}
+
+/// Resolve a paused `WaitingAskState` from CLI context (automatically classifies agent
+/// subprocesses as `AnswerCallerKind::Agent` so agents cannot bypass `--allow-agent`).
+pub fn answer_waiting_ask(
+    store: &RunStore,
+    raw_run_id: &str,
+    raw_value: &str,
+) -> Result<(String, String, String), String> {
+    let is_agent = ["ANIX_SESSION_ID", ENV_WF_RUN_ID, "ANIX_AGENT"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let caller = if is_agent {
+        AnswerCallerKind::Agent
+    } else {
+        AnswerCallerKind::LocalCli
+    };
+    answer_waiting_ask_checked(store, raw_run_id, raw_value, caller)
 }
 
 /// Signal the runner to cleanly halt the workflow as `Completed` (default) or `Failed` (`--fail`).

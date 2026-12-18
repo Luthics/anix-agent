@@ -70,9 +70,15 @@ anix-agent wf step led-ok -- anix-agent hive call \"$ANIX_INPUT_ESP\" rgb_led --
   - Keyed by `(key, per_key_ordinal)` (e.g. `verify#1`, `verify#2`): loops work automatically, distinct parallel `& wait` keys never collide, concurrent duplicate keys fail fast.
   - Capture volatile values (`date`, `git rev-parse HEAD`, UUIDs) inside `wf step` — replay drift fails fast (`drift_detected`) unless resumed explicitly with `anix-agent wf resume <run_id> --from-drift [--dry-run] [--yes]`.
   - Nested `wf step`/`wf ask` inside an active step (`$ANIX_WF_STEP_KEY` set) is forbidden.
-- `anix-agent wf ask <key> (--approve | --choices a,b | --schema file.json) \"<prompt>\"`:
-  - Prompts on interactive TTY or suspends the script process tree cleanly (exit 75); answer via `anix-agent wf answer <run_id> <value> --resume`.
-- `anix-agent wf run [--detached] <name-or-path>` / `wf status <id>` / `wf logs <id>` / `wf cancel <id>` / `wf gc`.
+- `anix-agent wf ask <key> (--approve | --choices a,b | --schema file.json) [--assurance signed|session|any] \"<prompt>\"`:
+  - Prompts on interactive TTY or suspends the script process tree cleanly (exit 75); answer via `anix-agent wf answer <run_id> <value> --resume` or WebUI `/workflows`. `assurance=signed` enforces P-256 Android HITL receipt.
+- `anix-agent wf wait <key> (--for 30m | --until 2026-12-19T09:00:00Z)`:
+  - Short waits (`<=60s`) run inline; longer waits suspend the process tree cleanly and wake automatically via the daemon supervisor.
+- `anix-agent session send --wait --json --message-id \"$ANIX_WF_STEP_KEY\" [--output-schema schema.json] <sid> \"...\"` and `anix-agent session fork <sid> --leaf <N>` for structured agent steps & clean WAL branch retries.
+- Centralized triggers (`~/.config/anix/workflows.toml`, LocalAdmin CLI only — never inside agent sessions):
+  - `anix-agent wf enable <workflow> --schedule \"0 9 * * 1-5\" --webhook <slug> --hive-allow node:esp32-door --max-policy ask`
+  - Remote Hive triggers address `cap://wf.<node>` with JSON `{name, inputs, idempotency_key}`; untrusted inputs are isolated in `$ANIX_WF_INPUT_FILE` and sessions are clamped to `max_policy`.
+- `anix-agent wf run [--detached] <name-or-path>` / `wf status <id>` / `wf logs <id>` / `wf triggers` / `wf cancel <id>` / `wf gc`.
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).

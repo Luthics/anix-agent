@@ -630,6 +630,7 @@ pub(super) async fn api_send_session_message(
     });
 
     let prompt_origin = if let Some(ref run_id) = wf_run_id {
+        link_workflow_session(Some(run_id), &target_sid);
         workbench_proto::PromptOrigin::Workflow {
             run_id: run_id.clone(),
             step: wf_step_key.clone().unwrap_or_default(),
@@ -1614,7 +1615,11 @@ pub(super) async fn api_delegate_session(
             .and_then(|pid| state.engine.session_cwd_and_policy(pid))
     };
 
-    let policy = resolve_delegated_policy(explicit_policy);
+    let (policy, explicit_acp_mode) = clamp_workflow_policy(
+        req.workflow_run_id.as_deref(),
+        resolve_delegated_policy(explicit_policy),
+        explicit_acp_mode,
+    );
     if let Err(err) =
         validate_remote_write_cwd(is_remote_mesh_caller, policy, explicit_cwd.as_deref())
     {
@@ -1715,6 +1720,7 @@ pub(super) async fn api_delegate_session(
     };
 
     let sid = created.session_id.clone();
+    link_workflow_session(req.workflow_run_id.as_deref(), &sid);
     let prompt_text = build_delegated_prompt(
         &task,
         &workspace_mode,

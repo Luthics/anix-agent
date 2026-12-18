@@ -39,12 +39,15 @@ pub struct ActiveToolSnapshot {
     pub category: crate::ToolCategory,
 }
 
-/// Event subtype for daemon-generated subagent callback notifications.
+/// Event subtype for daemon-generated subagent & workflow callback notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentEvent {
     Completed,
     ApprovalRequired,
+    WorkflowPaused,
+    WorkflowFinished,
+    WorkflowFailed,
 }
 
 /// Collaboration intent for peer-to-peer [`PromptOrigin::Agent`] messages.
@@ -210,6 +213,9 @@ impl PromptOrigin {
                 let ev = match event {
                     SubagentEvent::Completed => "completed",
                     SubagentEvent::ApprovalRequired => "approval_required",
+                    SubagentEvent::WorkflowPaused => "workflow_paused",
+                    SubagentEvent::WorkflowFinished => "workflow_finished",
+                    SubagentEvent::WorkflowFailed => "workflow_failed",
                 };
                 let mut out = format!("{MAILDIR_ORIGIN_PREFIX}subagent|event={ev}");
                 if let Some(node) = node_id
@@ -277,6 +283,9 @@ impl PromptOrigin {
                     event = match v {
                         "completed" => Some(SubagentEvent::Completed),
                         "approval_required" => Some(SubagentEvent::ApprovalRequired),
+                        "workflow_paused" => Some(SubagentEvent::WorkflowPaused),
+                        "workflow_finished" => Some(SubagentEvent::WorkflowFinished),
+                        "workflow_failed" => Some(SubagentEvent::WorkflowFailed),
                         _ => None,
                     };
                 }
@@ -389,6 +398,9 @@ pub fn format_model_prompt(origin: &PromptOrigin, text: &str) -> String {
             let event_str = match event {
                 SubagentEvent::Completed => "completed",
                 SubagentEvent::ApprovalRequired => "approval_required",
+                SubagentEvent::WorkflowPaused => "workflow_paused",
+                SubagentEvent::WorkflowFinished => "workflow_finished",
+                SubagentEvent::WorkflowFailed => "workflow_failed",
             };
             let payload = serde_json::json!({
                 "kind": "subagent",
@@ -483,6 +495,9 @@ pub fn extract_framed_prompt(raw: &str) -> Option<(PromptOrigin, String)> {
         let event = match val.get("event")?.as_str()? {
             "completed" => SubagentEvent::Completed,
             "approval_required" => SubagentEvent::ApprovalRequired,
+            "workflow_paused" => SubagentEvent::WorkflowPaused,
+            "workflow_finished" => SubagentEvent::WorkflowFinished,
+            "workflow_failed" => SubagentEvent::WorkflowFailed,
             _ => return None,
         };
         let node_id = val

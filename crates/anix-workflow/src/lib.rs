@@ -16,11 +16,13 @@
 
 pub mod ask;
 pub mod cli;
+pub mod config;
 pub mod proc_tree;
 pub mod runner;
 pub mod spec;
 pub mod step;
 pub mod store;
+pub mod wait;
 
 use sha2::{Digest, Sha256};
 
@@ -39,6 +41,7 @@ pub const ENV_WF_DEPTH: &str = "ANIX_WF_DEPTH";
 pub const ENV_WF_FROM_DRIFT: &str = "ANIX_WF_FROM_DRIFT";
 pub const ENV_WF_TRIGGER_KIND: &str = "ANIX_WF_TRIGGER_KIND";
 pub const ENV_WF_RUNNER_ACTIVE: &str = "ANIX_WF_RUNNER_ACTIVE";
+pub const ENV_WF_MAX_POLICY: &str = "ANIX_WF_MAX_POLICY";
 
 /// Maximum nested workflow invocation depth before failing closed.
 pub const MAX_WF_DEPTH: u32 = 4;

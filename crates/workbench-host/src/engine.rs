@@ -333,6 +333,18 @@ struct EngineInner {
 
 type StdEventSubscribers = Arc<Mutex<Vec<mpsc::Sender<(u64, ServerEvent)>>>>;
 
+type HitlWorkflowResolverFn =
+    Arc<dyn Fn(&str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct HitlWorkflowResolver(HitlWorkflowResolverFn);
+
+impl std::fmt::Debug for HitlWorkflowResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HitlWorkflowResolver(..)")
+    }
+}
+
 /// Thread-safe multi-session workbench engine powering `anix-agent daemon` and `anix-web`.
 #[derive(Clone, Debug)]
 pub struct WorkbenchEngine {
@@ -366,6 +378,8 @@ pub struct WorkbenchEngine {
     retention_in_flight: Arc<AtomicBool>,
     /// Last Unix timestamp when the periodic retention sweep check ran (avoids per-second stat I/O).
     retention_last_check_unix: Arc<AtomicU64>,
+    /// Optional callback invoked ONLY by cryptographically verified P-256 HITL receipts for `wf:*` approvals.
+    hitl_workflow_resolver: Arc<Mutex<Option<HitlWorkflowResolver>>>,
 }
 
 impl WorkbenchEngine {
@@ -620,6 +634,7 @@ impl WorkbenchEngine {
             models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             retention_in_flight: Arc::new(AtomicBool::new(false)),
             retention_last_check_unix: Arc::new(AtomicU64::new(0)),
+            hitl_workflow_resolver: Arc::new(Mutex::new(None)),
         };
         let pump_engine = engine.clone();
         thread::Builder::new()
@@ -637,6 +652,55 @@ impl WorkbenchEngine {
     /// Monotonic sessions-list generation used for `ETag` / `304 Not Modified` on `GET /api/sessions`.
     pub fn sessions_generation(&self) -> u64 {
         self.sessions_gen.load(Ordering::Acquire)
+    }
+
+    /// Broadcast an external host event (used by the daemon workflow supervisor to publish
+    /// `ServerEvent::ApprovalRequested` / `ApprovalResolved` for `wf:<run_id>` HITL gates).
+    pub fn emit_external_event(&self, event: ServerEvent) {
+        self.emit(event);
+    }
+
+    /// Register the daemon callback invoked ONLY when `HitlApprovalBridge::verify_and_consume`
+    /// verifies a P-256 signed receipt for a `wf:<run_id>` approval gate.
+    pub fn set_hitl_workflow_resolver<F>(&self, f: F)
+    where
+        F: Fn(&str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.hitl_workflow_resolver.lock() {
+            *guard = Some(HitlWorkflowResolver(Arc::new(f)));
+        }
+    }
+
+    /// Execute a command produced strictly by `HitlApprovalBridge::verify_and_consume`.
+    /// Routes `wf:*` approvals to the verified workflow resolver; normal session approvals
+    /// pass through to `execute_command`.
+    pub fn resolve_hitl_signed_command(&self, cmd: ClientCommand) -> Result<(), String> {
+        if let ClientCommand::ResolveApproval {
+            ref session_id,
+            ref approval_id,
+            ref decision,
+        } = cmd
+            && session_id.starts_with("wf:")
+        {
+            let resolver = self
+                .hitl_workflow_resolver
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let Some(cb) = resolver else {
+                return Err("workflow HITL resolver not configured".to_owned());
+            };
+            let res = (cb.0)(session_id, approval_id, decision.clone());
+            if res.is_ok() {
+                self.emit(ServerEvent::ApprovalResolved {
+                    session_id: session_id.clone(),
+                    approval_id: approval_id.clone(),
+                    remaining_count: 0,
+                });
+            }
+            return res;
+        }
+        self.execute_command(cmd).map(|_| ())
     }
 
     /// Spawn a non-blocking, single-flight online `anix models --json` refresh in the background.

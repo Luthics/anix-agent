@@ -3566,6 +3566,15 @@ fn tui_prompt_prefix(
                 workbench_proto::SubagentEvent::ApprovalRequired => {
                     (format!("! Approval · {child_ref}: "), Color::LightRed)
                 }
+                workbench_proto::SubagentEvent::WorkflowPaused => {
+                    (format!("⏸ Workflow · {child_ref}: "), Color::Yellow)
+                }
+                workbench_proto::SubagentEvent::WorkflowFinished => {
+                    (format!("✓ Workflow · {child_ref}: "), Color::Green)
+                }
+                workbench_proto::SubagentEvent::WorkflowFailed => {
+                    (format!("✗ Workflow · {child_ref}: "), Color::LightRed)
+                }
             }
         }
         Some(workbench_proto::PromptOrigin::Workflow { run_id, step }) => {
