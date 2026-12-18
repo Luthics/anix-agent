@@ -993,6 +993,21 @@ export function App() {
     [snapshot, activeSessionMeta?.model, createNewSession, sendCommand, pushToast, handleRefreshModels],
   );
 
+  const recentWorkspaces = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of sessions) {
+      const raw = (s.cwd || '').trim();
+      if (!raw || s.parent_session_id || s.worktree_repo_root) continue;
+      const norm = raw.replace(/[\\/]+$/, '').toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(raw);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }, [sessions]);
+
   const compactModeOn = isCompactModeEnabled(displayPrefs);
 
   const toggleCompactMode = useCallback(() => {
@@ -1554,6 +1569,8 @@ export function App() {
         initialTab={newModalTab}
         initialCwd={newModalCwd}
         host={host}
+        nodeLabel={activeNodeId || host?.hostname || null}
+        recentWorkspaces={recentWorkspaces}
         onClose={() => {
           setNewModalOpen(false);
           setNewModalCwd(null);

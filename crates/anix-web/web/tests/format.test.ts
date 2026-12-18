@@ -138,7 +138,8 @@ describe('acpProfiles.ts helpers', () => {
       expect(BACKEND_DISPLAY_LABELS[id]).toBeTruthy();
     }
     expect(isKnownAcpProfile('unknown')).toBe(false);
-    expect(ACP_PROFILE_ARGS_HINT).toContain('gemini');
+    expect(isKnownAcpProfile('gemini')).toBe(false);
+    expect(ACP_PROFILE_ARGS_HINT).not.toContain('gemini');
     expect(ACP_PROFILE_ARGS_HINT).toContain('dsh');
 
     const host = {

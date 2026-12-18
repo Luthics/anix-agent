@@ -113,7 +113,8 @@ describe('computeSlashCandidates', () => {
     expect(models.map((m) => m.insertValue)).toEqual(['/model openai/gpt-5']);
 
     const acpProfiles = computeSlashCandidates('/acp ', makeCaps(), [], true, []) ?? [];
-    expect(acpProfiles.map((p) => p.label)).toContain('gemini');
+    expect(acpProfiles.map((p) => p.label)).not.toContain('gemini');
+    expect(acpProfiles.map((p) => p.label)).toContain('agy');
     expect(acpProfiles.map((p) => p.label)).toContain('dsh');
     expect(acpProfiles.map((p) => p.label)).toContain('load');
   });

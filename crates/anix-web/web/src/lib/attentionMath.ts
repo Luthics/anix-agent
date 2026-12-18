@@ -189,6 +189,31 @@ export function fmtDuration(secs: number): string {
 }
 
 /**
+ * Compute Y-axis ceiling (in seconds) for the 24h Attention Rhythm chart.
+ *
+ * Defaults to a fixed 60-minute (3600s) ceiling so single-day / low-activity hours are
+ * visually comparable against a real 60-minute hour instead of stretching a 5-minute bar
+ * to 100%. For multi-day ranges where a single hour bucket exceeds 60m, rounds up cleanly
+ * in 30m (<= 3h) or 60m (> 3h) steps so mid-axis ticks stay legible.
+ */
+export function computeHourlyScaleMaxSecs(maxHourSecs: number): number {
+  const BASE_HOUR = 3600;
+  if (!Number.isFinite(maxHourSecs) || maxHourSecs <= BASE_HOUR) {
+    return BASE_HOUR;
+  }
+  if (maxHourSecs <= 3 * BASE_HOUR) {
+    return Math.ceil(maxHourSecs / 1800) * 1800;
+  }
+  return Math.ceil(maxHourSecs / BASE_HOUR) * BASE_HOUR;
+}
+
+export function formatHourlyAxisTick(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return '0';
+  if (Math.round(secs) === 3600) return '60m';
+  return fmtDuration(secs);
+}
+
+/**
  * Split spans across local midnight boundaries so every day row accurately spans `[00:00, 24:00]`
  * in the user's local timezone (even when Hive servers run in UTC).
  */

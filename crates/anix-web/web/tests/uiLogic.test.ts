@@ -17,9 +17,11 @@ import {
   parseDisplayPrefs,
 } from '../src/hooks/useDisplayPrefs';
 import {
+  computeHourlyScaleMaxSecs,
   deduplicateAttentionSpans,
   fmtDuration,
   fmtLocalClockRange,
+  formatHourlyAxisTick,
   splitSpansByLocalDay,
   summarizeAttentionSpans,
 } from '../src/lib/attentionMath';
@@ -400,5 +402,18 @@ describe('AttentionPanel pure math', () => {
     expect(summary.topSessions[0].session_id).toBe('s1');
     expect(fmtDuration(1500)).toBe('25m');
     expect(fmtDuration(5400)).toBe('1h 30m');
+  });
+
+  test('computeHourlyScaleMaxSecs defaults to 60m and scales up cleanly for multi-day totals', () => {
+    expect(computeHourlyScaleMaxSecs(0)).toBe(3600);
+    expect(computeHourlyScaleMaxSecs(300)).toBe(3600);
+    expect(computeHourlyScaleMaxSecs(3600)).toBe(3600);
+    expect(computeHourlyScaleMaxSecs(4200)).toBe(5400);
+    expect(computeHourlyScaleMaxSecs(12000)).toBe(14400);
+
+    expect(formatHourlyAxisTick(0)).toBe('0');
+    expect(formatHourlyAxisTick(1800)).toBe('30m');
+    expect(formatHourlyAxisTick(3600)).toBe('60m');
+    expect(formatHourlyAxisTick(5400)).toBe('1h 30m');
   });
 });

@@ -1,5 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Folder, Loader2, Search, X } from 'lucide-react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Folder,
+  Loader2,
+  Search,
+  Server,
+  X,
+  Zap,
+} from 'lucide-react';
 import { fetchExternalSessions } from '../api';
 import {
   KNOWN_ACP_PROFILES,
@@ -7,7 +20,7 @@ import {
   getAcpModelOptions,
   type KnownAcpProfileId,
 } from '../lib/acpProfiles';
-import { fmtRelativeTime, shortPath } from '../lib/format';
+import { fmtRelativeTime, folderBaseName, shortPath } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import type {
   ApprovalPolicy,
@@ -21,6 +34,8 @@ interface NewSessionModalProps {
   initialTab?: 'new' | 'external';
   initialCwd?: string | null;
   host: HostInfo | null;
+  nodeLabel?: string | null;
+  recentWorkspaces?: string[];
   onClose: () => void;
   onCreate: (req: CreateSessionRequest) => Promise<unknown>;
 }
@@ -29,31 +44,60 @@ type ModalTab = 'new' | 'external';
 type EngineChoice = 'native' | KnownAcpProfileId;
 type PolicyChoice = 'default' | ApprovalPolicy | 'turbo';
 
-const ENGINES: Array<{ id: EngineChoice; title: string; subtitle: string; acp?: boolean }> = [
-  { id: 'native', title: 'Native Anix', subtitle: 'WAL · Fork · Worktrees' },
-  ...KNOWN_ACP_PROFILES.map((p) => ({
-    id: p.id,
-    title: p.title,
-    subtitle: `ACP · ${p.id}`,
-    acp: true,
-  })),
-];
+const LAST_ENGINE_STORAGE_KEY = 'anix.newSession.lastEngine';
+
+const ENGINE_BRAND: Record<
+  EngineChoice,
+  { monogram: string; accent: string; tint: string }
+> = {
+  agy: { monogram: 'AG', accent: '#4f7df3', tint: 'rgba(79, 125, 243, 0.13)' },
+  codex: { monogram: 'CX', accent: '#10b981', tint: 'rgba(16, 185, 129, 0.13)' },
+  claude: { monogram: 'CL', accent: '#d97706', tint: 'rgba(217, 119, 6, 0.13)' },
+  dsh: { monogram: 'DS', accent: '#0ea5e9', tint: 'rgba(14, 165, 233, 0.13)' },
+  native: { monogram: 'NX', accent: '#8b5cf6', tint: 'rgba(139, 92, 246, 0.13)' },
+};
+
+function readLastEngine(): EngineChoice {
+  try {
+    const raw = window.localStorage.getItem(LAST_ENGINE_STORAGE_KEY);
+    if (
+      raw === 'native' ||
+      KNOWN_ACP_PROFILES.some((p) => p.id === raw)
+    ) {
+      return raw as EngineChoice;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'agy';
+}
+
+function saveLastEngine(engine: EngineChoice): void {
+  try {
+    window.localStorage.setItem(LAST_ENGINE_STORAGE_KEY, engine);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function NewSessionModal({
   open,
   initialTab = 'new',
   initialCwd = null,
   host,
+  nodeLabel = null,
+  recentWorkspaces = [],
   onClose,
   onCreate,
 }: NewSessionModalProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<ModalTab>(initialTab);
-  const [engine, setEngine] = useState<EngineChoice>('native');
+  const [engine, setEngine] = useState<EngineChoice>(() => readLastEngine());
   const [policy, setPolicy] = useState<PolicyChoice>('default');
   const [model, setModel] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
   const [cwd, setCwd] = useState('');
+  const [showResumeId, setShowResumeId] = useState(false);
   const [resumeId, setResumeId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,11 +113,18 @@ export function NewSessionModal({
     setError(null);
     setSubmitting(false);
     setResumeId('');
+    setShowResumeId(false);
     setModel('');
     setPolicy('default');
     setCustomModelMode(false);
     setCwd(initialCwd || host?.cwd || '');
-  }, [open, initialTab, initialCwd, host?.cwd]);
+    setEngine((prev) => {
+      if (host && !host.acp_available && prev !== 'native') {
+        return 'native';
+      }
+      return prev;
+    });
+  }, [open, initialTab, initialCwd, host?.cwd, host?.acp_available]);
 
   useEffect(() => {
     if (!open || tab !== 'external') return;
@@ -106,6 +157,23 @@ export function NewSessionModal({
     }));
   }, [host, engine]);
 
+  const workspaceQuickPicks = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (p?: string | null) => {
+      const clean = (p || '').trim();
+      if (!clean) return;
+      const norm = clean.replace(/[\\/]+$/, '').toLowerCase();
+      if (seen.has(norm)) return;
+      seen.add(norm);
+      out.push(clean);
+    };
+    add(initialCwd);
+    add(host?.cwd);
+    for (const w of recentWorkspaces) add(w);
+    return out.slice(0, 4);
+  }, [initialCwd, host?.cwd, recentWorkspaces]);
+
   const filteredExternal = useMemo(() => {
     const q = extQuery.trim().toLowerCase();
     return extSessions.filter((s) => {
@@ -119,9 +187,31 @@ export function NewSessionModal({
     });
   }, [extSessions, extQuery, extSource]);
 
+  const selectedEngineTitle = useMemo(() => {
+    if (engine === 'native') return 'Native Anix';
+    return KNOWN_ACP_PROFILES.find((p) => p.id === engine)?.title ?? engine;
+  }, [engine]);
+
   if (!open) return null;
 
+  const acpDisabled = Boolean(host && !host.acp_available);
+
+  const selectEngine = (next: EngineChoice) => {
+    setEngine(next);
+    saveLastEngine(next);
+    setModel('');
+    setCustomModelMode(false);
+    if (next === 'native') {
+      setShowResumeId(false);
+      setResumeId('');
+    }
+    if (next !== 'agy' && policy === 'turbo') {
+      setPolicy('auto');
+    }
+  };
+
   const handleSubmitNew = async () => {
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -152,6 +242,7 @@ export function NewSessionModal({
   };
 
   const handleLoadExternal = async (ext: ExternalSessionDto) => {
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -172,360 +263,492 @@ export function NewSessionModal({
     }
   };
 
+  const policyChoices: readonly PolicyChoice[] =
+    engine === 'agy'
+      ? (['default', 'plan', 'ask', 'auto', 'turbo'] as const)
+      : (['default', 'plan', 'ask', 'auto'] as const);
+
+  const policyLabel = (p: PolicyChoice): string => {
+    switch (p) {
+      case 'default':
+        return t('new_session.policy_default');
+      case 'plan':
+        return t('new_session.policy_plan');
+      case 'ask':
+        return t('new_session.policy_ask');
+      case 'auto':
+        return t('new_session.policy_auto');
+      case 'turbo':
+        return t('new_session.policy_turbo');
+    }
+  };
+
+  const policyHint = (p: PolicyChoice): string => {
+    switch (p) {
+      case 'default':
+        return t('new_session.policy_hint_default');
+      case 'plan':
+        return t('new_session.policy_hint_plan');
+      case 'ask':
+        return t('new_session.policy_hint_ask');
+      case 'auto':
+        return t('new_session.policy_hint_auto');
+      case 'turbo':
+        return t('new_session.policy_hint_turbo');
+    }
+  };
+
+  const effectiveNode = nodeLabel || host?.hostname || null;
+
   return (
     <div
-      className="anix-modal-backdrop"
+      className="anix-modal-backdrop anix-ns-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
+      onKeyDown={(e) => {
+        if (tab === 'new' && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          void handleSubmitNew();
+        }
+      }}
     >
-      <div className="anix-modal" role="dialog" aria-modal="true" aria-label={t('new_session.title')}>
-        <div className="anix-modal-header">
-          <h2 className="anix-modal-title">{t('new_session.title')}</h2>
-          <button type="button" className="anix-icon-btn" onClick={onClose} disabled={submitting}>
-            <X size={16} />
-          </button>
+      <div
+        className="anix-modal anix-ns-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('new_session.title')}
+      >
+        <div className="anix-ns-header">
+          <div className="anix-ns-title-group">
+            <h2 className="anix-modal-title">{t('new_session.title')}</h2>
+            {effectiveNode && (
+              <span className="anix-ns-node-pill" title={effectiveNode}>
+                <Server size={11} />
+                <span>{effectiveNode}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="anix-ns-header-right">
+            <div className="anix-ns-mode-seg" role="tablist" aria-label={t('new_session.title')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'new'}
+                className={`anix-ns-mode-btn${tab === 'new' ? ' active' : ''}`}
+                onClick={() => setTab('new')}
+              >
+                {t('new_session.tab_create')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'external'}
+                className={`anix-ns-mode-btn${tab === 'external' ? ' active' : ''}`}
+                onClick={() => setTab('external')}
+                disabled={acpDisabled}
+                title={acpDisabled ? t('new_session.acp_unavailable') : undefined}
+              >
+                {t('new_session.tab_external')}
+              </button>
+            </div>
+            <button
+              type="button"
+              className="anix-icon-btn"
+              onClick={onClose}
+              disabled={submitting}
+              aria-label={t('common.close')}
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
-        <div className="anix-modal-tabs">
-          <button
-            type="button"
-            className={`anix-modal-tab${tab === 'new' ? ' active' : ''}`}
-            onClick={() => setTab('new')}
-          >
-            {t('new_session.tab_create')}
-          </button>
-          <button
-            type="button"
-            className={`anix-modal-tab${tab === 'external' ? ' active' : ''}`}
-            onClick={() => setTab('external')}
-            disabled={host ? !host.acp_available : false}
-            title={
-              host && !host.acp_available ? t('new_session.acp_unavailable') : undefined
-            }
-          >
-            {t('new_session.tab_external')}
-          </button>
-        </div>
-
-        <div className="anix-modal-body">
-          {error && (
-            <div style={{ fontSize: 13, color: 'var(--dsw-alias-state-error-primary)' }}>{error}</div>
-          )}
+        <div className="anix-ns-body">
+          {error && <div className="anix-ns-error">{error}</div>}
 
           {tab === 'new' ? (
             <>
-              <div>
-                <label className="anix-field-label">{t('new_session.engine')}</label>
-                <div className="anix-engine-grid">
-                  {ENGINES.map((eng) => {
-                    const disabled = Boolean(eng.acp && host && !host.acp_available);
+              {/* Engine Selection: Balanced 2x2 ACP grid + full-width Native kernel row */}
+              <div className="anix-ns-section">
+                <div className="anix-ns-label-row">
+                  <label className="anix-ns-label">{t('new_session.engine')}</label>
+                </div>
+
+                <div className="anix-ns-acp-grid">
+                  {KNOWN_ACP_PROFILES.map((prof) => {
+                    const active = engine === prof.id;
+                    const brand = ENGINE_BRAND[prof.id];
+                    const cachedCount = getAcpModelOptions(host, prof.id).length;
                     return (
                       <button
-                        key={eng.id}
+                        key={prof.id}
                         type="button"
-                        disabled={disabled}
-                        className={`anix-engine-card${engine === eng.id ? ' active' : ''}`}
-                        style={{ opacity: disabled ? 0.45 : 1 }}
-                        onClick={() => {
-                          setEngine(eng.id);
-                          setModel('');
-                          setCustomModelMode(false);
-                          if (eng.id !== 'agy' && policy === 'turbo') {
-                            setPolicy('auto');
-                          }
-                        }}
+                        disabled={acpDisabled}
+                        className={`anix-ns-engine-card${active ? ' active' : ''}`}
+                        onClick={() => selectEngine(prof.id)}
                       >
-                        <span style={{ fontWeight: 500, fontSize: 13 }}>{eng.title}</span>
-                        <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                          {eng.subtitle}
+                        <span
+                          className="anix-ns-engine-badge"
+                          style={{ color: brand.accent, background: brand.tint }}
+                        >
+                          {brand.monogram}
+                        </span>
+                        <span className="anix-ns-engine-copy">
+                          <span className="anix-ns-engine-name">{prof.title}</span>
+                          <span className="anix-ns-engine-sub">
+                            ACP · {prof.id}
+                            {cachedCount > 0 ? ` · ${cachedCount}` : ''}
+                          </span>
+                        </span>
+                        <span className={`anix-ns-check${active ? ' is-on' : ''}`}>
+                          {active && <Check size={11} strokeWidth={2.5} />}
                         </span>
                       </button>
                     );
                   })}
                 </div>
-              </div>
 
-              <div>
-                <label className="anix-field-label">{t('new_session.model_optional')}</label>
-                {engineModelChoices.length > 0 && !customModelMode ? (
-                  <select
-                    className="anix-modal-input"
-                    style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
-                    value={model}
-                    onChange={(e) => {
-                      if (e.target.value === '__custom__') {
-                        setModel('');
-                        setCustomModelMode(true);
-                      } else {
-                        setModel(e.target.value);
-                      }
+                <button
+                  type="button"
+                  className={`anix-ns-engine-card is-native-row${engine === 'native' ? ' active' : ''}`}
+                  onClick={() => selectEngine('native')}
+                >
+                  <span
+                    className="anix-ns-engine-badge"
+                    style={{
+                      color: ENGINE_BRAND.native.accent,
+                      background: ENGINE_BRAND.native.tint,
                     }}
                   >
-                    <option value="">{t('new_session.model_auto')}</option>
-                    {engineModelChoices.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                    <option value="__custom__">{t('new_session.model_custom')}</option>
-                  </select>
-                ) : (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      type="text"
-                      className="anix-modal-input"
-                      style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5, flex: 1 }}
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      placeholder={
-                        engine === 'native'
-                          ? 'Default (or provider/model)'
-                          : `Default (${engine})`
-                      }
-                    />
-                    {engineModelChoices.length > 0 && (
-                      <button
-                        type="button"
-                        className="anix-btn-ghost"
-                        style={{ flexShrink: 0, padding: '0 10px', fontSize: 12 }}
-                        onClick={() => {
-                          setModel('');
-                          setCustomModelMode(false);
-                        }}
-                      >
-                        List
-                      </button>
-                    )}
+                    {ENGINE_BRAND.native.monogram}
+                  </span>
+                  <span className="anix-ns-engine-copy is-inline">
+                    <span className="anix-ns-engine-name">Native Anix</span>
+                    <span className="anix-ns-native-tag">{t('new_session.native_badge')}</span>
+                    <span className="anix-ns-engine-sub">WAL · Fork · Worktrees</span>
+                  </span>
+                  <span className={`anix-ns-check${engine === 'native' ? ' is-on' : ''}`}>
+                    {engine === 'native' && <Check size={11} strokeWidth={2.5} />}
+                  </span>
+                </button>
+              </div>
+
+              {/* Workspace Directory + 1-click Recent Workspace Chips */}
+              <div className="anix-ns-section">
+                <div className="anix-ns-label-row">
+                  <label className="anix-ns-label" htmlFor="anix-ns-cwd">
+                    {t('new_session.workspace_dir')}
+                  </label>
+                </div>
+                <div className="anix-ns-input-wrap">
+                  <Folder size={14} className="anix-ns-input-icon" />
+                  <input
+                    id="anix-ns-cwd"
+                    type="text"
+                    className="anix-ns-input"
+                    value={cwd}
+                    onChange={(e) => setCwd(e.target.value)}
+                    placeholder={t('new_session.workspace_placeholder')}
+                    spellCheck={false}
+                  />
+                  {cwd && (
+                    <button
+                      type="button"
+                      className="anix-ns-input-clear"
+                      onClick={() => setCwd('')}
+                      aria-label={t('common.clear')}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+                {workspaceQuickPicks.length > 1 && (
+                  <div className="anix-ns-chips">
+                    {workspaceQuickPicks.map((dir) => {
+                      const isMatch =
+                        cwd.trim().replace(/[\\/]+$/, '') ===
+                        dir.trim().replace(/[\\/]+$/, '');
+                      return (
+                        <button
+                          key={dir}
+                          type="button"
+                          className={`anix-ns-chip${isMatch ? ' active' : ''}`}
+                          onClick={() => setCwd(dir)}
+                          title={dir}
+                        >
+                          <Folder size={11} />
+                          <span>{folderBaseName(dir, dir)}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
-              <div>
-                <label className="anix-field-label">{t('new_session.workspace_dir')}</label>
-                <input
-                  type="text"
-                  className="anix-modal-input"
-                  style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
-                  value={cwd}
-                  onChange={(e) => setCwd(e.target.value)}
-                  placeholder="/path/to/workspace"
-                />
+              {/* Model Picker */}
+              <div className="anix-ns-section">
+                <div className="anix-ns-label-row">
+                  <label className="anix-ns-label" htmlFor="anix-ns-model">
+                    {t('new_session.model_optional')}
+                  </label>
+                  {engineModelChoices.length > 0 && (
+                    <button
+                      type="button"
+                      className="anix-ns-link-btn"
+                      onClick={() => {
+                        setModel('');
+                        setCustomModelMode((v) => !v);
+                      }}
+                    >
+                      {customModelMode
+                        ? t('new_session.model_list')
+                        : t('new_session.model_custom')}
+                    </button>
+                  )}
+                </div>
+
+                {engineModelChoices.length > 0 && !customModelMode ? (
+                  <div className="anix-ns-select-wrap">
+                    <Cpu size={14} className="anix-ns-input-icon" />
+                    <select
+                      id="anix-ns-model"
+                      className="anix-ns-select"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                    >
+                      <option value="">{t('new_session.model_auto')}</option>
+                      {engineModelChoices.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} className="anix-ns-select-chevron" />
+                  </div>
+                ) : (
+                  <div className="anix-ns-input-wrap">
+                    <Cpu size={14} className="anix-ns-input-icon" />
+                    <input
+                      id="anix-ns-model"
+                      type="text"
+                      className="anix-ns-input"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder={
+                        engine === 'native'
+                          ? t('new_session.model_placeholder_native')
+                          : t('new_session.model_placeholder_acp', { engine })
+                      }
+                      spellCheck={false}
+                    />
+                  </div>
+                )}
               </div>
 
+              {/* Approval Policy Segmented Control + Live Contextual Hint */}
+              <div className="anix-ns-section">
+                <div className="anix-ns-label-row">
+                  <label className="anix-ns-label">{t('new_session.policy')}</label>
+                </div>
+                <div className="anix-ns-seg-track" role="radiogroup" aria-label={t('new_session.policy')}>
+                  {policyChoices.map((p) => {
+                    const active = policy === p;
+                    const isTurbo = p === 'turbo';
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={`anix-ns-seg-btn${active ? ' active' : ''}${isTurbo ? ' is-turbo' : ''}`}
+                        onClick={() => setPolicy(p)}
+                      >
+                        {isTurbo && <Zap size={11} />}
+                        <span>{policyLabel(p)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className={`anix-ns-policy-hint${policy === 'turbo' ? ' is-warn' : ''}`}>
+                  {policyHint(policy)}
+                </p>
+              </div>
+
+              {/* Progressive Disclosure: Optional ACP Resume Session ID */}
               {engine !== 'native' && (
-                <div>
-                  <label className="anix-field-label">{t('new_session.resume_acp_id')}</label>
-                  <input
-                    type="text"
-                    className="anix-modal-input"
-                    style={{ fontFamily: 'var(--ds-font-family-code)', fontSize: 12.5 }}
-                    value={resumeId}
-                    onChange={(e) => setResumeId(e.target.value)}
-                    placeholder="Leave blank to start a fresh conversation"
-                  />
+                <div className="anix-ns-disclosure">
+                  <button
+                    type="button"
+                    className="anix-ns-disclosure-btn"
+                    onClick={() => setShowResumeId((v) => !v)}
+                    aria-expanded={showResumeId}
+                  >
+                    {showResumeId ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>{t('new_session.resume_toggle')}</span>
+                  </button>
+                  {showResumeId && (
+                    <div className="anix-ns-input-wrap anix-ns-disclosure-body">
+                      <input
+                        type="text"
+                        className="anix-ns-input"
+                        value={resumeId}
+                        onChange={(e) => setResumeId(e.target.value)}
+                        placeholder={t('new_session.resume_placeholder')}
+                        spellCheck={false}
+                        autoFocus
+                      />
+                    </div>
+                  )}
                 </div>
               )}
-
-              <div>
-                <label className="anix-field-label">Approval Policy</label>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {(engine === 'agy'
-                    ? (['default', 'ask', 'auto', 'turbo', 'plan'] as const)
-                    : (['default', 'ask', 'auto', 'plan'] as const)
-                  ).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className="anix-btn-ghost"
-                      title={
-                        p === 'default'
-                          ? 'Use node default approval policy'
-                          : p === 'turbo'
-                            ? 'No review or sandbox (--dangerously-skip-permissions)'
-                            : undefined
-                      }
-                      style={{
-                        flex: 1,
-                        borderColor:
-                          policy === p ? 'var(--dsw-alias-state-business-primary)' : undefined,
-                        background:
-                          policy === p ? 'var(--dsw-alias-state-business-tertiary)' : undefined,
-                        color:
-                          policy === p ? 'var(--dsw-alias-label-primary-bluish)' : undefined,
-                      }}
-                      onClick={() => setPolicy(p)}
-                    >
-                      {p === 'default'
-                        ? 'Default'
-                        : p === 'ask'
-                          ? 'Ask'
-                          : p === 'auto'
-                            ? 'Auto'
-                            : p === 'turbo'
-                              ? 'Turbo'
-                              : 'Plan'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-                <button
-                  type="button"
-                  className="anix-btn-ghost"
-                  onClick={onClose}
-                  disabled={submitting}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="anix-btn-primary"
-                  onClick={() => void handleSubmitNew()}
-                  disabled={submitting}
-                >
-                  {submitting && <Loader2 size={14} className="anix-spin" />}
-                  <span>{engine === 'native' ? 'Create' : `Start ACP (${engine})`}</span>
-                </button>
-              </div>
             </>
           ) : (
-            <>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <div className="anix-search-box" style={{ flex: 1 }}>
-                  <Search size={13} className="anix-search-icon" />
+            <div className="anix-ns-ext-wrap">
+              <div className="anix-ns-ext-toolbar">
+                <div className="anix-ns-input-wrap">
+                  <Search size={14} className="anix-ns-input-icon" />
                   <input
                     type="text"
-                    className="anix-search-input"
-                    placeholder="Search title, workspace, or ID…"
+                    className="anix-ns-input is-sans"
+                    placeholder={t('new_session.ext_search_placeholder')}
                     value={extQuery}
                     onChange={(e) => setExtQuery(e.target.value)}
                   />
-                </div>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  {(
-                    [
-                      ['all', 'All'],
-                      ...KNOWN_ACP_PROFILES.filter((p) => p.id !== 'gemini').map(
-                        (p) => [p.id, p.shortLabel] as const,
-                      ),
-                    ] as ReadonlyArray<readonly [string, string]>
-                  ).map(([val, label]) => (
+                  {extQuery && (
                     <button
-                      key={val}
                       type="button"
-                      className={`anix-dock-tab${extSource === val ? ' active' : ''}`}
-                      onClick={() => setExtSource(val)}
+                      className="anix-ns-input-clear"
+                      onClick={() => setExtQuery('')}
+                      aria-label={t('common.clear')}
                     >
-                      {label}
+                      <X size={12} />
                     </button>
-                  ))}
+                  )}
+                  {!extLoading && (
+                    <span className="anix-ns-count-badge">{filteredExternal.length}</span>
+                  )}
+                </div>
+
+                <div className="anix-ns-ext-filters">
+                  <div className="anix-ns-source-pills">
+                    {(
+                      [
+                        ['all', t('common.all')],
+                        ...KNOWN_ACP_PROFILES.map((p) => [p.id, p.shortLabel] as const),
+                      ] as ReadonlyArray<readonly [string, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-ns-source-pill${extSource === val ? ' active' : ''}`}
+                        onClick={() => setExtSource(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
               {extLoading ? (
-                <div
-                  style={{
-                    padding: '32px 0',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    color: 'var(--dsw-alias-label-tertiary)',
-                  }}
-                >
+                <div className="anix-ns-ext-state">
                   <Loader2 size={15} className="anix-spin" />
-                  <span>Discovering local agent sessions…</span>
+                  <span>{t('new_session.ext_loading')}</span>
                 </div>
               ) : filteredExternal.length === 0 ? (
-                <div
-                  style={{
-                    padding: '32px 0',
-                    textAlign: 'center',
-                    color: 'var(--dsw-alias-label-tertiary)',
-                    fontSize: 13,
-                  }}
-                >
-                  No matching external sessions found.
-                </div>
+                <div className="anix-ns-ext-state">{t('new_session.ext_empty')}</div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {filteredExternal.map((ext) => (
-                    <button
-                      key={`${ext.acp_profile}:${ext.id}`}
-                      type="button"
-                      className="anix-ext-item"
-                      disabled={submitting}
-                      onClick={() => void handleLoadExternal(ext)}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          width: '100%',
-                        }}
+                <div className="anix-ns-ext-list">
+                  {filteredExternal.map((ext) => {
+                    const brand =
+                      ENGINE_BRAND[ext.acp_profile as EngineChoice] ?? ENGINE_BRAND.native;
+                    return (
+                      <button
+                        key={`${ext.acp_profile}:${ext.id}`}
+                        type="button"
+                        className="anix-ns-ext-card"
+                        disabled={submitting}
+                        onClick={() => void handleLoadExternal(ext)}
                       >
                         <span
-                          style={{
-                            fontWeight: 500,
-                            fontSize: 13.5,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
+                          className="anix-ns-engine-badge is-sm"
+                          style={{ color: brand.accent, background: brand.tint }}
                         >
-                          {ext.title || ext.id}
+                          {brand.monogram}
                         </span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                          {ext.model && (
-                            <span className="anix-import-chip">{ext.model}</span>
-                          )}
-                          <span className="anix-acp-chip">{ext.acp_profile}</span>
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          fontSize: 11.5,
-                          color: 'var(--dsw-alias-label-tertiary)',
-                          width: '100%',
-                        }}
-                      >
-                        {ext.cwd && (
-                          <span
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4,
-                              fontFamily: 'var(--ds-font-family-code)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            <Folder size={11} />
-                            {shortPath(ext.cwd)}
+                        <span className="anix-ns-ext-main">
+                          <span className="anix-ns-ext-row1">
+                            <span className="anix-ns-ext-title">{ext.title || ext.id}</span>
+                            <span className="anix-ns-ext-time">
+                              {fmtRelativeTime(ext.updated_at)}
+                            </span>
                           </span>
-                        )}
-                        <span style={{ marginLeft: 'auto', flexShrink: 0 }}>
-                          {ext.message_count > 0
-                            ? `${ext.message_count} ${ext.message_count === 1 ? 'turn' : 'turns'} · `
-                            : ''}
-                          {fmtRelativeTime(ext.updated_at)}
+                          <span className="anix-ns-ext-row2">
+                            {ext.cwd && (
+                              <span className="anix-ns-ext-cwd" title={ext.cwd}>
+                                <Folder size={11} />
+                                <span>{shortPath(ext.cwd)}</span>
+                              </span>
+                            )}
+                            {ext.model && (
+                              <span className="anix-ns-ext-model">{ext.model}</span>
+                            )}
+                            {ext.message_count > 0 && (
+                              <span className="anix-ns-ext-turns">
+                                {t('new_session.ext_turns', { count: ext.message_count })}
+                              </span>
+                            )}
+                          </span>
                         </span>
-                      </div>
-                    </button>
-                  ))}
+                        <ArrowUpRight size={14} className="anix-ns-ext-arrow" />
+                      </button>
+                    );
+                  })}
                 </div>
               )}
-            </>
+            </div>
           )}
         </div>
+
+        {tab === 'new' && (
+          <div className="anix-ns-footer">
+            <span className="anix-ns-shortcut">{t('new_session.shortcut_hint')}</span>
+            <div className="anix-ns-footer-actions">
+              <button
+                type="button"
+                className="anix-btn-ghost"
+                onClick={onClose}
+                disabled={submitting}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="anix-btn-primary anix-ns-submit-btn"
+                onClick={() => void handleSubmitNew()}
+                disabled={submitting}
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 size={14} className="anix-spin" />
+                    <span>{t('new_session.creating')}</span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      {engine === 'native'
+                        ? t('new_session.create_btn')
+                        : t('new_session.start_engine_btn', { engine: selectedEngineTitle })}
+                    </span>
+                    <ArrowRight size={14} />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

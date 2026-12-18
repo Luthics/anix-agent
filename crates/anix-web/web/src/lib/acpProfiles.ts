@@ -1,6 +1,6 @@
 import type { HostInfo, ModelOptionInfo } from '../types';
 
-export type KnownAcpProfileId = 'agy' | 'claude' | 'codex' | 'gemini' | 'dsh';
+export type KnownAcpProfileId = 'agy' | 'claude' | 'codex' | 'dsh';
 
 export interface AcpProfileMeta {
   id: KnownAcpProfileId;
@@ -32,12 +32,6 @@ export const KNOWN_ACP_PROFILES: readonly AcpProfileMeta[] = [
     title: 'Codex CLI',
     shortLabel: 'Codex',
     description: 'Start Codex CLI ACP agent session',
-  },
-  {
-    id: 'gemini',
-    title: 'Gemini CLI',
-    shortLabel: 'Gemini',
-    description: 'Start Gemini CLI ACP agent session',
   },
   {
     id: 'dsh',

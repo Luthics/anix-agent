@@ -13,8 +13,10 @@ import {
 import { clearNodeAttentionHistory } from '../api';
 import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
 import {
+  computeHourlyScaleMaxSecs,
   fmtDuration,
   fmtLocalClockRange,
+  formatHourlyAxisTick,
   summarizeAttentionSpans,
   type LocalTimelineBlock,
 } from '../lib/attentionMath';
@@ -151,8 +153,11 @@ export function AttentionPanel({
     summary.totalSecs >= 300 ? (summary.contextSwitches / (summary.totalSecs / 3600)).toFixed(1) : null;
 
   const visibleDays = showAllDays ? summary.dailyRows : summary.dailyRows.slice(0, 7);
-  const maxHourSecs = useMemo(
-    () => summary.hourly.reduce((m, slot) => Math.max(m, slot.totalSecs), 0),
+  const hourScaleMaxSecs = useMemo(
+    () =>
+      computeHourlyScaleMaxSecs(
+        summary.hourly.reduce((m, slot) => Math.max(m, slot.totalSecs), 0),
+      ),
     [summary.hourly],
   );
 
@@ -561,12 +566,15 @@ export function AttentionPanel({
 
       {/* ROW 2: 24h Circadian Rhythm + Activity & Device Breakdown */}
       <div className="anix-usage-bento-top">
-        <section className="anix-usage-surface anix-usage-chart-panel">
-          <div className="anix-usage-panel-head">
-            <div className="anix-usage-panel-title-wrap">
+        <section className="anix-usage-surface anix-usage-chart-panel anix-attn-rhythm-card">
+          <div className="anix-usage-panel-head anix-attn-rhythm-head">
+            <div className="anix-usage-panel-title-wrap anix-attn-rhythm-title-wrap">
               <span className="anix-usage-panel-title">{t('attention.rhythm_title')}</span>
               {hoveredHourSlot && hoveredHourSlot.totalSecs > 0 ? (
-                <span className="anix-usage-panel-hover-inline">
+                <span
+                  className="anix-usage-panel-hover-inline anix-attn-rhythm-sub"
+                  title={`${String(hoveredHourSlot.hour).padStart(2, '0')}:00–${String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 · ${fmtDuration(hoveredHourSlot.totalSecs)} (${fmtDuration(hoveredHourSlot.desktopSecs)} ${t('attention.device_desktop')} · ${fmtDuration(hoveredHourSlot.mobileSecs)} ${t('attention.device_mobile')})`}
+                >
                   {String(hoveredHourSlot.hour).padStart(2, '0')}:00–
                   {String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 ·{' '}
                   {fmtDuration(hoveredHourSlot.totalSecs)} ({fmtDuration(hoveredHourSlot.desktopSecs)}{' '}
@@ -574,64 +582,86 @@ export function AttentionPanel({
                   {t('attention.device_mobile')})
                 </span>
               ) : (
-                <span className="anix-usage-meta-mono">{t('attention.rhythm_sub')}</span>
+                <span className="anix-usage-meta-mono anix-attn-rhythm-sub">
+                  {t('attention.rhythm_sub')}
+                </span>
               )}
             </div>
           </div>
 
           <div
-            className="anix-attn-hourly-plot"
+            className="anix-attn-hourly-chart"
             onMouseLeave={() => setHoveredHour(null)}
             role="img"
-            aria-label="24-hour local attention distribution"
+            aria-label={`24-hour local attention distribution (scale 0 to ${formatHourlyAxisTick(hourScaleMaxSecs)})`}
           >
-            {summary.hourly.map((slot) => {
-              const totalPct =
-                maxHourSecs > 0 && slot.totalSecs > 0
-                  ? Math.max(3, (slot.totalSecs / maxHourSecs) * 100)
-                  : 0;
-              const segs =
-                colorMode === 'device'
-                  ? [
-                      { key: 'desktop', val: slot.desktopSecs, color: DEVICE_COLORS.desktop },
-                      { key: 'mobile', val: slot.mobileSecs, color: DEVICE_COLORS.mobile },
-                    ]
-                  : (['reading', 'composing', 'reviewing', 'browsing'] as const).map((k) => ({
-                      key: k,
-                      val: slot.byKind[k],
-                      color: KIND_COLORS[k],
-                    }));
-              return (
-                <div
-                  key={slot.hour}
-                  className={`anix-attn-hour-col${hoveredHour === slot.hour ? ' is-hovered' : ''}`}
-                  onMouseEnter={() => setHoveredHour(slot.hour)}
-                >
-                  <div className="anix-attn-hour-bar-wrap">
-                    {totalPct > 0 && (
-                      <div className="anix-attn-hour-stack" style={{ height: `${totalPct}%` }}>
-                        {segs
-                          .filter((s) => s.val > 0)
-                          .reverse()
-                          .map((s) => (
-                            <div
-                              key={s.key}
-                              className="anix-usage-bar-seg"
-                              style={{
-                                height: `${(s.val / Math.max(1, slot.totalSecs)) * 100}%`,
-                                background: s.color,
-                              }}
-                            />
-                          ))}
+            <div className="anix-attn-hourly-yaxis" aria-hidden="true">
+              <span>{formatHourlyAxisTick(hourScaleMaxSecs)}</span>
+              <span>{formatHourlyAxisTick(hourScaleMaxSecs / 2)}</span>
+              <span>0</span>
+            </div>
+
+            <div className="anix-attn-hourly-plot-wrap">
+              <div className="anix-attn-hourly-gridlines" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+
+              <div className="anix-attn-hourly-plot">
+                {summary.hourly.map((slot) => {
+                  const totalPct =
+                    hourScaleMaxSecs > 0 && slot.totalSecs > 0
+                      ? Math.min(100, Math.max(2, (slot.totalSecs / hourScaleMaxSecs) * 100))
+                      : 0;
+                  const segs =
+                    colorMode === 'device'
+                      ? [
+                          { key: 'desktop', val: slot.desktopSecs, color: DEVICE_COLORS.desktop },
+                          { key: 'mobile', val: slot.mobileSecs, color: DEVICE_COLORS.mobile },
+                        ]
+                      : (['reading', 'composing', 'reviewing', 'browsing'] as const).map((k) => ({
+                          key: k,
+                          val: slot.byKind[k],
+                          color: KIND_COLORS[k],
+                        }));
+                  const isMajorTick = slot.hour % 6 === 0;
+                  const isMinorTick = !isMajorTick && slot.hour % 3 === 0;
+                  return (
+                    <div
+                      key={slot.hour}
+                      className={`anix-attn-hour-col${hoveredHour === slot.hour ? ' is-hovered' : ''}`}
+                      onMouseEnter={() => setHoveredHour(slot.hour)}
+                    >
+                      <div className="anix-attn-hour-bar-wrap">
+                        {totalPct > 0 && (
+                          <div className="anix-attn-hour-stack" style={{ height: `${totalPct}%` }}>
+                            {segs
+                              .filter((s) => s.val > 0)
+                              .reverse()
+                              .map((s) => (
+                                <div
+                                  key={s.key}
+                                  className="anix-usage-bar-seg"
+                                  style={{
+                                    height: `${(s.val / Math.max(1, slot.totalSecs)) * 100}%`,
+                                    background: s.color,
+                                  }}
+                                />
+                              ))}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                  <span className="anix-attn-hour-lbl">
-                    {slot.hour % 3 === 0 ? String(slot.hour).padStart(2, '0') : ''}
-                  </span>
-                </div>
-              );
-            })}
+                      <span
+                        className={`anix-attn-hour-lbl${isMinorTick ? ' is-minor-tick' : ''}`}
+                      >
+                        {isMajorTick || isMinorTick ? String(slot.hour).padStart(2, '0') : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </section>
 

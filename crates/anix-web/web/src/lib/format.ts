@@ -1,7 +1,7 @@
 import { KNOWN_ACP_PROFILE_IDS } from './acpProfiles';
 
 const LEGACY_PROFILE_TAG_RE = new RegExp(
-  `^\\[(?:${KNOWN_ACP_PROFILE_IDS.join('|')}|sub)\\]\\s*`,
+  `^\\[(?:${KNOWN_ACP_PROFILE_IDS.join('|')}|gemini|sub)\\]\\s*`,
   'i',
 );
 

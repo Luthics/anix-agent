@@ -168,7 +168,7 @@ export function SpawnAgentModal({
                 className="anix-modal-input"
                 list="anix-spawn-presets"
                 value={script}
-                placeholder={backend === 'acp' ? 'claude / codex / agy / gemini / dsh' : 'bash / review'}
+                placeholder={backend === 'acp' ? 'claude / codex / agy / dsh' : 'bash / review'}
                 onChange={(e) => setScript(e.target.value)}
               />
               <datalist id="anix-spawn-presets">
