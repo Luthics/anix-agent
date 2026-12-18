@@ -192,6 +192,7 @@ impl WorkbenchEngine {
             "profile": profile,
             "workspace": snap.workspace_mode.clone().unwrap_or_else(|| "direct".to_owned()),
             "policy": snap.policy.as_str(),
+            "acp_mode": snap.acp_mode,
             "status": status,
             "turns": turns,
             "resumable": true,

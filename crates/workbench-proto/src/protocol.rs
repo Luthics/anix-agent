@@ -631,6 +631,10 @@ pub struct SessionSnapshot {
     pub persisted: bool,
     pub focused_worker: String,
     pub policy: ApprovalPolicy,
+    /// Effective backend-native ACP mode ID (e.g. `bypassPermissions`, `agent-full-access`) when
+    /// running on an ACP backend, distinguishing presets that map to the same logical `policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_mode: Option<String>,
     pub capabilities: BackendCapabilities,
     pub acp_replay_pending: bool,
     #[serde(default)]
@@ -695,6 +699,8 @@ pub struct SessionListItem {
     pub workspace_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<ApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
     /// Original repository root for managed worktree sessions (keeps orphan worktrees grouped under their real project).
@@ -1403,6 +1409,7 @@ mod tests {
             delegated_by: None,
             workspace_mode: None,
             policy: None,
+            acp_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
             workflow_run_id: None,

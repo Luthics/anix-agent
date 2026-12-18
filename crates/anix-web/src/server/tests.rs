@@ -412,6 +412,7 @@ mod light_node_tests {
                     delegated_by: delegated_by.map(str::to_owned),
                     workspace_mode: None,
                     policy: None,
+                    acp_mode: None,
                     worktree_branch: None,
                     worktree_repo_root: None,
                     workflow_run_id: None,

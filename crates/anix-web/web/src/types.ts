@@ -347,6 +347,7 @@ export interface SessionSnapshot {
   persisted: boolean;
   focused_worker: string;
   policy: ApprovalPolicy;
+  acp_mode?: string | null;
   capabilities: BackendCapabilities;
   acp_replay_pending: boolean;
   draft_model?: string;
@@ -385,6 +386,7 @@ export interface SessionListItem {
   delegated_by?: string | null;
   workspace_mode?: string | null;
   policy?: ApprovalPolicy | null;
+  acp_mode?: string | null;
   worktree_branch?: string | null;
   worktree_repo_root?: string | null;
   workflow_run_id?: string | null;

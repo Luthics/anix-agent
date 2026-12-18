@@ -932,19 +932,21 @@ pub(super) async fn api_get_workflow_run(
         });
     }
 
-    let stderr_tail = std::fs::read_to_string(store.stderr_log_path(&run_id))
+    let stderr_tail = std::fs::read(store.stderr_log_path(&run_id))
         .ok()
-        .map(|s| {
+        .map(|bytes| {
             let max_bytes = 32 * 1024;
-            if s.len() > max_bytes {
-                let mut start = s.len() - max_bytes;
-                while !s.is_char_boundary(start) && start < s.len() {
+            let tail = if bytes.len() > max_bytes {
+                let mut start = bytes.len() - max_bytes;
+                let limit = (start + 3).min(bytes.len());
+                while start < limit && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
                     start += 1;
                 }
-                s[start..].to_owned()
+                &bytes[start..]
             } else {
-                s
-            }
+                &bytes[..]
+            };
+            String::from_utf8_lossy(tail).into_owned()
         })
         .unwrap_or_default();
 

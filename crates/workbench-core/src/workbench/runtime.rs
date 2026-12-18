@@ -1327,6 +1327,13 @@ impl SessionRuntime {
             persisted: self.persisted,
             focused_worker: self.focused_worker.clone(),
             policy: self.approvals.policy,
+            acp_mode: self
+                .capabilities
+                .mode
+                .as_ref()
+                .and_then(|m| m.current.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.meta.acp_mode.clone()),
             capabilities: self.capabilities.clone(),
             acp_replay_pending: self.acp_replay_pending,
             draft_model: self.draft_model.clone(),

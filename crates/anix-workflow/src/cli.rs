@@ -709,14 +709,21 @@ fn run_logs(raw_run_id: &str, step_id: Option<&str>) -> ExitCode {
         }
     } else {
         let path = store.stderr_log_path(&run_id);
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                print!("{raw}");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                print!("{}", String::from_utf8_lossy(&bytes));
                 ExitCode::SUCCESS
             }
-            Err(_) => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("(no stderr log for `{run_id}`)");
                 ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!(
+                    "anix-agent wf logs: failed reading {}: {err}",
+                    path.display()
+                );
+                ExitCode::FAILURE
             }
         }
     }

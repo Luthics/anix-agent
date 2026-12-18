@@ -2261,6 +2261,13 @@ impl WorkbenchEngine {
                         delegated_by: sess.meta.delegated_by.clone(),
                         workspace_mode: sess.meta.workspace_mode.clone(),
                         policy: Some(sess.approvals.policy),
+                        acp_mode: sess
+                            .capabilities
+                            .mode
+                            .as_ref()
+                            .and_then(|m| m.current.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| sess.meta.acp_mode.clone()),
                         worktree_branch: sess.meta.worktree_branch.clone(),
                         worktree_repo_root: sess
                             .meta
@@ -2311,6 +2318,7 @@ impl WorkbenchEngine {
                 delegated_by: item.meta.delegated_by,
                 workspace_mode: item.meta.workspace_mode,
                 policy: Some(item.meta.approval_policy),
+                acp_mode: item.meta.acp_mode,
                 worktree_branch: item.meta.worktree_branch,
                 worktree_repo_root: item
                     .meta
