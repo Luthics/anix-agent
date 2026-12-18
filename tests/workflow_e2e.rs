@@ -732,7 +732,7 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                         st.audit_parent_checks.push((no_parent, parent_sid, wf_run));
                         st.audit_prompts
                             .push(body_json["task"].as_str().unwrap_or("").to_owned());
-                        assert_eq!(body_json["policy"].as_str(), Some("plan"));
+                        assert_eq!(body_json["policy"].as_str(), Some("auto"));
 
                         let sid = format!("s-audit-{}", st.audit_creates);
                         if st.audit_creates == 1 {

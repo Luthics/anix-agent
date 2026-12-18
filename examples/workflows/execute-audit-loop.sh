@@ -9,6 +9,7 @@
 #   verify_cmd: "true"
 #   max_rounds: "3"
 #   audit_profile: "agy"
+#   audit_policy: "auto"
 #   executor_wait: "12h"
 #   node: ""
 #   cwd: ""
@@ -35,6 +36,7 @@ TASK="${ANIX_INPUT_TASK:-}"
 VERIFY_CMD="${ANIX_INPUT_VERIFY_CMD:-true}"
 MAX_ROUNDS="${ANIX_INPUT_MAX_ROUNDS:-3}"
 AUDIT_PROFILE="${ANIX_INPUT_AUDIT_PROFILE:-agy}"
+AUDIT_POLICY="${ANIX_INPUT_AUDIT_POLICY:-auto}"
 EXEC_WAIT="${ANIX_INPUT_EXECUTOR_WAIT:-12h}"
 TARGET_NODE="${ANIX_INPUT_NODE:-}"
 WORK_CWD="${ANIX_INPUT_CWD:-$(pwd)}"
@@ -196,12 +198,14 @@ while [ "$ROUND" -le "$MAX_ROUNDS" ]; do
       "$ANIX" session read "$EXEC_SID" --tail 2 --tools-only --json)
   fi
 
-  # 5. Launch a FRESH, ISOLATED, READ-ONLY audit session (`--no-parent` + `--policy plan`).
+  # 5. Launch a FRESH, ISOLATED audit session (`--no-parent`, configurable `--policy`, default `auto`
+  #    with explicit read-only prompt instruction so inspection tools like git/wc/od/sqlite3 can run).
   #    Crucially, the auditor sees ONLY the task requirement, workspace files, deterministic
   #    verification output, and raw tool-call traces — NEVER the executor's assistant narration.
   AUDIT_PROMPT="Independent read-only audit (round $ROUND/$MAX_ROUNDS).
 Inspect the workspace and evidence directly and verify whether the requirement is genuinely satisfied.
 Rules:
+- You may run any read-only command to verify; do NOT modify, fix, or create any files — only report your findings.
 - Cite concrete file paths, verify output, or tool-trace timestamps/exit codes as evidence.
 - Put confirmed defects / unmet requirements in \"failed\".
 - If a check cannot be verified due to environment/permission/observability limits, put it in \"unverifiable\" (NOT \"failed\") so it is escalated to the human reviewer instead of bouncing the executor.
@@ -220,7 +224,7 @@ $EXEC_TOOLS"
       "$ANIX" session --node "$TARGET_NODE" create \
         --no-parent \
         --profile "$AUDIT_PROFILE" \
-        --policy plan \
+        --policy "$AUDIT_POLICY" \
         --cwd "$WORK_CWD" \
         --title "Audit #$ROUND ($ANIX_WF_RUN_ID)" \
         --message-id "$ANIX_WF_RUN_ID:audit:$ROUND" \
@@ -232,7 +236,7 @@ $EXEC_TOOLS"
       "$ANIX" session create \
         --no-parent \
         --profile "$AUDIT_PROFILE" \
-        --policy plan \
+        --policy "$AUDIT_POLICY" \
         --cwd "$WORK_CWD" \
         --title "Audit #$ROUND ($ANIX_WF_RUN_ID)" \
         --message-id "$ANIX_WF_RUN_ID:audit:$ROUND" \
