@@ -2086,18 +2086,26 @@ a:hover {
 /* Lazy-loaded KaTeX Math */
 .dsw-math-block {
   margin: 14px 0;
-  padding: 10px 14px;
+  padding: 12px 14px;
   overflow-x: auto;
+  overflow-y: hidden;
   text-align: center;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-markdown-code-block);
 }
 
+.dsw-math-block .katex-display {
+  margin: 0;
+  overflow: visible;
+}
+
 .dsw-math-inline {
-  display: inline-block;
-  vertical-align: baseline;
-  max-width: 100%;
-  overflow-x: auto;
+  display: inline;
+  overflow: visible;
+}
+
+.dsw-math-inline .katex {
+  font-size: 1.08em;
 }
 
 .dsw-math-fallback {
