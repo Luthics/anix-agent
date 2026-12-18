@@ -604,6 +604,7 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
             exec_last_prompt: String,
             audit_creates: usize,
             audit_repairs: usize,
+            audit_prompts: Vec<String>,
             audit_parent_checks: Vec<(bool, Option<String>, Option<String>)>,
         }
 
@@ -686,10 +687,16 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                                 "pending_approvals": [],
                                 "pending_elicitations": [],
                                 "timeline": {
-                                    "total_items": 2,
+                                    "total_items": 3,
                                     "items": [
-                                        { "kind": "user_message", "text": st.exec_last_prompt },
-                                        { "kind": "assistant_message", "text": format!("executor-reply-round-{}", st.exec_dispatches) }
+                                        { "seq": 1, "id": "u1", "ts": "2026-12-19T00:00:01Z", "kind": "user_message", "text": st.exec_last_prompt },
+                                        {
+                                            "seq": 2, "id": "t1", "ts": "2026-12-19T00:00:02Z",
+                                            "kind": "tool_call", "tool_call_id": "tc-exec-1", "worker_id": "main",
+                                            "name": "run_command", "cmd": "sleep 20 && touch marker.ok",
+                                            "exit_code": 0, "duration_ms": 20010, "running": false
+                                        },
+                                        { "seq": 3, "id": "a1", "ts": "2026-12-19T00:00:22Z", "kind": "assistant_message", "text": format!("executor-reply-round-{}", st.exec_dispatches) }
                                     ]
                                 }
                             }),
@@ -723,6 +730,8 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                         let parent_sid = body_json["parent_session_id"].as_str().map(str::to_owned);
                         let wf_run = body_json["workflow_run_id"].as_str().map(str::to_owned);
                         st.audit_parent_checks.push((no_parent, parent_sid, wf_run));
+                        st.audit_prompts
+                            .push(body_json["task"].as_str().unwrap_or("").to_owned());
                         assert_eq!(body_json["policy"].as_str(), Some("plan"));
 
                         let sid = format!("s-audit-{}", st.audit_creates);
@@ -745,7 +754,7 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                                     "ok": true,
                                     "id": sid,
                                     "status": "idle",
-                                    "final_text": r#"{"pass":true,"summary":"marker.ok verified","failed":[]}"#
+                                    "final_text": r#"{"pass":true,"summary":"marker.ok verified","failed":[],"unverifiable":[]}"#
                                 }),
                             )
                         }
@@ -759,7 +768,7 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                             serde_json::json!({
                                 "ok": true,
                                 "status": "idle",
-                                "final_text": r#"{"pass":false,"summary":"marker missing","failed":[{"item":"marker.ok","evidence":"file does not exist"}]}"#
+                                "final_text": r#"{"pass":false,"summary":"marker missing","failed":[{"item":"marker.ok","evidence":"file does not exist"}],"unverifiable":[]}"#
                             }),
                         )
                     }
@@ -868,6 +877,14 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
         );
         let j3: serde_json::Value = serde_json::from_slice(&r3.stdout).unwrap();
         assert_eq!(j3["waiting_ask"]["step_id"], "final-review#1");
+        assert!(
+            j3["waiting_ask"]["prompt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Completed 2 round(s)"),
+            "round count must not overshoot: {}",
+            j3["waiting_ask"]["prompt"]
+        );
 
         // Step 4: Human clicks Accept -> workflow completes!
         let r4 = Command::new(&agent)
@@ -907,9 +924,19 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
                 assert_eq!(*parent_sid, None, "audit session must have no parent");
                 assert_eq!(wf_run.as_deref(), Some(run_id.as_str()));
             }
+            for prompt in &st.audit_prompts {
+                assert!(
+                    prompt.contains("sleep 20 && touch marker.ok"),
+                    "auditor must receive objective executor tool trace"
+                );
+                assert!(
+                    !prompt.contains("executor-reply-round-"),
+                    "auditor must NEVER receive executor assistant narration"
+                );
+            }
         }
 
-        // Also verify `session read --last-assistant` returns only clean final assistant reply text.
+        // Verify `session read --last-assistant` and `--tools-only --json`.
         let read_out = Command::new(&agent)
             .args(["session", "read", "s-exec-1", "--last-assistant"])
             .env("ANIX_AGENT_SOCKET", &host_sock)
@@ -923,6 +950,35 @@ echo "wait_rc=$rc" > "{work}/timeout_rc.txt"
         assert_eq!(
             String::from_utf8_lossy(&read_out.stdout).trim(),
             "executor-reply-round-2"
+        );
+
+        let tools_out = Command::new(&agent)
+            .args(["session", "read", "s-exec-1", "--tools-only", "--json"])
+            .env("ANIX_AGENT_SOCKET", &host_sock)
+            .output()
+            .unwrap();
+        assert!(
+            tools_out.status.success(),
+            "session read --tools-only --json failed: {}",
+            String::from_utf8_lossy(&tools_out.stderr)
+        );
+        let tools_json: serde_json::Value = serde_json::from_slice(&tools_out.stdout).unwrap();
+        assert_eq!(tools_json["session_id"], "s-exec-1");
+        assert_eq!(tools_json["tools"][0]["cmd"], "sleep 20 && touch marker.ok");
+        assert_eq!(tools_json["tools"][0]["exit_code"], 0);
+        assert!(!String::from_utf8_lossy(&tools_out.stdout).contains("executor-reply-round-"));
+
+        // Verify `wf status` prints compact single-line steps (no raw multiline prompt dump).
+        let st_out = Command::new(&agent)
+            .args(["wf", "status", &run_id])
+            .env("ANIX_WF_HOME", &wf_home)
+            .output()
+            .unwrap();
+        assert!(st_out.status.success());
+        let st_text = String::from_utf8_lossy(&st_out.stdout);
+        assert!(
+            !st_text.contains("Objective executor tool trace"),
+            "wf status must truncate multiline prompt argv: {st_text}"
         );
 
         stop.store(true, Ordering::Release);

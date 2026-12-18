@@ -428,7 +428,10 @@ pub enum SessionAction {
         /// Print only the untruncated plain text of the last assistant reply (exits 1 if none).
         #[arg(long = "last-assistant")]
         last_assistant: bool,
-        /// Output raw JSON snapshot.
+        /// Output only objective `tool_call` records (name, cmd, exit_code, timestamps), stripping all assistant narration and reasoning.
+        #[arg(long = "tools-only")]
+        tools_only: bool,
+        /// Output raw JSON snapshot (or filtered JSON when combined with `--last-assistant` / `--tools-only`).
         #[arg(long = "json")]
         json: bool,
     },
@@ -586,8 +589,9 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             id,
             tail,
             last_assistant,
+            tools_only,
             json,
-        } => run_session_read(&web_sock, node, &id, tail, last_assistant, json),
+        } => run_session_read(&web_sock, node, &id, tail, last_assistant, tools_only, json),
         SessionAction::Send {
             id,
             notify,
@@ -830,14 +834,59 @@ fn extract_last_assistant_text(snap: &serde_json::Value) -> Option<&str> {
     })
 }
 
+fn extract_tools_only_records(snap: &serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(items) = snap
+        .get("timeline")
+        .and_then(|t| t.get("items"))
+        .and_then(|a| a.as_array())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item.get("kind").and_then(|v| v.as_str()) == Some("tool_call"))
+        .map(|item| {
+            let mut obj = serde_json::Map::new();
+            for key in [
+                "seq",
+                "id",
+                "ts",
+                "tool_call_id",
+                "worker_id",
+                "name",
+                "cmd",
+                "exit_code",
+                "duration_ms",
+                "running",
+                "waiting",
+                "output",
+            ] {
+                if let Some(val) = item.get(key)
+                    && !val.is_null()
+                {
+                    obj.insert(key.to_owned(), val.clone());
+                }
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect()
+}
+
 fn run_session_read(
     web_sock: &Path,
     node: Option<&str>,
     raw_id: &str,
     tail: usize,
     last_assistant: bool,
+    tools_only: bool,
     as_json: bool,
 ) -> ExitCode {
+    if last_assistant && tools_only {
+        eprintln!(
+            "anix-agent session read: `--last-assistant` and `--tools-only` cannot be combined"
+        );
+        return ExitCode::from(2);
+    }
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
         Ok(id) => id,
         Err(err) => {
@@ -853,7 +902,7 @@ fn run_session_read(
     };
     match local_web_ipc_json(web_sock, "GET", &path, None) {
         Ok((200, body)) => {
-            if as_json && !last_assistant {
+            if as_json && !last_assistant && !tools_only {
                 println!("{body}");
                 return ExitCode::SUCCESS;
             }
@@ -861,6 +910,38 @@ fn run_session_read(
                 eprintln!("anix-agent session read: invalid JSON");
                 return ExitCode::FAILURE;
             };
+            if tools_only {
+                let tools = extract_tools_only_records(&snap);
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "session_id": sid,
+                            "tools": tools,
+                        })
+                    );
+                } else {
+                    for t in &tools {
+                        let ts = t.get("ts").and_then(|v| v.as_str()).unwrap_or("-");
+                        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let cmd = t.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                        let exit_str = if t.get("running").and_then(|v| v.as_bool()) == Some(true) {
+                            "running".to_owned()
+                        } else if let Some(c) = t.get("exit_code").and_then(|v| v.as_i64()) {
+                            format!("exit={c}")
+                        } else {
+                            "exit=?".to_owned()
+                        };
+                        let dur = t
+                            .get("duration_ms")
+                            .and_then(|v| v.as_u64())
+                            .map(|ms| format!(" ({ms}ms)"))
+                            .unwrap_or_default();
+                        println!("[{ts}] {name} {exit_str}{dur}  {}", cmd.trim());
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             if last_assistant {
                 let Some(text) = extract_last_assistant_text(&snap) else {
                     eprintln!(
@@ -3123,6 +3204,36 @@ mod web_auth_tests {
             "timeline": { "items": [{ "kind": "user_message", "text": "hi" }] }
         });
         assert_eq!(extract_last_assistant_text(&empty_snap), None);
+    }
+
+    #[test]
+    fn extract_tools_only_records_strips_assistant_and_reasoning() {
+        let snap = serde_json::json!({
+            "session_id": "s-exec",
+            "timeline": {
+                "items": [
+                    { "seq": 1, "id": "i1", "ts": "2026-12-19T00:00:01Z", "kind": "user_message", "text": "task" },
+                    { "seq": 2, "id": "i2", "ts": "2026-12-19T00:00:02Z", "kind": "reasoning", "text": "secret thought" },
+                    {
+                        "seq": 3, "id": "i3", "ts": "2026-12-19T00:00:03Z",
+                        "kind": "tool_call", "tool_call_id": "tc-1", "worker_id": "main",
+                        "name": "run_command", "cmd": "sleep 20 && printf hi > hello.txt",
+                        "exit_code": 0, "duration_ms": 20015, "running": false
+                    },
+                    { "seq": 4, "id": "i4", "ts": "2026-12-19T00:00:24Z", "kind": "assistant_message", "text": "I did everything perfectly!" }
+                ]
+            }
+        });
+        let tools = extract_tools_only_records(&snap);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "run_command");
+        assert_eq!(tools[0]["cmd"], "sleep 20 && printf hi > hello.txt");
+        assert_eq!(tools[0]["exit_code"], 0);
+        assert_eq!(tools[0]["duration_ms"], 20015);
+        assert_eq!(tools[0]["ts"], "2026-12-19T00:00:03Z");
+        let dumped = serde_json::to_string(&tools).unwrap();
+        assert!(!dumped.contains("secret thought"));
+        assert!(!dumped.contains("I did everything perfectly"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # --- anix-workflow ---
 # name: execute-audit-loop
-# description: Deterministic supervisor workflow: milestone gate -> executor dispatch -> durable session wait -> verification -> isolated read-only audit -> bounded rework loop -> human sign-off
+# description: Deterministic supervisor workflow: milestone gate -> executor dispatch -> durable session wait -> verification -> isolated read-only audit (with objective tool trace & unverifiable triage) -> bounded rework loop -> human sign-off
 # on_interrupt: fail
 # inputs:
 #   executor_session: ""
@@ -54,11 +54,13 @@ if [ "${ANIX_WF_SUSPEND_ASKS:-0}" = "1" ]; then
 fi
 
 # Persist audit JSON schema inside the run's durable artifacts dir so replays see identical paths.
+# Distinguishes confirmed defects (`failed`) from infrastructure/observability gaps (`unverifiable`)
+# so the executor is never bounced on items it cannot fix.
 SCHEMA_FILE="$ANIX_WF_DIR/audit-schema.json"
 cat > "$SCHEMA_FILE" <<'EOF'
 {
   "type": "object",
-  "required": ["pass", "summary", "failed"],
+  "required": ["pass", "summary", "failed", "unverifiable"],
   "properties": {
     "pass": { "type": "boolean" },
     "summary": { "type": "string" },
@@ -70,6 +72,17 @@ cat > "$SCHEMA_FILE" <<'EOF'
         "properties": {
           "item": { "type": "string" },
           "evidence": { "type": "string" }
+        }
+      }
+    },
+    "unverifiable": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["item", "reason"],
+        "properties": {
+          "item": { "type": "string" },
+          "reason": { "type": "string" }
         }
       }
     }
@@ -86,15 +99,28 @@ if [ "$APPROVAL" != "allow" ]; then
   exit 1
 fi
 
-# Helper: extract JSON boolean `pass` ("true"/"false") and human-readable summary/failures
-# without assuming jq is installed (uses python3 when available, with pure-POSIX fallback).
-parse_audit_pass() {
+# Helpers: parse structured audit JSON without assuming jq is installed.
+parse_audit_verdict() {
   if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$1" | python3 -c 'import sys, json; d = json.load(sys.stdin); print("true" if d.get("pass") is True else "false")'
+    printf '%s' "$1" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+failed = d.get("failed") or []
+unver = d.get("unverifiable") or []
+passed = (d.get("pass") is True) and len(failed) == 0 and len(unver) == 0
+if len(failed) > 0:
+    print("fail")
+elif len(unver) > 0:
+    print("unverifiable")
+elif passed:
+    print("pass")
+else:
+    print("fail")
+'
   else
     case "$1" in
-      *'"pass":true'*|*'"pass": true'*) echo "true" ;;
-      *) echo "false" ;;
+      *'"pass":true'*|*'"pass": true'*) echo "pass" ;;
+      *) echo "fail" ;;
     esac
   fi
 }
@@ -105,10 +131,16 @@ parse_audit_report() {
 import sys, json
 d = json.load(sys.stdin)
 print(d.get("summary", ""))
-for f in d.get("failed", []):
-    item = f.get("item", "?")
-    ev = f.get("evidence", "")
-    print("- " + str(item) + ": " + str(ev))
+failed = d.get("failed") or []
+unver = d.get("unverifiable") or []
+if failed:
+    print("Failed:")
+    for f in failed:
+        print("- " + str(f.get("item", "?")) + ": " + str(f.get("evidence", "")))
+if unver:
+    print("Unverifiable (needs human check):")
+    for u in unver:
+        print("- " + str(u.get("item", "?")) + ": " + str(u.get("reason", "")))
 '
   else
     printf '%s\n' "$1"
@@ -117,11 +149,15 @@ for f in d.get("failed", []):
 
 CURRENT_PROMPT="$TASK"
 ROUND=1
+ROUNDS_RUN=0
 PASSED=0
 VERIFY_OK=0
+AUDIT_VERDICT="unrun"
 LAST_AUDIT_REPORT="(not run)"
 
 while [ "$ROUND" -le "$MAX_ROUNDS" ]; do
+  ROUNDS_RUN="$ROUND"
+
   # 2. Dispatch work to executor session (idempotent message-id prevents duplicate sends on replay).
   if [ -n "$TARGET_NODE" ]; then
     "$ANIX" wf step dispatch -- \
@@ -150,18 +186,34 @@ while [ "$ROUND" -le "$MAX_ROUNDS" ]; do
     VERIFY_OK=0
   fi
 
+  # 4b. Collect objective executor tool trace (commands, exit codes, timestamps ONLY —
+  #     all assistant narration & reasoning stripped) so process claims can be audited cleanly.
+  if [ -n "$TARGET_NODE" ]; then
+    EXEC_TOOLS=$("$ANIX" wf step exec-tools -- \
+      "$ANIX" session --node "$TARGET_NODE" read "$EXEC_SID" --tail 2 --tools-only --json)
+  else
+    EXEC_TOOLS=$("$ANIX" wf step exec-tools -- \
+      "$ANIX" session read "$EXEC_SID" --tail 2 --tools-only --json)
+  fi
+
   # 5. Launch a FRESH, ISOLATED, READ-ONLY audit session (`--no-parent` + `--policy plan`).
-  #    Crucially, the auditor sees ONLY the task requirement, workspace files, and deterministic
-  #    verification output — NEVER the executor session's conversation or narrative.
+  #    Crucially, the auditor sees ONLY the task requirement, workspace files, deterministic
+  #    verification output, and raw tool-call traces — NEVER the executor's assistant narration.
   AUDIT_PROMPT="Independent read-only audit (round $ROUND/$MAX_ROUNDS).
-Inspect the workspace directly and verify whether the requirement is genuinely satisfied.
-Do NOT trust prior narratives; cite concrete file paths or command outputs as evidence.
+Inspect the workspace and evidence directly and verify whether the requirement is genuinely satisfied.
+Rules:
+- Cite concrete file paths, verify output, or tool-trace timestamps/exit codes as evidence.
+- Put confirmed defects / unmet requirements in \"failed\".
+- If a check cannot be verified due to environment/permission/observability limits, put it in \"unverifiable\" (NOT \"failed\") so it is escalated to the human reviewer instead of bouncing the executor.
 
 Requirement:
 $TASK
 
 Deterministic verify_cmd ($VERIFY_CMD) passed=$VERIFY_OK output:
-$VERIFY_OUT"
+$VERIFY_OUT
+
+Objective executor tool trace (assistant narration stripped):
+$EXEC_TOOLS"
 
   if [ -n "$TARGET_NODE" ]; then
     AUDIT_JSON=$("$ANIX" wf step audit -- \
@@ -189,17 +241,23 @@ $VERIFY_OUT"
         "$AUDIT_PROMPT")
   fi
 
-  AUDIT_PASS=$(parse_audit_pass "$AUDIT_JSON")
+  AUDIT_VERDICT=$(parse_audit_verdict "$AUDIT_JSON")
   LAST_AUDIT_REPORT=$(parse_audit_report "$AUDIT_JSON")
 
-  if [ "$VERIFY_OK" = "1" ] && [ "$AUDIT_PASS" = "true" ]; then
+  if [ "$VERIFY_OK" = "1" ] && [ "$AUDIT_VERDICT" = "pass" ]; then
     PASSED=1
     break
   fi
 
+  # Do NOT bounce the executor when deterministic verification passed and the auditor found
+  # zero concrete defects (only unverifiable items needing human triage).
+  if [ "$VERIFY_OK" = "1" ] && [ "$AUDIT_VERDICT" = "unverifiable" ]; then
+    break
+  fi
+
   # 6. Feed ONLY the failed deterministic checks & audit evidence back to the executor.
-  CURRENT_PROMPT="Verification/audit round $ROUND failed (verify_ok=$VERIFY_OK, audit_pass=$AUDIT_PASS).
-Fix the following items and do not claim completion until every check passes:
+  CURRENT_PROMPT="Verification/audit round $ROUND failed (verify_ok=$VERIFY_OK, verdict=$AUDIT_VERDICT).
+Fix the following confirmed failures and do not claim completion until every check passes:
 
 $LAST_AUDIT_REPORT
 
@@ -212,14 +270,14 @@ done
 # 7. Final human sign-off with a single-page summary of verification & audit evidence.
 # shellcheck disable=SC2086
 DECISION=$("$ANIX" wf ask final-review --choices Accept,Rework,Abort $ASK_FLAGS \
-  "Completed $ROUND round(s) (passed=$PASSED, verify_ok=$VERIFY_OK). Audit summary: $LAST_AUDIT_REPORT")
+  "Completed $ROUNDS_RUN round(s) (passed=$PASSED, verify_ok=$VERIFY_OK, verdict=$AUDIT_VERDICT). Audit summary: $LAST_AUDIT_REPORT")
 
 case "$DECISION" in
   Accept)
-    "$ANIX" wf stop "accepted after round $ROUND"
+    "$ANIX" wf stop "accepted after round $ROUNDS_RUN"
     ;;
   Rework)
-    "$ANIX" wf stop --fail "human requested rework after round $ROUND"
+    "$ANIX" wf stop --fail "human requested rework after round $ROUNDS_RUN"
     exit 1
     ;;
   *)

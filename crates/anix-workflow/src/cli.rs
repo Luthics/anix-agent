@@ -603,8 +603,11 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
         for sid in &index.step_order {
             if let Some(s) = index.finished_steps.get(sid) {
                 println!(
-                    "    [✓] {:<20} exit={} ({}ms)  {:?}",
-                    s.step_id, s.exit_code, s.duration_ms, s.argv
+                    "    [✓] {:<20} exit={} ({}ms)  {}",
+                    s.step_id,
+                    s.exit_code,
+                    s.duration_ms,
+                    format_argv_compact(&s.argv)
                 );
             } else if let Some(a) = index.resolved_asks.get(sid) {
                 println!("    [?] {:<20} answer={}", a.step_id, a.answer);
@@ -623,11 +626,51 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
         }
     }
     if !index.incomplete_steps.is_empty() {
+        let is_running = meta.status == crate::store::RunStatus::Running;
+        let glyph = if is_running { "…" } else { "~" };
+        let label = if is_running { "running" } else { "interrupted" };
         for (sid, argv) in &index.incomplete_steps {
-            println!("    [~] {:<20} interrupted  {:?}", sid, argv);
+            println!(
+                "    [{glyph}] {:<20} {label:<11}  {}",
+                sid,
+                format_argv_compact(argv)
+            );
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Render an argv list on a single readable line for `wf status`, truncating multiline or long
+/// arguments (e.g. full agent prompts) to a first-line preview plus byte length.
+fn format_argv_compact(argv: &[String]) -> String {
+    const MAX_ARG_CHARS: usize = 64;
+    const MAX_TOTAL_CHARS: usize = 220;
+
+    let parts: Vec<String> = argv
+        .iter()
+        .map(|arg| {
+            let has_newline = arg.contains('\n') || arg.contains('\r');
+            let first_line = arg.lines().next().unwrap_or("").trim();
+            let char_count = first_line.chars().count();
+            if has_newline || char_count > MAX_ARG_CHARS {
+                let preview: String = first_line.chars().take(MAX_ARG_CHARS).collect();
+                format!("\"{preview}…\" ({}B)", arg.len())
+            } else if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+                format!("{arg:?}")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+
+    let joined = parts.join(" ");
+    let total_chars = joined.chars().count();
+    if total_chars > MAX_TOTAL_CHARS {
+        let clipped: String = joined.chars().take(MAX_TOTAL_CHARS).collect();
+        format!("{clipped}… (+{} chars)", total_chars - MAX_TOTAL_CHARS)
+    } else {
+        joined
+    }
 }
 
 fn run_logs(raw_run_id: &str, step_id: Option<&str>) -> ExitCode {
@@ -1017,4 +1060,30 @@ fn run_triggers(as_json: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_argv_compact;
+
+    #[test]
+    fn format_argv_compact_truncates_multiline_prompts_to_single_line() {
+        let big_prompt =
+            "Independent read-only audit (round 1/3).\nLine 2 with lots of details\nLine 3";
+        let argv = vec![
+            "anix-agent".to_owned(),
+            "session".to_owned(),
+            "create".to_owned(),
+            "--policy".to_owned(),
+            "plan".to_owned(),
+            big_prompt.to_owned(),
+        ];
+        let rendered = format_argv_compact(&argv);
+        assert!(
+            !rendered.contains('\n'),
+            "must stay single-line: {rendered}"
+        );
+        assert!(rendered.contains("Independent read-only audit (round 1/3)."));
+        assert!(rendered.contains(&format!("({}B)", big_prompt.len())));
+    }
 }
