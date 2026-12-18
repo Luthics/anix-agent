@@ -341,7 +341,7 @@ export function useWorkbench(
   }, []);
 
   const markRead = useCallback(
-    (sessionId: string) => {
+    async (sessionId: string): Promise<void> => {
       if (!sessionId) return;
       const cacheKey = activeNodeId ?? '__local__';
       setSessions((prev) => {
@@ -351,9 +351,11 @@ export function useWorkbench(
         sessionsCacheRef.current.set(cacheKey, next);
         return next;
       });
-      void markSessionRead(sessionId, activeNodeId).catch(() => {
+      try {
+        await markSessionRead(sessionId, activeNodeId);
+      } catch {
         // ignore transient errors; backend state remains authoritative on next refresh
-      });
+      }
     },
     [activeNodeId],
   );

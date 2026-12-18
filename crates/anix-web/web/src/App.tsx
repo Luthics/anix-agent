@@ -26,6 +26,7 @@ import {
   detachSession,
   fetchHiveNotifications,
   fetchWalTree,
+  markSessionRead,
   markSessionUnread,
   testNodeProviders,
   type NotificationRecordDto,
@@ -299,6 +300,45 @@ export function App() {
       }
     },
     [activeNodeId, markUnread, refreshAgents, pushToast],
+  );
+
+  const handleMarkReadClusterSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      const key = `${hostNodeId ?? '__local__'}:${sessionId}`;
+      manuallyUnreadKeysRef.current.delete(key);
+      if (hostNodeId === activeNodeId) {
+        void markRead(sessionId).then(() => {
+          void refreshAgents();
+        });
+      } else {
+        void markSessionRead(sessionId, hostNodeId)
+          .then(() => {
+            void refreshAgents();
+          })
+          .catch((e: Error) => pushToast(e.message, 'error'));
+      }
+    },
+    [activeNodeId, markRead, refreshAgents, pushToast],
+  );
+
+  const handleMarkAllReadClusterSessions = useCallback(
+    (targets: Array<{ hostNodeId: string | null; sessionId: string }>) => {
+      if (targets.length === 0) return;
+      for (const item of targets) {
+        manuallyUnreadKeysRef.current.delete(`${item.hostNodeId ?? '__local__'}:${item.sessionId}`);
+      }
+      void Promise.allSettled(
+        targets.map((item) =>
+          item.hostNodeId === activeNodeId
+            ? markRead(item.sessionId)
+            : markSessionRead(item.sessionId, item.hostNodeId),
+        ),
+      ).then(() => {
+        void refreshAgents();
+        pushToast(`Marked ${targets.length} session(s) as read`, 'success');
+      });
+    },
+    [activeNodeId, markRead, refreshAgents, pushToast],
   );
 
   const triggerComposerInsert = useCallback((text: string, mode: 'quote' | 'replace') => {
@@ -1360,6 +1400,8 @@ export function App() {
         }}
         onDeleteClusterSession={handleDeleteClusterSession}
         onDetachClusterSession={handleDetachClusterSession}
+        onMarkReadClusterSession={handleMarkReadClusterSession}
+        onMarkAllReadClusterSessions={handleMarkAllReadClusterSessions}
         onMarkUnreadClusterSession={handleMarkUnreadClusterSession}
         onToast={pushToast}
         themePref={themePref}

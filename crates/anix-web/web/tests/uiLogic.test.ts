@@ -8,7 +8,13 @@ import {
 } from '../src/components/HiveCanvas';
 import { summarizePlanSteps } from '../src/components/PlanChecklist';
 import { computeStreaks, niceAxisCeiling } from '../src/components/UsageDashboard';
-import { isSessionPriority, sessionPriorityRank } from '../src/hooks/useClusterSessions';
+import {
+  type ClusterSessionEntry,
+  isAutomatedSubsession,
+  isSessionPriority,
+  partitionPriorityFeed,
+  sessionPriorityRank,
+} from '../src/hooks/useClusterSessions';
 import {
   DEFAULT_DISPLAY_PREFS,
   hiveWindowShortLabel,
@@ -58,6 +64,88 @@ describe('useClusterSessions priority ordering', () => {
     expect(sessionPriorityRank(elicitation)).toBeGreaterThan(sessionPriorityRank(unread));
     expect(sessionPriorityRank(unread)).toBeGreaterThan(sessionPriorityRank(busy));
     expect(sessionPriorityRank(busy)).toBeGreaterThan(sessionPriorityRank(idle));
+  });
+
+  test('partitionPriorityFeed filters automated subsessions by default while keeping approvals, pinned, and sticky active items', () => {
+    const mk = (id: string, overrides: Partial<SessionListItem> = {}): ClusterSessionEntry => ({
+      hostNodeId: null,
+      nodeId: 'local',
+      isLocal: true,
+      session: sess({ id, ...overrides }),
+    });
+
+    const entries = [
+      mk('s-human-unread', { has_unread: true, updated_at: '2026-12-18T10:00:00Z' }),
+      mk('s-sticky-read', { has_unread: false, updated_at: '2026-12-18T09:50:00Z' }),
+      mk('s-pinned-idle', { updated_at: '2026-12-18T09:00:00Z' }),
+      mk('s-human-running', { is_busy: true, updated_at: '2026-12-18T10:05:00Z' }),
+      mk('s-sub-unread', {
+        parent_session_id: 's-pinned-idle',
+        delegated_by: 'mcp:anix',
+        has_unread: true,
+        updated_at: '2026-12-18T10:10:00Z',
+      }),
+      mk('s-sub-running', {
+        delegated_by: 'cli:session',
+        is_busy: true,
+        updated_at: '2026-12-18T10:12:00Z',
+      }),
+      mk('s-sub-approval', {
+        parent_session_id: 's-pinned-idle',
+        has_pending_approval: true,
+        updated_at: '2026-12-18T10:15:00Z',
+      }),
+    ];
+
+    expect(isAutomatedSubsession(entries[4].session)).toBe(true);
+    expect(isAutomatedSubsession(entries[0].session)).toBe(false);
+
+    const hidden = partitionPriorityFeed({
+      entries,
+      pinnedSessionSet: new Set(['local:s-pinned-idle']),
+      showAutomated: false,
+      activeCompositeId: 'local:s-sticky-read',
+      stickyAttentionKey: 'local:s-sticky-read',
+      stableOrder: new Map(),
+      timeBucketLabel: () => 'Today',
+    });
+
+    // Approval subagent ALWAYS surfaces; unread/running subs are hidden; sticky read stays put.
+    expect(hidden.attentionEntries.map((e) => e.session.id)).toEqual([
+      's-sub-approval',
+      's-human-unread',
+      's-sticky-read',
+    ]);
+    expect(hidden.pinnedEntries.map((e) => e.session.id)).toEqual(['s-pinned-idle']);
+    expect(hidden.runningEntries.map((e) => e.session.id)).toEqual(['s-human-running']);
+    expect(hidden.hiddenAutomatedCount).toBe(2);
+    expect(hidden.hiddenAutomatedRunningCount).toBe(1);
+    expect(hidden.hiddenAutomatedUnreadCount).toBe(1);
+    // Mark-all-read covers both visible and stale automated unread dots.
+    expect(hidden.clearableUnreadEntries.map((e) => e.session.id)).toEqual([
+      's-human-unread',
+      's-sub-unread',
+    ]);
+
+    const shown = partitionPriorityFeed({
+      entries,
+      pinnedSessionSet: new Set(['local:s-pinned-idle']),
+      showAutomated: true,
+      activeCompositeId: null,
+      stickyAttentionKey: null,
+      stableOrder: new Map(),
+      timeBucketLabel: () => 'Today',
+    });
+    expect(shown.hiddenAutomatedCount).toBe(0);
+    expect(shown.attentionEntries.map((e) => e.session.id)).toEqual([
+      's-sub-approval',
+      's-sub-unread',
+      's-human-unread',
+    ]);
+    expect(shown.runningEntries.map((e) => e.session.id)).toEqual([
+      's-sub-running',
+      's-human-running',
+    ]);
   });
 });
 

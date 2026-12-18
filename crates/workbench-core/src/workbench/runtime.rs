@@ -855,6 +855,9 @@ pub struct SessionRuntime {
     pub seeded_acp_turns: u64,
     pub seeded_acp_context: Option<ContextWatermark>,
     pub last_accessed_at: Instant,
+    /// True when the active/next turn was submitted by a human (`PromptOrigin::Human`),
+    /// allowing even delegated/automated sessions to raise an unread indicator for that reply.
+    pub last_prompt_was_human: bool,
     meta_dirty: bool,
     last_activity_touch: Option<Instant>,
     last_activity_persist: Option<Instant>,
@@ -918,6 +921,7 @@ impl SessionRuntime {
             seeded_acp_turns: 0,
             seeded_acp_context: None,
             last_accessed_at: Instant::now(),
+            last_prompt_was_human: false,
             meta_dirty: false,
             last_activity_touch: None,
             last_activity_persist: None,
@@ -2312,7 +2316,11 @@ impl SessionRuntime {
                     let produced_reply = turns > 0 || !reply_preview.is_empty();
                     if produced_reply {
                         self.meta.reply_seq = self.meta.reply_seq.saturating_add(1);
+                        if self.meta.is_automated_subsession() && !self.last_prompt_was_human {
+                            self.meta.read_seq = self.meta.reply_seq;
+                        }
                     }
+                    self.last_prompt_was_human = false;
                     if !was_compact_cycle
                         && !matches!(exit_code, 130 | -2)
                         && (produced_reply || exit_code != 0)
@@ -2977,6 +2985,62 @@ mod tests {
         // Marking read catches `read_seq` up to `reply_seq` with O(1) fixed storage.
         sess.meta.read_seq = sess.meta.reply_seq;
         assert!(!sess.meta.has_unread());
+
+        // Automated subagent / workflow sessions suppress unread white dots for non-human turns
+        // while still incrementing `reply_seq` for parent pull-watchers and `wf wait --session`.
+        let mut sub = make_test_session(None);
+        sub.meta.parent_session_id = Some("s-parent".into());
+        sub.meta.delegated_by = Some("mcp:anix".into());
+        assert!(sub.meta.is_automated_subsession());
+
+        sub.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 1,
+                    source: "agent".into(),
+                    reason: "end_turn".into(),
+                    exit_code: 0,
+                    turns: 1,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        assert_eq!(sub.meta.reply_seq, 1);
+        assert_eq!(sub.meta.read_seq, 1);
+        assert!(!sub.meta.has_unread());
+
+        // A human-initiated turn in the same session DOES raise an unread dot, then resets.
+        sub.last_prompt_was_human = true;
+        sub.apply_worker_event(
+            WorkerMessage {
+                instance_id: 1,
+                event: WorkerEvent::CycleEnd {
+                    worker_id: "main".into(),
+                    cycle_id: 2,
+                    source: "user".into(),
+                    reason: "end_turn".into(),
+                    exit_code: 0,
+                    turns: 1,
+                    cycle_usage: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    leaf_id: None,
+                },
+            },
+            Instant::now(),
+        );
+        assert_eq!(sub.meta.reply_seq, 2);
+        assert_eq!(sub.meta.read_seq, 1);
+        assert!(sub.meta.has_unread());
+        assert!(!sub.last_prompt_was_human);
 
         // Markdown reply text is compressed into a clean, bounded `last_preview` with links/tables cleaned.
         let preview = crate::session::summarize_reply_preview(

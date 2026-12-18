@@ -1,4 +1,4 @@
-import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
+import { type ClusterSessionEntry, isAutomatedSubsession } from '../hooks/useClusterSessions';
 import type { WalTreeNodeDto } from '../types';
 
 /** Format a user-highlighted snippet from the timeline as a Markdown blockquote for the composer. */
@@ -119,7 +119,14 @@ export function detectDesktopNotificationTriggers(
       triggers.push({ kind: 'approval', key, entry });
     } else if (!prev.elicitation && cur.elicitation) {
       triggers.push({ kind: 'elicitation', key, entry });
-    } else if (prev.busy && !cur.busy && cur.unread && !cur.approval && !cur.elicitation) {
+    } else if (
+      prev.busy &&
+      !cur.busy &&
+      cur.unread &&
+      !cur.approval &&
+      !cur.elicitation &&
+      !isAutomatedSubsession(s)
+    ) {
       triggers.push({ kind: 'reply', key, entry });
     }
   }

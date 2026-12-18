@@ -1,6 +1,9 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Bot,
+  Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -32,8 +35,10 @@ import {
 } from 'lucide-react';
 import {
   type ClusterSessionEntry,
-  isSessionPriority,
+  isAutomatedSubsession,
+  isSessionNeedsAttention,
   parseIsoMs,
+  partitionPriorityFeed,
   sessionPriorityRank,
 } from '../hooks/useClusterSessions';
 import type { DisplayPrefs } from '../hooks/useDisplayPrefs';
@@ -88,6 +93,10 @@ interface SidebarProps {
   onOpenNewModal: (cwd?: string, hostNodeId?: string | null) => void;
   onDeleteClusterSession: (hostNodeId: string | null, sessionId: string) => void;
   onDetachClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
+  onMarkReadClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
+  onMarkAllReadClusterSessions?: (
+    targets: Array<{ hostNodeId: string | null; sessionId: string }>,
+  ) => void;
   onMarkUnreadClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
@@ -100,6 +109,7 @@ interface SidebarProps {
 const PINNED_PROJECTS_KEY = 'anix.sidebar.pinnedProjects';
 const PROJECT_ORDER_KEY = 'anix.sidebar.projectOrder';
 const PINNED_SESSIONS_KEY = 'anix.sidebar.pinnedSessions';
+const PRIORITY_SHOW_AUTOMATED_KEY = 'anix.sidebar.priorityShowAutomated';
 
 function loadStringList(key: string): string[] {
   try {
@@ -196,6 +206,8 @@ export function Sidebar({
   onOpenNewModal,
   onDeleteClusterSession,
   onDetachClusterSession,
+  onMarkReadClusterSession,
+  onMarkAllReadClusterSessions,
   onMarkUnreadClusterSession,
   onToast,
   themePref,
@@ -222,6 +234,14 @@ export function Sidebar({
   const [pinnedSessions, setPinnedSessions] = useState<string[]>(() =>
     loadStringList(PINNED_SESSIONS_KEY),
   );
+  const [priorityShowAutomated, setPriorityShowAutomated] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(PRIORITY_SHOW_AUTOMATED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [stickyAttentionKey, setStickyAttentionKey] = useState<string | null>(null);
   const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     pinKey: string;
@@ -364,9 +384,15 @@ export function Sidebar({
   }, [scopedEntries, query]);
 
   // Live priority count across the active node scope (shown on the Priority toggle icon).
+  // Excludes routine automated subagent/workflow completions unless blocked on approval/elicitation.
   const priorityCount = useMemo(
-    () => scopedEntries.filter((e) => isSessionPriority(e.session)).length,
-    [scopedEntries],
+    () =>
+      scopedEntries.filter((e) => {
+        const s = e.session;
+        if (isSessionNeedsAttention(s, priorityShowAutomated)) return true;
+        return Boolean(s.is_busy && (priorityShowAutomated || !isAutomatedSubsession(s)));
+      }).length,
+    [scopedEntries, priorityShowAutomated],
   );
 
   // Project Tree grouping (projects by max(created_at) + manual drag order; sessions by updated_at + pin).
@@ -414,58 +440,52 @@ export function Sidebar({
     return next;
   }, [clusterSessions]);
 
-  // Priority / Triage feed data (Priority section + chronological time buckets).
-  const { priorityEntries, timeBuckets } = useMemo(() => {
-    const prio: ClusterSessionEntry[] = [];
-    const rest: ClusterSessionEntry[] = [];
+  const activeCompositeId = useMemo(() => {
+    const targetId = switchingSessionId ?? activeSessionId;
+    if (!targetId) return null;
+    const node = activeNodeId ?? localGatewayId;
+    return `${node}:${targetId}`;
+  }, [activeNodeId, activeSessionId, localGatewayId, switchingSessionId]);
 
-    for (const entry of filteredEntries) {
-      if (isSessionPriority(entry.session)) {
-        prio.push(entry);
-      } else {
-        rest.push(entry);
-      }
+  useEffect(() => {
+    if (sidebarViewMode !== 'priority') {
+      setStickyAttentionKey(null);
     }
+  }, [sidebarViewMode]);
 
-    prio.sort((a, b) => {
-      const ar = sessionPriorityRank(a.session);
-      const br = sessionPriorityRank(b.session);
-      if (ar !== br) return br - ar;
-      const aSortMs =
-        priorityStableOrder.get(`${a.nodeId}:${a.session.id}`)?.sortMs ??
-        parseIsoMs(a.session.updated_at);
-      const bSortMs =
-        priorityStableOrder.get(`${b.nodeId}:${b.session.id}`)?.sortMs ??
-        parseIsoMs(b.session.updated_at);
-      return (
-        bSortMs - aSortMs ||
-        a.nodeId.localeCompare(b.nodeId) ||
-        a.session.id.localeCompare(b.session.id)
-      );
+  const togglePriorityShowAutomated = () => {
+    setPriorityShowAutomated((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(PRIORITY_SHOW_AUTOMATED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage failures
+      }
+      return next;
     });
+  };
 
-    rest.sort(
-      (a, b) =>
-        parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
-        a.nodeId.localeCompare(b.nodeId) ||
-        a.session.id.localeCompare(b.session.id),
-    );
-
-    const buckets: Array<{ label: string; items: ClusterSessionEntry[] }> = [];
-    const bucketMap = new Map<string, ClusterSessionEntry[]>();
-    for (const entry of rest) {
-      const label = timeBucketLabel(entry.session.updated_at);
-      let arr = bucketMap.get(label);
-      if (!arr) {
-        arr = [];
-        bucketMap.set(label, arr);
-        buckets.push({ label, items: arr });
-      }
-      arr.push(entry);
-    }
-
-    return { priorityEntries: prio, timeBuckets: buckets };
-  }, [filteredEntries, priorityStableOrder]);
+  // Priority / Triage feed data (Needs Attention, Pinned, Running, chronological time buckets).
+  const priorityFeed = useMemo(
+    () =>
+      partitionPriorityFeed({
+        entries: filteredEntries,
+        pinnedSessionSet,
+        showAutomated: priorityShowAutomated,
+        activeCompositeId,
+        stickyAttentionKey,
+        stableOrder: priorityStableOrder,
+        timeBucketLabel,
+      }),
+    [
+      filteredEntries,
+      pinnedSessionSet,
+      priorityShowAutomated,
+      activeCompositeId,
+      stickyAttentionKey,
+      priorityStableOrder,
+    ],
+  );
 
   const isEntryActive = (entry: ClusterSessionEntry) => {
     const sameHost = entry.hostNodeId === activeNodeId;
@@ -765,10 +785,18 @@ export function Sidebar({
     );
   };
 
-  const renderTriageCard = (entry: ClusterSessionEntry, isPrioritySection: boolean) => {
+  const renderTriageCard = (
+    entry: ClusterSessionEntry,
+    sectionKind: 'attention' | 'pinned' | 'running' | 'recent',
+  ) => {
     const s = entry.session;
     const compositeId = `${entry.nodeId}:${s.id}`;
     const isSelected = isEntryActive(entry);
+    const isPinnedSession = pinnedSessionSet.has(compositeId);
+    const isAuto = isAutomatedSubsession(s);
+    const hasParentBinding = Boolean(s.parent_session_id?.trim());
+    const isUnread = Boolean(s.has_unread) && !s.is_busy;
+    const showUnreadDot = isUnread && (priorityShowAutomated || !isAuto);
     const cleanTitle = cleanSessionTitle(s.title);
     const folder = folderBaseName(s.cwd);
     const statusKind = s.has_pending_approval
@@ -777,7 +805,7 @@ export function Sidebar({
         ? 'elicitation'
         : s.is_busy
           ? 'busy'
-          : s.has_unread
+          : showUnreadDot
             ? 'unread'
             : null;
     const cleanedReply = cleanPreviewText(s.last_preview);
@@ -806,14 +834,31 @@ export function Sidebar({
         : 'No replies yet';
     }
 
+    const isPrioritySection = sectionKind === 'attention' || sectionKind === 'running';
+    const isCompactCard = sectionKind === 'recent' || sectionKind === 'pinned';
+
+    const handleSelect = () => {
+      if (sectionKind === 'attention') {
+        setStickyAttentionKey(compositeId);
+      } else {
+        setStickyAttentionKey(null);
+      }
+      onSelectClusterSession(entry.hostNodeId, s.id);
+      if (isMobile) onCloseMobile();
+    };
+
     return (
-      <button
+      <div
         key={compositeId}
-        type="button"
-        className={`anix-triage-card${isSelected ? ' selected' : ''}${isPrioritySection ? ' priority' : ''}`}
-        onClick={() => {
-          onSelectClusterSession(entry.hostNodeId, s.id);
-          if (isMobile) onCloseMobile();
+        role="button"
+        tabIndex={0}
+        className={`anix-triage-card${isSelected ? ' selected' : ''}${isPrioritySection ? ' priority' : ''}${isCompactCard ? ' compact' : ''}`}
+        onClick={handleSelect}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleSelect();
+          }
         }}
         title={[
           s.title,
@@ -825,6 +870,14 @@ export function Sidebar({
           .join('\n')}
       >
         <div className="anix-triage-top">
+          {isPinnedSession && (
+            <Pin size={10.5} className="anix-session-pin-icon" aria-label={t('sidebar.pin_session')} />
+          )}
+          {isAuto && (
+            <span className="anix-triage-sub-tag" title={s.delegated_by || 'subagent'}>
+              {t('sidebar.sub_badge')}
+            </span>
+          )}
           <span className="anix-triage-title">{cleanTitle}</span>
           <span className="anix-triage-right">
             {statusKind === 'busy' ? (
@@ -846,6 +899,72 @@ export function Sidebar({
                   }
                 />
               )
+            )}
+          </span>
+          <span className="anix-triage-actions">
+            {isUnread && onMarkReadClusterSession && (
+              <button
+                type="button"
+                className="anix-row-action-btn"
+                title={t('sidebar.mark_read')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (stickyAttentionKey === compositeId) setStickyAttentionKey(null);
+                  onMarkReadClusterSession(entry.hostNodeId, s.id);
+                }}
+              >
+                <Check size={12.5} />
+              </button>
+            )}
+            {!isUnread && !s.is_busy && onMarkUnreadClusterSession && (
+              <button
+                type="button"
+                className="anix-row-action-btn"
+                title={t('sidebar.mark_unread')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMarkUnreadClusterSession(entry.hostNodeId, s.id);
+                }}
+              >
+                <Mail size={12.5} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`anix-row-action-btn${isPinnedSession ? ' active-pin' : ''}`}
+              title={isPinnedSession ? t('sidebar.unpin_session') : t('sidebar.pin_session')}
+              onClick={(e) => {
+                e.stopPropagation();
+                togglePinSession(compositeId);
+              }}
+            >
+              {isPinnedSession ? <PinOff size={12.5} /> : <Pin size={12.5} />}
+            </button>
+            {hasParentBinding && onDetachClusterSession && (
+              <button
+                type="button"
+                className="anix-row-action-btn"
+                title={t('sidebar.detach_session')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDetachClusterSession(entry.hostNodeId, s.id);
+                }}
+              >
+                <Unlink size={12.5} />
+              </button>
+            )}
+            {!isSelected && (
+              <button
+                type="button"
+                className="anix-row-action-btn danger"
+                title={t('sidebar.delete_session')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteClusterSession(entry.hostNodeId, s.id);
+                }}
+              >
+                <Trash2 size={12.5} />
+              </button>
             )}
           </span>
         </div>
@@ -879,7 +998,7 @@ export function Sidebar({
             <span className="anix-triage-time">{fmtRelativeTime(s.updated_at)}</span>
           </span>
         </div>
-      </button>
+      </div>
     );
   };
 
@@ -1213,43 +1332,143 @@ export function Sidebar({
         <div className="anix-sidebar-scroll">
           {sidebarViewMode === 'priority' ? (
             /* ─────────────────── PRIORITY / TRIAGE INBOX VIEW ─────────────────── */
-            priorityEntries.length === 0 && timeBuckets.length === 0 ? (
-              <div
-                style={{
-                  padding: '28px 12px',
-                  textAlign: 'center',
-                  fontSize: 12.5,
-                  color: 'var(--dsw-alias-label-tertiary)',
-                }}
-              >
-                {query ? 'No matching sessions' : 'No sessions yet'}
-              </div>
-            ) : (
-              <div className="anix-triage-feed">
-                {priorityEntries.length > 0 && (
-                  <div className="anix-triage-section">
-                    <div className="anix-triage-section-hdr">
-                      <span>Priority</span>
-                      <span className="anix-triage-section-count">{priorityEntries.length}</span>
-                    </div>
-                    <div className="anix-triage-list">
-                      {priorityEntries.map((entry) => renderTriageCard(entry, true))}
-                    </div>
-                  </div>
-                )}
+            <div className="anix-triage-feed">
+              {(priorityFeed.hiddenAutomatedCount > 0 ||
+                priorityShowAutomated ||
+                priorityFeed.clearableUnreadEntries.length > 0) && (
+                <div className="anix-triage-toolbar">
+                  {(priorityFeed.hiddenAutomatedCount > 0 || priorityShowAutomated) && (
+                    <button
+                      type="button"
+                      className={`anix-triage-filter-pill${priorityShowAutomated ? ' active' : ''}`}
+                      aria-pressed={priorityShowAutomated}
+                      onClick={togglePriorityShowAutomated}
+                      title={
+                        priorityShowAutomated
+                          ? t('sidebar.priority_subs_shown_tip')
+                          : t('sidebar.priority_subs_hidden_tip', {
+                              count: priorityFeed.hiddenAutomatedCount,
+                            })
+                      }
+                    >
+                      <Bot size={11.5} />
+                      <span>{t('sidebar.priority_subs_toggle')}</span>
+                      {!priorityShowAutomated && priorityFeed.hiddenAutomatedRunningCount > 0 ? (
+                        <span className="anix-triage-filter-live">
+                          {t('sidebar.priority_subs_running', {
+                            count: priorityFeed.hiddenAutomatedRunningCount,
+                          })}
+                        </span>
+                      ) : !priorityShowAutomated && priorityFeed.hiddenAutomatedCount > 0 ? (
+                        <span className="anix-triage-filter-cnt">
+                          {priorityFeed.hiddenAutomatedCount}
+                        </span>
+                      ) : null}
+                    </button>
+                  )}
 
-                {timeBuckets.map((bucket) => (
-                  <div key={bucket.label} className="anix-triage-section">
-                    <div className="anix-triage-section-hdr">
-                      <span>{bucket.label}</span>
+                  {priorityFeed.clearableUnreadEntries.length > 0 &&
+                    onMarkAllReadClusterSessions && (
+                      <button
+                        type="button"
+                        className="anix-triage-clear-btn"
+                        title={t('sidebar.mark_all_read_tip', {
+                          count: priorityFeed.clearableUnreadEntries.length,
+                        })}
+                        onClick={() => {
+                          setStickyAttentionKey(null);
+                          onMarkAllReadClusterSessions(
+                            priorityFeed.clearableUnreadEntries.map((e) => ({
+                              hostNodeId: e.hostNodeId,
+                              sessionId: e.session.id,
+                            })),
+                          );
+                        }}
+                      >
+                        <CheckCheck size={12} />
+                        <span>{t('sidebar.mark_all_read')}</span>
+                      </button>
+                    )}
+                </div>
+              )}
+
+              {priorityFeed.attentionEntries.length === 0 &&
+              priorityFeed.pinnedEntries.length === 0 &&
+              priorityFeed.runningEntries.length === 0 &&
+              priorityFeed.timeBuckets.length === 0 ? (
+                <div
+                  style={{
+                    padding: '28px 12px',
+                    textAlign: 'center',
+                    fontSize: 12.5,
+                    color: 'var(--dsw-alias-label-tertiary)',
+                  }}
+                >
+                  {query ? t('sidebar.no_sessions') : t('sidebar.priority_empty')}
+                </div>
+              ) : (
+                <>
+                  {priorityFeed.attentionEntries.length > 0 && (
+                    <div className="anix-triage-section">
+                      <div className="anix-triage-section-hdr">
+                        <span>{t('sidebar.priority_needs_attention')}</span>
+                        <span className="anix-triage-section-count">
+                          {priorityFeed.attentionEntries.length}
+                        </span>
+                      </div>
+                      <div className="anix-triage-list">
+                        {priorityFeed.attentionEntries.map((entry) =>
+                          renderTriageCard(entry, 'attention'),
+                        )}
+                      </div>
                     </div>
-                    <div className="anix-triage-list">
-                      {bucket.items.map((entry) => renderTriageCard(entry, false))}
+                  )}
+
+                  {priorityFeed.pinnedEntries.length > 0 && (
+                    <div className="anix-triage-section">
+                      <div className="anix-triage-section-hdr">
+                        <span>{t('sidebar.priority_pinned')}</span>
+                        <span className="anix-triage-section-count">
+                          {priorityFeed.pinnedEntries.length}
+                        </span>
+                      </div>
+                      <div className="anix-triage-list">
+                        {priorityFeed.pinnedEntries.map((entry) =>
+                          renderTriageCard(entry, 'pinned'),
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
-            )
+                  )}
+
+                  {priorityFeed.runningEntries.length > 0 && (
+                    <div className="anix-triage-section">
+                      <div className="anix-triage-section-hdr">
+                        <span>{t('sidebar.priority_running')}</span>
+                        <span className="anix-triage-section-count">
+                          {priorityFeed.runningEntries.length}
+                        </span>
+                      </div>
+                      <div className="anix-triage-list">
+                        {priorityFeed.runningEntries.map((entry) =>
+                          renderTriageCard(entry, 'running'),
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {priorityFeed.timeBuckets.map((bucket) => (
+                    <div key={bucket.label} className="anix-triage-section">
+                      <div className="anix-triage-section-hdr">
+                        <span>{bucket.label}</span>
+                      </div>
+                      <div className="anix-triage-list">
+                        {bucket.items.map((entry) => renderTriageCard(entry, 'recent'))}
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
           ) : workspaceGroups.length === 0 && visibleIotNodes.length === 0 ? (
             <div
               style={{

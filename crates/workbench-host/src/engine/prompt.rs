@@ -56,13 +56,14 @@ impl WorkbenchEngine {
             }
             if is_human {
                 guard.host.focus_session(&canonical_id);
-                if let Some(sess) = guard.host.session_mut(&canonical_id)
-                    && (sess.meta.read_seq < sess.meta.reply_seq || sess.meta.manually_unread)
-                {
-                    sess.meta.read_seq = sess.meta.reply_seq;
-                    sess.meta.manually_unread = false;
-                    sess.persist_meta_if_materialized();
-                    to_emit.push(ServerEvent::SessionsChanged);
+                if let Some(sess) = guard.host.session_mut(&canonical_id) {
+                    sess.last_prompt_was_human = true;
+                    if sess.meta.read_seq < sess.meta.reply_seq || sess.meta.manually_unread {
+                        sess.meta.read_seq = sess.meta.reply_seq;
+                        sess.meta.manually_unread = false;
+                        sess.persist_meta_if_materialized();
+                        to_emit.push(ServerEvent::SessionsChanged);
+                    }
                 }
             }
 

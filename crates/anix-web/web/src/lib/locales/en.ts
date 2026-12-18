@@ -67,11 +67,28 @@ export const EN_MESSAGES = {
   'sidebar.pill_running': 'running',
   'sidebar.draft_badge': 'draft',
   'sidebar.draft_prefix': 'Draft:',
+  'sidebar.mark_read': 'Mark as read',
+  'sidebar.mark_all_read': 'Mark all read',
+  'sidebar.mark_all_read_tip': 'Clear all {count} unread indicator(s) without opening',
   'sidebar.mark_unread': 'Mark as unread',
   'sidebar.no_sessions': 'No matching sessions',
   'sidebar.show_more': 'Show {count} more',
   'sidebar.show_less': 'Show less',
   'sidebar.priority_empty': 'All caught up — no urgent approvals, replies, or active runs.',
+  'sidebar.priority_needs_attention': 'Needs Attention',
+  'sidebar.priority_pinned': 'Pinned',
+  'sidebar.priority_running': 'Running',
+  'sidebar.priority_subs_toggle': 'Subs',
+  'sidebar.priority_subs_running': '{count} running',
+  'sidebar.priority_subs_hidden_tip':
+    'Automated subagents & workflow sessions are hidden ({count}). Click to show.',
+  'sidebar.priority_subs_shown_tip':
+    'Showing automated subagents & workflow sessions. Click to hide.',
+  'sidebar.sub_badge': 'sub',
+  'sidebar.pin_session': 'Pin session',
+  'sidebar.unpin_session': 'Unpin session',
+  'sidebar.detach_session': 'Detach from parent',
+  'sidebar.delete_session': 'Delete session',
 
   // Header
   'header.rename_tip': 'Click to rename session',

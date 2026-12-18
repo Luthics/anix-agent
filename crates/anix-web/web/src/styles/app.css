@@ -8024,8 +8024,103 @@ body[data-ds-dark-theme] {
 .anix-triage-feed {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding: 2px 0 12px;
+}
+
+.anix-triage-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px 2px;
+}
+
+.anix-triage-filter-pill,
+.anix-triage-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.anix-triage-filter-pill:hover,
+.anix-triage-clear-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.anix-triage-filter-pill.active {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 40%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.anix-triage-filter-cnt {
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  opacity: 0.78;
+}
+
+.anix-triage-filter-live {
+  color: var(--dsw-alias-state-success-primary);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.anix-triage-clear-btn {
+  margin-left: auto;
+}
+
+.anix-triage-sub-tag {
+  flex-shrink: 0;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 9.5px;
+  font-family: var(--ds-font-family-code);
+  line-height: 13px;
+  text-transform: lowercase;
+}
+
+.anix-triage-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.anix-triage-card:hover .anix-triage-actions,
+.anix-triage-card:focus-within .anix-triage-actions {
+  display: inline-flex;
+}
+
+.anix-triage-card:hover .anix-triage-right,
+.anix-triage-card:focus-within .anix-triage-right {
+  display: none;
+}
+
+.anix-triage-card.compact {
+  padding: 6px 9px 6px 11px;
+  gap: 2px;
+}
+
+.anix-triage-card.compact .anix-triage-preview {
+  -webkit-line-clamp: 1;
 }
 
 .anix-triage-section {

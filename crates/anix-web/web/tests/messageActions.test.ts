@@ -91,15 +91,17 @@ describe('messageActions pure helpers', () => {
       mkEntry('s-1', { has_pending_approval: true }),
       mkEntry('s-2', { is_busy: true }),
       mkEntry('s-3', { is_busy: false }),
+      mkEntry('s-sub', { is_busy: true, delegated_by: 'mcp:anix' }),
     ]);
     expect(seed.triggers).toHaveLength(0);
 
     // s-1 stays pending (no duplicate), s-2 finishes busy -> idle + unread (triggers reply),
-    // s-3 enters elicitation (triggers elicitation).
+    // s-3 enters elicitation (triggers elicitation), s-sub finishes -> suppressed (automated).
     const step2 = detectDesktopNotificationTriggers(seed.nextMap, [
       mkEntry('s-1', { has_pending_approval: true }),
       mkEntry('s-2', { is_busy: false, has_unread: true, last_preview: 'Done!' }),
       mkEntry('s-3', { has_pending_elicitation: true }),
+      mkEntry('s-sub', { is_busy: false, has_unread: true, delegated_by: 'mcp:anix' }),
     ]);
     expect(step2.triggers.map((t) => `${t.kind}:${t.entry.session.id}`)).toEqual([
       'reply:s-2',

@@ -172,6 +172,18 @@ fn is_false(v: &bool) -> bool {
 }
 
 impl SessionMeta {
+    /// Returns `true` when this session was spawned programmatically by another agent or
+    /// workflow rather than directly by a human (cleared when detached into a standalone session).
+    pub fn is_automated_subsession(&self) -> bool {
+        self.parent_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .delegated_by
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
     /// Returns `true` when the main worker has produced an unacknowledged reply or the user
     /// explicitly marked this session as unread.
     pub fn has_unread(&self) -> bool {

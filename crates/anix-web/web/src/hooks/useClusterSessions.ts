@@ -19,6 +19,29 @@ export function parseIsoMs(iso: string | undefined | null): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+export function isAutomatedSubsession(s: SessionListItem): boolean {
+  return Boolean(s.parent_session_id?.trim() || s.delegated_by?.trim());
+}
+
+export function isSessionActionableUnread(
+  s: SessionListItem,
+  includeAutomated = false,
+): boolean {
+  if (!s.has_unread || s.is_busy) return false;
+  return includeAutomated || !isAutomatedSubsession(s);
+}
+
+export function isSessionNeedsAttention(
+  s: SessionListItem,
+  includeAutomated = false,
+): boolean {
+  return Boolean(
+    s.has_pending_approval ||
+      s.has_pending_elicitation ||
+      isSessionActionableUnread(s, includeAutomated),
+  );
+}
+
 export function isSessionPriority(s: SessionListItem): boolean {
   return Boolean(
     s.has_pending_approval ||
@@ -36,6 +59,149 @@ export function sessionPriorityRank(s: SessionListItem): number {
   if (s.is_busy) return 180;
   if (s.has_unread) return 250;
   return 0;
+}
+
+export interface PriorityFeedResult {
+  attentionEntries: ClusterSessionEntry[];
+  pinnedEntries: ClusterSessionEntry[];
+  runningEntries: ClusterSessionEntry[];
+  timeBuckets: Array<{ label: string; items: ClusterSessionEntry[] }>;
+  /** All unread non-busy entries across the filtered scope (including hidden automated ones) for "Mark all read". */
+  clearableUnreadEntries: ClusterSessionEntry[];
+  hiddenAutomatedCount: number;
+  hiddenAutomatedRunningCount: number;
+  hiddenAutomatedUnreadCount: number;
+}
+
+/**
+ * Partition cluster sessions for the Priority Inbox view:
+ * 1. Filters out automated subagent / workflow clutter by default (`showAutomated = false`),
+ *    while ALWAYS surfacing blocked approvals/elicitations, pinned sessions, and the active session.
+ * 2. Splits into stable, non-jumping tiers: `Needs Attention`, `Pinned`, `Running`, and time buckets.
+ * 3. Holds a recently clicked `stickyAttentionKey` in place while selected so clearing its unread
+ *    dot never shifts the list under the user's cursor.
+ */
+export function partitionPriorityFeed(params: {
+  entries: ClusterSessionEntry[];
+  pinnedSessionSet: Set<string>;
+  showAutomated: boolean;
+  activeCompositeId: string | null;
+  stickyAttentionKey: string | null;
+  stableOrder: Map<string, { rank: number; sortMs: number }>;
+  timeBucketLabel: (iso: string) => string;
+}): PriorityFeedResult {
+  const {
+    entries,
+    pinnedSessionSet,
+    showAutomated,
+    activeCompositeId,
+    stickyAttentionKey,
+    stableOrder,
+    timeBucketLabel,
+  } = params;
+
+  const attentionEntries: ClusterSessionEntry[] = [];
+  const pinnedEntries: ClusterSessionEntry[] = [];
+  const runningEntries: ClusterSessionEntry[] = [];
+  const rest: ClusterSessionEntry[] = [];
+  const clearableUnreadEntries: ClusterSessionEntry[] = [];
+
+  let hiddenAutomatedCount = 0;
+  let hiddenAutomatedRunningCount = 0;
+  let hiddenAutomatedUnreadCount = 0;
+
+  for (const entry of entries) {
+    const s = entry.session;
+    const cid = `${entry.nodeId}:${s.id}`;
+    const isAuto = isAutomatedSubsession(s);
+    const isPinned = pinnedSessionSet.has(cid);
+    const isSelected = cid === activeCompositeId;
+    const isBlocked = Boolean(s.has_pending_approval || s.has_pending_elicitation);
+
+    if (s.has_unread && !s.is_busy) {
+      clearableUnreadEntries.push(entry);
+    }
+
+    if (!showAutomated && isAuto && !isBlocked && !isPinned && !isSelected) {
+      hiddenAutomatedCount += 1;
+      if (s.is_busy) hiddenAutomatedRunningCount += 1;
+      else if (s.has_unread) hiddenAutomatedUnreadCount += 1;
+      continue;
+    }
+
+    const isStickyActive = Boolean(stickyAttentionKey && cid === stickyAttentionKey && isSelected);
+    const needsAttn = isSessionNeedsAttention(s, showAutomated) || isStickyActive;
+    if (needsAttn) {
+      attentionEntries.push(entry);
+    } else if (isPinned) {
+      pinnedEntries.push(entry);
+    } else if (s.is_busy) {
+      runningEntries.push(entry);
+    } else {
+      rest.push(entry);
+    }
+  }
+
+  const sortByStableTier = (a: ClusterSessionEntry, b: ClusterSessionEntry, stickyFallbackRank: number) => {
+    const aCid = `${a.nodeId}:${a.session.id}`;
+    const bCid = `${b.nodeId}:${b.session.id}`;
+    const ar = sessionPriorityRank(a.session) || (aCid === stickyAttentionKey ? stickyFallbackRank : 0);
+    const br = sessionPriorityRank(b.session) || (bCid === stickyAttentionKey ? stickyFallbackRank : 0);
+    if (ar !== br) return br - ar;
+    const aSortMs = stableOrder.get(aCid)?.sortMs ?? parseIsoMs(a.session.updated_at);
+    const bSortMs = stableOrder.get(bCid)?.sortMs ?? parseIsoMs(b.session.updated_at);
+    return (
+      bSortMs - aSortMs ||
+      a.nodeId.localeCompare(b.nodeId) ||
+      a.session.id.localeCompare(b.session.id)
+    );
+  };
+
+  attentionEntries.sort((a, b) => sortByStableTier(a, b, 250));
+
+  pinnedEntries.sort((a, b) => {
+    const ab = a.session.is_busy ? 1 : 0;
+    const bb = b.session.is_busy ? 1 : 0;
+    if (ab !== bb) return bb - ab;
+    return (
+      parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+      a.nodeId.localeCompare(b.nodeId) ||
+      a.session.id.localeCompare(b.session.id)
+    );
+  });
+
+  runningEntries.sort((a, b) => sortByStableTier(a, b, 180));
+
+  rest.sort(
+    (a, b) =>
+      parseIsoMs(b.session.updated_at) - parseIsoMs(a.session.updated_at) ||
+      a.nodeId.localeCompare(b.nodeId) ||
+      a.session.id.localeCompare(b.session.id),
+  );
+
+  const timeBuckets: Array<{ label: string; items: ClusterSessionEntry[] }> = [];
+  const bucketMap = new Map<string, ClusterSessionEntry[]>();
+  for (const entry of rest) {
+    const label = timeBucketLabel(entry.session.updated_at);
+    let arr = bucketMap.get(label);
+    if (!arr) {
+      arr = [];
+      bucketMap.set(label, arr);
+      timeBuckets.push({ label, items: arr });
+    }
+    arr.push(entry);
+  }
+
+  return {
+    attentionEntries,
+    pinnedEntries,
+    runningEntries,
+    timeBuckets,
+    clearableUnreadEntries,
+    hiddenAutomatedCount,
+    hiddenAutomatedRunningCount,
+    hiddenAutomatedUnreadCount,
+  };
 }
 
 function filterAndSortActive(
