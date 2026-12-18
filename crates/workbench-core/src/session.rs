@@ -28,7 +28,7 @@ Be concise, accurate, and pragmatic. Inspect before editing, verify changes with
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace direct|worktree] [--policy plan|ask|auto] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, and `anix-agent session [--node <peer>] list|read|send` to collaborate across sessions and the Hive Mesh; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace direct|worktree] [--policy plan|ask|auto] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive describe <node>`, `anix-agent hive call <node> <tool> --args '<json>'`, `anix-agent hive notify <node> --title <t> \"<body>\"`, and `anix-agent session [--node <peer>] list|read|send [--wait] [--json] [--message-id <id>]` to collaborate across sessions, Hive servers, and IoT/edge devices; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -99,6 +99,12 @@ pub struct SessionMeta {
     /// Parent git repository root used to safely clean up a managed worktree on session delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_repo_root: Option<PathBuf>,
+    /// Optional workflow run ID that created or drives this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Optional workflow step key that created or last drove this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_step_key: Option<String>,
     /// Remote delegated child subagents owned by this parent session (watched via Admin->Worker pull).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChildRef>,
@@ -775,6 +781,8 @@ impl SessionStore {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
             remote_children: Vec::new(),
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
@@ -1133,6 +1141,85 @@ pub fn save_session_meta(session_dir: &Path, meta: &SessionMeta) -> io::Result<(
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     workbench_proto::write_file_atomic_0600(&dest, json.as_bytes())
+}
+
+/// Filename for persistent per-session `--message-id` idempotent turn deduplication (covers both
+/// native `anix` and ACP sessions across daemon restarts).
+pub const MESSAGE_DEDUP_FILE: &str = "message_dedup.json";
+const MAX_MESSAGE_DEDUP_ENTRIES: usize = 256;
+
+/// Persistent record of a single idempotent `session send --message-id <id>` turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageDedupRecord {
+    pub message_id: String,
+    pub text_sha256: String,
+    /// `"running"` | `"done"` | `"error"`
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub pre_turns: u64,
+    #[serde(default)]
+    pub pre_completion_seq: u64,
+    #[serde(default)]
+    pub pre_reply_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_step_key: Option<String>,
+}
+
+/// Compute lowercase hex SHA-256 of a prompt body for `--message-id` conflict detection.
+pub fn prompt_text_sha256(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Load persisted `--message-id` records for a session directory (empty map if absent).
+pub fn load_session_message_dedup(
+    session_dir: &Path,
+) -> std::collections::BTreeMap<String, MessageDedupRecord> {
+    let path = session_dir.join(MESSAGE_DEDUP_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Atomically persist `--message-id` dedup records (`0600`, bounded to newest 256 entries).
+pub fn save_session_message_dedup(
+    session_dir: &Path,
+    records: &std::collections::BTreeMap<String, MessageDedupRecord>,
+) -> io::Result<()> {
+    let mut bounded = records.clone();
+    while bounded.len() > MAX_MESSAGE_DEDUP_ENTRIES {
+        let Some(oldest_key) = bounded
+            .iter()
+            .min_by(|(_, a), (_, b)| a.updated_at.cmp(&b.updated_at))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        bounded.remove(&oldest_key);
+    }
+    let json = serde_json::to_string_pretty(&bounded)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    workbench_proto::write_file_atomic_0600(&session_dir.join(MESSAGE_DEDUP_FILE), json.as_bytes())
 }
 
 /// Resolve the Layer 1 `anix` executable path (`--anix-bin` > `$ANIX_BIN` > `$PATH` > `~/.local/bin/anix` > sibling).
@@ -2335,6 +2422,8 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
             remote_children: Vec::new(),
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,

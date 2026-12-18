@@ -22,6 +22,8 @@ pub struct PromptSubmission {
     pub media_ids: Vec<String>,
     pub local_media: Vec<(String, PathBuf)>,
     pub delivery: PromptDelivery,
+    /// Optional explicit `Anix-Message-Id` for Layer 1 WAL crash-dedup and idempotent retries.
+    pub message_id: Option<String>,
 }
 
 impl WorkbenchEngine {
@@ -42,6 +44,7 @@ impl WorkbenchEngine {
             media_ids,
             local_media,
             delivery,
+            message_id: explicit_message_id,
         } = submission;
         let is_human = origin.is_human();
         let canonical_id = self.ensure_session_loaded(&session_id)?;
@@ -204,6 +207,29 @@ impl WorkbenchEngine {
                 }
             }
 
+            if let PromptOrigin::Workflow {
+                ref run_id,
+                ref step,
+            } = origin
+                && let Some(sess) = guard.host.session_mut(&canonical_id)
+            {
+                let mut meta_changed = false;
+                if sess.meta.workflow_run_id.is_none() && !run_id.trim().is_empty() {
+                    sess.meta.workflow_run_id = Some(run_id.trim().to_owned());
+                    meta_changed = true;
+                }
+                if !step.trim().is_empty()
+                    && sess.meta.workflow_step_key.as_deref() != Some(step.trim())
+                {
+                    sess.meta.workflow_step_key = Some(step.trim().to_owned());
+                    meta_changed = true;
+                }
+                if meta_changed {
+                    sess.persist_meta_if_materialized();
+                    title_updated = true;
+                }
+            }
+
             if wid == "main" {
                 ensure_main_worker_ready_locked(&mut guard, &canonical_id)
                     .map_err(|e| e.to_string())?;
@@ -240,12 +266,13 @@ impl WorkbenchEngine {
                 // outgoing ACP pool (e.g. `agy-yolo` Turbo) finishes its active turn, so queued
                 // work can never be picked up or steered into the outgoing pool.
                 let (msg_id, raw_envelope) =
-                    workbench_core::worker::WorkerHandle::format_prompt_maildir(
+                    workbench_core::worker::WorkerHandle::format_prompt_maildir_with_id(
                         &payload,
                         &maildir_from,
                         None,
                         &media,
                         PromptDelivery::Queue,
+                        explicit_message_id.as_deref(),
                     );
                 if st.busy_since.is_none() {
                     st.busy_since = Some(Instant::now());
@@ -270,11 +297,12 @@ impl WorkbenchEngine {
                 }
                 let msg_id = st
                     .handle
-                    .send_prompt_with_delivery_and_media(
+                    .send_prompt_with_delivery_media_and_id(
                         &payload,
                         &maildir_from,
                         &media,
                         effective_delivery,
+                        explicit_message_id.as_deref(),
                     )
                     .map_err(|e| e.to_string())?;
                 if defer_into_queue {

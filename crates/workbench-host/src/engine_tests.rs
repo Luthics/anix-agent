@@ -23,6 +23,8 @@ fn cold_subagent_filter_protects_active_items_and_collect_git_diff_handles_binar
         policy: Some(ApprovalPolicy::Plan),
         worktree_branch: None,
         worktree_repo_root: None,
+        workflow_run_id: None,
+        workflow_step_key: None,
         turn_count: 1,
         is_open: false,
         is_busy: false,
@@ -139,6 +141,8 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         workspace_mode: Some("direct".into()),
         worktree_branch: None,
         worktree_repo_root: None,
+        workflow_run_id: None,
+        workflow_step_key: None,
         remote_children: Vec::new(),
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
@@ -258,6 +262,7 @@ fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_ori
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: workbench_proto::PromptDelivery::Queue,
+                message_id: None,
             },
             agent_origin.clone(),
         )
@@ -546,6 +551,7 @@ fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch()
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Steer,
+                message_id: None,
             },
             PromptOrigin::Human,
         )
@@ -670,6 +676,7 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Queue,
+                message_id: None,
             },
             PromptOrigin::Agent {
                 node_id: Some("peer-1".into()),
@@ -697,6 +704,7 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Queue,
+                message_id: None,
             },
             PromptOrigin::Human,
         )
@@ -759,6 +767,149 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
             .expect("session listed")
             .has_unread
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idempotent_message_dedup_handles_conflict_attach_replay_and_workflow_origin() {
+    use workbench_proto::{PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!("ax-idem-msg-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = tmp.join("fake-anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Plan),
+    })
+    .expect("start engine");
+
+    let bg = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            workflow_run_id: Some("wfr-demo1".into()),
+            workflow_step_key: Some("init#1".into()),
+            background: true,
+            ..Default::default()
+        })
+        .expect("create workflow session");
+    let sid = bg.session_id.clone();
+    assert_eq!(bg.workflow_run_id.as_deref(), Some("wfr-demo1"));
+    assert_eq!(bg.workflow_step_key.as_deref(), Some("init#1"));
+
+    // 1. First begin registers persistent `"running"` record.
+    let first = engine
+        .begin_idempotent_message(
+            &sid,
+            "fix#1",
+            "fix failing test",
+            Some("wfr-demo1"),
+            Some("fix#1"),
+        )
+        .expect("begin idempotent");
+    assert!(matches!(first, IdempotentMessageBegin::Proceed(_)));
+
+    // 2. Submit workflow prompt with explicit `message_id` -> writes `Anix-Message-Id: fix#1` and updates step tag.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "fix failing test".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: Some("fix#1".into()),
+            },
+            PromptOrigin::Workflow {
+                run_id: "wfr-demo1".into(),
+                step: "fix#1".into(),
+            },
+        )
+        .expect("submit workflow prompt");
+
+    let inbox_dir = {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&sid).unwrap();
+        assert_eq!(sess.meta.workflow_step_key.as_deref(), Some("fix#1"));
+        sess.main_inbox_dir()
+    };
+    let envelopes: Vec<String> = std::fs::read_dir(inbox_dir.join("new"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    assert!(
+        envelopes.iter().any(|raw| {
+            raw.contains("Anix-Message-Id: fix#1")
+                && raw.contains("Anix-From: anix-origin:workflow|run=wfr-demo1|step=fix#1")
+                && raw.contains("[Anix Workflow Message]")
+        }),
+        "expected Maildir envelope with explicit message-id and workflow origin: {envelopes:?}"
+    );
+
+    // 3. Same message_id with DIFFERENT text -> Conflict!
+    let conflict = engine
+        .begin_idempotent_message(&sid, "fix#1", "different prompt", None, None)
+        .expect("conflict check");
+    assert!(matches!(conflict, IdempotentMessageBegin::Conflict(_)));
+
+    // 4. Same message_id with SAME text while worker is busy -> AttachInflight!
+    let attach = engine
+        .begin_idempotent_message(&sid, "fix#1", "fix failing test", None, None)
+        .expect("attach check");
+    assert!(matches!(attach, IdempotentMessageBegin::AttachInflight(_)));
+
+    // 5. Finalize record when turn completes -> subsequent call returns Replay with final_text & leaf_id_after!
+    let done_snap = serde_json::json!({
+        "status": "done",
+        "summary": "Fixed the failing unit test.",
+        "last_exit_code": 0,
+        "leaf_id": 7,
+        "has_pending_approval": false,
+        "usage": { "input_tokens": 100, "output_tokens": 42 },
+    });
+    let finished = engine
+        .finish_idempotent_message(&sid, "fix#1", &done_snap)
+        .expect("finish dedup");
+    assert_eq!(finished.status, "done");
+    assert_eq!(finished.leaf_id_after, Some(7));
+
+    let replay = engine
+        .begin_idempotent_message(&sid, "fix#1", "fix failing test", None, None)
+        .expect("replay check");
+    match replay {
+        IdempotentMessageBegin::Replay(rec) => {
+            assert_eq!(rec.status, "done");
+            assert_eq!(
+                rec.final_text.as_deref(),
+                Some("Fixed the failing unit test.")
+            );
+            assert_eq!(rec.leaf_id_after, Some(7));
+            assert_eq!(rec.exit_code, Some(0));
+        }
+        other => panic!("expected Replay, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

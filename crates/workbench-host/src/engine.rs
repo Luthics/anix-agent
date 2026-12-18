@@ -2203,6 +2203,8 @@ impl WorkbenchEngine {
                             .worktree_repo_root
                             .as_ref()
                             .map(|p| p.display().to_string()),
+                        workflow_run_id: sess.meta.workflow_run_id.clone(),
+                        workflow_step_key: sess.meta.workflow_step_key.clone(),
                         turn_count: if sess.persisted {
                             sess.effective_turn_count()
                         } else {
@@ -2251,6 +2253,8 @@ impl WorkbenchEngine {
                     .worktree_repo_root
                     .as_ref()
                     .map(|p| p.display().to_string()),
+                workflow_run_id: item.meta.workflow_run_id,
+                workflow_step_key: item.meta.workflow_step_key,
                 turn_count: item.turn_count,
                 is_open: false,
                 is_busy: false,
@@ -2862,6 +2866,18 @@ impl WorkbenchEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        meta.workflow_run_id = req
+            .workflow_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.workflow_step_key = req
+            .workflow_step_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             meta.title = t;
         }
@@ -3778,6 +3794,7 @@ impl WorkbenchEngine {
                         media_ids,
                         local_media,
                         delivery,
+                        message_id: None,
                     },
                     prompt_origin,
                 )?;
@@ -5679,7 +5696,7 @@ mod journal_writer_tests {
 
 #[path = "engine/delegation.rs"]
 mod delegation;
-pub use delegation::SessionDeliveryProbe;
+pub use delegation::{IdempotentMessageBegin, SessionDeliveryProbe};
 mod hydration;
 #[path = "engine/prompt.rs"]
 mod prompt;

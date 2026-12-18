@@ -18,6 +18,7 @@ use hive_router::{
     LogicalTarget, MaildirEnvelope, MaildirHeaders, MessageKind, PeerCard, ReplyAction,
     RouteAction, RouterConfig, RoutingMeta,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::maildir::MultiDirWatcher;
@@ -39,6 +40,73 @@ const MAX_RECENT_EVENTS: usize = 64;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 512;
 const IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
 const MAX_KNOWN_PEER_HINTS: usize = 16;
+
+/// Additional duplicate request coalesced onto an in-flight primary request with the same
+/// scoped idempotency key (`H(caller, target, body_hash, raw_key)`).
+#[derive(Debug, Clone)]
+struct PendingIdempotentWaiter {
+    orig_msg_id: String,
+    reply_to: Option<String>,
+    caller_node: Option<String>,
+    trace_id: Option<String>,
+}
+
+/// Completion message sent by an async `cap://exec` worker thread back to the gateway loop so
+/// idempotency caching, coalesced waiters, and active-exec cancellation stay cleanly synchronized.
+#[derive(Debug)]
+struct LocalExecCompletion {
+    orig_msg_id: String,
+    reply_to: Option<String>,
+    caller_node: Option<String>,
+    trace_id: Option<String>,
+    exit_code: i32,
+    reply_body: String,
+    timed_out: bool,
+    canceled: bool,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Isolate idempotency keys by authenticated caller identity, normalized target URI, body digest,
+/// and caller-supplied raw key so two different callers/targets/payloads can never collide.
+fn scoped_idempotency_key(
+    caller: &VerifiedCaller,
+    target_uri: &str,
+    body: &str,
+    raw_key: &str,
+) -> String {
+    let caller_scope = match caller {
+        VerifiedCaller::LocalAdmin => "local:admin".to_owned(),
+        VerifiedCaller::RemoteNode {
+            node_id, key_fp, ..
+        } => format!("remote:{key_fp}:{node_id}"),
+    };
+    let target_norm = target_uri.trim().to_ascii_lowercase();
+    let body_hash = sha256_hex(body.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(caller_scope.as_bytes());
+    hasher.update([0]);
+    hasher.update(target_norm.as_bytes());
+    hasher.update([0]);
+    hasher.update(body_hash.as_bytes());
+    hasher.update([0]);
+    hasher.update(raw_key.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Configuration for running an `anix-hive daemon` gateway instance.
 #[derive(Debug, Clone)]
@@ -168,10 +236,18 @@ pub struct HiveGateway {
     registered_local_peer_ids: BTreeSet<String>,
     /// Optional TTL lease deadlines for externally registered local peers (auto-evicted on expiry).
     registered_local_peer_deadlines: BTreeMap<String, Instant>,
-    /// Bounded idempotency dedup cache (`key -> (recorded_at, exit_code, body)`).
+    /// Bounded idempotency dedup cache (`scoped_key -> (recorded_at, exit_code, body)`).
     idempotency_cache: BTreeMap<String, (Instant, i32, String)>,
-    /// Active requests carrying an idempotency key (`orig_msg_id -> idempotency_key`).
+    /// Active primary requests carrying a scoped idempotency key (`orig_msg_id -> scoped_key`).
     inflight_idempotency: BTreeMap<String, String>,
+    /// Reverse index (`scoped_key -> primary_orig_msg_id`) for in-flight duplicate coalescing.
+    inflight_scoped_keys: BTreeMap<String, String>,
+    /// Duplicate callers coalesced onto an in-flight primary request (`scoped_key -> waiters`).
+    inflight_idempotency_waiters: BTreeMap<String, Vec<PendingIdempotentWaiter>>,
+    /// Cancellable local `cap://exec` tasks (`orig_msg_id -> cancel_flag`).
+    active_local_execs: BTreeMap<String, Arc<AtomicBool>>,
+    exec_done_tx: mpsc::Sender<LocalExecCompletion>,
+    exec_done_rx: mpsc::Receiver<LocalExecCompletion>,
     /// Optional builtin Agent Spawner capability (`cap://spawn.<node_id>` / `cap://spawn.agent`).
     spawner: Option<AgentSpawner>,
     self_revision: u64,
@@ -225,6 +301,7 @@ impl HiveGateway {
         let (local_peer_tx, local_peer_rx) = mpsc::channel();
         let (remote_envelope_tx, remote_envelope_rx) = mpsc::channel();
         let (relay_dir_tx, relay_dir_rx) = mpsc::channel();
+        let (exec_done_tx, exec_done_rx) = mpsc::channel();
         let wakeup = Arc::new(WakeSignal::new());
         let acl = AclEngine::new(cfg.acl_rules.clone());
 
@@ -414,6 +491,11 @@ impl HiveGateway {
             registered_local_peer_deadlines: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
             inflight_idempotency: BTreeMap::new(),
+            inflight_scoped_keys: BTreeMap::new(),
+            inflight_idempotency_waiters: BTreeMap::new(),
+            active_local_execs: BTreeMap::new(),
+            exec_done_tx,
+            exec_done_rx,
             spawner: None,
             self_revision: 1,
             recent_events: VecDeque::new(),
@@ -714,6 +796,39 @@ impl HiveGateway {
 
         let reply_ep = self.reply_inbox_dir.display().to_string();
 
+        // 0e. Drain completed local `cap://exec` worker threads so idempotency caches,
+        //     coalesced duplicate waiters, and active cancel handles stay up to date.
+        let mut exec_done_batch = Vec::new();
+        while let Ok(done) = self.exec_done_rx.try_recv() {
+            exec_done_batch.push(done);
+        }
+        for done in exec_done_batch {
+            processed += 1;
+            self.active_local_execs.remove(&done.orig_msg_id);
+            let cache_result = !done.canceled && !done.timed_out;
+            let from_node = self.cfg.node_id.clone();
+            self.complete_idempotent_request(
+                &done.orig_msg_id,
+                done.exit_code,
+                &done.reply_body,
+                cache_result,
+                &from_node,
+            );
+            if let Some(ref rt) = done.reply_to {
+                self.deliver_reply_to_with_fallback(
+                    rt,
+                    &done.orig_msg_id,
+                    &from_node,
+                    done.exit_code,
+                    &done.reply_body,
+                    done.trace_id.as_deref(),
+                    MessageKind::Reply,
+                    done.caller_node.as_deref(),
+                );
+            }
+            topology_changed = true;
+        }
+
         // 1. Drain downstream replies first so completed hops free concurrency slots immediately.
         if let Ok(replies) = maildir::claim_new(&self.reply_inbox_dir) {
             for claimed in replies {
@@ -793,12 +908,57 @@ impl HiveGateway {
                 .cloned()
                 .or_else(|| envelope.headers.in_reply_to.clone())
                 .unwrap_or_default();
-            if !target_id.is_empty()
-                && let Some(cancel_action) =
-                    self.router.cancel_inflight(&target_id, Self::next_hop_id())
+            if target_id.is_empty() {
+                return;
+            }
+            // 1. Cancel an active local `cap://exec` child process tree.
+            if let Some(cancel_flag) = self.active_local_execs.get(&target_id) {
+                cancel_flag.store(true, Ordering::Relaxed);
+                self.record_event(
+                    "cancel_local_exec",
+                    target_id,
+                    Some(self.cfg.node_id.clone()),
+                    Some(130),
+                    "local exec cancel signaled",
+                );
+                *topology_changed = true;
+                return;
+            }
+            // 2. Cancel a single coalesced duplicate waiter without aborting the primary request.
+            if let Some(waiter) = self.cancel_idempotent_waiter(&target_id) {
+                self.record_event(
+                    "cancel_coalesced",
+                    target_id,
+                    Some(self.cfg.node_id.clone()),
+                    Some(130),
+                    "detached coalesced duplicate waiter",
+                );
+                if let Some(ref rt) = waiter.reply_to {
+                    self.deliver_reply_to_with_fallback(
+                        rt,
+                        &waiter.orig_msg_id,
+                        &self.cfg.node_id,
+                        130,
+                        "[anix-hive] request canceled",
+                        waiter.trace_id.as_deref(),
+                        MessageKind::Reply,
+                        waiter.caller_node.as_deref(),
+                    );
+                }
+                return;
+            }
+            // 3. Cancel an in-flight routed hop.
+            if let Some(cancel_action) =
+                self.router.cancel_inflight(&target_id, Self::next_hop_id())
             {
-                self.inflight_idempotency
-                    .remove(&cancel_action.original_message_id);
+                let node_id = self.cfg.node_id.clone();
+                self.complete_idempotent_request(
+                    &cancel_action.original_message_id,
+                    130,
+                    "[anix-hive] request canceled",
+                    false,
+                    &node_id,
+                );
                 self.record_event(
                     "cancel",
                     target_id.clone(),
@@ -881,33 +1041,41 @@ impl HiveGateway {
             .or_insert_with(|| format!("tr-{}", &Uuid::new_v4().simple().to_string()[..12]))
             .clone();
 
-        // Deduplicate non-idempotent requests by `Anix-X-Idempotency-Key`.
-        if let Some(idem_key) = envelope
+        // Deduplicate & coalesce non-idempotent requests by scoped `Anix-X-Idempotency-Key`
+        // (`H(caller, target, body_hash, raw_key)`).
+        let caller_node_for_reply = match &caller {
+            VerifiedCaller::RemoteNode { node_id, .. } => Some(node_id.clone()),
+            VerifiedCaller::LocalAdmin => None,
+        };
+        if let Some(raw_idem_key) = envelope
             .headers
             .extra
             .get(KEY_IDEMPOTENCY_KEY)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
+            let target_uri = envelope
+                .headers
+                .extra
+                .get("to")
+                .cloned()
+                .unwrap_or_default();
+            let scoped_key =
+                scoped_idempotency_key(&caller, &target_uri, &envelope.body, &raw_idem_key);
             self.prune_idempotency_cache();
             if let Some((_, cached_code, cached_body)) =
-                self.idempotency_cache.get(&idem_key).cloned()
+                self.idempotency_cache.get(&scoped_key).cloned()
             {
                 let orig_id = envelope.message_id().to_string();
                 self.record_event(
                     "idempotent_hit",
-                    envelope
-                        .headers
-                        .extra
-                        .get("to")
-                        .cloned()
-                        .unwrap_or_default(),
+                    target_uri,
                     Some(self.cfg.node_id.clone()),
                     Some(cached_code),
-                    format!("key={idem_key} trace={trace_id}"),
+                    format!("key={raw_idem_key} trace={trace_id}"),
                 );
                 if let Some(ref rt) = envelope.headers.reply_to {
-                    self.deliver_reply_to(
+                    self.deliver_reply_to_with_fallback(
                         rt,
                         &orig_id,
                         &self.cfg.node_id,
@@ -915,12 +1083,35 @@ impl HiveGateway {
                         &cached_body,
                         Some(&trace_id),
                         MessageKind::Reply,
+                        caller_node_for_reply.as_deref(),
                     );
                 }
                 return;
             }
+            if let Some(primary_id) = self.inflight_scoped_keys.get(&scoped_key).cloned() {
+                let orig_id = envelope.message_id().to_string();
+                self.inflight_idempotency_waiters
+                    .entry(scoped_key)
+                    .or_default()
+                    .push(PendingIdempotentWaiter {
+                        orig_msg_id: orig_id,
+                        reply_to: envelope.headers.reply_to.clone(),
+                        caller_node: caller_node_for_reply,
+                        trace_id: Some(trace_id.clone()),
+                    });
+                self.record_event(
+                    "idempotent_coalesced",
+                    target_uri,
+                    Some(self.cfg.node_id.clone()),
+                    None,
+                    format!("key={raw_idem_key} primary={primary_id} trace={trace_id}"),
+                );
+                return;
+            }
+            let orig_id = envelope.message_id().to_string();
             self.inflight_idempotency
-                .insert(envelope.message_id().to_string(), idem_key);
+                .insert(orig_id.clone(), scoped_key.clone());
+            self.inflight_scoped_keys.insert(scoped_key, orig_id);
         }
 
         // Handle builtin capabilities (`cap://notify.*`, `cap://exec.*`, `cap://spawn.*`)
@@ -971,19 +1162,18 @@ impl HiveGateway {
                     Some(0),
                     format!("id={} trust={} trace={trace_id}", stored.id, stored.trust),
                 );
-                if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
-                    self.idempotency_cache
-                        .insert(idem_key, (Instant::now(), 0, reply_body.clone()));
-                }
+                let from_node = self.cfg.node_id.clone();
+                self.complete_idempotent_request(&orig_id, 0, &reply_body, true, &from_node);
                 if let Some(ref rt) = reply_to {
-                    self.deliver_reply_to(
+                    self.deliver_reply_to_with_fallback(
                         rt,
                         &orig_id,
-                        &self.cfg.node_id,
+                        &from_node,
                         0,
                         &reply_body,
                         Some(&trace_id),
                         MessageKind::Reply,
+                        caller_node_for_reply.as_deref(),
                     );
                 }
                 *topology_changed = true;
@@ -991,7 +1181,9 @@ impl HiveGateway {
             }
 
             // 2. Builtin lightweight remote command/build executor (`cap://exec.<self>` or `cap://exec`).
-            //    Runs asynchronously on a worker thread so the gateway loop never blocks.
+            //    Runs asynchronously on a worker thread so the gateway loop never blocks;
+            //    completion routes back through `exec_done_tx` for idempotency caching, waiter
+            //    coalescing, and cancel-flag cleanup.
             let self_exec = format!("exec.{node_lower}");
             if !is_self_excluded && (cap_lower == self_exec || cap_lower == "exec") {
                 let orig_id = envelope.message_id().to_string();
@@ -1005,36 +1197,57 @@ impl HiveGateway {
                     format!("msg={orig_id} trace={trace_id}"),
                 );
                 let node_id = self.cfg.node_id.clone();
-                let caller_node = match &caller {
-                    VerifiedCaller::RemoteNode { node_id, .. } => Some(node_id.clone()),
-                    VerifiedCaller::LocalAdmin => None,
-                };
-                let pq_cfg = self.pq_config.clone();
-                let pq_pool = self.pq_pool.clone();
-                let relay_client = self.relay_client.clone();
+                let caller_node = caller_node_for_reply;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                self.active_local_execs
+                    .insert(orig_id.clone(), Arc::clone(&cancel_flag));
+                let exec_done_tx = self.exec_done_tx.clone();
+                let wakeup = Arc::clone(&self.wakeup);
                 let trace_clone = trace_id.clone();
-                let verbose = self.cfg.verbose;
-                let _ = std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name(format!("hive-exec-{node_lower}"))
                     .spawn(move || {
-                        let (exit_code, reply_body) = execute_builtin_command(&node_id, &exec_req);
-                        if let Some(ref rt) = reply_to {
-                            deliver_reply_envelope(
-                                rt,
-                                &orig_id,
-                                &node_id,
-                                exit_code,
-                                &reply_body,
-                                Some(&trace_clone),
-                                MessageKind::Reply,
-                                pq_cfg.as_deref(),
-                                pq_pool.as_deref(),
-                                relay_client.as_ref(),
-                                caller_node.as_deref(),
-                                verbose,
-                            );
-                        }
+                        let (exit_code, reply_body, timed_out, canceled) =
+                            execute_builtin_command_cancellable(&node_id, &exec_req, &cancel_flag);
+                        let _ = exec_done_tx.send(LocalExecCompletion {
+                            orig_msg_id: orig_id,
+                            reply_to,
+                            caller_node,
+                            trace_id: Some(trace_clone),
+                            exit_code,
+                            reply_body,
+                            timed_out,
+                            canceled,
+                        });
+                        wakeup.notify();
                     });
+                if let Err(err) = spawn_res {
+                    let failed_id = envelope.message_id().to_string();
+                    self.active_local_execs.remove(&failed_id);
+                    let err_body = serde_json::json!({
+                        "ok": false,
+                        "node_id": self.cfg.node_id,
+                        "exit_code": 1,
+                        "timed_out": false,
+                        "duration_ms": 0,
+                        "stdout": "",
+                        "stderr": format!("failed spawning exec worker thread: {err}"),
+                    })
+                    .to_string();
+                    let from_node = self.cfg.node_id.clone();
+                    self.complete_idempotent_request(&failed_id, 1, &err_body, false, &from_node);
+                    if let Some(ref rt) = envelope.headers.reply_to {
+                        self.deliver_reply_to(
+                            rt,
+                            &failed_id,
+                            &from_node,
+                            1,
+                            &err_body,
+                            Some(&trace_id),
+                            MessageKind::Reply,
+                        );
+                    }
+                }
                 *topology_changed = true;
                 return;
             }
@@ -1059,19 +1272,24 @@ impl HiveGateway {
                     Some(exit_code),
                     format!("builtin=spawner msg={orig_id} trace={trace_id}"),
                 );
-                if let Some(idem_key) = self.inflight_idempotency.remove(&orig_id) {
-                    self.idempotency_cache
-                        .insert(idem_key, (Instant::now(), exit_code, reply_body.clone()));
-                }
+                let from_node = self.cfg.node_id.clone();
+                self.complete_idempotent_request(
+                    &orig_id,
+                    exit_code,
+                    &reply_body,
+                    exit_code == 0,
+                    &from_node,
+                );
                 if let Some(ref rt) = reply_to {
-                    self.deliver_reply_to(
+                    self.deliver_reply_to_with_fallback(
                         rt,
                         &orig_id,
-                        &self.cfg.node_id,
+                        &from_node,
                         exit_code,
                         &reply_body,
                         Some(&trace_id),
                         MessageKind::Reply,
+                        caller_node_for_reply.as_deref(),
                     );
                 }
                 *topology_changed = true;
@@ -1084,11 +1302,21 @@ impl HiveGateway {
         let action = self
             .router
             .route_inbound(envelope, Self::next_hop_id(), reply_ep, now_ms);
-        if matches!(action, RouteAction::Reject { .. }) {
-            self.inflight_idempotency.remove(orig_copy.message_id());
-            if let RouteAction::Reject { ref reason, .. } = action {
-                self.archive_dead_letter(&orig_copy, reason);
-            }
+        if let RouteAction::Reject {
+            ref reason,
+            exit_code,
+            ..
+        } = action
+        {
+            let from_node = self.cfg.node_id.clone();
+            self.complete_idempotent_request(
+                orig_copy.message_id(),
+                exit_code,
+                &format!("[anix-hive] {reason}"),
+                false,
+                &from_node,
+            );
+            self.archive_dead_letter(&orig_copy, reason);
         }
         self.execute_route_action(action, Some(&trace_id));
     }
@@ -1116,6 +1344,9 @@ impl HiveGateway {
         }
         #[cfg(unix)]
         self.wakeup.set_wake_fd(-1);
+        for flag in self.active_local_execs.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
         if let Some(ref mut sp) = self.spawner {
             sp.stop_all();
         }
@@ -1343,6 +1574,68 @@ impl HiveGateway {
                 break;
             }
         }
+    }
+
+    fn complete_idempotent_request(
+        &mut self,
+        orig_msg_id: &str,
+        exit_code: i32,
+        reply_body: &str,
+        cache_result: bool,
+        from_peer: &str,
+    ) {
+        let Some(scoped_key) = self.inflight_idempotency.remove(orig_msg_id) else {
+            return;
+        };
+        if self
+            .inflight_scoped_keys
+            .get(&scoped_key)
+            .map(String::as_str)
+            == Some(orig_msg_id)
+        {
+            self.inflight_scoped_keys.remove(&scoped_key);
+        }
+        if cache_result {
+            self.prune_idempotency_cache();
+            self.idempotency_cache.insert(
+                scoped_key.clone(),
+                (Instant::now(), exit_code, reply_body.to_owned()),
+            );
+        }
+        if let Some(waiters) = self.inflight_idempotency_waiters.remove(&scoped_key) {
+            for waiter in waiters {
+                if let Some(ref rt) = waiter.reply_to {
+                    self.deliver_reply_to_with_fallback(
+                        rt,
+                        &waiter.orig_msg_id,
+                        from_peer,
+                        exit_code,
+                        reply_body,
+                        waiter.trace_id.as_deref(),
+                        MessageKind::Reply,
+                        waiter.caller_node.as_deref(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn cancel_idempotent_waiter(&mut self, target_msg_id: &str) -> Option<PendingIdempotentWaiter> {
+        let mut empty_key = None;
+        let mut removed = None;
+        for (k, list) in &mut self.inflight_idempotency_waiters {
+            if let Some(pos) = list.iter().position(|w| w.orig_msg_id == target_msg_id) {
+                removed = Some(list.remove(pos));
+                if list.is_empty() {
+                    empty_key = Some(k.clone());
+                }
+                break;
+            }
+        }
+        if let Some(k) = empty_key {
+            self.inflight_idempotency_waiters.remove(&k);
+        }
+        removed
     }
 
     fn archive_dead_letter(&self, original: &MaildirEnvelope, reason: &str) {
@@ -2073,12 +2366,37 @@ impl HiveGateway {
         trace_id: Option<&str>,
         kind: MessageKind,
     ) {
-        let fallback_node = self
-            .router
-            .peer_states()
-            .into_iter()
-            .find(|p| p.card.endpoint.as_str() == reply_to)
-            .map(|p| p.card.id.clone());
+        self.deliver_reply_to_with_fallback(
+            reply_to,
+            in_reply_to,
+            from,
+            exit_code,
+            body,
+            trace_id,
+            kind,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_reply_to_with_fallback(
+        &self,
+        reply_to: &str,
+        in_reply_to: &str,
+        from: &str,
+        exit_code: i32,
+        body: &str,
+        trace_id: Option<&str>,
+        kind: MessageKind,
+        explicit_fallback_node: Option<&str>,
+    ) {
+        let fallback_node = explicit_fallback_node.map(str::to_owned).or_else(|| {
+            self.router
+                .peer_states()
+                .into_iter()
+                .find(|p| p.card.endpoint.as_str() == reply_to)
+                .map(|p| p.card.id.clone())
+        });
         deliver_reply_envelope(
             reply_to,
             in_reply_to,
@@ -2127,15 +2445,13 @@ impl HiveGateway {
                     std::env::consts::ARCH,
                     body
                 );
-                if let Some(idem_key) = self.inflight_idempotency.remove(&in_reply_to) {
-                    self.idempotency_cache
-                        .insert(idem_key, (Instant::now(), 0, reply_body.clone()));
-                }
+                let from_node = self.cfg.node_id.clone();
+                self.complete_idempotent_request(&in_reply_to, 0, &reply_body, true, &from_node);
                 if let Some(ref rt) = reply_to {
                     self.deliver_reply_to(
                         rt,
                         &in_reply_to,
-                        &self.cfg.node_id,
+                        &from_node,
                         0,
                         &reply_body,
                         trace_id,
@@ -2253,12 +2569,13 @@ impl HiveGateway {
                         &format!("terminal failure via `{peer_id}` (exit={exit_code}): {body}"),
                     );
                 }
-                if let Some(idem_key) = self.inflight_idempotency.remove(&in_reply_to)
-                    && exit_code == 0
-                {
-                    self.idempotency_cache
-                        .insert(idem_key, (Instant::now(), exit_code, body.clone()));
-                }
+                self.complete_idempotent_request(
+                    &in_reply_to,
+                    exit_code,
+                    &body,
+                    exit_code == 0,
+                    &peer_id,
+                );
                 self.record_event(
                     "complete",
                     "",
@@ -2724,7 +3041,18 @@ fn read_bounded_stream<R: std::io::Read>(mut r: R, limit: usize) -> (String, boo
     (workbench_proto::decode_process_output(&buf), truncated)
 }
 
+#[cfg(test)]
 fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
+    let cancel = AtomicBool::new(false);
+    let (code, body, _, _) = execute_builtin_command_cancellable(node_id, req, &cancel);
+    (code, body)
+}
+
+fn execute_builtin_command_cancellable(
+    node_id: &str,
+    req: &ExecRequest,
+    cancel_flag: &AtomicBool,
+) -> (i32, String, bool, bool) {
     use std::process::{Command, Stdio};
 
     const MAX_CAPTURE_BYTES: usize = 256 * 1024;
@@ -2737,11 +3065,14 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
                 "node_id": node_id,
                 "exit_code": 2,
                 "timed_out": false,
+                "canceled": false,
                 "duration_ms": 0,
                 "stdout": "",
                 "stderr": "empty command",
             })
             .to_string(),
+            false,
+            false,
         );
     }
 
@@ -2809,11 +3140,14 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
                     "node_id": node_id,
                     "exit_code": 127,
                     "timed_out": false,
+                    "canceled": false,
                     "duration_ms": started.elapsed().as_millis() as u64,
                     "stdout": "",
                     "stderr": format!("failed spawning command: {err}"),
                 })
                 .to_string(),
+                false,
+                false,
             );
         }
     };
@@ -2832,7 +3166,13 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     });
 
     let mut timed_out = false;
+    let mut canceled = false;
     let exit_code = loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            canceled = true;
+            kill_child_tree(&mut child);
+            break 130;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(1),
             Ok(None) => {
@@ -2857,16 +3197,17 @@ fn execute_builtin_command(node_id: &str, req: &ExecRequest) -> (i32, String) {
     }
 
     let body = serde_json::json!({
-        "ok": exit_code == 0 && !timed_out,
+        "ok": exit_code == 0 && !timed_out && !canceled,
         "node_id": node_id,
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "canceled": canceled,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": stdout,
         "stderr": stderr,
     })
     .to_string();
-    (exit_code, body)
+    (exit_code, body, timed_out, canceled)
 }
 
 const DISCOVERED_RELAY_TTL_SECS: u64 = 7 * 24 * 3600;
@@ -3195,5 +3536,234 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_str(&raw).expect("valid exec JSON");
         assert_eq!(v["timed_out"], true);
+    }
+
+    #[test]
+    fn scoped_idempotency_key_isolates_caller_target_and_body() {
+        use hive_auth::{NodeRole, VerifiedCaller};
+
+        let local = VerifiedCaller::LocalAdmin;
+        let remote_a = VerifiedCaller::RemoteNode {
+            node_id: "node-a".into(),
+            key_fp: "fp-a".into(),
+            cert_serial: 1,
+            role: NodeRole::Admin,
+            tags: vec![],
+        };
+        let remote_b = VerifiedCaller::RemoteNode {
+            node_id: "node-b".into(),
+            key_fp: "fp-b".into(),
+            cert_serial: 2,
+            role: NodeRole::Admin,
+            tags: vec![],
+        };
+
+        let k_local = super::scoped_idempotency_key(&local, "cap://exec.n1", "echo 1", "k1");
+        let k_a = super::scoped_idempotency_key(&remote_a, "cap://exec.n1", "echo 1", "k1");
+        let k_b = super::scoped_idempotency_key(&remote_b, "cap://exec.n1", "echo 1", "k1");
+        let k_target = super::scoped_idempotency_key(&local, "cap://notify.n1", "echo 1", "k1");
+        let k_body = super::scoped_idempotency_key(&local, "cap://exec.n1", "echo 2", "k1");
+        let k_case = super::scoped_idempotency_key(&local, "CAP://EXEC.N1", "echo 1", "k1");
+
+        assert_eq!(k_local, k_case, "target URI normalization should match");
+        assert_ne!(k_local, k_a, "different caller must not collide");
+        assert_ne!(k_a, k_b, "different remote callers must not collide");
+        assert_ne!(k_local, k_target, "different target must not collide");
+        assert_ne!(k_local, k_body, "different body must not collide");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cap_exec_idempotency_coalesces_inflight_and_caches_completed() {
+        use super::{DaemonConfig, HiveGateway};
+        use crate::maildir;
+        use hive_router::{LogicalTarget, MaildirEnvelope, MaildirHeaders, RoutingMeta};
+
+        let tmp =
+            std::env::temp_dir().join(format!("anix-hive-idem-{}", uuid::Uuid::new_v4().simple()));
+        let inbox = tmp.join("inbox");
+        let counter = tmp.join("runs.log");
+        let r1 = tmp.join("reply1");
+        let r2 = tmp.join("reply2");
+        let r3 = tmp.join("reply3");
+        maildir::ensure_maildir(&r1).unwrap();
+        maildir::ensure_maildir(&r2).unwrap();
+        maildir::ensure_maildir(&r3).unwrap();
+
+        let cfg = DaemonConfig {
+            node_id: "self-node".into(),
+            inbox_dir: inbox.clone(),
+            ..Default::default()
+        };
+        let mut gw = HiveGateway::open(cfg).expect("open gateway");
+
+        let make_exec_env = |msg_id: &str, reply_dir: &std::path::Path| {
+            let mut headers = MaildirHeaders {
+                message_id: Some(msg_id.to_owned()),
+                reply_to: Some(reply_dir.display().to_string()),
+                ..Default::default()
+            };
+            RoutingMeta {
+                target: LogicalTarget::parse("cap://exec.self-node").unwrap(),
+                hop_limit: 4,
+                route_path: vec![],
+                budget: None,
+                trace_id: Some("tr-test".into()),
+                attempt: 0,
+                exclude: vec![],
+                idempotency_key: Some("step-key-1".into()),
+            }
+            .write_to_headers(&mut headers);
+            let body = serde_json::json!({
+                "cmd": format!("sleep 0.25; echo tick >> '{}'; echo done-ok", counter.display()),
+                "timeout_sec": 10,
+            })
+            .to_string();
+            MaildirEnvelope { headers, body }
+        };
+
+        // Deliver two identical requests concurrently before step_once finishes exec.
+        maildir::deliver_maildir(&inbox, &make_exec_env("m1", &r1)).unwrap();
+        maildir::deliver_maildir(&inbox, &make_exec_env("m2", &r2)).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got1 = None;
+        let mut got2 = None;
+        while std::time::Instant::now() < deadline && (got1.is_none() || got2.is_none()) {
+            gw.step_once();
+            if got1.is_none()
+                && let Ok(mut msgs) = maildir::claim_new(&r1)
+                && !msgs.is_empty()
+            {
+                got1 = Some(msgs.remove(0).envelope);
+            }
+            if got2.is_none()
+                && let Ok(mut msgs) = maildir::claim_new(&r2)
+                && !msgs.is_empty()
+            {
+                got2 = Some(msgs.remove(0).envelope);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let e1 = got1.expect("primary reply");
+        let e2 = got2.expect("coalesced waiter reply");
+        assert_eq!(e1.headers.exit_code, Some(0));
+        assert_eq!(e2.headers.exit_code, Some(0));
+        assert_eq!(e1.body, e2.body);
+
+        // Now deliver a 3rd identical request after completion -> must hit cache, not re-run!
+        maildir::deliver_maildir(&inbox, &make_exec_env("m3", &r3)).unwrap();
+        gw.step_once();
+        let msgs3 = maildir::claim_new(&r3).unwrap();
+        assert_eq!(msgs3.len(), 1, "cached reply should arrive synchronously");
+        assert_eq!(msgs3[0].envelope.headers.exit_code, Some(0));
+        assert_eq!(msgs3[0].envelope.body, e1.body);
+
+        let lines = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            lines.lines().count(),
+            1,
+            "idempotent exec must execute exactly once across inflight coalesce + cache replay"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cap_exec_cancel_kills_running_command_and_does_not_cache() {
+        use super::{DaemonConfig, HiveGateway};
+        use crate::maildir;
+        use hive_router::{
+            KEY_CANCEL_TARGET, KEY_MSG_KIND, LogicalTarget, MaildirEnvelope, MaildirHeaders,
+            MessageKind, RoutingMeta,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-hive-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inbox = tmp.join("inbox");
+        let r1 = tmp.join("reply1");
+        maildir::ensure_maildir(&r1).unwrap();
+
+        let cfg = DaemonConfig {
+            node_id: "self-node".into(),
+            inbox_dir: inbox.clone(),
+            ..Default::default()
+        };
+        let mut gw = HiveGateway::open(cfg).expect("open gateway");
+
+        let mut headers = MaildirHeaders {
+            message_id: Some("exec-slow".into()),
+            reply_to: Some(r1.display().to_string()),
+            ..Default::default()
+        };
+        RoutingMeta {
+            target: LogicalTarget::parse("cap://exec.self-node").unwrap(),
+            hop_limit: 4,
+            route_path: vec![],
+            budget: None,
+            trace_id: Some("tr-cancel".into()),
+            attempt: 0,
+            exclude: vec![],
+            idempotency_key: Some("cancel-key".into()),
+        }
+        .write_to_headers(&mut headers);
+        maildir::deliver_maildir(
+            &inbox,
+            &MaildirEnvelope {
+                headers,
+                body: serde_json::json!({ "cmd": "sleep 30", "timeout_sec": 30 }).to_string(),
+            },
+        )
+        .unwrap();
+        gw.step_once();
+
+        // Send cancel envelope for `exec-slow`.
+        let mut cancel_headers = MaildirHeaders {
+            message_id: Some("cancel-1".into()),
+            in_reply_to: Some("exec-slow".into()),
+            control: Some("cancel".into()),
+            ..Default::default()
+        };
+        cancel_headers
+            .extra
+            .insert(KEY_MSG_KIND.into(), MessageKind::Cancel.as_str().into());
+        cancel_headers
+            .extra
+            .insert(KEY_CANCEL_TARGET.into(), "exec-slow".into());
+        maildir::deliver_maildir(
+            &inbox,
+            &MaildirEnvelope {
+                headers: cancel_headers,
+                body: "canceled".into(),
+            },
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut reply = None;
+        while started.elapsed() < std::time::Duration::from_secs(5) && reply.is_none() {
+            gw.step_once();
+            if let Ok(mut msgs) = maildir::claim_new(&r1)
+                && !msgs.is_empty()
+            {
+                reply = Some(msgs.remove(0).envelope);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let env = reply.expect("canceled exec must reply promptly");
+        assert_eq!(env.headers.exit_code, Some(130));
+        let v: serde_json::Value = serde_json::from_str(&env.body).unwrap();
+        assert_eq!(v["canceled"], true);
+        assert!(
+            gw.idempotency_cache.is_empty(),
+            "canceled exec must not populate idempotency cache"
+        );
+        assert!(
+            gw.inflight_idempotency.is_empty() && gw.inflight_scoped_keys.is_empty(),
+            "canceled exec must clean up inflight idempotency tables"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

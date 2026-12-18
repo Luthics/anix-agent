@@ -786,7 +786,27 @@ impl WorkerHandle {
         media: &[(String, PathBuf)],
         delivery: workbench_proto::PromptDelivery,
     ) -> io::Result<String> {
-        self.send_prompt_with_reply_and_media(text, from, None, media, delivery)
+        self.send_prompt_with_reply_media_and_id(text, from, None, media, delivery, None)
+    }
+
+    /// Deliver a prompt with explicit Queue vs Steer delivery, optional media, and an optional
+    /// caller-supplied `Anix-Message-Id` (for Layer 1 WAL crash-dedup & idempotent workflow turns).
+    pub fn send_prompt_with_delivery_media_and_id(
+        &mut self,
+        text: &str,
+        from: &str,
+        media: &[(String, PathBuf)],
+        delivery: workbench_proto::PromptDelivery,
+        explicit_message_id: Option<&str>,
+    ) -> io::Result<String> {
+        self.send_prompt_with_reply_media_and_id(
+            text,
+            from,
+            None,
+            media,
+            delivery,
+            explicit_message_id,
+        )
     }
 
     /// Promote pending queued prompt(s) in this worker's inbox to immediate native steering.
@@ -939,7 +959,23 @@ impl WorkerHandle {
         media: &[(String, PathBuf)],
         delivery: workbench_proto::PromptDelivery,
     ) -> (String, String) {
-        let msg_id = format!("ui_{}", Uuid::new_v4().simple());
+        Self::format_prompt_maildir_with_id(text, from, reply_to, media, delivery, None)
+    }
+
+    /// Same as [`Self::format_prompt_maildir`], optionally honoring a caller-supplied `Anix-Message-Id`.
+    pub fn format_prompt_maildir_with_id(
+        text: &str,
+        from: &str,
+        reply_to: Option<&Path>,
+        media: &[(String, PathBuf)],
+        delivery: workbench_proto::PromptDelivery,
+        explicit_message_id: Option<&str>,
+    ) -> (String, String) {
+        let msg_id = explicit_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("ui_{}", Uuid::new_v4().simple()));
         let mut extra_headers = std::collections::BTreeMap::new();
         extra_headers.insert(
             "delivery".to_owned(),
@@ -996,25 +1032,31 @@ impl WorkerHandle {
         from: &str,
         reply_to: Option<&Path>,
     ) -> io::Result<String> {
-        self.send_prompt_with_reply_and_media(
+        self.send_prompt_with_reply_media_and_id(
             text,
             from,
             reply_to,
             &[],
             workbench_proto::PromptDelivery::Queue,
+            None,
         )
     }
 
-    fn send_prompt_with_reply_and_media(
+    fn send_prompt_with_reply_media_and_id(
         &mut self,
         text: &str,
         from: &str,
         reply_to: Option<&Path>,
         media: &[(String, PathBuf)],
         delivery: workbench_proto::PromptDelivery,
+        explicit_message_id: Option<&str>,
     ) -> io::Result<String> {
         if let Some(remote) = &self.remote {
-            let msg_id = format!("ui_{}", Uuid::new_v4().simple());
+            let msg_id = explicit_message_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("ui_{}", Uuid::new_v4().simple()));
             remote
                 .client
                 .send(&ClientCommand::SendPrompt {
@@ -1029,7 +1071,14 @@ impl WorkerHandle {
             self.busy = true;
             return Ok(msg_id);
         }
-        let (msg_id, encoded) = Self::format_prompt_maildir(text, from, reply_to, media, delivery);
+        let (msg_id, encoded) = Self::format_prompt_maildir_with_id(
+            text,
+            from,
+            reply_to,
+            media,
+            delivery,
+            explicit_message_id,
+        );
         deliver_maildir_raw(&self.spec.inbox_dir, &encoded)?;
         self.busy = true;
         Ok(msg_id)

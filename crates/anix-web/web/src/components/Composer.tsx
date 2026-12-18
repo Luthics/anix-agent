@@ -1103,7 +1103,9 @@ export function Composer({
               const originKind =
                 item.origin?.kind === 'subagent' && item.origin.event === 'approval_required'
                   ? 'approval'
-                  : item.origin?.kind === 'agent' || item.origin?.kind === 'subagent'
+                  : item.origin?.kind === 'agent' ||
+                      item.origin?.kind === 'subagent' ||
+                      item.origin?.kind === 'workflow'
                     ? item.origin.kind
                     : null;
               const originLabel =
@@ -1113,7 +1115,9 @@ export function Composer({
                     ? t('composer.queue_origin_approval')
                     : originKind === 'subagent'
                       ? t('composer.queue_origin_subagent')
-                      : null;
+                      : originKind === 'workflow'
+                        ? t('composer.queue_origin_workflow')
+                        : null;
               return (
                 <div key={item.id} className="anix-queue-row">
                   <QueueItemIcon />

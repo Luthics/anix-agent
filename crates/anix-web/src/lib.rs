@@ -448,8 +448,26 @@ pub enum SessionAction {
         /// Deliver immediately mid-turn via native lossless steering when the target session is busy (no cancellation).
         #[arg(long = "steer")]
         steer: bool,
-        /// Message body to deliver.
-        #[arg(required = true, num_args = 1..)]
+        /// Wait synchronously for the turn to complete (optional seconds, default 300, max 1800).
+        #[arg(long = "wait", num_args = 0..=1, default_missing_value = "300", value_name = "SECS")]
+        wait: Option<u64>,
+        /// Caller-supplied idempotency key preventing duplicate turns across retries and restarts.
+        #[arg(long = "message-id", value_name = "ID")]
+        message_id: Option<String>,
+        /// Read additional or full prompt text from stdin.
+        #[arg(long = "stdin")]
+        stdin: bool,
+        /// Optional workflow run ID tag (defaults to `$ANIX_WF_RUN_ID`).
+        #[arg(long = "run-id", value_name = "RUN_ID")]
+        run_id: Option<String>,
+        /// Optional workflow step key tag (defaults to `$ANIX_WF_STEP_KEY`).
+        #[arg(long = "step-key", value_name = "STEP_KEY")]
+        step_key: Option<String>,
+        /// Emit structured machine-readable JSON (`status`, `exit`, `final_text`, `leaf_id_before`, `leaf_id_after`, `usage`).
+        #[arg(long = "json")]
+        json: bool,
+        /// Message body to deliver (optional when `--stdin` is set).
+        #[arg(num_args = 0..)]
         message: Vec<String>,
     },
     /// Create and delegate a new first-class Workbench session (local or `--node <peer>`).
@@ -478,21 +496,33 @@ pub enum SessionAction {
         /// Optional short title shown in WebUI sidebar tree.
         #[arg(long = "title")]
         title: Option<String>,
-        /// Seconds to wait synchronously for the first turn (default 45, max 120).
+        /// Seconds to wait synchronously for the first turn (0 = async return, default 45, max 1800).
         #[arg(long = "wait", default_value_t = 45)]
         wait: u64,
+        /// Optional caller-supplied idempotency key for the initial prompt.
+        #[arg(long = "message-id", value_name = "ID")]
+        message_id: Option<String>,
+        /// Read additional or full initial task prompt from stdin.
+        #[arg(long = "stdin")]
+        stdin: bool,
+        /// Optional workflow run ID tag (defaults to `$ANIX_WF_RUN_ID`).
+        #[arg(long = "run-id", value_name = "RUN_ID")]
+        run_id: Option<String>,
+        /// Optional workflow step key tag (defaults to `$ANIX_WF_STEP_KEY`).
+        #[arg(long = "step-key", value_name = "STEP_KEY")]
+        step_key: Option<String>,
         /// Output raw JSON response.
         #[arg(long = "json")]
         json: bool,
-        /// Initial task prompt.
-        #[arg(required = true, num_args = 1..)]
+        /// Initial task prompt (optional when `--stdin` is set).
+        #[arg(num_args = 0..)]
         task: Vec<String>,
     },
     /// Wait for a running session to complete its current turn.
     Wait {
         /// Target session ID or unique prefix (e.g. `s-7130`).
         id: String,
-        /// Max seconds to wait (default 45, max 120).
+        /// Max seconds to wait (default 45, max 1800).
         #[arg(long = "timeout", default_value_t = 45)]
         timeout: u64,
         /// Output raw JSON response.
@@ -530,18 +560,38 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             from,
             hop,
             steer,
+            wait,
+            message_id,
+            stdin,
+            run_id,
+            step_key,
+            json,
             message,
-        } => run_session_send(
-            &web_sock,
-            node,
-            &id,
-            notify,
-            title.as_deref(),
-            from.as_deref(),
-            hop,
-            steer,
-            &message.join(" "),
-        ),
+        } => {
+            let text = match read_cli_prompt_text(&message, stdin) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("anix-agent session send: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_session_send(
+                &web_sock,
+                node,
+                &id,
+                notify,
+                title.as_deref(),
+                from.as_deref(),
+                hop,
+                steer,
+                wait,
+                message_id.as_deref(),
+                run_id.as_deref(),
+                step_key.as_deref(),
+                json,
+                &text,
+            )
+        }
         SessionAction::Create {
             profile,
             cwd,
@@ -552,23 +602,39 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             parent,
             title,
             wait,
+            message_id,
+            stdin,
+            run_id,
+            step_key,
             json,
             task,
-        } => run_session_create(
-            &web_sock,
-            node,
-            &profile,
-            cwd.as_deref(),
-            &workspace,
-            &policy,
-            model.as_deref(),
-            effort.as_deref(),
-            parent.as_deref(),
-            title.as_deref(),
-            wait,
-            json,
-            &task.join(" "),
-        ),
+        } => {
+            let text = match read_cli_prompt_text(&task, stdin) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("anix-agent session create: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_session_create(
+                &web_sock,
+                node,
+                &profile,
+                cwd.as_deref(),
+                &workspace,
+                &policy,
+                model.as_deref(),
+                effort.as_deref(),
+                parent.as_deref(),
+                title.as_deref(),
+                wait,
+                message_id.as_deref(),
+                run_id.as_deref(),
+                step_key.as_deref(),
+                json,
+                &text,
+            )
+        }
         SessionAction::Wait { id, timeout, json } => {
             run_session_wait(&web_sock, node, &id, timeout, json)
         }
@@ -794,6 +860,67 @@ fn run_session_read(
     }
 }
 
+fn read_cli_prompt_text(parts: &[String], read_stdin: bool) -> Result<String, String> {
+    let mut arg_text = parts.join(" ");
+    if read_stdin {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed reading --stdin: {e}"))?;
+        let trimmed_stdin = buf.trim_end_matches('\n');
+        if !trimmed_stdin.trim().is_empty() {
+            if arg_text.trim().is_empty() {
+                arg_text = trimmed_stdin.to_owned();
+            } else {
+                arg_text.push_str("\n\n");
+                arg_text.push_str(trimmed_stdin);
+            }
+        }
+    }
+    if arg_text.trim().is_empty() {
+        return Err("prompt text must not be empty (pass message arguments or `--stdin`)".into());
+    }
+    Ok(arg_text)
+}
+
+fn resolve_wf_tag(explicit: Option<&str>, env_key: &str) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(env_key)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn exit_code_for_waited_turn(v: &serde_json::Value) -> ExitCode {
+    if v.get("has_pending_approval")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || v.get("has_pending_elicitation")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        return ExitCode::from(75);
+    }
+    match v.get("status").and_then(serde_json::Value::as_str) {
+        Some("running") => ExitCode::from(124),
+        Some("error") => {
+            let code = v
+                .get("exit")
+                .or_else(|| v.get("last_exit_code"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            ExitCode::from(u8::try_from(code).unwrap_or(1).max(1))
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_send(
     web_sock: &Path,
@@ -804,6 +931,11 @@ fn run_session_send(
     from_override: Option<&str>,
     hop: u8,
     steer: bool,
+    wait: Option<u64>,
+    message_id: Option<&str>,
+    run_id: Option<&str>,
+    step_key: Option<&str>,
+    as_json: bool,
     message: &str,
 ) -> ExitCode {
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
@@ -828,6 +960,13 @@ fn run_session_send(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or(env_self);
+    let wait_s = wait.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
+    let wf_run_id = resolve_wf_tag(run_id, "ANIX_WF_RUN_ID");
+    let wf_step_key = resolve_wf_tag(step_key, "ANIX_WF_STEP_KEY");
+    let clean_mid = message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let payload = serde_json::json!({
         "text": message,
         "from_session": from_session,
@@ -835,17 +974,63 @@ fn run_session_send(
         "notify": notify,
         "hop": hop,
         "delivery": if steer { "steer" } else { "queue" },
+        "wait_s": wait_s,
+        "message_id": clean_mid,
+        "workflow_run_id": wf_run_id,
+        "workflow_step_key": wf_step_key,
     })
     .to_string();
     let path = format!("{}/api/sessions/{sid}/send", session_api_prefix(node));
-    match local_web_ipc_json(web_sock, "POST", &path, Some(&payload)) {
+    let ipc_timeout = wait_s.map_or(15, |s| s.saturating_add(30));
+    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), ipc_timeout) {
         Ok((200, body)) => {
+            if wait_s.is_some() {
+                if as_json {
+                    println!("{body}");
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                        return exit_code_for_waited_turn(&v);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(reply) = v
+                        .get("final_text")
+                        .or_else(|| v.get("summary"))
+                        .and_then(serde_json::Value::as_str)
+                        && !reply.is_empty()
+                    {
+                        println!("{reply}");
+                    } else if v.get("status").and_then(serde_json::Value::as_str) == Some("running")
+                    {
+                        eprintln!("anix-agent session send: timed out waiting for session `{sid}`");
+                    } else if v
+                        .get("has_pending_approval")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        eprintln!(
+                            "anix-agent session send: session `{sid}` is waiting for human approval"
+                        );
+                    }
+                    return exit_code_for_waited_turn(&v);
+                }
+                println!("{body}");
+                return ExitCode::SUCCESS;
+            }
             println!("{body}");
             ExitCode::SUCCESS
         }
         Ok((status, body)) => {
-            eprintln!("anix-agent session send failed (HTTP {status}): {body}");
-            ExitCode::FAILURE
+            if as_json {
+                println!("{body}");
+            } else {
+                eprintln!("anix-agent session send failed (HTTP {status}): {body}");
+            }
+            if status == 409 {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(err) => {
             eprintln!("anix-agent session send: {err}");
@@ -867,6 +1052,9 @@ fn run_session_create(
     parent: Option<&str>,
     title: Option<&str>,
     wait: u64,
+    message_id: Option<&str>,
+    run_id: Option<&str>,
+    step_key: Option<&str>,
     as_json: bool,
     task: &str,
 ) -> ExitCode {
@@ -898,7 +1086,13 @@ fn run_session_create(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     });
-    let wait_s = wait.clamp(1, 120);
+    let wf_run_id = resolve_wf_tag(run_id, "ANIX_WF_RUN_ID");
+    let wf_step_key = resolve_wf_tag(step_key, "ANIX_WF_STEP_KEY");
+    let clean_mid = message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let wait_s = if wait == 0 { 0 } else { wait.clamp(1, 1800) };
     let payload = serde_json::json!({
         "profile": profile,
         "task": task,
@@ -911,10 +1105,13 @@ fn run_session_create(
         "delegated_by": "cli:session",
         "title": title,
         "wait_s": wait_s,
+        "message_id": clean_mid,
+        "workflow_run_id": wf_run_id,
+        "workflow_step_key": wf_step_key,
     })
     .to_string();
     let path = format!("{}/api/sessions/delegate", session_api_prefix(node));
-    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), wait_s + 25) {
+    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), wait_s + 30) {
         Ok((status, body)) if status < 300 => {
             if as_json {
                 println!("{body}");
@@ -927,6 +1124,11 @@ fn run_session_create(
                 }
             } else {
                 println!("{body}");
+            }
+            if wait_s > 0
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+            {
+                return exit_code_for_waited_turn(&v);
             }
             ExitCode::SUCCESS
         }
@@ -955,10 +1157,10 @@ fn run_session_wait(
             return ExitCode::FAILURE;
         }
     };
-    let timeout_s = timeout.clamp(1, 120);
+    let timeout_s = timeout.clamp(1, 1800);
     let payload = serde_json::json!({ "timeout_s": timeout_s }).to_string();
     let path = format!("{}/api/sessions/{sid}/wait", session_api_prefix(node));
-    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), timeout_s + 20) {
+    match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), timeout_s + 25) {
         Ok((status, body)) if status < 300 => {
             if as_json {
                 println!("{body}");
@@ -970,6 +1172,9 @@ fn run_session_wait(
                 }
             } else {
                 println!("{body}");
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                return exit_code_for_waited_turn(&v);
             }
             ExitCode::SUCCESS
         }

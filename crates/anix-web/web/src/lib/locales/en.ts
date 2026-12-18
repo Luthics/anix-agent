@@ -119,6 +119,7 @@ export const EN_MESSAGES = {
   'composer.queue_origin_agent': 'Agent',
   'composer.queue_origin_subagent': 'Subagent',
   'composer.queue_origin_approval': 'Approval',
+  'composer.queue_origin_workflow': 'Workflow',
   'composer.fetch_models': 'Fetch models',
   'composer.fetching_models': 'Fetching…',
 
@@ -128,6 +129,7 @@ export const EN_MESSAGES = {
   'timeline.copy_agent_message': 'Copy agent message',
   'timeline.copy_subagent_event': 'Copy subagent event',
   'timeline.badge_agent': 'Agent',
+  'timeline.badge_workflow': 'Workflow',
   'timeline.badge_subagent': 'Subagent',
   'timeline.badge_approval': 'Approval',
   'timeline.image_unavailable': 'Image unavailable on disk: {path}',

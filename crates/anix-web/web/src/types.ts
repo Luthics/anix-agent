@@ -96,6 +96,11 @@ export type PromptOrigin =
       node_id?: string | null;
       session_id: string;
       event: 'completed' | 'approval_required';
+    }
+  | {
+      kind: 'workflow';
+      run_id: string;
+      step?: string;
     };
 
 export interface QueuedPromptSnapshot {
@@ -350,6 +355,8 @@ export interface SessionSnapshot {
   delegated_by?: string | null;
   workspace_mode?: string | null;
   worktree_branch?: string | null;
+  workflow_run_id?: string | null;
+  workflow_step_key?: string | null;
   workers: WorkerSnapshot[];
   pending_approvals: ApprovalSummary[];
   pending_elicitations?: ElicitationSummary[];
@@ -375,6 +382,8 @@ export interface SessionListItem {
   policy?: ApprovalPolicy | null;
   worktree_branch?: string | null;
   worktree_repo_root?: string | null;
+  workflow_run_id?: string | null;
+  workflow_step_key?: string | null;
   turn_count: number;
   is_open: boolean;
   is_busy: boolean;

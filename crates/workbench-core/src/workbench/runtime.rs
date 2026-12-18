@@ -1340,6 +1340,8 @@ impl SessionRuntime {
             delegated_by: self.meta.delegated_by.clone(),
             workspace_mode: self.meta.workspace_mode.clone(),
             worktree_branch: self.meta.worktree_branch.clone(),
+            workflow_run_id: self.meta.workflow_run_id.clone(),
+            workflow_step_key: self.meta.workflow_step_key.clone(),
             workers: self.workers_snapshot(now),
             pending_approvals: self.approvals.summaries(),
             pending_elicitations: self.elicitations.summaries(),
@@ -2623,6 +2625,8 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
             remote_children: Vec::new(),
         };
         let mut sess = SessionRuntime::new(

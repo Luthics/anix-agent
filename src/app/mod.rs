@@ -3568,6 +3568,14 @@ fn tui_prompt_prefix(
                 }
             }
         }
+        Some(workbench_proto::PromptOrigin::Workflow { run_id, step }) => {
+            let label = if step.is_empty() {
+                format!("⚙ Workflow · {run_id}: ")
+            } else {
+                format!("⚙ Workflow · {run_id}/{step}: ")
+            };
+            (label, Color::Magenta)
+        }
         None | Some(workbench_proto::PromptOrigin::Human) => {
             let prefix = if worker_id == "main" {
                 "❯ ".to_owned()

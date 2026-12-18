@@ -773,6 +773,28 @@ const TimelineRow = memo(function TimelineRow({
           </div>
         );
       }
+      if (origin && origin.kind === 'workflow') {
+        const refParts = [origin.run_id, origin.step].filter(Boolean).join('/');
+        const label = refParts
+          ? `${t('timeline.badge_workflow')} · ${refParts}`
+          : t('timeline.badge_workflow');
+        return (
+          <div className="anix-origin-row">
+            <div className="anix-origin-card agent">
+              <div className="anix-origin-head">
+                <span className="anix-origin-badge agent">
+                  <Bot size={12.5} />
+                  <span>{label}</span>
+                </span>
+                {item.steering && <span className="anix-origin-pill">{t('timeline.steered')}</span>}
+                <div className="anix-origin-spacer" />
+                <CopyIconButton text={item.text} title={t('timeline.copy_agent_message')} />
+              </div>
+              {item.text && <div className="anix-origin-body">{item.text}</div>}
+            </div>
+          </div>
+        );
+      }
       if (origin && origin.kind === 'subagent') {
         const childRef = origin.node_id ? `${origin.node_id}:${origin.session_id}` : origin.session_id;
         const isApproval = origin.event === 'approval_required';

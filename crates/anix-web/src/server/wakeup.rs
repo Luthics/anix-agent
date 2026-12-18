@@ -92,6 +92,7 @@ pub(super) async fn deliver_local_parent_wakeup(
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: workbench_proto::PromptDelivery::Steer,
+                message_id: None,
             },
             origin,
         )

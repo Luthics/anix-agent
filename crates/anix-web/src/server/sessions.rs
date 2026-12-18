@@ -195,6 +195,16 @@ pub(super) struct SendSessionMessageRequest {
     /// Optional original peer `message_id` when sending `intent = "reply"`.
     #[serde(default)]
     in_reply_to: Option<String>,
+    /// Optional caller-supplied idempotency key (`--message-id`) preventing duplicate turns across
+    /// workflow replays, retries, and daemon restarts.
+    #[serde(default)]
+    message_id: Option<String>,
+    /// Optional workflow run ID driving this prompt (stamps `PromptOrigin::Workflow` and tags session).
+    #[serde(default)]
+    workflow_run_id: Option<String>,
+    /// Optional workflow step key driving this prompt.
+    #[serde(default)]
+    workflow_step_key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -593,20 +603,48 @@ pub(super) async fn api_send_session_message(
                 | workbench_proto::AgentMessageIntent::Reply
         )
     );
-    let issued_message_id = is_peer_protocol.then(|| {
-        let raw = uuid::Uuid::new_v4().simple().to_string();
-        format!("pm_{}", &raw[..12])
+    let caller_message_id = req
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let wf_run_id = req
+        .workflow_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let wf_step_key = req
+        .workflow_step_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let issued_message_id = caller_message_id.clone().or_else(|| {
+        is_peer_protocol.then(|| {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            format!("pm_{}", &raw[..12])
+        })
     });
 
-    let prompt_origin = resolve_send_prompt_origin(
-        &state,
-        &headers,
-        req.from_session.as_deref(),
-        req.hop,
-        effective_intent,
-        issued_message_id.clone(),
-        clean_in_reply_to.clone(),
-    );
+    let prompt_origin = if let Some(ref run_id) = wf_run_id {
+        workbench_proto::PromptOrigin::Workflow {
+            run_id: run_id.clone(),
+            step: wf_step_key.clone().unwrap_or_default(),
+        }
+    } else {
+        resolve_send_prompt_origin(
+            &state,
+            &headers,
+            req.from_session.as_deref(),
+            req.hop,
+            effective_intent,
+            issued_message_id.clone(),
+            clean_in_reply_to.clone(),
+        )
+    };
 
     if let workbench_proto::PromptOrigin::Agent {
         ref node_id,
@@ -697,11 +735,11 @@ pub(super) async fn api_send_session_message(
 
     let engine = state.engine.clone();
     let requested_delivery = req.delivery;
-    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 120));
-    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
+    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 1800));
     let target_was_busy = pre.is_busy;
     let pre_supports_native_steer = pre.supports_native_steer;
     let initial_turns = pre.turns;
+    let pre_leaf_id = pre.leaf_id;
     let caller_is_parent = is_true_parent_owner(
         &state,
         &headers,
@@ -709,6 +747,162 @@ pub(super) async fn api_send_session_message(
         pre.parent_node.as_deref(),
         pre.parent_session_id.as_deref(),
     );
+
+    // Handle optional caller-supplied `--message-id` idempotent delivery & in-flight attach.
+    let mut idempotent_attach_rec: Option<workbench_core::session::MessageDedupRecord> = None;
+    let mut active_dedup_rec: Option<workbench_core::session::MessageDedupRecord> = None;
+    if let Some(ref mid) = caller_message_id {
+        let eng_dedup = state.engine.clone();
+        let sid_dedup = target_sid.clone();
+        let mid_dedup = mid.clone();
+        let txt_dedup = clean_text.clone();
+        let run_dedup = wf_run_id.clone();
+        let step_dedup = wf_step_key.clone();
+        match tokio::task::spawn_blocking(move || {
+            eng_dedup.begin_idempotent_message(
+                &sid_dedup,
+                &mid_dedup,
+                &txt_dedup,
+                run_dedup.as_deref(),
+                step_dedup.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(workbench_host::IdempotentMessageBegin::Conflict(err))) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+            Ok(Ok(workbench_host::IdempotentMessageBegin::Replay(rec))) => {
+                let exit = rec
+                    .exit_code
+                    .unwrap_or_else(|| if rec.status == "error" { 1 } else { 0 });
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "id": target_sid,
+                    "session_id": target_sid,
+                    "mode": "prompt",
+                    "status": rec.status,
+                    "exit": exit,
+                    "last_exit_code": exit,
+                    "final_text": rec.final_text,
+                    "summary": rec.final_text,
+                    "leaf_id_before": rec.leaf_id_before,
+                    "leaf_id_after": rec.leaf_id_after,
+                    "usage": rec.usage,
+                    "message_id": rec.message_id,
+                    "idempotent_replay": true,
+                    "workflow_run_id": rec.workflow_run_id,
+                    "workflow_step_key": rec.workflow_step_key,
+                }))
+                .into_response();
+            }
+            Ok(Ok(workbench_host::IdempotentMessageBegin::AttachInflight(rec))) => {
+                idempotent_attach_rec = Some(rec);
+            }
+            Ok(Ok(workbench_host::IdempotentMessageBegin::Proceed(rec))) => {
+                active_dedup_rec = Some(rec);
+            }
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
+    }
+
+    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
+
+    if let Some(attach_rec) = idempotent_attach_rec {
+        if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
+            let _waiter =
+                caller_is_parent.then(|| WaiterGuard::enter(&state.active_waiters, &target_sid));
+            match wait_for_session_turn_end(
+                &state.engine,
+                &target_sid,
+                event_rx,
+                false,
+                attach_rec.pre_turns,
+                Duration::from_secs(secs),
+            )
+            .await
+            {
+                Ok(mut snap) => {
+                    let eng_fin = state.engine.clone();
+                    let sid_fin = target_sid.clone();
+                    let mid_fin = attach_rec.message_id.clone();
+                    let snap_fin = snap.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        eng_fin.finish_idempotent_message(&sid_fin, &mid_fin, &snap_fin)
+                    })
+                    .await;
+                    let leaf_after = snap.get("leaf_id").and_then(serde_json::Value::as_u64);
+                    let exit = snap
+                        .get("last_exit_code")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or_else(|| {
+                            if snap.get("status").and_then(serde_json::Value::as_str)
+                                == Some("error")
+                            {
+                                1
+                            } else {
+                                0
+                            }
+                        });
+                    let final_text = snap
+                        .get("summary")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("ok".to_owned(), serde_json::json!(true));
+                        obj.insert("mode".to_owned(), serde_json::json!("prompt"));
+                        obj.insert(
+                            "message_id".to_owned(),
+                            serde_json::json!(attach_rec.message_id),
+                        );
+                        obj.insert("idempotent_attached".to_owned(), serde_json::json!(true));
+                        obj.insert("idempotent_replay".to_owned(), serde_json::json!(false));
+                        obj.insert("exit".to_owned(), serde_json::json!(exit));
+                        obj.insert("final_text".to_owned(), final_text);
+                        obj.insert(
+                            "leaf_id_before".to_owned(),
+                            serde_json::json!(attach_rec.leaf_id_before),
+                        );
+                        obj.insert("leaf_id_after".to_owned(), serde_json::json!(leaf_after));
+                    }
+                    return Json(snap).into_response();
+                }
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": err })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        return Json(serde_json::json!({
+            "ok": true,
+            "id": target_sid,
+            "session_id": target_sid,
+            "mode": "prompt",
+            "status": "running",
+            "message_id": attach_rec.message_id,
+            "idempotent_attached": true,
+            "idempotent_replay": false,
+            "leaf_id_before": attach_rec.leaf_id_before,
+        }))
+        .into_response();
+    }
+
     let submission = workbench_host::PromptSubmission {
         session_id: id,
         worker_id: req.worker_id,
@@ -716,6 +910,7 @@ pub(super) async fn api_send_session_message(
         media_ids: req.media_ids,
         local_media: Vec::new(),
         delivery: requested_delivery,
+        message_id: caller_message_id.clone(),
     };
     let origin_for_submit = prompt_origin.clone();
     match tokio::task::spawn_blocking(move || engine.submit_prompt(submission, origin_for_submit))
@@ -744,6 +939,16 @@ pub(super) async fn api_send_session_message(
                             );
                         }
                         strip_stale_summary_if_not_fresh(&mut snap, &pre);
+                        if let Some(ref rec) = active_dedup_rec {
+                            let eng_fin = state.engine.clone();
+                            let sid_fin = target_sid.clone();
+                            let mid_fin = rec.message_id.clone();
+                            let snap_fin = snap.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                eng_fin.finish_idempotent_message(&sid_fin, &mid_fin, &snap_fin)
+                            })
+                            .await;
+                        }
                         let remaining_queued = snap
                             .get("queued_count")
                             .and_then(serde_json::Value::as_u64)
@@ -759,12 +964,39 @@ pub(super) async fn api_send_session_message(
                             true,
                             remaining_queued,
                         );
+                        let leaf_after = snap.get("leaf_id").and_then(serde_json::Value::as_u64);
+                        let exit = snap
+                            .get("last_exit_code")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or_else(|| {
+                                if snap.get("status").and_then(serde_json::Value::as_str)
+                                    == Some("error")
+                                {
+                                    1
+                                } else {
+                                    0
+                                }
+                            });
+                        let final_text = snap
+                            .get("summary")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
                         if let Some(obj) = snap.as_object_mut() {
                             obj.insert("ok".to_owned(), serde_json::json!(true));
                             obj.insert("mode".to_owned(), serde_json::json!("prompt"));
                             obj.insert("hop".to_owned(), serde_json::json!(next_hop));
+                            obj.insert("exit".to_owned(), serde_json::json!(exit));
+                            obj.insert("final_text".to_owned(), final_text);
+                            obj.insert("leaf_id_before".to_owned(), serde_json::json!(pre_leaf_id));
+                            obj.insert("leaf_id_after".to_owned(), serde_json::json!(leaf_after));
                             if let Some(ref mid) = issued_message_id {
                                 obj.insert("message_id".to_owned(), serde_json::json!(mid));
+                            }
+                            if active_dedup_rec.is_some() {
+                                obj.insert(
+                                    "idempotent_replay".to_owned(),
+                                    serde_json::json!(false),
+                                );
                             }
                             if let Some(it) = effective_intent {
                                 obj.insert("intent".to_owned(), serde_json::json!(it.as_str()));
@@ -809,8 +1041,12 @@ pub(super) async fn api_send_session_message(
             resp.insert("status".to_owned(), serde_json::json!("accepted"));
             resp.insert("mode".to_owned(), serde_json::json!("prompt"));
             resp.insert("hop".to_owned(), serde_json::json!(next_hop));
+            resp.insert("leaf_id_before".to_owned(), serde_json::json!(pre_leaf_id));
             if let Some(ref mid) = issued_message_id {
                 resp.insert("message_id".to_owned(), serde_json::json!(mid));
+            }
+            if active_dedup_rec.is_some() {
+                resp.insert("idempotent_replay".to_owned(), serde_json::json!(false));
             }
             if let Some(it) = effective_intent {
                 resp.insert("intent".to_owned(), serde_json::json!(it.as_str()));
@@ -818,12 +1054,34 @@ pub(super) async fn api_send_session_message(
             report.apply_to_json(&mut resp);
             Json(serde_json::Value::Object(resp)).into_response()
         }
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": msg })),
-        )
-            .into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Ok(Err(msg)) => {
+            if let Some(ref rec) = active_dedup_rec {
+                let eng_rb = state.engine.clone();
+                let sid_rb = target_sid.clone();
+                let mid_rb = rec.message_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    eng_rb.cancel_begin_idempotent_message(&sid_rb, &mid_rb)
+                })
+                .await;
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if let Some(ref rec) = active_dedup_rec {
+                let eng_rb = state.engine.clone();
+                let sid_rb = target_sid.clone();
+                let mid_rb = rec.message_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    eng_rb.cancel_begin_idempotent_message(&sid_rb, &mid_rb)
+                })
+                .await;
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+        }
     }
 }
 
@@ -925,6 +1183,12 @@ pub(super) struct DelegateSessionApiRequest {
     context_files: Vec<String>,
     #[serde(default)]
     wait_s: Option<u64>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    workflow_run_id: Option<String>,
+    #[serde(default)]
+    workflow_step_key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -966,6 +1230,7 @@ pub(super) fn strip_stale_summary_if_not_fresh(
             || (new_summary_id.is_some() && new_summary_id != pre.last_summary_id.as_deref()));
     if !produced_fresh_reply && let Some(obj) = snap.as_object_mut() {
         obj.remove("summary");
+        obj.remove("final_text");
         obj.remove("summary_id");
     }
 }
@@ -1418,6 +1683,18 @@ pub(super) async fn api_delegate_session(
         workspace_mode: Some(workspace_mode.clone()),
         worktree_branch: wt_branch,
         worktree_repo_root: wt_repo_root.map(|p| p.display().to_string()),
+        workflow_run_id: req
+            .workflow_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        workflow_step_key: req
+            .workflow_step_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         background: true,
     };
 
@@ -1449,14 +1726,37 @@ pub(super) async fn api_delegate_session(
     );
     let eng_send = state.engine.clone();
     let sid_send = sid.clone();
-    let delegate_origin = workbench_proto::PromptOrigin::Agent {
-        node_id: parent_node.clone(),
-        session_id: parent_sid.clone(),
-        hop: 1,
-        intent: Some(workbench_proto::AgentMessageIntent::DelegatedTask),
-        message_id: None,
-        in_reply_to: None,
+    let delegate_origin = if let Some(run_id) = req
+        .workflow_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        workbench_proto::PromptOrigin::Workflow {
+            run_id: run_id.to_owned(),
+            step: req
+                .workflow_step_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned(),
+        }
+    } else {
+        workbench_proto::PromptOrigin::Agent {
+            node_id: parent_node.clone(),
+            session_id: parent_sid.clone(),
+            hop: 1,
+            intent: Some(workbench_proto::AgentMessageIntent::DelegatedTask),
+            message_id: None,
+            in_reply_to: None,
+        }
     };
+    let delegate_mid = req
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let send_res = tokio::task::spawn_blocking(move || {
         eng_send.submit_prompt(
             workbench_host::PromptSubmission {
@@ -1466,6 +1766,7 @@ pub(super) async fn api_delegate_session(
                 media_ids: Vec::new(),
                 local_media: Vec::new(),
                 delivery: workbench_proto::PromptDelivery::Queue,
+                message_id: delegate_mid,
             },
             delegate_origin,
         )
@@ -1506,7 +1807,7 @@ pub(super) async fn api_delegate_session(
         };
     }
 
-    let wait_s = req.wait_s.unwrap_or(45).clamp(1, 120);
+    let wait_s = req.wait_s.unwrap_or(45).clamp(1, 1800);
     let _waiter = WaiterGuard::enter(&state.active_waiters, &sid);
     match wait_for_session_turn_end(
         &state.engine,
@@ -1574,7 +1875,7 @@ pub(super) async fn api_session_wait(
     } else {
         serde_json::from_slice(&body).unwrap_or_default()
     };
-    let timeout_s = req.timeout_s.unwrap_or(45).clamp(1, 120);
+    let timeout_s = req.timeout_s.unwrap_or(45).clamp(1, 1800);
     let pre = {
         let eng = state.engine.clone();
         let sid_q = id.clone();
@@ -1611,6 +1912,7 @@ pub(super) async fn api_session_wait(
                 && let Some(obj) = snap.as_object_mut()
             {
                 obj.remove("summary");
+                obj.remove("final_text");
                 obj.remove("summary_id");
             }
             if let Some(obj) = snap.as_object_mut() {

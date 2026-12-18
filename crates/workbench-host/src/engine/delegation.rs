@@ -17,9 +17,25 @@ pub struct SessionDeliveryProbe {
     pub reply_seq: u64,
     pub completion_seq: u64,
     pub last_summary_id: Option<String>,
+    pub leaf_id: Option<u64>,
     pub is_delegated: bool,
     pub parent_session_id: Option<String>,
     pub parent_node: Option<String>,
+    pub workflow_run_id: Option<String>,
+    pub workflow_step_key: Option<String>,
+}
+
+/// Outcome of registering a caller-supplied `--message-id` before submitting a prompt.
+#[derive(Debug, Clone)]
+pub enum IdempotentMessageBegin {
+    /// No prior completed or in-flight execution: caller should submit the prompt now.
+    Proceed(workbench_core::session::MessageDedupRecord),
+    /// Turn already completed earlier: return cached output immediately without re-submitting.
+    Replay(workbench_core::session::MessageDedupRecord),
+    /// Turn is currently running in-flight: caller should wait/attach without re-submitting.
+    AttachInflight(workbench_core::session::MessageDedupRecord),
+    /// Same `message_id` was previously recorded for a different prompt text.
+    Conflict(String),
 }
 
 impl WorkbenchEngine {
@@ -94,13 +110,21 @@ impl WorkbenchEngine {
     pub fn session_delegation_status(&self, session_id: &str) -> Result<serde_json::Value, String> {
         let now = Instant::now();
         let snap = self.get_session_snapshot_no_focus(session_id, SnapshotOptions::default())?;
-        let (completion_seq, reply_seq) = {
+        let (completion_seq, reply_seq, active_leaf, workflow_run_id, workflow_step_key) = {
             let guard = self.lock_inner();
             guard
                 .host
                 .session(&snap.session_id)
-                .map(|s| (s.meta.completion_seq, s.meta.reply_seq))
-                .unwrap_or((0, 0))
+                .map(|s| {
+                    (
+                        s.meta.completion_seq,
+                        s.meta.reply_seq,
+                        s.meta.active_leaf,
+                        s.meta.workflow_run_id.clone(),
+                        s.meta.workflow_step_key.clone(),
+                    )
+                })
+                .unwrap_or((0, 0, None, None, None))
         };
         let main_w = snap.workers.iter().find(|w| w.worker_id == "main");
         let is_busy = main_w.is_some_and(|w| w.busy);
@@ -181,7 +205,11 @@ impl WorkbenchEngine {
             "branch": snap.worktree_branch,
             "model": model,
             "summary": summary,
+            "final_text": summary,
             "summary_id": summary_id,
+            "leaf_id": active_leaf,
+            "workflow_run_id": workflow_run_id,
+            "workflow_step_key": workflow_step_key,
             "last_exit_code": last_exit,
             "completion_seq": completion_seq,
             "reply_seq": reply_seq,
@@ -234,10 +262,13 @@ impl WorkbenchEngine {
                 reply_seq: sess.meta.reply_seq,
                 completion_seq: sess.meta.completion_seq,
                 last_summary_id,
+                leaf_id: sess.meta.active_leaf,
                 is_delegated: sess.meta.parent_session_id.is_some()
                     || sess.meta.delegated_by.is_some(),
                 parent_session_id: sess.meta.parent_session_id.clone(),
                 parent_node: sess.meta.parent_node.clone(),
+                workflow_run_id: sess.meta.workflow_run_id.clone(),
+                workflow_step_key: sess.meta.workflow_step_key.clone(),
             });
         }
         guard
@@ -257,10 +288,188 @@ impl WorkbenchEngine {
                 reply_seq: meta.reply_seq,
                 completion_seq: meta.completion_seq,
                 last_summary_id: None,
+                leaf_id: meta.active_leaf,
                 is_delegated: meta.parent_session_id.is_some() || meta.delegated_by.is_some(),
                 parent_session_id: meta.parent_session_id,
                 parent_node: meta.parent_node,
+                workflow_run_id: meta.workflow_run_id,
+                workflow_step_key: meta.workflow_step_key,
             })
+    }
+
+    fn resolve_session_dir_for_dedup(&self, session_id: &str) -> Result<(String, PathBuf), String> {
+        let canonical = self.ensure_session_loaded(session_id)?;
+        let mut guard = self.lock_inner();
+        let (persisted, dir, meta) = {
+            let Some(sess) = guard.host.session(&canonical) else {
+                return Err(format!("session `{session_id}` not found"));
+            };
+            (sess.persisted, sess.session_dir.clone(), sess.meta.clone())
+        };
+        if !persisted {
+            if let Err(err) = guard.host.store.materialize_session(&dir, &meta) {
+                return Err(format!("failed materializing session `{canonical}`: {err}"));
+            }
+            if let Some(sess) = guard.host.session_mut(&canonical) {
+                sess.persisted = true;
+            }
+        }
+        Ok((canonical, dir))
+    }
+
+    /// Check or register an idempotent `--message-id` turn for `session_id` (covering both native
+    /// `anix` and ACP sessions across retries and daemon restarts).
+    pub fn begin_idempotent_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+        workflow_run_id: Option<&str>,
+        workflow_step_key: Option<&str>,
+    ) -> Result<IdempotentMessageBegin, String> {
+        let clean_mid = message_id.trim();
+        if clean_mid.is_empty() {
+            return Err("message_id must not be empty".to_owned());
+        }
+        let (canonical, session_dir) = self.resolve_session_dir_for_dedup(session_id)?;
+        let text_hash = workbench_core::session::prompt_text_sha256(text);
+        let pre = self
+            .session_delivery_state(&canonical, Some("main"))
+            .unwrap_or_default();
+
+        let mut records = workbench_core::session::load_session_message_dedup(&session_dir);
+        if let Some(existing) = records.get(clean_mid).cloned() {
+            if existing.text_sha256 != text_hash {
+                return Ok(IdempotentMessageBegin::Conflict(format!(
+                    "message_id `{clean_mid}` was already used on session `{canonical}` with different prompt text"
+                )));
+            }
+            if existing.status != "running" {
+                return Ok(IdempotentMessageBegin::Replay(existing));
+            }
+            if pre.is_busy {
+                return Ok(IdempotentMessageBegin::AttachInflight(existing));
+            }
+            let progressed = pre.completion_seq > existing.pre_completion_seq
+                || pre.reply_seq > existing.pre_reply_seq
+                || (pre.leaf_id.is_some() && pre.leaf_id != existing.leaf_id_before);
+            if progressed {
+                if let Ok(snap) = self.session_delegation_status(&canonical)
+                    && let Some(finalized) =
+                        self.finish_idempotent_message(&canonical, clean_mid, &snap)
+                {
+                    return Ok(IdempotentMessageBegin::Replay(finalized));
+                }
+                return Ok(IdempotentMessageBegin::Replay(existing));
+            }
+            // Worker is idle and made zero progress since `"running"` was recorded (e.g. daemon
+            // crashed before delivering the turn): refresh watermarks and safely retry once.
+            let mut refreshed = existing;
+            refreshed.updated_at = workbench_core::session::now_rfc3339();
+            refreshed.pre_turns = pre.turns;
+            refreshed.pre_completion_seq = pre.completion_seq;
+            refreshed.pre_reply_seq = pre.reply_seq;
+            refreshed.leaf_id_before = pre.leaf_id;
+            records.insert(clean_mid.to_owned(), refreshed.clone());
+            workbench_core::session::save_session_message_dedup(&session_dir, &records)
+                .map_err(|e| format!("failed saving message dedup store: {e}"))?;
+            return Ok(IdempotentMessageBegin::Proceed(refreshed));
+        }
+
+        let now = workbench_core::session::now_rfc3339();
+        let rec = workbench_core::session::MessageDedupRecord {
+            message_id: clean_mid.to_owned(),
+            text_sha256: text_hash,
+            status: "running".to_owned(),
+            created_at: now.clone(),
+            updated_at: now,
+            pre_turns: pre.turns,
+            pre_completion_seq: pre.completion_seq,
+            pre_reply_seq: pre.reply_seq,
+            leaf_id_before: pre.leaf_id,
+            leaf_id_after: None,
+            final_text: None,
+            exit_code: None,
+            usage: None,
+            workflow_run_id: workflow_run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            workflow_step_key: workflow_step_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
+        records.insert(clean_mid.to_owned(), rec.clone());
+        workbench_core::session::save_session_message_dedup(&session_dir, &records)
+            .map_err(|e| format!("failed saving message dedup store: {e}"))?;
+        Ok(IdempotentMessageBegin::Proceed(rec))
+    }
+
+    /// Finalize a previously started `--message-id` record once a turn reaches a terminal state.
+    pub fn finish_idempotent_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        snap: &serde_json::Value,
+    ) -> Option<workbench_core::session::MessageDedupRecord> {
+        let clean_mid = message_id.trim();
+        if clean_mid.is_empty() {
+            return None;
+        }
+        let status = snap
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("running");
+        let has_pending_approval = snap
+            .get("has_pending_approval")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if status == "running" || has_pending_approval {
+            return None;
+        }
+        let (_, session_dir) = self.resolve_session_dir_for_dedup(session_id).ok()?;
+        let mut records = workbench_core::session::load_session_message_dedup(&session_dir);
+        let rec = records.get_mut(clean_mid)?;
+        rec.status = if status == "error" {
+            "error".to_owned()
+        } else {
+            "done".to_owned()
+        };
+        rec.updated_at = workbench_core::session::now_rfc3339();
+        rec.leaf_id_after = snap.get("leaf_id").and_then(serde_json::Value::as_u64);
+        rec.final_text = snap
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        rec.exit_code = snap
+            .get("last_exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .map(|c| c as i32)
+            .or_else(|| Some(if rec.status == "error" { 1 } else { 0 }));
+        rec.usage = snap.get("usage").filter(|v| !v.is_null()).cloned();
+        let out = rec.clone();
+        let _ = workbench_core::session::save_session_message_dedup(&session_dir, &records);
+        Some(out)
+    }
+
+    /// Roll back a `"running"` dedup entry if `submit_prompt` itself failed immediately.
+    pub fn cancel_begin_idempotent_message(&self, session_id: &str, message_id: &str) {
+        let clean_mid = message_id.trim();
+        if clean_mid.is_empty() {
+            return;
+        }
+        let Ok((_, session_dir)) = self.resolve_session_dir_for_dedup(session_id) else {
+            return;
+        };
+        let mut records = workbench_core::session::load_session_message_dedup(&session_dir);
+        if records
+            .get(clean_mid)
+            .is_some_and(|r| r.status == "running")
+        {
+            records.remove(clean_mid);
+            let _ = workbench_core::session::save_session_message_dedup(&session_dir, &records);
+        }
     }
 
     /// Persist a parent-side ownership record for a remote delegated subagent so the parent's

@@ -18,6 +18,8 @@ use crate::{
     user_config_path,
 };
 use hive_router::{Endpoint, KEY_CANCEL_TARGET, KEY_MSG_KIND, MessageKind, PeerCard};
+use hive_wire::device::{NodeCapabilityAction, NodeDescribeSchema, ToolInvokeRequest};
+use std::io::IsTerminal;
 
 #[derive(Debug, Subcommand)]
 pub enum HiveCommand {
@@ -72,6 +74,9 @@ pub enum HiveCommand {
         /// Optional shell override on the target node (`sh`, `bash`, `powershell`, `cmd`).
         #[arg(long)]
         shell: Option<String>,
+        /// Optional idempotency key (`Anix-X-Idempotency-Key`) preventing duplicate execution on retry.
+        #[arg(long)]
+        idempotency_key: Option<String>,
         /// Emit machine-readable JSON result (recommended for agents).
         #[arg(long)]
         json: bool,
@@ -81,6 +86,51 @@ pub enum HiveCommand {
         /// Command and arguments to run on the target node (`-- cargo test --workspace`).
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Inspect capabilities and tool schemas advertised by an edge/IoT/mobile Hive node (`cap://describe.<node>`).
+    Describe {
+        /// Target peer node ID (e.g. `esp32-s3` or `pixel-9`).
+        target: String,
+        /// Probe timeout in seconds (default `15`, max `60`).
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// Emit raw JSON `NodeDescribeSchema`.
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Invoke a tool exposed by an edge/IoT/mobile Hive node (`cap://tool.<node>`) with safety metadata checks and tri-state exit codes.
+    Call {
+        /// Target peer node ID (e.g. `esp32-s3` or `pixel-9`).
+        target: String,
+        /// Tool/action name exposed by the target node (see `anix-agent hive describe <node>`).
+        tool: String,
+        /// JSON object arguments for the tool (defaults to `{}`).
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Tool call timeout in seconds (default `15`, max `180`).
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// Optional idempotency key (`Anix-X-Idempotency-Key`) for retry deduplication.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Skip pre-flight `cap://describe.<node>` safety metadata lookup.
+        #[arg(long)]
+        skip_describe: bool,
+        /// Assert that explicit human approval/presence has already been obtained (e.g. via `wf ask`).
+        #[arg(long)]
+        approved: bool,
+        /// Mark this invocation as unattended/background (refuses actions with `background_allowed=false`).
+        #[arg(long)]
+        background: bool,
+        /// Emit structured JSON result including tri-state `outcome` (`ok` | `permanent_error` | `approval_required` | `unknown`).
+        #[arg(long)]
+        json: bool,
+        /// Override local `anix-agent` host socket path (`ANIX_AGENT_SOCKET`).
+        #[arg(long, env = "ANIX_AGENT_SOCKET")]
+        socket: Option<PathBuf>,
     },
     /// Send a passive report/notification to a remote node's human-controlled inbox (`cap://notify.<node>`).
     Notify {
@@ -95,6 +145,9 @@ pub enum HiveCommand {
         /// Delivery timeout in seconds (default `15`).
         #[arg(long, default_value_t = 15)]
         timeout: u64,
+        /// Optional idempotency key (`Anix-X-Idempotency-Key`) preventing duplicate notifications on retry.
+        #[arg(long)]
+        idempotency_key: Option<String>,
         /// Emit machine-readable JSON result.
         #[arg(long)]
         json: bool,
@@ -417,19 +470,68 @@ pub fn run(command: HiveCommand) -> ExitCode {
             cwd,
             timeout,
             shell,
+            idempotency_key,
             json,
             socket,
             cmd,
-        } => run_exec(target, cwd, timeout, shell, json, socket, cmd),
+        } => run_exec(
+            target,
+            cwd,
+            timeout,
+            shell,
+            idempotency_key,
+            json,
+            socket,
+            cmd,
+        ),
+        HiveCommand::Describe {
+            target,
+            timeout,
+            json,
+            socket,
+        } => run_describe(target, timeout, json, socket),
+        HiveCommand::Call {
+            target,
+            tool,
+            args,
+            timeout,
+            idempotency_key,
+            skip_describe,
+            approved,
+            background,
+            json,
+            socket,
+        } => run_call(
+            target,
+            tool,
+            args,
+            timeout,
+            idempotency_key,
+            skip_describe,
+            approved,
+            background,
+            json,
+            socket,
+        ),
         HiveCommand::Notify {
             target,
             title,
             severity,
             timeout,
+            idempotency_key,
             json,
             socket,
             message,
-        } => run_notify(target, title, severity, timeout, json, socket, message),
+        } => run_notify(
+            target,
+            title,
+            severity,
+            timeout,
+            idempotency_key,
+            json,
+            socket,
+            message,
+        ),
         HiveCommand::Inbox {
             unread,
             ack,
@@ -752,6 +854,25 @@ fn send_cancel_envelope(gateway: &Path, target_msg_id: &str) {
     let _ = maildir::deliver_maildir(gateway, &env);
 }
 
+/// Options for [`send_via_gateway_with_options`].
+#[derive(Debug, Default, Clone)]
+pub struct GatewaySendOptions<'a> {
+    pub from: Option<&'a str>,
+    pub wakeup: Option<&'a crate::WakeSignal>,
+    pub idempotency_key: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+/// Typed failure returned by [`send_via_gateway_with_options`] so callers can distinguish
+/// ambiguous timeout (`unknown` / exit `124`) from local delivery/validation errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatewaySendError {
+    #[error("timed out after {timeout_sec}s waiting for reply")]
+    Timeout { timeout_sec: u64 },
+    #[error("{0}")]
+    Other(String),
+}
+
 /// Reusable in-process synchronous Hive send + optional wait (used by TUI `/hive send` and WebUI).
 pub fn send_via_gateway(
     gateway: &Path,
@@ -761,7 +882,18 @@ pub fn send_via_gateway(
     timeout_sec: u64,
     from: Option<&str>,
 ) -> Result<(i32, String), String> {
-    send_via_gateway_with_wakeup(gateway, target, body, wait, timeout_sec, from, None)
+    send_via_gateway_with_options(
+        gateway,
+        target,
+        body,
+        wait,
+        timeout_sec,
+        GatewaySendOptions {
+            from,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Same as [`send_via_gateway`], but immediately wakes an in-process [`crate::WakeSignal`]
@@ -775,36 +907,79 @@ pub fn send_via_gateway_with_wakeup(
     from: Option<&str>,
     wakeup: Option<&crate::WakeSignal>,
 ) -> Result<(i32, String), String> {
-    let parsed_target = LogicalTarget::parse(target).map_err(|e| e.to_string())?;
+    send_via_gateway_with_options(
+        gateway,
+        target,
+        body,
+        wait,
+        timeout_sec,
+        GatewaySendOptions {
+            from,
+            wakeup,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Full-featured synchronous Hive send helper supporting idempotency keys, distributed trace IDs,
+/// wakeup notifications, and automatic cancel-envelope emission on timeout.
+pub fn send_via_gateway_with_options(
+    gateway: &Path,
+    target: &str,
+    body: &str,
+    wait: bool,
+    timeout_sec: u64,
+    opts: GatewaySendOptions<'_>,
+) -> Result<(i32, String), GatewaySendError> {
+    let parsed_target =
+        LogicalTarget::parse(target).map_err(|e| GatewaySendError::Other(e.to_string()))?;
     let reply_dir = if wait {
-        Some(
-            maildir::create_temp_reply_maildir()
-                .map_err(|e| format!("failed creating temp reply maildir: {e}"))?,
-        )
+        Some(maildir::create_temp_reply_maildir().map_err(|e| {
+            GatewaySendError::Other(format!("failed creating temp reply maildir: {e}"))
+        })?)
     } else {
         None
     };
 
     let msg_id = format!("hive_{}", Uuid::new_v4().simple());
     let mut headers = MaildirHeaders {
-        message_id: Some(msg_id),
+        message_id: Some(msg_id.clone()),
         reply_to: reply_dir.as_ref().map(|d| d.display().to_string()),
         in_reply_to: None,
-        from: from.map(ToOwned::to_owned),
+        from: opts.from.map(ToOwned::to_owned),
         control: None,
         exit_code: None,
         media: Vec::new(),
         extra: Default::default(),
     };
+    let trace_id = opts
+        .trace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("ANIX_WF_RUN_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|r| format!("wf-{r}"))
+        })
+        .unwrap_or_else(|| format!("tr_{}", Uuid::new_v4().simple()));
+    let idempotency_key = opts
+        .idempotency_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let meta = RoutingMeta {
         target: parsed_target,
         hop_limit: 4,
         route_path: Vec::new(),
         budget: None,
-        trace_id: Some(format!("tr_{}", Uuid::new_v4().simple())),
+        trace_id: Some(trace_id),
         attempt: 0,
         exclude: Vec::new(),
-        idempotency_key: None,
+        idempotency_key,
     };
     meta.write_to_headers(&mut headers);
     let env = MaildirEnvelope {
@@ -815,12 +990,12 @@ pub fn send_via_gateway_with_wakeup(
         if let Some(ref d) = reply_dir {
             let _ = fs::remove_dir_all(d);
         }
-        return Err(format!(
+        return Err(GatewaySendError::Other(format!(
             "failed delivering to gateway `{}`: {err}",
             gateway.display()
-        ));
+        )));
     }
-    if let Some(w) = wakeup {
+    if let Some(w) = opts.wakeup {
         w.notify();
     }
 
@@ -830,7 +1005,8 @@ pub fn send_via_gateway_with_wakeup(
 
     let reply_new = rdir.join("new");
     let watcher = MultiDirWatcher::watch(&[&reply_new]).ok();
-    let mut deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let effective_timeout = timeout_sec.max(1);
+    let mut deadline = Instant::now() + Duration::from_secs(effective_timeout);
     let res = loop {
         if let Ok(msgs) = maildir::claim_new(rdir)
             && !msgs.is_empty()
@@ -839,7 +1015,7 @@ pub fn send_via_gateway_with_wakeup(
             for claimed in msgs {
                 let reply = claimed.envelope;
                 if MessageKind::from_headers(&reply.headers) == MessageKind::Progress {
-                    deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+                    deadline = Instant::now() + Duration::from_secs(effective_timeout);
                     continue;
                 }
                 let code = reply.headers.exit_code.unwrap_or(0);
@@ -851,7 +1027,13 @@ pub fn send_via_gateway_with_wakeup(
             }
         }
         if Instant::now() >= deadline {
-            break Err(format!("timed out after {timeout_sec}s waiting for reply"));
+            send_cancel_envelope(gateway, &msg_id);
+            if let Some(w) = opts.wakeup {
+                w.notify();
+            }
+            break Err(GatewaySendError::Timeout {
+                timeout_sec: effective_timeout,
+            });
         }
         let wait_dur = deadline
             .saturating_duration_since(Instant::now())
@@ -2722,6 +2904,7 @@ fn run_exec(
     cwd: Option<String>,
     timeout: u64,
     shell: Option<String>,
+    idempotency_key: Option<String>,
     json: bool,
     socket: Option<PathBuf>,
     cmd: Vec<String>,
@@ -2761,13 +2944,17 @@ fn run_exec(
     .to_string();
 
     let wait_timeout = timeout.saturating_add(15);
-    match send_via_gateway(
+    match send_via_gateway_with_options(
         &info.gateway_inbox,
         &cap_uri,
         &req_json,
         true,
         wait_timeout,
-        Some(&info.topology.node_id),
+        GatewaySendOptions {
+            from: Some(&info.topology.node_id),
+            idempotency_key: idempotency_key.as_deref(),
+            ..Default::default()
+        },
     ) {
         Ok((code, body)) => {
             if json {
@@ -2815,11 +3002,536 @@ fn run_exec(
                 ExitCode::from(bounded)
             }
         }
+        Err(GatewaySendError::Timeout { timeout_sec }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": "unknown",
+                        "exit_code": 124,
+                        "timed_out": true,
+                        "error": format!("timed out after {timeout_sec}s waiting for reply"),
+                    })
+                );
+            } else {
+                eprintln!(
+                    "anix-agent hive exec: timed out after {timeout_sec}s waiting for `{peer_id}` (sent cancel)"
+                );
+            }
+            ExitCode::from(124)
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": err.to_string()})
+                );
+            } else {
+                eprintln!("anix-agent hive exec: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Merged safety metadata for an edge device tool action (handles both top-level ESP32 fields
+/// and nested Android `safety` struct).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EffectiveActionSafety {
+    side_effect: bool,
+    requires_presence: bool,
+    approval: Option<String>,
+    background_allowed: Option<bool>,
+    sensitivity: Option<String>,
+}
+
+fn effective_action_safety(action: &NodeCapabilityAction) -> EffectiveActionSafety {
+    let nested = action.safety.as_ref();
+    let side_effect = action
+        .side_effect
+        .or_else(|| nested.and_then(|s| s.side_effect))
+        .unwrap_or(false);
+    let requires_presence = action
+        .requires_presence
+        .or_else(|| nested.and_then(|s| s.requires_presence))
+        .unwrap_or(false);
+    let approval = action
+        .approval
+        .clone()
+        .or_else(|| nested.and_then(|s| s.approval.clone()))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let background_allowed = action
+        .background_allowed
+        .or_else(|| nested.and_then(|s| s.background_allowed));
+    let sensitivity = action
+        .sensitivity
+        .clone()
+        .or_else(|| nested.and_then(|s| s.sensitivity.clone()))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    EffectiveActionSafety {
+        side_effect,
+        requires_presence,
+        approval,
+        background_allowed,
+        sensitivity,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceSafetyVerdict {
+    Allow,
+    DenyBackground(String),
+    RequireApproval(String),
+}
+
+fn evaluate_device_action_safety(
+    tool: &str,
+    safety: &EffectiveActionSafety,
+    is_background: bool,
+    approved: bool,
+    has_tty: bool,
+) -> DeviceSafetyVerdict {
+    if is_background && safety.background_allowed == Some(false) {
+        return DeviceSafetyVerdict::DenyBackground(format!(
+            "device tool `{tool}` forbids unattended/background execution (`background_allowed=false`)"
+        ));
+    }
+    let needs_approval = safety.requires_presence
+        || safety
+            .approval
+            .as_deref()
+            .is_some_and(|a| !a.eq_ignore_ascii_case("none") && !a.eq_ignore_ascii_case("auto"));
+    if needs_approval && !approved && (is_background || !has_tty) {
+        let reason = if safety.requires_presence {
+            format!(
+                "device tool `{tool}` requires physical presence / explicit human confirmation (run `wf ask` first, then pass `--approved`)"
+            )
+        } else {
+            format!(
+                "device tool `{tool}` requires human approval (`approval={}`); run `wf ask` first, then pass `--approved`",
+                safety.approval.as_deref().unwrap_or("ask")
+            )
+        };
+        return DeviceSafetyVerdict::RequireApproval(reason);
+    }
+    DeviceSafetyVerdict::Allow
+}
+
+fn classify_call_exit_outcome(code: i32) -> &'static str {
+    match code {
+        0 => "ok",
+        2 | 77 => "permanent_error",
+        75 => "approval_required",
+        124 => "unknown",
+        _ => "error",
+    }
+}
+
+fn normalize_device_peer_id(target: &str) -> String {
+    let trimmed = target.trim();
+    trimmed
+        .strip_prefix("peer://")
+        .or_else(|| trimmed.strip_prefix("cap://describe."))
+        .or_else(|| trimmed.strip_prefix("cap://tool."))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+fn run_describe(target: String, timeout: u64, json: bool, socket: Option<PathBuf>) -> ExitCode {
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("anix-agent hive describe: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let peer_id = normalize_device_peer_id(&target);
+    let cap_uri = format!("cap://describe.{peer_id}");
+    let effective_timeout = timeout.clamp(1, 60);
+    match send_via_gateway_with_options(
+        &info.gateway_inbox,
+        &cap_uri,
+        "",
+        true,
+        effective_timeout,
+        GatewaySendOptions {
+            from: Some(&info.topology.node_id),
+            ..Default::default()
+        },
+    ) {
+        Ok((0, body)) => match serde_json::from_str::<NodeDescribeSchema>(body.trim()) {
+            Ok(schema) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&schema).unwrap_or(body));
+                } else {
+                    let nid = if schema.node_id.is_empty() {
+                        peer_id.as_str()
+                    } else {
+                        schema.node_id.as_str()
+                    };
+                    println!(
+                        "◈ device `{nid}` (kind={} · runtime={} · {}/{})",
+                        schema.kind,
+                        if schema.runtime.is_empty() {
+                            "-"
+                        } else {
+                            schema.runtime.as_str()
+                        },
+                        if schema.os.is_empty() {
+                            "-"
+                        } else {
+                            schema.os.as_str()
+                        },
+                        if schema.arch.is_empty() {
+                            "-"
+                        } else {
+                            schema.arch.as_str()
+                        }
+                    );
+                    if !schema.capabilities.is_empty() {
+                        println!("  capabilities: {}", schema.capabilities.join(", "));
+                    }
+                    if schema.actions.is_empty() {
+                        println!("  actions: (none)");
+                    } else {
+                        println!("  actions ({}):", schema.actions.len());
+                        for action in &schema.actions {
+                            let s = effective_action_safety(action);
+                            let mut tags = Vec::new();
+                            if s.side_effect {
+                                tags.push("side_effect".to_owned());
+                            }
+                            if s.requires_presence {
+                                tags.push("requires_presence".to_owned());
+                            }
+                            if let Some(ref ap) = s.approval {
+                                tags.push(format!("approval={ap}"));
+                            }
+                            if s.background_allowed == Some(false) {
+                                tags.push("background=no".to_owned());
+                            }
+                            if let Some(ref sens) = s.sensitivity {
+                                tags.push(format!("sensitivity={sens}"));
+                            }
+                            let tag_str = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
+                            let desc = action.description.trim();
+                            if desc.is_empty() {
+                                println!("    - {}{}", action.name, tag_str);
+                            } else {
+                                println!("    - {}{} — {}", action.name, tag_str, desc);
+                            }
+                        }
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("invalid describe JSON: {err}"),
+                            "raw": body,
+                        })
+                    );
+                } else {
+                    eprintln!("anix-agent hive describe: invalid describe JSON: {err}");
+                    println!("{body}");
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Ok((code, body)) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": classify_call_exit_outcome(code),
+                        "exit_code": code,
+                        "error": body.trim(),
+                    })
+                );
+            } else {
+                eprintln!(
+                    "anix-agent hive describe: `{peer_id}` failed (exit={code}): {}",
+                    body.trim()
+                );
+            }
+            ExitCode::from(u8::try_from(code).unwrap_or(1).max(1))
+        }
+        Err(GatewaySendError::Timeout { timeout_sec }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": "unknown",
+                        "exit_code": 124,
+                        "error": format!("timed out after {timeout_sec}s"),
+                    })
+                );
+            } else {
+                eprintln!(
+                    "anix-agent hive describe: timed out after {timeout_sec}s waiting for `{peer_id}`"
+                );
+            }
+            ExitCode::from(124)
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": err.to_string()})
+                );
+            } else {
+                eprintln!("anix-agent hive describe: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_call(
+    target: String,
+    tool: String,
+    args_raw: String,
+    timeout: u64,
+    idempotency_key: Option<String>,
+    skip_describe: bool,
+    approved: bool,
+    background_flag: bool,
+    json: bool,
+    socket: Option<PathBuf>,
+) -> ExitCode {
+    let tool_name = tool.trim().to_owned();
+    if tool_name.is_empty() {
+        eprintln!("anix-agent hive call: tool name must not be empty");
+        return ExitCode::from(2);
+    }
+    let parsed_args: serde_json::Value =
+        match serde_json::from_str::<serde_json::Value>(args_raw.trim()) {
+            Ok(v) if !v.is_null() => v,
+            Ok(_) => serde_json::json!({}),
+            Err(err) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "outcome": "permanent_error",
+                            "exit_code": 2,
+                            "error": format!("invalid --args JSON: {err}"),
+                        })
+                    );
+                } else {
+                    eprintln!("anix-agent hive call: invalid --args JSON: {err}");
+                }
+                return ExitCode::from(2);
+            }
+        };
+
+    let info = match fetch_live_daemon_info(socket) {
+        Ok(i) => i,
         Err(err) => {
             if json {
                 println!("{}", serde_json::json!({"ok": false, "error": err}));
             } else {
-                eprintln!("anix-agent hive exec: {err}");
+                eprintln!("anix-agent hive call: {err}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let peer_id = normalize_device_peer_id(&target);
+    let is_background = background_flag
+        || std::env::var("ANIX_WF_TRIGGER_KIND")
+            .ok()
+            .is_some_and(|k| !k.trim().is_empty() && !k.eq_ignore_ascii_case("manual"));
+    let has_tty = io::stdin().is_terminal();
+
+    // Pre-flight safety inspection using `cap://describe.<peer_id>` when advertised by the peer.
+    let mut safety = EffectiveActionSafety::default();
+    let describe_cap = format!("describe.{peer_id}");
+    let advertises_describe = info.topology.peers.iter().any(|p| {
+        p.id.eq_ignore_ascii_case(&peer_id)
+            && p.capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&describe_cap))
+    });
+    if !skip_describe && advertises_describe {
+        let desc_uri = format!("cap://describe.{peer_id}");
+        if let Ok((0, body)) = send_via_gateway_with_options(
+            &info.gateway_inbox,
+            &desc_uri,
+            "",
+            true,
+            5,
+            GatewaySendOptions {
+                from: Some(&info.topology.node_id),
+                ..Default::default()
+            },
+        ) && let Ok(schema) = serde_json::from_str::<NodeDescribeSchema>(body.trim())
+            && let Some(action) = schema
+                .actions
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&tool_name))
+        {
+            safety = effective_action_safety(action);
+        }
+    }
+
+    match evaluate_device_action_safety(&tool_name, &safety, is_background, approved, has_tty) {
+        DeviceSafetyVerdict::Allow => {}
+        DeviceSafetyVerdict::DenyBackground(reason) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": "permanent_error",
+                        "exit_code": 77,
+                        "side_effect": safety.side_effect,
+                        "error": reason,
+                    })
+                );
+            } else {
+                eprintln!("anix-agent hive call: {reason}");
+            }
+            return ExitCode::from(77);
+        }
+        DeviceSafetyVerdict::RequireApproval(reason) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": "approval_required",
+                        "exit_code": 75,
+                        "side_effect": safety.side_effect,
+                        "error": reason,
+                    })
+                );
+            } else {
+                eprintln!("anix-agent hive call: {reason}");
+            }
+            return ExitCode::from(75);
+        }
+    }
+
+    let payload = match serde_json::to_string(&ToolInvokeRequest {
+        tool: tool_name.clone(),
+        args: parsed_args,
+        timeout_sec: None,
+    }) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("anix-agent hive call: failed encoding tool payload: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let cap_uri = format!("cap://tool.{peer_id}");
+    let effective_timeout = timeout.clamp(1, 180);
+    let started = Instant::now();
+    match send_via_gateway_with_options(
+        &info.gateway_inbox,
+        &cap_uri,
+        &payload,
+        true,
+        effective_timeout,
+        GatewaySendOptions {
+            from: Some(&info.topology.node_id),
+            idempotency_key: idempotency_key.as_deref(),
+            ..Default::default()
+        },
+    ) {
+        Ok((code, reply)) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let outcome = classify_call_exit_outcome(code);
+            let parsed = serde_json::from_str::<serde_json::Value>(reply.trim()).ok();
+            if json {
+                let out = serde_json::json!({
+                    "ok": code == 0,
+                    "outcome": outcome,
+                    "node_id": peer_id,
+                    "tool": tool_name,
+                    "exit_code": code,
+                    "latency_ms": latency_ms,
+                    "side_effect": safety.side_effect,
+                    "result": parsed,
+                    "raw": reply,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else if code == 0 {
+                if let Some(ref val) = parsed {
+                    println!("{}", serde_json::to_string_pretty(val).unwrap_or(reply));
+                } else if !reply.is_empty() {
+                    print!("{reply}");
+                    if !reply.ends_with('\n') {
+                        println!();
+                    }
+                }
+            } else {
+                eprintln!(
+                    "anix-agent hive call: `{peer_id}.{tool_name}` failed (outcome={outcome}, exit={code}): {}",
+                    reply.trim()
+                );
+            }
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(code).unwrap_or(1).max(1))
+            }
+        }
+        Err(GatewaySendError::Timeout { timeout_sec }) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let side_effect_warn = if safety.side_effect {
+                " (side_effect=true: remote device may have executed action — DO NOT auto-retry)"
+            } else {
+                ""
+            };
+            if json {
+                let out = serde_json::json!({
+                    "ok": false,
+                    "outcome": "unknown",
+                    "node_id": peer_id,
+                    "tool": tool_name,
+                    "exit_code": 124,
+                    "latency_ms": latency_ms,
+                    "side_effect": safety.side_effect,
+                    "error": format!("timed out after {timeout_sec}s waiting for `{peer_id}.{tool_name}`{side_effect_warn}"),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                eprintln!(
+                    "anix-agent hive call: outcome=unknown — timed out after {timeout_sec}s waiting for `{peer_id}.{tool_name}`{side_effect_warn}"
+                );
+            }
+            ExitCode::from(124)
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "outcome": "error",
+                        "node_id": peer_id,
+                        "tool": tool_name,
+                        "side_effect": safety.side_effect,
+                        "error": err.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("anix-agent hive call: {err}");
             }
             ExitCode::FAILURE
         }
@@ -2832,6 +3544,7 @@ fn run_notify(
     title: Option<String>,
     severity: String,
     timeout: u64,
+    idempotency_key: Option<String>,
     json: bool,
     socket: Option<PathBuf>,
     message: Vec<String>,
@@ -2867,13 +3580,17 @@ fn run_notify(
     })
     .to_string();
 
-    match send_via_gateway(
+    match send_via_gateway_with_options(
         &info.gateway_inbox,
         &cap_uri,
         &payload,
         true,
         timeout.max(1),
-        Some(&info.topology.node_id),
+        GatewaySendOptions {
+            from: Some(&info.topology.node_id),
+            idempotency_key: idempotency_key.as_deref(),
+            ..Default::default()
+        },
     ) {
         Ok((0, resp)) => {
             if json {
@@ -2904,12 +3621,17 @@ fn run_notify(
             ExitCode::FAILURE
         }
         Err(err) => {
+            let err_str = err.to_string();
             if json {
-                println!("{}", serde_json::json!({"ok": false, "error": err}));
+                println!("{}", serde_json::json!({"ok": false, "error": err_str}));
             } else {
-                eprintln!("anix-agent hive notify: {err}");
+                eprintln!("anix-agent hive notify: {err_str}");
             }
-            ExitCode::FAILURE
+            if matches!(err, GatewaySendError::Timeout { .. }) {
+                ExitCode::from(124)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -3021,5 +3743,124 @@ fn run_inbox(
             eprintln!("anix-agent hive inbox: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_wire::device::ToolSafetyMeta;
+
+    #[test]
+    fn device_safety_merges_nested_android_safety_and_enforces_background_and_approval() {
+        let action = NodeCapabilityAction {
+            name: "unlock_door".into(),
+            kind: "action".into(),
+            description: "Unlock front door relay".into(),
+            parameters: serde_json::json!({}),
+            ui: None,
+            sensitivity: None,
+            side_effect: None,
+            requires_presence: None,
+            auto_query: None,
+            background_allowed: None,
+            approval: None,
+            backend: None,
+            safety: Some(ToolSafetyMeta {
+                sensitivity: Some("high".into()),
+                side_effect: Some(true),
+                requires_presence: Some(true),
+                auto_query: Some(false),
+                background_allowed: Some(false),
+                approval: Some("ask".into()),
+                backend: Some("android".into()),
+            }),
+        };
+        let eff = effective_action_safety(&action);
+        assert!(eff.side_effect);
+        assert!(eff.requires_presence);
+        assert_eq!(eff.background_allowed, Some(false));
+        assert_eq!(eff.approval.as_deref(), Some("ask"));
+
+        assert!(matches!(
+            evaluate_device_action_safety("unlock_door", &eff, true, true, false),
+            DeviceSafetyVerdict::DenyBackground(_)
+        ));
+        assert!(matches!(
+            evaluate_device_action_safety("unlock_door", &eff, false, false, false),
+            DeviceSafetyVerdict::RequireApproval(_)
+        ));
+        assert_eq!(
+            evaluate_device_action_safety("unlock_door", &eff, false, true, false),
+            DeviceSafetyVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn classify_call_exit_outcome_handles_tristate_codes() {
+        assert_eq!(classify_call_exit_outcome(0), "ok");
+        assert_eq!(classify_call_exit_outcome(2), "permanent_error");
+        assert_eq!(classify_call_exit_outcome(77), "permanent_error");
+        assert_eq!(classify_call_exit_outcome(75), "approval_required");
+        assert_eq!(classify_call_exit_outcome(124), "unknown");
+        assert_eq!(classify_call_exit_outcome(1), "error");
+    }
+
+    #[test]
+    fn send_via_gateway_with_options_emits_cancel_on_timeout_and_passes_idem_key() {
+        let tmp =
+            std::env::temp_dir().join(format!("anix-hive-cli-to-{}", Uuid::new_v4().simple()));
+        maildir::ensure_maildir(&tmp).unwrap();
+        let err = send_via_gateway_with_options(
+            &tmp,
+            "cap://tool.esp32-s3",
+            r#"{"tool":"rgb_led","args":{}}"#,
+            true,
+            1,
+            GatewaySendOptions {
+                from: Some("mac"),
+                wakeup: None,
+                idempotency_key: Some("wf-k-1"),
+                trace_id: Some("wf-run-9"),
+            },
+        )
+        .expect_err("no gateway running must time out");
+        assert!(matches!(err, GatewaySendError::Timeout { timeout_sec: 1 }));
+
+        let envs = maildir::claim_new(&tmp).unwrap();
+        assert_eq!(
+            envs.len(),
+            2,
+            "must deliver original request + cancel envelope"
+        );
+        let orig = envs
+            .iter()
+            .find(|c| MessageKind::from_headers(&c.envelope.headers) != MessageKind::Cancel)
+            .expect("original envelope");
+        let cancel = envs
+            .iter()
+            .find(|c| MessageKind::from_headers(&c.envelope.headers) == MessageKind::Cancel)
+            .expect("cancel envelope");
+        assert_eq!(
+            orig.envelope
+                .headers
+                .extra
+                .get("idempotency-key")
+                .map(String::as_str),
+            Some("wf-k-1")
+        );
+        assert_eq!(
+            orig.envelope
+                .headers
+                .extra
+                .get("trace-id")
+                .map(String::as_str),
+            Some("wf-run-9")
+        );
+        assert_eq!(
+            cancel.envelope.headers.extra.get(KEY_CANCEL_TARGET),
+            orig.envelope.headers.message_id.as_ref()
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -414,6 +414,8 @@ mod light_node_tests {
                     policy: None,
                     worktree_branch: None,
                     worktree_repo_root: None,
+                    workflow_run_id: None,
+                    workflow_step_key: None,
                     turn_count: 1,
                     is_open: true,
                     is_busy: busy,

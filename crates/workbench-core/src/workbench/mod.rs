@@ -587,6 +587,8 @@ mod tests {
             workspace_mode: None,
             worktree_branch: None,
             worktree_repo_root: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
             remote_children: Vec::new(),
         };
         if let Some(p) = acp_profile {
