@@ -63,6 +63,8 @@ export const EN_MESSAGES = {
   'sidebar.pill_approval': 'approval',
   'sidebar.pill_input': 'input',
   'sidebar.pill_running': 'running',
+  'sidebar.draft_badge': 'draft',
+  'sidebar.draft_prefix': 'Draft:',
   'sidebar.no_sessions': 'No matching sessions',
   'sidebar.show_more': 'Show {count} more',
   'sidebar.show_less': 'Show less',

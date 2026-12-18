@@ -538,7 +538,8 @@ pub(super) async fn handle_ws_client(
                                 subscribed_session.as_deref() == Some(snapshot.session_id.as_str())
                             }
                             ServerEvent::TimelinePatches { session_id, .. }
-                            | ServerEvent::WorkersUpdated { session_id, .. } => {
+                            | ServerEvent::WorkersUpdated { session_id, .. }
+                            | ServerEvent::DraftUpdated { session_id, .. } => {
                                 subscribed_session.as_deref() == Some(session_id.as_str())
                             }
                         };

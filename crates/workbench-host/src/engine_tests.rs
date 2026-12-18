@@ -30,6 +30,7 @@ fn cold_subagent_filter_protects_active_items_and_collect_git_diff_handles_binar
         has_pending_approval: false,
         has_pending_elicitation: false,
         last_preview: None,
+        draft_preview: None,
         active_activity: None,
     };
     let cutoff = workbench_proto::parse_rfc3339_unix("2026-06-01T00:00:00Z").unwrap() as u64;
@@ -588,6 +589,147 @@ fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch()
     assert!(
         remaining_prompts.is_empty(),
         "outgoing agy-yolo inbox must contain zero prompt files: {remaining_prompts:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn session_composer_draft_syncs_and_only_clears_on_human_send() {
+    use workbench_proto::{AgentMessageIntent, ClientCommand, PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!("ax-draft-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = tmp.join("fake-anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+    let mut rx = engine.subscribe_events();
+    let sid = engine.active_session_id();
+
+    // 1. SetDraft stores normalized text, increments rev, exposes sidebar draft_preview, and emits DraftUpdated.
+    engine
+        .execute_command(ClientCommand::SetDraft {
+            session_id: sid.clone(),
+            text: "check   the\nfailing test  ".into(),
+        })
+        .expect("set draft");
+    let snap = engine.open_or_get_session(&sid).expect("snapshot");
+    assert_eq!(snap.draft_text, "check   the\nfailing test  ");
+    assert_eq!(snap.draft_rev, 1);
+    let list_item = engine
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.id == sid)
+        .expect("session in list");
+    assert_eq!(
+        list_item.draft_preview.as_deref(),
+        Some("check the failing test")
+    );
+
+    // 2. Redundant identical SetDraft is a no-op (does not bump rev).
+    engine
+        .execute_command(ClientCommand::SetDraft {
+            session_id: sid.clone(),
+            text: "check   the\nfailing test  ".into(),
+        })
+        .expect("set identical draft");
+    assert_eq!(engine.open_or_get_session(&sid).unwrap().draft_rev, 1);
+
+    // 3. Background Agent message MUST NOT wipe the human's unsent draft.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "peer background update".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+            },
+            PromptOrigin::Agent {
+                node_id: Some("peer-1".into()),
+                session_id: Some("s-peer".into()),
+                hop: 1,
+                intent: Some(AgentMessageIntent::Notice),
+                message_id: Some("pm_1".into()),
+                in_reply_to: None,
+            },
+        )
+        .expect("submit agent prompt");
+    let snap_after_agent = engine
+        .open_or_get_session(&sid)
+        .expect("snapshot after agent");
+    assert_eq!(snap_after_agent.draft_text, "check   the\nfailing test  ");
+    assert_eq!(snap_after_agent.draft_rev, 1);
+
+    // 4. Human message submission clears the draft and emits DraftUpdated { text: "", rev: 2 }.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "check the failing test".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+            },
+            PromptOrigin::Human,
+        )
+        .expect("submit human prompt");
+    let snap_after_human = engine
+        .open_or_get_session(&sid)
+        .expect("snapshot after human");
+    assert!(snap_after_human.draft_text.is_empty());
+    assert_eq!(snap_after_human.draft_rev, 2);
+    let list_after_human = engine
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.id == sid)
+        .expect("session in list");
+    assert!(list_after_human.draft_preview.is_none());
+
+    // Verify DraftUpdated events were broadcast for both set (rev 1) and clear (rev 2).
+    let mut seen_revs = Vec::new();
+    while let Ok((_, ev)) = rx.try_recv() {
+        if let ServerEvent::DraftUpdated {
+            session_id,
+            text,
+            rev,
+        } = ev
+            && session_id == sid
+        {
+            seen_revs.push((rev, text));
+        }
+    }
+    assert_eq!(
+        seen_revs,
+        vec![
+            (1, "check   the\nfailing test  ".to_owned()),
+            (2, String::new()),
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

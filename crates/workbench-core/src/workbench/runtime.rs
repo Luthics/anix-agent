@@ -836,6 +836,10 @@ pub struct SessionRuntime {
     pub draft_model: String,
     pub draft_provider: String,
     pub draft_max_tokens: u32,
+    /// In-memory unsent composer draft text for this session (never persisted to disk or Maildir).
+    pub draft_text: String,
+    /// Monotonic revision bumped on every `draft_text` mutation so clients ignore stale echoes.
+    pub draft_rev: u64,
     pub capabilities: BackendCapabilities,
     pub acp_replay_pending: bool,
     pub workers: BTreeMap<String, WorkerRuntime>,
@@ -900,6 +904,8 @@ impl SessionRuntime {
             draft_model,
             draft_provider,
             draft_max_tokens,
+            draft_text: String::new(),
+            draft_rev: 0,
             capabilities,
             acp_replay_pending: effective_acp_replay_pending,
             workers: BTreeMap::new(),
@@ -1270,6 +1276,49 @@ impl SessionRuntime {
         )
     }
 
+    /// Maximum UTF-8 byte length retained for an in-memory session composer draft.
+    pub const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
+
+    /// Update this session's in-memory unsent composer draft.
+    ///
+    /// Returns `Some((prev_preview, next_preview, new_rev))` only when the normalized text
+    /// actually changed, so redundant client flushes never emit duplicate events.
+    pub fn set_draft_text(&mut self, raw: &str) -> Option<(Option<String>, Option<String>, u64)> {
+        let next = if raw.trim().is_empty() {
+            String::new()
+        } else if raw.len() <= Self::MAX_DRAFT_TEXT_BYTES {
+            raw.to_owned()
+        } else {
+            let mut end = Self::MAX_DRAFT_TEXT_BYTES;
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            raw[..end].to_owned()
+        };
+        if next == self.draft_text {
+            return None;
+        }
+        let prev_preview = self.draft_preview();
+        self.draft_text = next;
+        self.draft_rev = self.draft_rev.saturating_add(1);
+        let next_preview = self.draft_preview();
+        Some((prev_preview, next_preview, self.draft_rev))
+    }
+
+    /// Compact single-line sidebar preview of the current unsent draft (`None` when empty).
+    pub fn draft_preview(&self) -> Option<String> {
+        let collapsed: String = self
+            .draft_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            None
+        } else {
+            Some(workbench_proto::truncate_single_line(&collapsed, 96))
+        }
+    }
+
     pub fn snapshot_with_options(&self, now: Instant, opts: SnapshotOptions) -> SessionSnapshot {
         SessionSnapshot {
             session_id: self.meta.id.clone(),
@@ -1283,6 +1332,8 @@ impl SessionRuntime {
             draft_model: self.draft_model.clone(),
             draft_provider: self.draft_provider.clone(),
             draft_effort: self.meta.reasoning_effort.clone(),
+            draft_text: self.draft_text.clone(),
+            draft_rev: self.draft_rev,
             import_source: effective_import_source(&self.meta),
             parent_session_id: self.meta.parent_session_id.clone(),
             parent_node: self.meta.parent_node.clone(),

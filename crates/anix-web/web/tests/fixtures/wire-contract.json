@@ -5,6 +5,12 @@
     },
     {
       "type": "sessions_changed"
+    },
+    {
+      "rev": 1,
+      "session_id": "s-root-01",
+      "text": "Draft follow-up",
+      "type": "draft_updated"
     }
   ],
   "host": {
@@ -79,6 +85,7 @@
       "acp_session_id": null,
       "created_at": "2026-12-15T00:00:00Z",
       "cwd": "/Users/demo/project",
+      "draft_preview": "Draft follow-up",
       "has_pending_approval": false,
       "has_pending_elicitation": false,
       "has_unread": false,
@@ -152,6 +159,8 @@
     "draft_effort": "high",
     "draft_model": "gpt-5",
     "draft_provider": "openai",
+    "draft_rev": 1,
+    "draft_text": "Draft follow-up",
     "focused_worker": "main",
     "pending_approvals": [],
     "pending_elicitations": [],

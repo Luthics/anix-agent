@@ -677,6 +677,19 @@ a:hover {
   letter-spacing: 0.02em;
 }
 
+.anix-draft-chip {
+  flex: none;
+  font-family: var(--ds-font-family-code);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 13%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  letter-spacing: 0.02em;
+}
+
 .anix-folder-unread-badge {
   flex: none;
   min-width: 16px;
@@ -8149,6 +8162,16 @@ body[data-ds-dark-theme] {
 
 .anix-triage-preview.tone-elicitation {
   color: var(--dsw-alias-state-warn-label);
+}
+
+.anix-triage-preview.tone-draft {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.anix-draft-prefix {
+  color: var(--dsw-alias-state-error-primary);
+  font-weight: 600;
+  margin-right: 4px;
 }
 
 .anix-triage-preview.tone-muted {

@@ -83,6 +83,7 @@ fn build_canonical_wire_fixture() -> Value {
             has_pending_elicitation: false,
             has_unread: false,
             last_preview: Some("All harness tests passed.".to_owned()),
+            draft_preview: Some("Draft follow-up".to_owned()),
             active_activity: None,
         },
         SessionListItem {
@@ -111,6 +112,7 @@ fn build_canonical_wire_fixture() -> Value {
             has_pending_elicitation: false,
             has_unread: true,
             last_preview: Some("Checked 79 routes.".to_owned()),
+            draft_preview: None,
             active_activity: None,
         },
     ];
@@ -203,6 +205,8 @@ fn build_canonical_wire_fixture() -> Value {
         draft_model: "gpt-5".to_owned(),
         draft_provider: "openai".to_owned(),
         draft_effort: Some("high".to_owned()),
+        draft_text: "Draft follow-up".to_owned(),
+        draft_rev: 1,
         import_source: None,
         parent_session_id: None,
         parent_node: None,
@@ -261,7 +265,15 @@ fn build_canonical_wire_fixture() -> Value {
         },
     };
 
-    let events = vec![ServerEvent::HostChanged, ServerEvent::SessionsChanged];
+    let events = vec![
+        ServerEvent::HostChanged,
+        ServerEvent::SessionsChanged,
+        ServerEvent::DraftUpdated {
+            session_id: "s-root-01".to_owned(),
+            text: "Draft follow-up".to_owned(),
+            rev: 1,
+        },
+    ];
 
     let web_session_rec: WebSessionRecord = serde_json::from_value(json!({
         "session_id": "ws-01",

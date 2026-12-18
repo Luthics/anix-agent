@@ -145,6 +145,7 @@ export function App() {
     sendingPrompt,
     primeTargetSession,
     sendCommand,
+    syncSessionDraft,
     sendPrompt,
     steerQueued,
     cancelQueued,
@@ -1059,6 +1060,7 @@ export function App() {
       }}
       compactMetrics={displayPrefs.compactMetrics}
       sending={sendingPrompt}
+      onSyncDraft={syncSessionDraft}
       onSend={handleSend}
       onSteerQueued={handleSteerQueued}
       onCancelQueued={handleCancelQueued}

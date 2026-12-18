@@ -23,7 +23,10 @@ describe('Rust <-> TypeScript wire contract', () => {
     expect(host.custom_commands[0]?.name).toBe('/review');
 
     expect(sessions).toHaveLength(2);
+    expect(sessions[0]?.draft_preview).toBe('Draft follow-up');
     expect(snapshot.session_id).toBe('s-root-01');
+    expect(snapshot.draft_text).toBe('Draft follow-up');
+    expect(snapshot.draft_rev).toBe(1);
     expect(snapshot.workers[0]?.plan_steps).toHaveLength(2);
     expect(snapshot.workers[0]?.queued_prompts?.[0]?.text).toBe('Next follow-up');
     expect(snapshot.workers[0]?.queued_prompts?.[0]?.origin).toEqual({ kind: 'human' });
@@ -34,6 +37,12 @@ describe('Rust <-> TypeScript wire contract', () => {
 
     expect(events[0]?.type).toBe('host_changed');
     expect(events[1]?.type).toBe('sessions_changed');
+    expect(events[2]).toEqual({
+      type: 'draft_updated',
+      session_id: 's-root-01',
+      text: 'Draft follow-up',
+      rev: 1,
+    });
 
     expect(webSession.session_id).toBe('ws-01');
     expect(webSession.last_used_at).toBe(1797100000);

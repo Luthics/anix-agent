@@ -183,6 +183,12 @@ struct Workbench {
     expand_details: bool,
 
     input: InputBox,
+    host_supports_drafts: bool,
+    draft_rev: u64,
+    draft_synced_text: String,
+    draft_last_observed_text: String,
+    draft_last_edit_at: Option<Instant>,
+    local_drafts: HashMap<String, String>,
     history_entries: Vec<HistoryEntry>,
     stashed_prompt: Option<String>,
     last_esc_at: Option<Instant>,
@@ -511,6 +517,12 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
         last_cleared_session: None,
         expand_details,
         input,
+        host_supports_drafts: false,
+        draft_rev: 0,
+        draft_synced_text: String::new(),
+        draft_last_observed_text: String::new(),
+        draft_last_edit_at: None,
+        local_drafts: HashMap::new(),
         history_entries,
         stashed_prompt: None,
         last_esc_at: None,
@@ -612,6 +624,7 @@ pub fn run_interactive(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    app.sync_draft_now();
     app.shutdown_all_workers();
     let _ = reader_handle.join();
     let _ = terminal.finish();
@@ -744,6 +757,94 @@ impl Workbench {
         client.send(cmd)
     }
 
+    fn normalized_input_draft(&self) -> String {
+        let raw = self.input.text();
+        if raw.trim().is_empty() {
+            String::new()
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    pub(super) fn sync_draft_now(&mut self) {
+        let current = self.normalized_input_draft();
+        let sid = self.session().meta.id.clone();
+        self.draft_last_observed_text = current.clone();
+        self.draft_last_edit_at = None;
+        if current.is_empty() {
+            self.local_drafts.remove(&sid);
+        } else {
+            self.local_drafts.insert(sid.clone(), current.clone());
+        }
+        if current == self.draft_synced_text {
+            return;
+        }
+        self.draft_synced_text = current.clone();
+        if self.host_supports_drafts {
+            let _ = self.send_host_command(&ClientCommand::SetDraft {
+                session_id: sid,
+                text: current,
+            });
+        }
+    }
+
+    pub(super) fn tick_draft_sync(&mut self) {
+        let current = self.normalized_input_draft();
+        if current != self.draft_last_observed_text {
+            self.draft_last_observed_text = current;
+            self.draft_last_edit_at = Some(Instant::now());
+            return;
+        }
+        if let Some(edited_at) = self.draft_last_edit_at
+            && edited_at.elapsed() >= Duration::from_millis(350)
+        {
+            self.sync_draft_now();
+        }
+    }
+
+    pub(super) fn reset_draft_for_active_session(&mut self) {
+        let sid = self.session().meta.id.clone();
+        let restored = if self.host_supports_drafts {
+            String::new()
+        } else {
+            self.local_drafts.get(&sid).cloned().unwrap_or_default()
+        };
+        self.input.set_text(restored.clone());
+        self.draft_rev = 0;
+        self.draft_synced_text = restored.clone();
+        self.draft_last_observed_text = restored;
+        self.draft_last_edit_at = None;
+    }
+
+    pub(super) fn mark_draft_cleared_on_send(&mut self) {
+        let sid = self.session().meta.id.clone();
+        self.local_drafts.remove(&sid);
+        self.draft_synced_text.clear();
+        self.draft_last_observed_text.clear();
+        self.draft_last_edit_at = None;
+    }
+
+    fn reconcile_incoming_draft(&mut self, incoming_text: String, incoming_rev: u64) {
+        if incoming_rev <= self.draft_rev {
+            return;
+        }
+        let local = self.normalized_input_draft();
+        let local_dirty = local != self.draft_synced_text || self.draft_last_edit_at.is_some();
+        self.draft_rev = incoming_rev;
+        if incoming_text == local {
+            self.draft_synced_text = incoming_text;
+            self.draft_last_observed_text = local;
+            self.draft_last_edit_at = None;
+            return;
+        }
+        if !local_dirty {
+            self.input.set_text(incoming_text.clone());
+            self.draft_synced_text = incoming_text.clone();
+            self.draft_last_observed_text = incoming_text;
+            self.draft_last_edit_at = None;
+        }
+    }
+
     pub(super) fn reconnect_host_now(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         self.reconnect_client.trigger_reconnect_now();
         self.push_notice(
@@ -769,6 +870,7 @@ impl Workbench {
                     reconnected,
                     pid_changed,
                 } => {
+                    self.host_supports_drafts = info.has_capability("session_draft");
                     let msg = if reconnected {
                         if pid_changed {
                             format!(
@@ -1105,6 +1207,8 @@ impl Workbench {
                 if snapshot.session_id != active_sid {
                     return Ok(());
                 }
+                let incoming_draft_text = snapshot.draft_text.clone();
+                let incoming_draft_rev = snapshot.draft_rev;
                 let prev_front_id = self.active_approval().map(|a| a.approval_id.clone());
                 {
                     let sess = self.session_mut();
@@ -1112,6 +1216,8 @@ impl Workbench {
                     sess.meta.approval_policy = snapshot.policy;
                     sess.capabilities = snapshot.capabilities;
                     sess.acp_replay_pending = snapshot.acp_replay_pending;
+                    sess.draft_text = incoming_draft_text.clone();
+                    sess.draft_rev = incoming_draft_rev;
                     if !snapshot.title.is_empty() {
                         sess.meta.title = snapshot.title;
                     }
@@ -1157,6 +1263,24 @@ impl Workbench {
                     self.approval_submode = ApprovalSubMode::Choose;
                 }
                 self.sync_remote_workers(terminal, &snapshot.workers)?;
+                self.reconcile_incoming_draft(incoming_draft_text, incoming_draft_rev);
+            }
+            ServerEvent::DraftUpdated {
+                session_id,
+                text,
+                rev,
+            } => {
+                if session_id != self.session().meta.id {
+                    return Ok(());
+                }
+                {
+                    let sess = self.session_mut();
+                    if rev >= sess.draft_rev {
+                        sess.draft_text = text.clone();
+                        sess.draft_rev = rev;
+                    }
+                }
+                self.reconcile_incoming_draft(text, rev);
             }
             ServerEvent::WorkersUpdated {
                 session_id,
@@ -2351,6 +2475,7 @@ impl Workbench {
 
     fn on_tick(&mut self, terminal: &mut UiTerminal) -> io::Result<()> {
         self.spinner_idx = (self.spinner_idx + 1) % SPINNER_FRAMES.len();
+        self.tick_draft_sync();
         self.poll_host_client(terminal)?;
         if self.last_git_check.elapsed() >= Duration::from_secs(3) {
             self.last_git_check = Instant::now();

@@ -342,6 +342,8 @@ export interface SessionSnapshot {
   draft_model?: string;
   draft_provider?: string;
   draft_effort?: string | null;
+  draft_text?: string;
+  draft_rev?: number;
   import_source?: string | null;
   parent_session_id?: string | null;
   parent_node?: string | null;
@@ -380,6 +382,7 @@ export interface SessionListItem {
   has_pending_elicitation?: boolean;
   has_unread?: boolean;
   last_preview?: string | null;
+  draft_preview?: string | null;
   active_activity?: string | null;
 }
 
@@ -536,7 +539,8 @@ export type ClientCommand =
   | { type: 'rewind_leaf'; session_id: string; leaf_id: number }
   | { type: 'fork_leaf'; session_id: string; leaf_id?: number; name?: string }
   | { type: 'spawn_worker'; session_id: string; prompt?: string; worktree?: boolean; fork?: boolean }
-  | { type: 'rename_session'; session_id: string; title: string };
+  | { type: 'rename_session'; session_id: string; title: string }
+  | { type: 'set_draft'; session_id: string; text: string };
 
 export type ServerEvent = (
   | { type: 'snapshot'; snapshot: SessionSnapshot }
@@ -564,6 +568,7 @@ export type ServerEvent = (
       elicitation_id: string;
       remaining_count: number;
     }
+  | { type: 'draft_updated'; session_id: string; text: string; rev: number }
   | { type: 'sessions_changed' }
   | { type: 'host_changed' }
   | { type: 'error'; session_id?: string | null; message: string }

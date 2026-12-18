@@ -25,6 +25,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     "hive_reload",
     "ttl_register",
     "slim_timeline",
+    "session_draft",
 ];
 
 /// Serializable snapshot of a running tool call for WebUI / Desktop clients.
@@ -567,6 +568,13 @@ pub struct SessionSnapshot {
     pub draft_provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_effort: Option<String>,
+    /// In-memory unsent composer draft text for this session (Telegram-style cross-client sync).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub draft_text: String,
+    /// Monotonic revision bumped on every `draft_text` change; presence also indicates server
+    /// support for `ClientCommand::SetDraft` when talking to mixed-version Hive peers.
+    #[serde(default)]
+    pub draft_rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,6 +636,9 @@ pub struct SessionListItem {
     /// Bounded (~140-char) plain-text snippet of the most recent assistant reply for Priority Triage cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_preview: Option<String>,
+    /// Compact single-line snippet of an in-memory unsent composer draft for sidebar indicators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_preview: Option<String>,
     /// Live running activity summary while busy or waiting for approval/input (e.g.
     /// `"Running run_command: cargo test"`, `"Thinking…"`, `"Approval: bash"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1116,6 +1127,8 @@ pub enum ClientCommand {
     },
     /// Rename a session.
     RenameSession { session_id: String, title: String },
+    /// Update the in-memory unsent composer draft text for a session.
+    SetDraft { session_id: String, text: String },
     /// Dynamically register a local Hive peer / channel sidecar (auto-unregistered on disconnect).
     RegisterPeer {
         id: String,
@@ -1152,6 +1165,14 @@ pub enum ServerEvent {
         capabilities: BackendCapabilities,
         acp_replay_pending: bool,
         workers: Vec<WorkerSnapshot>,
+    },
+    /// Session in-memory composer draft changed (updated by a client or cleared on human send).
+    DraftUpdated {
+        session_id: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        rev: u64,
     },
     /// New interactive shell approval waiting for user confirmation.
     ApprovalRequested {
@@ -1252,6 +1273,33 @@ mod tests {
                 ..
             }
         ));
+
+        let set_draft = ClientCommand::SetDraft {
+            session_id: "s-1".into(),
+            text: "half typed prompt".into(),
+        };
+        let raw_draft = serde_json::to_string(&set_draft).unwrap();
+        assert!(raw_draft.contains(r#""type":"set_draft""#));
+        let back_draft: ClientCommand = serde_json::from_str(&raw_draft).unwrap();
+        assert!(matches!(
+            back_draft,
+            ClientCommand::SetDraft { ref session_id, ref text }
+                if session_id == "s-1" && text == "half typed prompt"
+        ));
+
+        let draft_ev = ServerEvent::DraftUpdated {
+            session_id: "s-1".into(),
+            text: "half typed prompt".into(),
+            rev: 3,
+        };
+        let raw_ev = serde_json::to_string(&draft_ev).unwrap();
+        assert!(raw_ev.contains(r#""type":"draft_updated""#));
+        let back_ev: ServerEvent = serde_json::from_str(&raw_ev).unwrap();
+        assert!(matches!(
+            back_ev,
+            ServerEvent::DraftUpdated { ref session_id, ref text, rev: 3 }
+                if session_id == "s-1" && text == "half typed prompt"
+        ));
     }
 
     fn mk_session(id: &str, is_busy: bool, activity: Option<&str>) -> SessionListItem {
@@ -1281,6 +1329,7 @@ mod tests {
             has_pending_elicitation: false,
             has_unread: false,
             last_preview: None,
+            draft_preview: None,
             active_activity: activity.map(str::to_owned),
         }
     }

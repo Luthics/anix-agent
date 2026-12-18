@@ -1656,6 +1656,7 @@ impl WorkbenchEngine {
                             || sess.workers.values().any(|w| w.handle.alive)
                             || !sess.approvals.is_empty()
                             || !sess.elicitations.is_empty()
+                            || !sess.draft_text.is_empty()
                         {
                             return None;
                         }
@@ -2146,9 +2147,10 @@ impl WorkbenchEngine {
                     let is_busy = sess.any_worker_busy();
                     let has_apr = !sess.approvals.is_empty();
                     let has_elc = !sess.elicitations.is_empty();
-                    // Never expose unpersisted 0-turn memory drafts in `/api/sessions` (matches
-                    // Claude Code / Codex / AGY: empty hosts show 0 sessions until a real prompt).
-                    if !sess.persisted && !is_busy && !has_apr && !has_elc {
+                    let has_draft = !sess.draft_text.is_empty();
+                    // Never expose empty unpersisted 0-turn sessions in `/api/sessions` unless they
+                    // hold an active unsent draft so users can switch away and return to finish it.
+                    if !sess.persisted && !is_busy && !has_apr && !has_elc && !has_draft {
                         continue;
                     }
                     let has_unread = sess.meta.has_unread();
@@ -2212,6 +2214,7 @@ impl WorkbenchEngine {
                         has_pending_elicitation: has_elc,
                         has_unread,
                         last_preview: sess.meta.last_preview.clone(),
+                        draft_preview: sess.draft_preview(),
                         active_activity,
                     });
                 }
@@ -2255,6 +2258,7 @@ impl WorkbenchEngine {
                 has_pending_elicitation: false,
                 has_unread: disk_unread,
                 last_preview: item.meta.last_preview,
+                draft_preview: None,
                 active_activity: None,
             });
         }
@@ -4734,6 +4738,28 @@ impl WorkbenchEngine {
                 }
                 Err(format!("session `{session_id}` not found"))
             }
+            ClientCommand::SetDraft { session_id, text } => {
+                let mut to_emit: Vec<ServerEvent> = Vec::new();
+                {
+                    let mut guard = self.lock_inner();
+                    if let Some(sess) = guard.host.session_mut(&session_id)
+                        && let Some((prev_preview, next_preview, rev)) = sess.set_draft_text(&text)
+                    {
+                        to_emit.push(ServerEvent::DraftUpdated {
+                            session_id: sess.meta.id.clone(),
+                            text: sess.draft_text.clone(),
+                            rev,
+                        });
+                        if prev_preview != next_preview {
+                            to_emit.push(ServerEvent::SessionsChanged);
+                        }
+                    }
+                }
+                for ev in to_emit {
+                    self.emit(ev);
+                }
+                Ok(None)
+            }
             ClientCommand::RegisterPeer {
                 id,
                 endpoint,
@@ -4891,6 +4917,9 @@ fn event_matches_session(ev: &ServerEvent, session_id: &str) -> bool {
             session_id: sid, ..
         }
         | ServerEvent::WorkersUpdated {
+            session_id: sid, ..
+        }
+        | ServerEvent::DraftUpdated {
             session_id: sid, ..
         }
         | ServerEvent::ApprovalRequested {

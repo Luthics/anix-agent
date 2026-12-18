@@ -14,6 +14,7 @@ import {
   steerSessionQueued,
   setActiveApiNode,
 } from '../api';
+import { formatDraftPreview, normalizeDraftText } from '../lib/draftSync';
 import type {
   ClientCommand,
   CreateSessionRequest,
@@ -532,6 +533,40 @@ export function useWorkbench(
       return true;
     },
     [authRequired, pushToast],
+  );
+
+  const syncSessionDraft = useCallback(
+    (sessionId: string, rawText: string, expectedNodeId: string | null) => {
+      const text = normalizeDraftText(rawText);
+      const preview = formatDraftPreview(text);
+      const cached = getSnapshotCache(expectedNodeId, sessionId);
+      if (cached) {
+        putSnapshotCache(
+          expectedNodeId,
+          { ...cached.snapshot, draft_text: text },
+          cached.lastSeq,
+        );
+      }
+      if (activeNodeIdRef.current === expectedNodeId) {
+        setSessions((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            if (item.id !== sessionId) return item;
+            if ((item.draft_preview ?? null) === preview) return item;
+            changed = true;
+            return { ...item, draft_preview: preview };
+          });
+          if (!changed) return prev;
+          sessionsCacheRef.current.set(expectedNodeId ?? '__local__', next);
+          return next;
+        });
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'set_draft', session_id: sessionId, text }));
+        }
+      }
+    },
+    [getSnapshotCache, putSnapshotCache],
   );
 
   const clearRevalidateWatchdog = useCallback(() => {
@@ -1156,6 +1191,33 @@ export function useWorkbench(
             });
             break;
           }
+          case 'draft_updated': {
+            const preview = formatDraftPreview(msg.text);
+            setSnapshot((prev) => {
+              if (!prev || prev.session_id !== msg.session_id) return prev;
+              if (typeof prev.draft_rev === 'number' && msg.rev < prev.draft_rev) return prev;
+              const nextSnap: SessionSnapshot = {
+                ...prev,
+                draft_text: msg.text,
+                draft_rev: msg.rev,
+              };
+              putSnapshotCache(activeNodeId, nextSnap, lastSeqRef.current);
+              return nextSnap;
+            });
+            setSessions((prev) => {
+              let changed = false;
+              const next = prev.map((item) => {
+                if (item.id !== msg.session_id) return item;
+                if ((item.draft_preview ?? null) === preview) return item;
+                changed = true;
+                return { ...item, draft_preview: preview };
+              });
+              if (!changed) return prev;
+              sessionsCacheRef.current.set(activeNodeId ?? '__local__', next);
+              return next;
+            });
+            break;
+          }
           case 'approval_requested': {
             setSnapshot((prev) => {
               if (!prev || prev.session_id !== msg.session_id) return prev;
@@ -1408,6 +1470,7 @@ export function useWorkbench(
     sendingPrompt,
     primeTargetSession,
     sendCommand,
+    syncSessionDraft,
     sendPrompt,
     steerQueued,
     cancelQueued,

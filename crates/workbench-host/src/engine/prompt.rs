@@ -308,6 +308,18 @@ impl WorkbenchEngine {
                     });
                 }
             }
+            let mut draft_cleared = false;
+            if is_human && let Some((_, _, rev)) = sess.set_draft_text("") {
+                draft_cleared = true;
+                to_emit.insert(
+                    0,
+                    ServerEvent::DraftUpdated {
+                        session_id: canonical_id.clone(),
+                        text: String::new(),
+                        rev,
+                    },
+                );
+            }
             to_emit.push(ServerEvent::WorkersUpdated {
                 session_id: canonical_id.clone(),
                 focused_worker: sess.focused_worker.clone(),
@@ -316,7 +328,7 @@ impl WorkbenchEngine {
                 acp_replay_pending: sess.acp_replay_pending,
                 workers: sess.workers_snapshot(Instant::now()),
             });
-            if title_updated || !was_persisted {
+            if title_updated || !was_persisted || draft_cleared {
                 to_emit.push(ServerEvent::SessionsChanged);
             }
         }

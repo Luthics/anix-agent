@@ -42,6 +42,13 @@ import {
   type PaletteCandidate,
 } from '../lib/slash';
 import { isLightNode } from '../lib/lightNode';
+import {
+  makeDraftKey,
+  normalizeDraftText,
+  readLegacyDraft,
+  reconcileRemoteDraft,
+  writeLegacyDraft,
+} from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
 import type {
   ApprovalPolicy,
@@ -68,6 +75,7 @@ interface ComposerProps {
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
   sending?: boolean;
+  onSyncDraft?: (sessionId: string, text: string, nodeId: string | null) => void;
   onSend: (
     text: string,
     mediaIds: string[],
@@ -163,6 +171,7 @@ export function Composer({
   onOpenNewModal,
   compactMetrics = false,
   sending = false,
+  onSyncDraft,
   onSend,
   onSteerQueued,
   onCancelQueued,
@@ -176,8 +185,13 @@ export function Composer({
   onError,
 }: ComposerProps) {
   const { t } = useI18n();
-  const [text, setText] = useState('');
-  const [cursor, setCursor] = useState(0);
+  const initialDraftKey = makeDraftKey(activeNodeId, snapshot?.session_id);
+  const initialServerDrafts = typeof snapshot?.draft_rev === 'number';
+  const initialText = initialServerDrafts
+    ? (snapshot?.draft_text ?? '')
+    : readLegacyDraft(initialDraftKey);
+  const [text, setText] = useState(initialText);
+  const [cursor, setCursor] = useState(initialText.length);
   const [attachments, setAttachments] = useState<UploadedMediaDto[]>([]);
   const [uploading, setUploading] = useState(false);
   const [busyQueueIds, setBusyQueueIds] = useState<Record<string, boolean>>({});
@@ -211,6 +225,149 @@ export function Composer({
   }, [snapshot]);
 
   const sessionId = snapshot?.session_id;
+  const draftKey = makeDraftKey(activeNodeId, sessionId);
+  const supportsServerDraft = typeof snapshot?.draft_rev === 'number';
+  const serverDraftText = snapshot?.draft_text ?? '';
+  const serverDraftRev = snapshot?.draft_rev ?? 0;
+
+  const textRef = useRef(text);
+  textRef.current = text;
+  const draftDirtyRef = useRef(false);
+  const lastDraftKeyRef = useRef<string | null>(draftKey);
+  const lastDraftMetaRef = useRef<{
+    sessionId: string | null;
+    nodeId: string | null;
+    supportsServer: boolean;
+  }>({
+    sessionId: sessionId ?? null,
+    nodeId: activeNodeId,
+    supportsServer: supportsServerDraft,
+  });
+  const lastAppliedDraftRevRef = useRef(serverDraftRev);
+  const draftDebounceRef = useRef<number | null>(null);
+  const onSyncDraftRef = useRef(onSyncDraft);
+  onSyncDraftRef.current = onSyncDraft;
+
+  const clearDraftDebounce = () => {
+    if (draftDebounceRef.current !== null) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+  };
+
+  const flushDraftFor = (
+    meta: { sessionId: string | null; nodeId: string | null; supportsServer: boolean },
+    rawValue: string,
+  ) => {
+    clearDraftDebounce();
+    if (!meta.sessionId) return;
+    const normalized = normalizeDraftText(rawValue);
+    if (meta.supportsServer) {
+      onSyncDraftRef.current?.(meta.sessionId, normalized, meta.nodeId);
+    } else {
+      writeLegacyDraft(makeDraftKey(meta.nodeId, meta.sessionId), normalized);
+    }
+  };
+
+  const scheduleDraftSync = (nextValue: string, immediate = false) => {
+    const meta = lastDraftMetaRef.current;
+    if (!meta.sessionId) return;
+    if (!meta.supportsServer) {
+      writeLegacyDraft(makeDraftKey(meta.nodeId, meta.sessionId), nextValue);
+      draftDirtyRef.current = false;
+      return;
+    }
+    draftDirtyRef.current = true;
+    clearDraftDebounce();
+    if (immediate) {
+      flushDraftFor(meta, nextValue);
+      return;
+    }
+    draftDebounceRef.current = window.setTimeout(() => {
+      draftDebounceRef.current = null;
+      flushDraftFor(lastDraftMetaRef.current, textRef.current);
+    }, 350);
+  };
+
+  const updateComposerText = (nextValue: string, immediate = false) => {
+    textRef.current = nextValue;
+    setText(nextValue);
+    scheduleDraftSync(nextValue, immediate);
+  };
+
+  // Reconcile per-session drafts when switching sessions/nodes or when daemon broadcasts an
+  // updated draft (from another tab/device/TUI or cleared on human prompt submission).
+  useEffect(() => {
+    const prevKey = lastDraftKeyRef.current;
+    const prevMeta = lastDraftMetaRef.current;
+    const sessionChanged = prevKey !== draftKey;
+
+    if (sessionChanged && prevKey && (draftDirtyRef.current || draftDebounceRef.current !== null)) {
+      flushDraftFor(prevMeta, textRef.current);
+    }
+
+    lastDraftKeyRef.current = draftKey;
+    lastDraftMetaRef.current = {
+      sessionId: sessionId ?? null,
+      nodeId: activeNodeId,
+      supportsServer: supportsServerDraft,
+    };
+
+    if (!draftKey) {
+      clearDraftDebounce();
+      if (sessionChanged && textRef.current !== '') {
+        textRef.current = '';
+        setText('');
+        setCursor(0);
+      }
+      draftDirtyRef.current = false;
+      lastAppliedDraftRevRef.current = 0;
+      return;
+    }
+
+    if (!supportsServerDraft) {
+      if (sessionChanged) {
+        const restored = readLegacyDraft(draftKey);
+        textRef.current = restored;
+        setText(restored);
+        setCursor(restored.length);
+        setPaletteDismissed(restored.length > 0);
+        draftDirtyRef.current = false;
+      }
+      return;
+    }
+
+    const decision = reconcileRemoteDraft({
+      sessionChanged,
+      localText: textRef.current,
+      localDirty: draftDirtyRef.current,
+      lastAppliedRev: lastAppliedDraftRevRef.current,
+      incomingText: serverDraftText,
+      incomingRev: serverDraftRev,
+    });
+    lastAppliedDraftRevRef.current = decision.nextRev;
+    draftDirtyRef.current = decision.nextDirty;
+    if (decision.applyText) {
+      textRef.current = decision.nextText;
+      setText(decision.nextText);
+      setCursor(decision.nextText.length);
+      if (sessionChanged) {
+        setPaletteDismissed(decision.nextText.length > 0);
+      }
+    }
+  }, [draftKey, sessionId, activeNodeId, supportsServerDraft, serverDraftText, serverDraftRev]);
+
+  // Flush any pending debounced draft on unmount (e.g. switching to Hive/Usage or hero <-> docked).
+  useEffect(() => {
+    return () => {
+      if (draftDirtyRef.current || draftDebounceRef.current !== null) {
+        flushDraftFor(lastDraftMetaRef.current, textRef.current);
+      } else {
+        clearDraftDebounce();
+      }
+    };
+  }, []);
+
   const isBusy = Boolean(focusedWorker?.busy);
   const workerTotalTurns = focusedWorker?.total_turns ?? 0;
   const workerCtxTokens = focusedWorker?.context?.tokens ?? null;
@@ -494,7 +651,7 @@ export function Composer({
       const nextText =
         text.slice(0, activeMention.start) + cand.insertValue + text.slice(activeMention.end);
       const nextCursor = activeMention.start + cand.insertValue.length;
-      setText(nextText);
+      updateComposerText(nextText);
       setCursor(nextCursor);
       setPaletteDismissed(false);
       requestAnimationFrame(() => {
@@ -509,7 +666,7 @@ export function Composer({
 
     if (triggeredByEnter && cand.executeOnEnter) {
       const handled = onSlashCommand(cand.insertValue.trim());
-      setText('');
+      updateComposerText('', true);
       setCursor(0);
       setPaletteDismissed(false);
       if (!handled && snapshot) {
@@ -518,7 +675,7 @@ export function Composer({
       return;
     }
 
-    setText(cand.insertValue);
+    updateComposerText(cand.insertValue);
     setCursor(cand.insertValue.length);
     setPaletteDismissed(false);
     requestAnimationFrame(() => {
@@ -555,7 +712,7 @@ export function Composer({
     if (trimmed.startsWith('/') && attachments.length === 0) {
       const handled = onSlashCommand(trimmed);
       if (handled) {
-        setText('');
+        updateComposerText('', true);
         setCursor(0);
         setPaletteDismissed(false);
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -563,24 +720,44 @@ export function Composer({
       }
     }
 
+    const sentKey = lastDraftKeyRef.current;
+    const sentMeta = { ...lastDraftMetaRef.current };
+    const sentText = textRef.current;
+    clearDraftDebounce();
+    // Clear dirty before awaiting `onSend` so a `hero -> docked` unmount mid-flight never
+    // re-flushes the just-submitted text back to the daemon; failure below restores it.
+    draftDirtyRef.current = false;
+
     const mediaIds = attachments.map((a) => a.id);
     const effectiveDelivery: PromptDelivery =
       delivery === 'steer' && isBusy && !isBootingAcp && supportsNativeSteer ? 'steer' : 'queue';
     const sent = await onSend(trimmed, mediaIds, effectiveDelivery);
-    if (!sent) return;
-    setText('');
-    setCursor(0);
-    setAttachments([]);
-    setPaletteDismissed(false);
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    if (!sent) {
+      // Preserve draft both locally and on daemon if delivery failed.
+      flushDraftFor(sentMeta, sentText);
+      return;
+    }
+    if (!sentMeta.supportsServer) {
+      writeLegacyDraft(sentKey, '');
+    }
+    if (lastDraftKeyRef.current === sentKey) {
+      if (textRef.current === sentText) {
+        textRef.current = '';
+        setText('');
+        setCursor(0);
+        draftDirtyRef.current = false;
+      }
+      setAttachments([]);
+      setPaletteDismissed(false);
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    }
   };
 
   const restoreTextToDraft = (restored: string) => {
-    setText((prev) => {
-      const next = prev.trim().length > 0 ? `${restored}\n\n${prev}` : restored;
-      setCursor(next.length);
-      return next;
-    });
+    const prev = textRef.current;
+    const next = prev.trim().length > 0 ? `${restored}\n\n${prev}` : restored;
+    updateComposerText(next, true);
+    setCursor(next.length);
     setPaletteDismissed(true);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -1357,9 +1534,14 @@ export function Composer({
                 : 'Ask anything, type / for commands or @ for files…'
           }
           onChange={(e) => {
-            setText(e.target.value);
+            updateComposerText(e.target.value);
             setCursor(e.target.selectionStart ?? e.target.value.length);
             setPaletteDismissed(false);
+          }}
+          onBlur={() => {
+            if (draftDirtyRef.current || draftDebounceRef.current !== null) {
+              flushDraftFor(lastDraftMetaRef.current, textRef.current);
+            }
           }}
           onSelect={(e) => {
             const el = e.currentTarget;

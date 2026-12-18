@@ -502,6 +502,7 @@ export function Sidebar({
       s.title,
       `Node: ${entry.nodeId}${entry.isLocal ? ' (local)' : ''}`,
       isUnread ? 'Unread reply' : null,
+      s.draft_preview ? `Draft: ${s.draft_preview}` : null,
       s.last_preview ? `Latest: ${s.last_preview}` : null,
       s.parent_session_id ? `Parent: ${s.parent_session_id}` : null,
       s.workspace_mode || s.policy
@@ -592,6 +593,15 @@ export function Sidebar({
           )}
 
           <span className="anix-session-title">{cleanTitle}</span>
+
+          {s.draft_preview && (
+            <span
+              className="anix-draft-chip"
+              title={`${t('sidebar.draft_prefix')} ${s.draft_preview}`}
+            >
+              {t('sidebar.draft_badge')}
+            </span>
+          )}
 
           {isUnread && (
             <span className="anix-unread-chip" title="New unread reply">
@@ -751,7 +761,9 @@ export function Sidebar({
             ? 'unread'
             : null;
     const cleanedReply = cleanPreviewText(s.last_preview);
-    let previewTone: 'default' | 'running' | 'approval' | 'elicitation' | 'muted' = 'default';
+    const draftSnippet = s.draft_preview?.trim() || null;
+    let previewTone: 'default' | 'running' | 'approval' | 'elicitation' | 'draft' | 'muted' =
+      'default';
     let previewText: string;
     if (s.has_pending_approval) {
       previewTone = 'approval';
@@ -762,6 +774,9 @@ export function Sidebar({
     } else if (s.is_busy) {
       previewTone = 'running';
       previewText = s.active_activity || 'Running…';
+    } else if (draftSnippet) {
+      previewTone = 'draft';
+      previewText = draftSnippet;
     } else if (cleanedReply) {
       previewText = cleanedReply;
     } else {
@@ -815,7 +830,12 @@ export function Sidebar({
           </span>
         </div>
 
-        <div className={`anix-triage-preview tone-${previewTone}`}>{previewText}</div>
+        <div className={`anix-triage-preview tone-${previewTone}`}>
+          {previewTone === 'draft' && (
+            <span className="anix-draft-prefix">{t('sidebar.draft_prefix')}</span>
+          )}
+          {previewText}
+        </div>
 
         <div className="anix-triage-meta">
           <span className="anix-triage-meta-loc">

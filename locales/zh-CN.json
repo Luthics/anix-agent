@@ -58,6 +58,8 @@
     "sidebar.pill_approval": "待审批",
     "sidebar.pill_input": "待回复",
     "sidebar.pill_running": "运行中",
+    "sidebar.draft_badge": "草稿",
+    "sidebar.draft_prefix": "草稿:",
     "sidebar.no_sessions": "没有匹配的会话",
     "sidebar.show_more": "展开其余 {count} 条",
     "sidebar.show_less": "收起",

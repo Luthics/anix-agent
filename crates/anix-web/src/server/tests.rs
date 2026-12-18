@@ -421,6 +421,7 @@ mod light_node_tests {
                     has_pending_elicitation: false,
                     has_unread: false,
                     last_preview: None,
+                    draft_preview: None,
                     active_activity: None,
                 }
             };

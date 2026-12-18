@@ -505,6 +505,7 @@ impl Workbench {
         new_dir: PathBuf,
         mut new_meta: SessionMeta,
     ) -> io::Result<()> {
+        self.sync_draft_now();
         let always_allowed: HashSet<String> = self
             .host
             .agent_config
@@ -537,6 +538,7 @@ impl Workbench {
         );
         self.host.replace_active_session(next);
         self.refresh_draft_defaults();
+        self.reset_draft_for_active_session();
         let notice = format!(
             "◈ switched to session {} ({})",
             self.session().meta.id,
@@ -566,10 +568,12 @@ impl Workbench {
             // On ACP sessions, pass unrecognized `/commands` (e.g. `/goal`, `/plan`, `/boost`,
             // `/grill-me`, etc.) verbatim to the ACP backend instead of rejecting them locally.
             if is_local_slash || self.session().meta.acp_profile.is_none() {
+                self.sync_draft_now();
                 return self.handle_slash_command(terminal, &payload_text);
             }
         }
         if media.is_empty() && payload_text.starts_with('!') {
+            self.sync_draft_now();
             return self.run_bang_command(terminal, &payload_text);
         }
 
@@ -583,6 +587,10 @@ impl Workbench {
                 "⚠ host daemon is reconnecting — draft preserved in input box (run `/reconnect` to retry immediately)",
             );
         }
+
+        // Sending a human prompt clears the session draft on the daemon; mark local draft clean
+        // immediately so the debounce timer cannot re-send the submitted text mid-flight.
+        self.mark_draft_cleared_on_send();
 
         let effective_display = if display.trim().is_empty() && !media.is_empty() {
             format!("[{} image(s)]", media.len())
