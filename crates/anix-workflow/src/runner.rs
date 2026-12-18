@@ -156,6 +156,20 @@ pub fn resume_workflow(opts: ResumeOptions) -> ExitCode {
         );
         return ExitCode::from(75);
     }
+    if meta.status == RunStatus::Waiting
+        && let Some(ref ws) = meta.waiting_session
+    {
+        let node_suffix = ws
+            .node
+            .as_deref()
+            .map(|n| format!("@{n}"))
+            .unwrap_or_default();
+        eprintln!(
+            "anix-agent wf resume: run `{run_id}` is still waiting for session `{}{node_suffix}` on `{}` (deadline unix={}); daemon supervisor will resume automatically when idle",
+            ws.session_id, ws.step_id, ws.deadline_unix
+        );
+        return ExitCode::from(75);
+    }
 
     if opts.from_drift {
         let index = match store.read_journal(&run_id) {
@@ -581,6 +595,7 @@ fn execute_run_attempt(
     meta.queued = false;
     meta.waiting_until_unix = None;
     meta.waiting_wait_step_id = None;
+    meta.waiting_session = None;
     meta.runner_pid = Some(std::process::id());
     meta.drift = None;
     meta.stop_reason = None;
@@ -615,6 +630,7 @@ fn execute_run_attempt(
         .env(ENV_WF_TRIGGER_KIND, &meta.trigger_kind)
         .env(ENV_WF_RUNNER_ACTIVE, "1")
         .env_remove(crate::ENV_WF_STEP_KEY)
+        .env_remove("ANIX_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(script_stdout)
         .stderr(Stdio::piped());
@@ -735,14 +751,26 @@ fn execute_run_attempt(
                 let _ = store.save_meta(&final_meta);
                 if !as_json {
                     let step_label = sig.step_id.as_deref().unwrap_or("wait");
-                    let due = final_meta
-                        .waiting_until_unix
-                        .map(|t| format!("unix={t}"))
-                        .unwrap_or_else(|| "scheduled".to_owned());
-                    eprintln!(
-                        "◈ workflow `{}` suspended on timer `{step_label}` ({due}); daemon supervisor will resume automatically when due",
-                        final_meta.run_id
-                    );
+                    if let Some(ref ws) = final_meta.waiting_session {
+                        let node_tag = ws
+                            .node
+                            .as_deref()
+                            .map(|n| format!("@{n}"))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "◈ workflow `{}` suspended waiting for session `{}{node_tag}` on `{step_label}` (deadline unix={}); daemon supervisor will resume automatically when idle",
+                            final_meta.run_id, ws.session_id, ws.deadline_unix
+                        );
+                    } else {
+                        let due = final_meta
+                            .waiting_until_unix
+                            .map(|t| format!("unix={t}"))
+                            .unwrap_or_else(|| "scheduled".to_owned());
+                        eprintln!(
+                            "◈ workflow `{}` suspended on timer `{step_label}` ({due}); daemon supervisor will resume automatically when due",
+                            final_meta.run_id
+                        );
+                    }
                 }
                 ExitCode::from(75)
             }
@@ -812,6 +840,7 @@ fn execute_run_attempt(
                 "status": final_meta.status,
                 "exit_code": final_meta.exit_code,
                 "waiting_ask": final_meta.waiting_ask,
+                "waiting_session": final_meta.waiting_session,
                 "drift": final_meta.drift,
                 "stop_reason": final_meta.stop_reason,
             })

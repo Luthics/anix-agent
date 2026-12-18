@@ -1659,3 +1659,114 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
         restore_env("ANIX_WF_CONFIG", prev_wf_cfg);
     }
 }
+
+#[tokio::test]
+async fn delegate_no_parent_and_workflow_run_never_infer_local_parent_session() {
+    let harness = IsolatedHarness::new();
+    let state = harness.state(false, true);
+    let app = build_router(state.clone());
+
+    // Create an active local session in `harness.root` (simulating an executor session in the same cwd).
+    let exec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "cwd": harness.root.display().to_string(),
+                        "title": "Executor Session"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::CREATED);
+    let exec_json: serde_json::Value =
+        serde_json::from_slice(&exec_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let exec_sid = exec_json["session_id"].as_str().unwrap().to_owned();
+    assert!(!exec_sid.is_empty());
+
+    // 1. Delegating with `no_parent: true` in the same cwd MUST NOT bind `exec_sid` as parent.
+    let audit1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/delegate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile": "anix",
+                        "policy": "plan",
+                        "cwd": harness.root.display().to_string(),
+                        "no_parent": true,
+                        "wait_s": 0,
+                        "task": "Independent audit 1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit1.status(), StatusCode::OK);
+    let audit1_json: serde_json::Value =
+        serde_json::from_slice(&audit1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let audit1_sid = audit1_json["id"].as_str().unwrap().to_owned();
+    let audit1_snap = state
+        .engine
+        .get_session_snapshot_no_focus(&audit1_sid, Default::default())
+        .unwrap();
+    assert_eq!(
+        audit1_snap.parent_session_id, None,
+        "no_parent=true must never infer executor session as parent"
+    );
+
+    // 2. Delegating inside a workflow run (`workflow_run_id` set, no explicit parent) MUST ALSO
+    //    suppress local cwd parent inference so audit sessions stay isolated from executors.
+    let audit2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/delegate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile": "anix",
+                        "policy": "plan",
+                        "cwd": harness.root.display().to_string(),
+                        "workflow_run_id": "wfr-audit-iso-1",
+                        "workflow_step_key": "audit#1",
+                        "wait_s": 0,
+                        "task": "Independent audit 2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit2.status(), StatusCode::OK);
+    let audit2_json: serde_json::Value =
+        serde_json::from_slice(&audit2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let audit2_sid = audit2_json["id"].as_str().unwrap().to_owned();
+    let audit2_snap = state
+        .engine
+        .get_session_snapshot_no_focus(&audit2_sid, Default::default())
+        .unwrap();
+    assert_eq!(
+        audit2_snap.parent_session_id, None,
+        "workflow-spawned session without explicit parent must never infer local executor as parent"
+    );
+    assert_eq!(
+        audit2_snap.workflow_run_id.as_deref(),
+        Some("wfr-audit-iso-1")
+    );
+    assert_eq!(audit2_snap.workflow_step_key.as_deref(), Some("audit#1"));
+}

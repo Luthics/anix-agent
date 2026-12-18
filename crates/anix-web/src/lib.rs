@@ -425,6 +425,9 @@ pub enum SessionAction {
         /// Number of recent user turns to include (0 = full retained history).
         #[arg(long = "tail", default_value_t = 10)]
         tail: usize,
+        /// Print only the untruncated plain text of the last assistant reply (exits 1 if none).
+        #[arg(long = "last-assistant")]
+        last_assistant: bool,
         /// Output raw JSON snapshot.
         #[arg(long = "json")]
         json: bool,
@@ -466,6 +469,9 @@ pub enum SessionAction {
         /// Validate final reply as JSON against a JSON Schema file (implies `--wait`, with 1 automatic repair turn).
         #[arg(long = "output-schema", value_name = "FILE")]
         output_schema: Option<PathBuf>,
+        /// Wait for turn completion and print only the final assistant reply text to stdout.
+        #[arg(long = "print-final")]
+        print_final: bool,
         /// Emit structured machine-readable JSON (`status`, `exit`, `final_text`, `leaf_id_before`, `leaf_id_after`, `usage`).
         #[arg(long = "json")]
         json: bool,
@@ -493,15 +499,18 @@ pub enum SessionAction {
         /// Optional reasoning effort override.
         #[arg(long = "effort")]
         effort: Option<String>,
-        /// Optional parent session ID (defaults to `$ANIX_SESSION_ID`).
+        /// Optional parent session ID (defaults to `$ANIX_SESSION_ID` outside workflows; pass `none` or `--no-parent` for an isolated root session).
         #[arg(long = "parent")]
         parent: Option<String>,
+        /// Create an isolated root session without inheriting `$ANIX_SESSION_ID` or inferring any local parent session.
+        #[arg(long = "no-parent")]
+        no_parent: bool,
         /// Optional short title shown in WebUI sidebar tree.
         #[arg(long = "title")]
         title: Option<String>,
-        /// Seconds to wait synchronously for the first turn (0 = async return, default 45, max 1800).
-        #[arg(long = "wait", default_value_t = 45)]
-        wait: u64,
+        /// Seconds to wait synchronously for the first turn (`0` = async return; defaults to 45, or 300 with `--output-schema`/`--print-final`; max 1800).
+        #[arg(long = "wait", value_name = "SECS")]
+        wait: Option<u64>,
         /// Optional caller-supplied idempotency key for the initial prompt.
         #[arg(long = "message-id", value_name = "ID")]
         message_id: Option<String>,
@@ -514,6 +523,12 @@ pub enum SessionAction {
         /// Optional workflow step key tag (defaults to `$ANIX_WF_STEP_KEY`).
         #[arg(long = "step-key", value_name = "STEP_KEY")]
         step_key: Option<String>,
+        /// Validate final reply as JSON against a JSON Schema file (with up to 1 automatic repair turn).
+        #[arg(long = "output-schema", value_name = "FILE")]
+        output_schema: Option<PathBuf>,
+        /// Wait for the first turn to finish and print only the final assistant reply text (or validated JSON) to stdout.
+        #[arg(long = "print-final")]
+        print_final: bool,
         /// Output raw JSON response.
         #[arg(long = "json")]
         json: bool,
@@ -567,9 +582,12 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
         .filter(|s| !s.is_empty());
     match args.action {
         SessionAction::List { limit, json } => run_session_list(&web_sock, node, limit, json),
-        SessionAction::Read { id, tail, json } => {
-            run_session_read(&web_sock, node, &id, tail, json)
-        }
+        SessionAction::Read {
+            id,
+            tail,
+            last_assistant,
+            json,
+        } => run_session_read(&web_sock, node, &id, tail, last_assistant, json),
         SessionAction::Send {
             id,
             notify,
@@ -583,6 +601,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             run_id,
             step_key,
             output_schema,
+            print_final,
             json,
             message,
         } => {
@@ -607,6 +626,7 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
                 run_id.as_deref(),
                 step_key.as_deref(),
                 output_schema.as_deref(),
+                print_final,
                 json,
                 &text,
             )
@@ -619,12 +639,15 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
             model,
             effort,
             parent,
+            no_parent,
             title,
             wait,
             message_id,
             stdin,
             run_id,
             step_key,
+            output_schema,
+            print_final,
             json,
             task,
         } => {
@@ -645,11 +668,14 @@ pub fn run_session(args: SessionCliArgs) -> ExitCode {
                 model.as_deref(),
                 effort.as_deref(),
                 parent.as_deref(),
+                no_parent,
                 title.as_deref(),
                 wait,
                 message_id.as_deref(),
                 run_id.as_deref(),
                 step_key.as_deref(),
+                output_schema.as_deref(),
+                print_final,
                 json,
                 &text,
             )
@@ -788,11 +814,28 @@ fn truncate_display(s: &str, max_chars: usize) -> String {
     format!("{prefix}… (+{} chars)", count - max_chars)
 }
 
+fn extract_last_assistant_text(snap: &serde_json::Value) -> Option<&str> {
+    let items = snap
+        .get("timeline")
+        .and_then(|t| t.get("items"))
+        .and_then(|a| a.as_array())?;
+    items.iter().rev().find_map(|item| {
+        if item.get("kind").and_then(|v| v.as_str()) == Some("assistant_message") {
+            item.get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    })
+}
+
 fn run_session_read(
     web_sock: &Path,
     node: Option<&str>,
     raw_id: &str,
     tail: usize,
+    last_assistant: bool,
     as_json: bool,
 ) -> ExitCode {
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
@@ -810,7 +853,7 @@ fn run_session_read(
     };
     match local_web_ipc_json(web_sock, "GET", &path, None) {
         Ok((200, body)) => {
-            if as_json {
+            if as_json && !last_assistant {
                 println!("{body}");
                 return ExitCode::SUCCESS;
             }
@@ -818,6 +861,20 @@ fn run_session_read(
                 eprintln!("anix-agent session read: invalid JSON");
                 return ExitCode::FAILURE;
             };
+            if last_assistant {
+                let Some(text) = extract_last_assistant_text(&snap) else {
+                    eprintln!(
+                        "anix-agent session read: no assistant message found in session `{sid}`"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if as_json {
+                    println!("{}", serde_json::json!({ "id": sid, "text": text }));
+                } else {
+                    println!("{text}");
+                }
+                return ExitCode::SUCCESS;
+            }
             let title = snap.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = snap.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let items = snap
@@ -946,6 +1003,135 @@ fn exit_code_for_waited_turn(v: &serde_json::Value) -> ExitCode {
     }
 }
 
+fn load_output_schema_file(
+    cmd_label: &str,
+    path: Option<&Path>,
+) -> Result<Option<serde_json::Value>, ExitCode> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = match std::fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!(
+                "{cmd_label}: failed reading `--output-schema` `{}`: {err}",
+                path.display()
+            );
+            return Err(ExitCode::from(2));
+        }
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => {
+            eprintln!(
+                "{cmd_label}: invalid JSON Schema in `{}`: {err}",
+                path.display()
+            );
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+fn append_output_schema_contract(message: &str, schema: Option<&serde_json::Value>) -> String {
+    let Some(schema) = schema else {
+        return message.to_owned();
+    };
+    let compact = serde_json::to_string(schema).unwrap_or_default();
+    format!(
+        "{message}\n\n[Output Schema Contract]\nReturn ONLY a single valid JSON value matching this JSON Schema (no prose or markdown outside the JSON):\n{compact}"
+    )
+}
+
+fn enforce_output_schema_with_repair<F>(
+    cmd_label: &str,
+    schema: &serde_json::Value,
+    mut body: String,
+    mut parsed_resp: serde_json::Value,
+    as_json: bool,
+    clean_mid: Option<&str>,
+    send_repair: F,
+) -> ExitCode
+where
+    F: FnOnce(&str, Option<&str>) -> Result<(u16, String), String>,
+{
+    let initial_exit = exit_code_for_waited_turn(&parsed_resp);
+    if initial_exit != ExitCode::SUCCESS {
+        if as_json {
+            println!("{body}");
+        } else {
+            eprintln!("{cmd_label}: turn did not complete cleanly before schema validation");
+        }
+        return initial_exit;
+    }
+
+    let validate_reply = |resp: &serde_json::Value| -> Result<serde_json::Value, String> {
+        let reply = resp
+            .get("final_text")
+            .or_else(|| resp.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let json_val = extract_json_from_reply(reply)?;
+        validate_json_against_schema(&json_val, schema, "$")?;
+        Ok(json_val)
+    };
+
+    let validated = match validate_reply(&parsed_resp) {
+        Ok(val) => Ok(val),
+        Err(first_err) => {
+            let repair_prompt = format!(
+                "Your previous response did not satisfy the required JSON Schema: {first_err}\n\
+                 Reply ONLY with a corrected valid JSON value matching the schema (no markdown fences or commentary)."
+            );
+            let repair_mid = clean_mid.map(|m| format!("{m}:schema-repair-1"));
+            match send_repair(&repair_prompt, repair_mid.as_deref()) {
+                Ok((200, repair_body)) => {
+                    body = repair_body;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                        parsed_resp = v;
+                        let r_exit = exit_code_for_waited_turn(&parsed_resp);
+                        if r_exit != ExitCode::SUCCESS {
+                            if as_json {
+                                println!("{body}");
+                            }
+                            return r_exit;
+                        }
+                        validate_reply(&parsed_resp)
+                    } else {
+                        Err("repair turn returned non-JSON response envelope".to_owned())
+                    }
+                }
+                Ok((st, err_body)) => Err(format!("repair turn HTTP {st}: {err_body}")),
+                Err(err) => Err(format!("repair turn failed: {err}")),
+            }
+        }
+    };
+
+    match validated {
+        Ok(structured) => {
+            if as_json {
+                if let Some(obj) = parsed_resp.as_object_mut() {
+                    obj.insert("structured_output".to_owned(), structured);
+                }
+                println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
+            } else {
+                println!("{}", serde_json::to_string(&structured).unwrap_or_default());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if as_json {
+                if let Some(obj) = parsed_resp.as_object_mut() {
+                    obj.insert("schema_error".to_owned(), serde_json::json!(err));
+                }
+                println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
+            } else {
+                eprintln!("{cmd_label}: --output-schema validation failed: {err}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_send(
     web_sock: &Path,
@@ -961,30 +1147,14 @@ fn run_session_send(
     run_id: Option<&str>,
     step_key: Option<&str>,
     output_schema_path: Option<&Path>,
+    print_final: bool,
     as_json: bool,
     message: &str,
 ) -> ExitCode {
-    let parsed_schema = match output_schema_path {
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(val) => Some(val),
-                Err(err) => {
-                    eprintln!(
-                        "anix-agent session send: invalid JSON Schema in `{}`: {err}",
-                        path.display()
-                    );
-                    return ExitCode::from(2);
-                }
-            },
-            Err(err) => {
-                eprintln!(
-                    "anix-agent session send: failed reading `--output-schema` `{}`: {err}",
-                    path.display()
-                );
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
+    let parsed_schema = match load_output_schema_file("anix-agent session send", output_schema_path)
+    {
+        Ok(s) => s,
+        Err(code) => return code,
     };
 
     let sid = match resolve_session_id_prefix(web_sock, node, raw_id) {
@@ -1009,9 +1179,16 @@ fn run_session_send(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or(env_self);
-    // `--output-schema` always requires waiting for the final reply so it can be validated.
+    // `--output-schema` and `--print-final` always require waiting for the final reply.
+    let needs_wait = parsed_schema.is_some() || print_final;
+    if needs_wait && wait == Some(0) {
+        eprintln!(
+            "anix-agent session send: `--wait 0` cannot be combined with `--output-schema` or `--print-final`"
+        );
+        return ExitCode::from(2);
+    }
     let wait_s = wait
-        .or_else(|| parsed_schema.as_ref().map(|_| 300))
+        .or_else(|| needs_wait.then_some(300))
         .filter(|&s| s > 0)
         .map(|s| s.clamp(1, 1800));
     let wf_run_id = resolve_wf_tag(run_id, "ANIX_WF_RUN_ID");
@@ -1021,14 +1198,7 @@ fn run_session_send(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let effective_message = if let Some(ref schema) = parsed_schema {
-        let compact = serde_json::to_string(schema).unwrap_or_default();
-        format!(
-            "{message}\n\n[Output Schema Contract]\nReturn ONLY a single valid JSON value matching this JSON Schema (no prose or markdown outside the JSON):\n{compact}"
-        )
-    } else {
-        message.to_owned()
-    };
+    let effective_message = append_output_schema_contract(message, parsed_schema.as_ref());
 
     let send_turn = |text: &str, mid: Option<&str>| -> Result<(u16, String), String> {
         let payload = serde_json::json!({
@@ -1049,7 +1219,7 @@ fn run_session_send(
         local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), ipc_timeout)
     };
 
-    let (status, mut body) = match send_turn(&effective_message, clean_mid.as_deref()) {
+    let (status, body) = match send_turn(&effective_message, clean_mid.as_deref()) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("anix-agent session send: {err}");
@@ -1074,7 +1244,7 @@ fn run_session_send(
         return ExitCode::SUCCESS;
     }
 
-    let mut parsed_resp = match serde_json::from_str::<serde_json::Value>(&body) {
+    let parsed_resp = match serde_json::from_str::<serde_json::Value>(&body) {
         Ok(v) => v,
         Err(_) => {
             println!("{body}");
@@ -1084,85 +1254,15 @@ fn run_session_send(
 
     // Enforce `--output-schema` when the turn finished cleanly, with up to 1 automatic repair turn.
     if let Some(ref schema) = parsed_schema {
-        let initial_exit = exit_code_for_waited_turn(&parsed_resp);
-        if initial_exit != ExitCode::SUCCESS {
-            if as_json {
-                println!("{body}");
-            } else {
-                eprintln!(
-                    "anix-agent session send: turn did not complete cleanly before schema validation"
-                );
-            }
-            return initial_exit;
-        }
-
-        let validate_reply = |resp: &serde_json::Value| -> Result<serde_json::Value, String> {
-            let reply = resp
-                .get("final_text")
-                .or_else(|| resp.get("summary"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let json_val = extract_json_from_reply(reply)?;
-            validate_json_against_schema(&json_val, schema, "$")?;
-            Ok(json_val)
-        };
-
-        let validated = match validate_reply(&parsed_resp) {
-            Ok(val) => Ok(val),
-            Err(first_err) => {
-                // Attempt 1 idempotent repair turn.
-                let repair_prompt = format!(
-                    "Your previous response did not satisfy the required JSON Schema: {first_err}\n\
-                     Reply ONLY with a corrected valid JSON value matching the schema (no markdown fences or commentary)."
-                );
-                let repair_mid = clean_mid.as_deref().map(|m| format!("{m}:schema-repair-1"));
-                match send_turn(&repair_prompt, repair_mid.as_deref()) {
-                    Ok((200, repair_body)) => {
-                        body = repair_body;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                            parsed_resp = v;
-                            let r_exit = exit_code_for_waited_turn(&parsed_resp);
-                            if r_exit != ExitCode::SUCCESS {
-                                if as_json {
-                                    println!("{body}");
-                                }
-                                return r_exit;
-                            }
-                            validate_reply(&parsed_resp)
-                        } else {
-                            Err("repair turn returned non-JSON response envelope".to_owned())
-                        }
-                    }
-                    Ok((st, err_body)) => Err(format!("repair turn HTTP {st}: {err_body}")),
-                    Err(err) => Err(format!("repair turn failed: {err}")),
-                }
-            }
-        };
-
-        match validated {
-            Ok(structured) => {
-                if as_json {
-                    if let Some(obj) = parsed_resp.as_object_mut() {
-                        obj.insert("structured_output".to_owned(), structured);
-                    }
-                    println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
-                } else {
-                    println!("{}", serde_json::to_string(&structured).unwrap_or_default());
-                }
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                if as_json {
-                    if let Some(obj) = parsed_resp.as_object_mut() {
-                        obj.insert("schema_error".to_owned(), serde_json::json!(err));
-                    }
-                    println!("{}", serde_json::to_string(&parsed_resp).unwrap_or(body));
-                } else {
-                    eprintln!("anix-agent session send: --output-schema validation failed: {err}");
-                }
-                return ExitCode::from(2);
-            }
-        }
+        return enforce_output_schema_with_repair(
+            "anix-agent session send",
+            schema,
+            body,
+            parsed_resp,
+            as_json,
+            clean_mid.as_deref(),
+            send_turn,
+        );
     }
 
     if as_json {
@@ -1349,14 +1449,36 @@ fn run_session_create(
     model: Option<&str>,
     effort: Option<&str>,
     parent: Option<&str>,
+    no_parent: bool,
     title: Option<&str>,
-    wait: u64,
+    wait: Option<u64>,
     message_id: Option<&str>,
     run_id: Option<&str>,
     step_key: Option<&str>,
+    output_schema_path: Option<&Path>,
+    print_final: bool,
     as_json: bool,
     task: &str,
 ) -> ExitCode {
+    let parsed_schema =
+        match load_output_schema_file("anix-agent session create", output_schema_path) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+    let needs_wait = parsed_schema.is_some() || print_final;
+    if needs_wait && wait == Some(0) {
+        eprintln!(
+            "anix-agent session create: `--wait 0` cannot be combined with `--output-schema` or `--print-final`"
+        );
+        return ExitCode::from(2);
+    }
+    let wait_s = match wait {
+        Some(0) => 0,
+        Some(s) => s.clamp(1, 1800),
+        None if needs_wait => 300,
+        None => 45,
+    };
+
     let resolved_cwd = cwd
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1379,28 +1501,41 @@ fn run_session_create(
         );
         return ExitCode::FAILURE;
     }
-    let resolved_parent = parent.map(str::to_owned).or_else(|| {
-        std::env::var("ANIX_SESSION_ID")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    });
     let wf_run_id = resolve_wf_tag(run_id, "ANIX_WF_RUN_ID");
     let wf_step_key = resolve_wf_tag(step_key, "ANIX_WF_STEP_KEY");
+    let explicit_parent = parent.map(str::trim);
+    let explicit_none =
+        explicit_parent.is_some_and(|p| p.is_empty() || p.eq_ignore_ascii_case("none"));
+    let effective_no_parent =
+        no_parent || explicit_none || (wf_run_id.is_some() && explicit_parent.is_none());
+    let resolved_parent = if effective_no_parent {
+        None
+    } else {
+        explicit_parent
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("ANIX_SESSION_ID")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+    };
     let clean_mid = message_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let wait_s = if wait == 0 { 0 } else { wait.clamp(1, 1800) };
+    let effective_task = append_output_schema_contract(task, parsed_schema.as_ref());
     let payload = serde_json::json!({
         "profile": profile,
-        "task": task,
+        "task": effective_task,
         "cwd": resolved_cwd,
         "workspace": workspace,
         "policy": policy,
         "model": model,
         "effort": effort,
         "parent_session_id": resolved_parent,
+        "no_parent": effective_no_parent,
         "delegated_by": "cli:session",
         "title": title,
         "wait_s": wait_s,
@@ -1412,22 +1547,95 @@ fn run_session_create(
     let path = format!("{}/api/sessions/delegate", session_api_prefix(node));
     match local_web_ipc_json_timeout(web_sock, "POST", &path, Some(&payload), wait_s + 30) {
         Ok((status, body)) if status < 300 => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            if let (Some(schema), Some(parsed_resp)) = (parsed_schema.as_ref(), parsed.clone()) {
+                let created_sid = parsed_resp
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                return enforce_output_schema_with_repair(
+                    "anix-agent session create",
+                    schema,
+                    body,
+                    parsed_resp,
+                    as_json,
+                    clean_mid.as_deref(),
+                    |repair_prompt, repair_mid| {
+                        if created_sid.is_empty() {
+                            return Err("created response missing session `id`".to_owned());
+                        }
+                        let repair_payload = serde_json::json!({
+                            "text": repair_prompt,
+                            "delivery": "queue",
+                            "wait_s": wait_s.max(1),
+                            "message_id": repair_mid,
+                            "workflow_run_id": wf_run_id,
+                            "workflow_step_key": wf_step_key,
+                        })
+                        .to_string();
+                        let send_path = format!(
+                            "{}/api/sessions/{created_sid}/send",
+                            session_api_prefix(node)
+                        );
+                        local_web_ipc_json_timeout(
+                            web_sock,
+                            "POST",
+                            &send_path,
+                            Some(&repair_payload),
+                            wait_s.saturating_add(30),
+                        )
+                    },
+                );
+            }
+
+            if print_final && !as_json {
+                let Some(v) = parsed else {
+                    eprintln!("anix-agent session create: invalid JSON response");
+                    return ExitCode::FAILURE;
+                };
+                let turn_exit = exit_code_for_waited_turn(&v);
+                if turn_exit != ExitCode::SUCCESS {
+                    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                    let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+                    eprintln!(
+                        "anix-agent session create: session `{id}` did not finish cleanly (status={st})"
+                    );
+                    return turn_exit;
+                }
+                if let Some(reply) = v
+                    .get("final_text")
+                    .or_else(|| v.get("summary"))
+                    .and_then(serde_json::Value::as_str)
+                    && !reply.is_empty()
+                {
+                    println!("{reply}");
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("anix-agent session create: session finished with empty assistant reply");
+                return ExitCode::FAILURE;
+            }
+
             if as_json {
                 println!("{body}");
-            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            } else if let Some(ref v) = parsed {
                 let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
                 let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("?");
                 println!("◈ session {id} ({profile}, status={st})");
-                if let Some(summary) = v.get("summary").and_then(|x| x.as_str()) {
+                if let Some(summary) = v
+                    .get("final_text")
+                    .or_else(|| v.get("summary"))
+                    .and_then(|x| x.as_str())
+                {
                     println!("\n{summary}");
                 }
             } else {
                 println!("{body}");
             }
             if wait_s > 0
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(ref v) = parsed
             {
-                return exit_code_for_waited_turn(&v);
+                return exit_code_for_waited_turn(v);
             }
             ExitCode::SUCCESS
         }
@@ -2888,5 +3096,95 @@ mod web_auth_tests {
 
         let missing_req = serde_json::json!({"verdict": "ship"});
         assert!(validate_json_against_schema(&missing_req, &schema, "$").is_err());
+    }
+
+    #[test]
+    fn extract_last_assistant_text_returns_untruncated_final_reply() {
+        let long_reply = "a".repeat(2500);
+        let snap = serde_json::json!({
+            "session_id": "s-1",
+            "timeline": {
+                "items": [
+                    { "kind": "user_message", "text": "hello" },
+                    { "kind": "assistant_message", "text": "first reply" },
+                    { "kind": "tool_call", "name": "shell", "cmd": "ls" },
+                    { "kind": "assistant_message", "text": long_reply },
+                    { "kind": "notice", "text": "done" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_last_assistant_text(&snap),
+            Some(long_reply.as_str())
+        );
+
+        let empty_snap = serde_json::json!({
+            "session_id": "s-2",
+            "timeline": { "items": [{ "kind": "user_message", "text": "hi" }] }
+        });
+        assert_eq!(extract_last_assistant_text(&empty_snap), None);
+    }
+
+    #[test]
+    fn session_cli_parses_audit_and_structured_output_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: TestCmd,
+        }
+        #[derive(Subcommand)]
+        enum TestCmd {
+            Session(SessionCliArgs),
+        }
+
+        let read =
+            TestCli::try_parse_from(["anix-agent", "session", "read", "s-123", "--last-assistant"])
+                .expect("session read --last-assistant parses");
+        match read.cmd {
+            TestCmd::Session(s) => match s.action {
+                SessionAction::Read {
+                    id, last_assistant, ..
+                } => {
+                    assert_eq!(id, "s-123");
+                    assert!(last_assistant);
+                }
+                _ => panic!("expected read"),
+            },
+        }
+
+        let create = TestCli::try_parse_from([
+            "anix-agent",
+            "session",
+            "create",
+            "--no-parent",
+            "--policy",
+            "plan",
+            "--output-schema",
+            "/tmp/audit.json",
+            "--print-final",
+            "audit this",
+        ])
+        .expect("session create audit flags parse");
+        match create.cmd {
+            TestCmd::Session(s) => match s.action {
+                SessionAction::Create {
+                    no_parent,
+                    policy,
+                    output_schema,
+                    print_final,
+                    wait,
+                    ..
+                } => {
+                    assert!(no_parent);
+                    assert_eq!(policy, "plan");
+                    assert_eq!(output_schema, Some(PathBuf::from("/tmp/audit.json")));
+                    assert!(print_final);
+                    assert!(wait.is_none());
+                }
+                _ => panic!("expected create"),
+            },
+        }
     }
 }

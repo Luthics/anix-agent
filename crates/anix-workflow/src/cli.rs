@@ -181,17 +181,26 @@ pub enum WfCommand {
         #[arg(required = true, num_args = 1..)]
         prompt: Vec<String>,
     },
-    /// [Inside workflow script] Durable timer wait (`--for 30m` or `--until 2026-12-19T09:00:00Z`).
+    /// [Inside workflow script] Durable wait for a timer (`--for`/`--until`) or long-running session turn (`--session`).
     Wait {
         /// Stable step key (`[A-Za-z0-9._-]`, max 64 chars, no `#`).
         key: String,
-        /// Relative wait duration (e.g. `30s`, `15m`, `2h`, `1d`).
+        /// Relative timer wait duration (e.g. `30s`, `15m`, `2h`, `1d`).
         #[arg(long = "for")]
         duration: Option<String>,
         /// Absolute RFC 3339 UTC timestamp (e.g. `2026-12-19T09:00:00Z`).
         #[arg(long = "until")]
         until: Option<String>,
-        /// Force immediate process-tree suspend even for short waits (`<= 60s`).
+        /// Wait durably for a Workbench session ID (or unique prefix) to finish its active turn.
+        #[arg(long = "session", value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Optional remote Hive node hosting `--session` (e.g. `--node luthics-yii`).
+        #[arg(long = "node", value_name = "NODE")]
+        node: Option<String>,
+        /// Maximum duration to wait for `--session` before waking with exit code 124 (default `12h`).
+        #[arg(long = "max", value_name = "DUR")]
+        max_duration: Option<String>,
+        /// Force immediate process-tree suspend even for short waits or already-idle sessions.
         #[arg(long = "suspend")]
         suspend: bool,
     },
@@ -358,11 +367,17 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             key,
             duration,
             until,
+            session,
+            node,
+            max_duration,
             suspend,
         } => run_wait(WaitOptions {
             key,
             duration,
             until,
+            session,
+            node,
+            max_duration,
             suspend,
         }),
         WfCommand::Enable {
@@ -509,11 +524,14 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
                         "answer": a.answer,
                     }))
                 } else {
-                    index.completed_waits.get(sid).map(|wake_at| {
+                    index.completed_waits.get(sid).map(|w| {
                         serde_json::json!({
                             "step_id": sid,
                             "kind": "wait",
-                            "wake_at_unix": wake_at,
+                            "wake_at_unix": w.wake_at_unix,
+                            "session_id": w.session_id,
+                            "session_status": w.session_status,
+                            "exit_code": w.exit_code,
                         })
                     })
                 }
@@ -558,6 +576,17 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
             meta.waiting_wait_step_id.as_deref().unwrap_or("wait")
         );
     }
+    if let Some(ref ws) = meta.waiting_session {
+        let node_tag = ws
+            .node
+            .as_deref()
+            .map(|n| format!("@{n}"))
+            .unwrap_or_default();
+        println!(
+            "  waiting session `{}` on `{}{node_tag}` (deadline unix={})",
+            ws.step_id, ws.session_id, ws.deadline_unix
+        );
+    }
     if !meta.linked_sessions.is_empty() {
         println!("  linked sessions: {}", meta.linked_sessions.join(", "));
     }
@@ -579,8 +608,17 @@ fn run_status(raw_run_id: &str, as_json: bool) -> ExitCode {
                 );
             } else if let Some(a) = index.resolved_asks.get(sid) {
                 println!("    [?] {:<20} answer={}", a.step_id, a.answer);
-            } else if let Some(due) = index.completed_waits.get(sid) {
-                println!("    [◷] {:<20} woke_at={due}", sid);
+            } else if let Some(w) = index.completed_waits.get(sid) {
+                if let Some(ref s_id) = w.session_id {
+                    println!(
+                        "    [◷] {:<20} session={s_id} status={} exit={}",
+                        sid,
+                        w.session_status.as_deref().unwrap_or("idle"),
+                        w.exit_code
+                    );
+                } else {
+                    println!("    [◷] {:<20} woke_at={}", sid, w.wake_at_unix);
+                }
             }
         }
     }

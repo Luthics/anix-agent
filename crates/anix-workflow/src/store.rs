@@ -108,6 +108,17 @@ pub struct WaitingAskState {
     pub epoch: u64,
 }
 
+/// Persisted state for a paused `wf wait --session <id>` waiting for an agent turn to settle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingSessionState {
+    pub step_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub deadline_unix: i64,
+    pub created_at: String,
+}
+
 /// Diagnostic details recorded when replay encounters a changed `argv_hash` or stdin hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftInfo {
@@ -161,6 +172,8 @@ pub struct RunMeta {
     pub waiting_until_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_wait_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_session: Option<WaitingSessionState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +251,12 @@ pub enum JournalEntry {
         step_key: String,
         ordinal: u64,
         wake_at_unix: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         ts: String,
     },
 }
@@ -260,7 +279,7 @@ impl JournalEntry {
 pub struct ReplayIndex {
     pub finished_steps: BTreeMap<String, CommittedStep>,
     pub resolved_asks: BTreeMap<String, CommittedAsk>,
-    pub completed_waits: BTreeMap<String, i64>,
+    pub completed_waits: BTreeMap<String, CommittedWait>,
     /// Steps that recorded `StepStarted` without a subsequent `StepFinished` or `StepFailed`.
     pub incomplete_steps: BTreeMap<String, Vec<String>>,
     /// Ordered list of committed step IDs for drift truncation & status display.
@@ -287,6 +306,15 @@ pub struct CommittedAsk {
     pub step_id: String,
     pub prompt_hash: String,
     pub answer: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommittedWait {
+    pub step_id: String,
+    pub wake_at_unix: i64,
+    pub session_id: Option<String>,
+    pub session_status: Option<String>,
+    pub exit_code: i32,
 }
 
 /// Control signal written by `wf ask` / `wf step` / `wf stop` so the runner cleanly terminates
@@ -538,6 +566,7 @@ impl RunStore {
             caller_node: opts.caller_node,
             waiting_until_unix: None,
             waiting_wait_step_id: None,
+            waiting_session: None,
             linked_sessions: Vec::new(),
             parent_notified_status: None,
             queued: opts.queued,
@@ -773,12 +802,24 @@ impl RunStore {
                 JournalEntry::WaitCompleted {
                     step_id,
                     wake_at_unix,
+                    session_id,
+                    session_status,
+                    exit_code,
                     ..
                 } => {
                     if !idx.completed_waits.contains_key(step_id) {
                         idx.step_order.push(step_id.clone());
                     }
-                    idx.completed_waits.insert(step_id.clone(), *wake_at_unix);
+                    idx.completed_waits.insert(
+                        step_id.clone(),
+                        CommittedWait {
+                            step_id: step_id.clone(),
+                            wake_at_unix: *wake_at_unix,
+                            session_id: session_id.clone(),
+                            session_status: session_status.clone(),
+                            exit_code: exit_code.unwrap_or(0),
+                        },
+                    );
                 }
             }
             idx.entries.push(entry);

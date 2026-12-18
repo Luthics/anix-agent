@@ -1168,6 +1168,9 @@ pub(super) struct DelegateSessionApiRequest {
     parent_session_id: Option<String>,
     #[serde(default)]
     parent_node: Option<String>,
+    /// Explicitly create an isolated root session without inheriting or inferring any parent session.
+    #[serde(default)]
+    no_parent: bool,
     #[serde(default)]
     delegated_by: Option<String>,
     #[serde(default)]
@@ -1593,20 +1596,35 @@ pub(super) async fn api_delegate_session(
         None => None,
     };
 
-    let local_sessions = if is_remote_mesh_caller || req.parent_node.is_some() {
+    let explicit_parent = req
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let suppress_parent = req.no_parent
+        || (req
+            .workflow_run_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && explicit_parent.is_none());
+    let local_sessions = if suppress_parent || is_remote_mesh_caller || req.parent_node.is_some() {
         Vec::new()
     } else {
         state.engine.list_sessions()
     };
-    let (parent_node, parent_sid) = resolve_delegate_parent_binding(
-        is_remote_mesh_caller,
-        &verified_caller,
-        req.parent_node.as_deref(),
-        req.parent_session_id.as_deref(),
-        explicit_cwd.as_deref(),
-        local_node_id.as_deref(),
-        &local_sessions,
-    );
+    let (parent_node, parent_sid) = if suppress_parent {
+        (None, None)
+    } else {
+        resolve_delegate_parent_binding(
+            is_remote_mesh_caller,
+            &verified_caller,
+            req.parent_node.as_deref(),
+            explicit_parent,
+            explicit_cwd.as_deref(),
+            local_node_id.as_deref(),
+            &local_sessions,
+        )
+    };
     let parent_info = if parent_node.is_some() || is_remote_mesh_caller {
         None
     } else {

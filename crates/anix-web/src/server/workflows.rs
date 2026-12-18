@@ -22,8 +22,13 @@ use anix_workflow::spec::{
     OnInterruptPolicy, discover_workflows, resolve_inputs, resolve_workflow_target,
 };
 use anix_workflow::step::is_risky_step_argv;
-use anix_workflow::store::{AskKind, CreateRunOptions, RunMeta, RunStatus, RunStore};
-use anix_workflow::wait::complete_due_wait;
+use anix_workflow::store::{
+    AskKind, CreateRunOptions, RunMeta, RunStatus, RunStore, WaitingSessionState,
+};
+use anix_workflow::wait::{
+    SessionWaitObservation, classify_session_snapshot_json, complete_due_wait,
+    complete_session_wait,
+};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -323,6 +328,38 @@ pub fn handle_hive_workflow_trigger(req: WorkflowTriggerRequest) -> (i32, String
     }
 }
 
+fn notify_waiting_session_approval(state: &AppState, meta: &RunMeta, ws: &WaitingSessionState) {
+    let Some(ref hs) = state.hive else {
+        return;
+    };
+    let node_tag = ws
+        .node
+        .as_deref()
+        .map(|n| format!("@{n}"))
+        .unwrap_or_default();
+    let rec = NotificationRecord::from_caller(
+        &VerifiedCaller::LocalAdmin,
+        NotifyPayload {
+            title: format!(
+                "Workflow `{}` awaiting approval in session {}{node_tag}",
+                meta.name, ws.session_id
+            ),
+            body: format!(
+                "Step `{}` is paused waiting for session `{}{node_tag}` to finish, which currently has a pending human approval or elicitation.\n\nOpen: /workflows?run={}",
+                ws.step_id, ws.session_id, meta.run_id
+            ),
+            severity: "warning".to_owned(),
+        },
+    );
+    let stored = hs.mesh_shared.notifications().push(rec);
+    if let Ok(ev) = serde_json::to_string(&serde_json::json!({
+        "event": "notification",
+        "notification": stored,
+    })) {
+        hs.mesh_shared.broadcast_sse_json(ev);
+    }
+}
+
 /// Daemon background workflow supervisor:
 /// - Re-issues waiting ask epochs on startup (invalidating stale HITL receipts) and auto-resumes
 ///   interrupted runs with `on_interrupt = resume`.
@@ -341,12 +378,14 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
             && meta.on_interrupt == OnInterruptPolicy::Resume
             && meta.waiting_ask.is_none()
             && meta.waiting_until_unix.is_none()
+            && meta.waiting_session.is_none()
         {
             let _ = spawn_detached_run_process(&store, &meta, false);
         }
     }
 
     let mut emitted_asks: HashSet<(String, String, u64)> = HashSet::new();
+    let mut notified_session_approvals: HashSet<(String, String)> = HashSet::new();
     let mut last_cron_minute: i64 = -1;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -411,6 +450,82 @@ pub async fn run_workflow_supervisor_loop(state: AppState, shutdown: Arc<AtomicB
             {
                 let _ = spawn_detached_run_process(&store, &refreshed, false);
                 continue;
+            }
+
+            // 2b. Wake `wf wait --session` runs once the awaited session settles (or hits `--max`).
+            if meta.status == RunStatus::Waiting
+                && meta.waiting_ask.is_none()
+                && let Some(ref ws) = meta.waiting_session
+            {
+                let outcome: Option<(&str, i32)> = if now_unix >= ws.deadline_unix {
+                    Some(("timeout", 124))
+                } else if let Some(ref remote_node) = ws.node {
+                    if let Some(ref hive) = state.hive {
+                        let path = format!("api/sessions/{}?limit_turns=1", ws.session_id);
+                        match super::config::call_internal_json_on_remote_node(
+                            hive,
+                            remote_node,
+                            "GET",
+                            &path,
+                            b"",
+                        )
+                        .await
+                        {
+                            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                                .ok()
+                                .and_then(|v| match classify_session_snapshot_json(&v) {
+                                    SessionWaitObservation::Idle => Some(("idle", 0)),
+                                    SessionWaitObservation::Error(code) => Some(("error", code)),
+                                    SessionWaitObservation::Busy { waiting_approval } => {
+                                        if waiting_approval
+                                            && notified_session_approvals
+                                                .insert((meta.run_id.clone(), ws.step_id.clone()))
+                                        {
+                                            notify_waiting_session_approval(&state, meta, ws);
+                                        }
+                                        None
+                                    }
+                                }),
+                            Err(err) if err.starts_with("HTTP 404") => Some(("not_found", 1)),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let eng = state.engine.clone();
+                    let sid = ws.session_id.clone();
+                    let status_res =
+                        tokio::task::spawn_blocking(move || eng.session_delegation_status(&sid))
+                            .await;
+                    match status_res {
+                        Ok(Ok(v)) => match classify_session_snapshot_json(&v) {
+                            SessionWaitObservation::Idle => Some(("idle", 0)),
+                            SessionWaitObservation::Error(code) => Some(("error", code)),
+                            SessionWaitObservation::Busy { waiting_approval } => {
+                                if waiting_approval
+                                    && notified_session_approvals
+                                        .insert((meta.run_id.clone(), ws.step_id.clone()))
+                                {
+                                    notify_waiting_session_approval(&state, meta, ws);
+                                }
+                                None
+                            }
+                        },
+                        Ok(Err(_)) => Some(("not_found", 1)),
+                        Err(_) => None,
+                    }
+                };
+
+                if let Some((status_label, exit_code)) = outcome
+                    && complete_session_wait(&store, &meta.run_id, status_label, exit_code)
+                        .unwrap_or(false)
+                    && let Ok(refreshed) = store.load_meta(&meta.run_id)
+                {
+                    notified_session_approvals.remove(&(meta.run_id.clone(), ws.step_id.clone()));
+                    let _ = spawn_detached_run_process(&store, &refreshed, false);
+                    continue;
+                }
             }
 
             // 3. Drain queued runs (`ConcurrencyPolicy::Queue`) when slot becomes free.
@@ -761,16 +876,32 @@ pub(super) async fn api_get_workflow_run(
                 title: format!("{} -> {}", a.step_id, a.answer),
                 status: PlanStepStatus::Done,
             });
-        } else if let Some(due) = index.completed_waits.get(sid) {
+        } else if let Some(w) = index.completed_waits.get(sid) {
             steps.push(serde_json::json!({
                 "step_id": sid,
                 "kind": "wait",
                 "status": "completed",
-                "wake_at_unix": due,
+                "wake_at_unix": w.wake_at_unix,
+                "session_id": w.session_id,
+                "session_status": w.session_status,
+                "exit_code": w.exit_code,
             }));
+            let title = if let Some(ref s_id) = w.session_id {
+                format!(
+                    "{sid} (session {s_id}: {}, exit {})",
+                    w.session_status.as_deref().unwrap_or("idle"),
+                    w.exit_code
+                )
+            } else {
+                format!("{sid} (timer elapsed)")
+            };
             plan_steps.push(PlanStep {
-                title: format!("{sid} (timer elapsed)"),
-                status: PlanStepStatus::Done,
+                title,
+                status: if w.exit_code == 0 {
+                    PlanStepStatus::Done
+                } else {
+                    PlanStepStatus::Failed
+                },
             });
         }
     }
@@ -783,6 +914,20 @@ pub(super) async fn api_get_workflow_run(
     if let Some(ref ask) = meta.waiting_ask {
         plan_steps.push(PlanStep {
             title: format!("{} — {}", ask.step_id, ask.prompt),
+            status: PlanStepStatus::InProgress,
+        });
+    }
+    if let Some(ref ws) = meta.waiting_session {
+        let node_tag = ws
+            .node
+            .as_deref()
+            .map(|n| format!("@{n}"))
+            .unwrap_or_default();
+        plan_steps.push(PlanStep {
+            title: format!(
+                "{} — waiting for session {}{node_tag}",
+                ws.step_id, ws.session_id
+            ),
             status: PlanStepStatus::InProgress,
         });
     }
