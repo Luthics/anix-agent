@@ -53,9 +53,15 @@ pub use timeline::{
 
 /// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.
 ///
-/// - Development builds (`Cargo.toml` version contains `-dev`): `<pkg_version>.<7-char-git-hash>`
-///   (e.g. `0.0.6-dev.ba1d07b`).
-/// - Release builds (`Cargo.toml` version has no `-dev`): exact `<pkg_version>` (e.g. `0.0.6`).
+/// - Exact release tag (`HEAD` tagged `v<pkg_version>` or `GITHUB_REF_TYPE=tag`): exact
+///   `<pkg_version>` (e.g. `0.0.20`).
+/// - Post-release untagged commits (`v<pkg_version>` already exists on an earlier commit):
+///   `<major>.<minor>.<patch+1>-dev.<7-char-git-hash>` (e.g. `0.0.21-dev.76e1ff0`), keeping
+///   SemVer ordering strictly greater than the shipped release and less than the next release.
+/// - Pre-release untagged commits (`Cargo.toml` contains `-dev` or `v<pkg_version>` does not
+///   exist yet): `<pkg_version>-dev.<7-char-git-hash>` (or `<pkg_version>.<hash>` if `-dev` is
+///   already present).
+/// - Non-git source tarball builds: exact `<pkg_version>`.
 pub const APP_VERSION: &str = env!("ANIX_APP_VERSION");
 
 /// Live approval policy enforced by Layer 3 `approve-wrap` + IPC server.
