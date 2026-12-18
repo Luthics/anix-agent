@@ -8114,15 +8114,6 @@ body[data-ds-dark-theme] {
   display: none;
 }
 
-.anix-triage-card.compact {
-  padding: 6px 9px 6px 11px;
-  gap: 2px;
-}
-
-.anix-triage-card.compact .anix-triage-preview {
-  -webkit-line-clamp: 1;
-}
-
 .anix-triage-section {
   display: flex;
   flex-direction: column;
@@ -8165,8 +8156,8 @@ body[data-ds-dark-theme] {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 8px 9px 8px 11px;
+  gap: 2px;
+  padding: 6px 9px 6px 11px;
   border: none;
   border-radius: 8px;
   background: transparent;
@@ -8200,7 +8191,9 @@ body[data-ds-dark-theme] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  height: 22px;
+  min-height: 22px;
   min-width: 0;
 }
 
@@ -8264,26 +8257,28 @@ body[data-ds-dark-theme] {
 }
 
 .anix-triage-preview {
+  display: block;
+  height: 17px;
   font-size: 11.5px;
-  line-height: 1.42;
+  line-height: 17px;
   color: var(--dsw-alias-label-tertiary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
   overflow: hidden;
-  word-break: break-word;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .anix-triage-preview.tone-running {
   color: var(--dsw-alias-state-success-primary);
   font-family: var(--ds-font-family-code);
   font-size: 11px;
+  line-height: 17px;
 }
 
 .anix-triage-preview.tone-approval {
   color: var(--dsw-alias-state-error-primary);
   font-family: var(--ds-font-family-code);
   font-size: 11px;
+  line-height: 17px;
 }
 
 .anix-triage-preview.tone-elicitation {
@@ -8309,7 +8304,10 @@ body[data-ds-dark-theme] {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-top: 2px;
+  height: 18px;
+  min-height: 18px;
+  line-height: 18px;
+  margin-top: 1px;
   font-size: 10.5px;
   color: var(--dsw-alias-label-tertiary);
   min-width: 0;
@@ -8356,6 +8354,10 @@ body[data-ds-dark-theme] {
 }
 
 .anix-triage-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  line-height: 15px;
   font-size: 9.5px;
   font-weight: 700;
   font-family: var(--ds-font-family-code);
