@@ -1736,6 +1736,12 @@ pub fn restart_web(
         write_web_service_config(&spec.sock_path, &spec.to_service_config())?;
         let user_svc_res = if refresh_service || web_os_service_needs_refresh(&spec.sock_path) {
             install_web_os_service(spec).map(|(svc, st)| (svc.backend, st))
+        } else if info.backend == "systemd --user" {
+            // Atomic `systemctl --user restart` avoids cgroup self-termination during self-upgrade.
+            os_web_service_restart().and_then(|()| {
+                wait_for_web_ready_excluding(&spec.sock_path, Duration::from_secs(6), &prev_pids)
+                    .map(|st| (info.backend, st))
+            })
         } else {
             let _ = stop_web(&spec.sock_path);
             os_web_service_start().and_then(|()| {

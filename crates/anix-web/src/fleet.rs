@@ -700,25 +700,54 @@ pub fn schedule_delayed_restart(exe: PathBuf, restart_daemon: bool, restart_web:
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(700));
         if restart_web {
-            let mut cmd = Command::new(&exe);
-            cmd.args(["web", "restart"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            detach_restart_cmd(&mut cmd);
-            let _ = cmd.spawn();
+            spawn_detached_restart_helper(&exe, &["web", "restart"], "web");
             std::thread::sleep(Duration::from_millis(300));
         }
         if restart_daemon {
-            let mut cmd = Command::new(&exe);
-            cmd.args(["daemon", "restart"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            detach_restart_cmd(&mut cmd);
-            let _ = cmd.spawn();
+            spawn_detached_restart_helper(&exe, &["daemon", "restart"], "daemon");
         }
     });
+}
+
+fn spawn_detached_restart_helper(exe: &Path, args: &[&str], tag: &str) {
+    // On Linux with `systemd --user`, `setsid()` leaves the child inside the dying unit's cgroup,
+    // so systemd kills it mid-restart if the helper runs `stop` before `start`. Launching via a
+    // transient `systemd-run --user --no-block` service moves the helper out of our cgroup while
+    // failing fast (<10ms) inside containers or headless hosts without user D-Bus.
+    #[cfg(target_os = "linux")]
+    {
+        let unit = format!("anix-agent-restart-{tag}-{}", std::process::id());
+        let launched = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--unit",
+                &unit,
+                "--collect",
+                "--quiet",
+                "--no-block",
+                "--",
+            ])
+            .arg(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success());
+        if launched {
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tag;
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach_restart_cmd(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 fn detach_restart_cmd(cmd: &mut Command) {

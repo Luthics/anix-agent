@@ -2021,7 +2021,16 @@ fn run_daemon_stop(path: &Path) -> ExitCode {
 fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
     let info = service::service_info();
     if info.installed {
-        if info.backend == "systemd (system)" {
+        let effective_cwd = service::resolve_effective_daemon_cwd(path, explicit_cwd);
+        let needs_refresh =
+            explicit_cwd.is_some() || service::daemon_os_service_needs_refresh(path);
+        // For both system and user systemd services, prefer an atomic `systemctl [--user] restart`
+        // whenever the unit file does not need rewriting. A separate `stop` then `start` gets
+        // killed by systemd mid-restart when invoked from inside the dying service's own cgroup
+        // (e.g. during Fleet remote self-upgrade).
+        if info.backend == "systemd (system)"
+            || (info.backend == "systemd --user" && !needs_refresh)
+        {
             match service::restart_os_service_if_installed(path) {
                 Ok(_) => {
                     let pid_str = probe_host_hello(path)
@@ -2033,39 +2042,44 @@ fn run_daemon_restart(path: &Path, explicit_cwd: Option<&Path>) -> ExitCode {
                     );
                     return ExitCode::SUCCESS;
                 }
+                Err(err)
+                    if info.backend == "systemd --user"
+                        && service::is_systemd_user_bus_error(&err) =>
+                {
+                    eprintln!("warning: {err}; falling back to detached `anix-agent daemon`");
+                }
                 Err(err) => {
                     eprintln!("anix-agent daemon restart: {err}");
                     return ExitCode::FAILURE;
                 }
             }
-        }
-        let effective_cwd = service::resolve_effective_daemon_cwd(path, explicit_cwd);
-        let needs_refresh =
-            explicit_cwd.is_some() || service::daemon_os_service_needs_refresh(path);
-        // If an older manually spawned daemon was holding the lock, stop it first.
-        let _ = service::stop_os_service_if_installed();
-        let _ = stop_process_by_socket(path);
-        let start_res = if needs_refresh {
-            service::install_os_service(path, effective_cwd.as_deref()).map(|info| info.backend)
         } else {
-            service::start_daemon(path)
-        };
-        match start_res {
-            Ok(mode) => {
-                let pid_str = probe_host_hello(path)
-                    .map(|(pid, _, _)| format!(" (pid={pid})"))
-                    .unwrap_or_default();
-                println!("◈ restarted anix-agent daemon via {mode}{pid_str}");
-                return ExitCode::SUCCESS;
-            }
-            Err(err)
-                if info.backend == "systemd --user" && service::is_systemd_user_bus_error(&err) =>
-            {
-                eprintln!("warning: {err}; falling back to detached `anix-agent daemon`");
-            }
-            Err(err) => {
-                eprintln!("anix-agent daemon restart: {err}");
-                return ExitCode::FAILURE;
+            // If an older manually spawned daemon was holding the lock, stop it first.
+            let _ = service::stop_os_service_if_installed();
+            let _ = stop_process_by_socket(path);
+            let start_res = if needs_refresh {
+                service::install_os_service(path, effective_cwd.as_deref()).map(|info| info.backend)
+            } else {
+                service::start_daemon(path)
+            };
+            match start_res {
+                Ok(mode) => {
+                    let pid_str = probe_host_hello(path)
+                        .map(|(pid, _, _)| format!(" (pid={pid})"))
+                        .unwrap_or_default();
+                    println!("◈ restarted anix-agent daemon via {mode}{pid_str}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(err)
+                    if info.backend == "systemd --user"
+                        && service::is_systemd_user_bus_error(&err) =>
+                {
+                    eprintln!("warning: {err}; falling back to detached `anix-agent daemon`");
+                }
+                Err(err) => {
+                    eprintln!("anix-agent daemon restart: {err}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
