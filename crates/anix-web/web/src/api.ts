@@ -20,9 +20,13 @@ import type {
   TimelineHistoryPage,
   TimelineItem,
   UploadedMediaDto,
+  UpsertWorkflowTriggerRequestDto,
   WalTreeResponse,
+  WorkflowGcResultDto,
   WorkflowRunDetailDto,
   WorkflowRunSummaryDto,
+  WorkflowStepOutputDto,
+  WorkflowTriggerDto,
   WorkflowsListResponseDto,
 } from './types';
 
@@ -1418,23 +1422,42 @@ export function deleteLocalePack(code: string): Promise<{ ok: boolean; removed: 
 }
 
 // ---------------------------------------------------------------------------
-// Durable Workflows (`/api/workflows/*`)
+// Durable Workflows (`/api/workflows/*`, supports cross-node `/api/nodes/:id/...`)
 // ---------------------------------------------------------------------------
 
-export function fetchWorkflows(): Promise<WorkflowsListResponseDto> {
-  return requestJson<WorkflowsListResponseDto>('/api/workflows', { timeoutMs: 8_000 });
-}
-
-export function fetchWorkflowRuns(): Promise<{ runs: WorkflowRunSummaryDto[] }> {
-  return requestJson<{ runs: WorkflowRunSummaryDto[] }>('/api/workflows/runs', {
-    timeoutMs: 8_000,
+export function fetchWorkflows(nodeId: string | null = null): Promise<WorkflowsListResponseDto> {
+  return requestJson<WorkflowsListResponseDto>(`${nodePrefix(nodeId)}/api/workflows`, {
+    timeoutMs: 10_000,
   });
 }
 
-export function fetchWorkflowRunDetail(runId: string): Promise<WorkflowRunDetailDto> {
+export function fetchWorkflowRuns(
+  nodeId: string | null = null,
+): Promise<{ runs: WorkflowRunSummaryDto[] }> {
+  return requestJson<{ runs: WorkflowRunSummaryDto[] }>(
+    `${nodePrefix(nodeId)}/api/workflows/runs`,
+    { timeoutMs: 10_000 },
+  );
+}
+
+export function fetchWorkflowRunDetail(
+  runId: string,
+  nodeId: string | null = null,
+): Promise<WorkflowRunDetailDto> {
   return requestJson<WorkflowRunDetailDto>(
-    `/api/workflows/runs/${encodeURIComponent(runId)}`,
-    { timeoutMs: 8_000 },
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}`,
+    { timeoutMs: 10_000 },
+  );
+}
+
+export function fetchWorkflowStepOutput(
+  runId: string,
+  stepId: string,
+  nodeId: string | null = null,
+): Promise<WorkflowStepOutputDto> {
+  return requestJson<WorkflowStepOutputDto>(
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}`,
+    { timeoutMs: 10_000 },
   );
 }
 
@@ -1442,8 +1465,9 @@ export function runWorkflow(
   target: string,
   inputs: Record<string, string> = {},
   cwd?: string,
+  nodeId: string | null = null,
 ): Promise<{ ok: boolean; run_id: string; name: string; status: string; runner_pid?: number }> {
-  return requestJson('/api/workflows/run', {
+  return requestJson(`${nodePrefix(nodeId)}/api/workflows/run`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target, inputs, cwd }),
@@ -1455,34 +1479,46 @@ export function answerWorkflowRun(
   runId: string,
   value: string,
   resume = true,
+  nodeId: string | null = null,
 ): Promise<{ ok: boolean; run_id: string; step_id: string; answer: string; resumed: boolean }> {
-  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/answer`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ value, resume }),
-    timeoutMs: 12_000,
-  });
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/answer`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value, resume }),
+      timeoutMs: 12_000,
+    },
+  );
 }
 
 export function resumeWorkflowRun(
   runId: string,
   opts: { from_drift?: boolean; reload?: boolean } = {},
+  nodeId: string | null = null,
 ): Promise<{ ok: boolean; run_id: string; status: string }> {
-  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/resume`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(opts),
-    timeoutMs: 12_000,
-  });
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/resume`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+      timeoutMs: 12_000,
+    },
+  );
 }
 
 export function cancelWorkflowRun(
   runId: string,
+  nodeId: string | null = null,
 ): Promise<{ ok: boolean; run_id: string; status: string }> {
-  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/cancel`, {
-    method: 'POST',
-    timeoutMs: 10_000,
-  });
+  return requestJson(
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: 'POST',
+      timeoutMs: 10_000,
+    },
+  );
 }
 
 export function toggleWorkflowTrigger(
@@ -1494,5 +1530,43 @@ export function toggleWorkflowTrigger(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, enabled }),
     timeoutMs: 8_000,
+  });
+}
+
+export function upsertWorkflowTrigger(
+  name: string,
+  payload: UpsertWorkflowTriggerRequestDto,
+): Promise<{
+  ok: boolean;
+  name: string;
+  trigger: WorkflowTriggerDto;
+  webhook_secret?: string | null;
+}> {
+  return requestJson(`/api/workflows/triggers/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 10_000,
+  });
+}
+
+export function deleteWorkflowTrigger(
+  name: string,
+): Promise<{ ok: boolean; name: string; removed: boolean }> {
+  return requestJson(`/api/workflows/triggers/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+    timeoutMs: 8_000,
+  });
+}
+
+export function gcWorkflowRuns(
+  opts: { keep_days?: number; keep_max?: number; dry_run?: boolean } = {},
+  nodeId: string | null = null,
+): Promise<WorkflowGcResultDto> {
+  return requestJson<WorkflowGcResultDto>(`${nodePrefix(nodeId)}/api/workflows/gc`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts),
+    timeoutMs: 10_000,
   });
 }

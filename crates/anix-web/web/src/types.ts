@@ -1039,6 +1039,20 @@ export interface WorkflowStepDto {
   argv?: string[];
   answer?: string;
   wake_at_unix?: number;
+  output_omitted?: boolean;
+  has_stdout?: boolean;
+}
+
+export interface WorkflowDriftPreviewStepDto {
+  step_id: string;
+  argv: string[];
+  exit_code: number;
+  risk?: string | null;
+}
+
+export interface WorkflowDriftPreviewDto {
+  drift_step?: string | null;
+  affected_steps: WorkflowDriftPreviewStepDto[];
 }
 
 export interface WorkflowRunDetailDto {
@@ -1048,4 +1062,37 @@ export interface WorkflowRunDetailDto {
   incomplete_steps: Record<string, string[]>;
   stderr_tail: string;
   linked_session_approvals: WorkflowLinkedApprovalDto[];
+  drift_preview?: WorkflowDriftPreviewDto | null;
+}
+
+export interface WorkflowStepOutputDto {
+  ok: boolean;
+  run_id: string;
+  step_id: string;
+  output_omitted: boolean;
+  stdout: string;
+  total_bytes: number;
+  truncated: boolean;
+}
+
+export interface UpsertWorkflowTriggerRequestDto {
+  path: string;
+  cwd?: string | null;
+  enabled?: boolean;
+  schedule?: string | null;
+  concurrency?: 'skip' | 'queue' | 'replace';
+  missed_trigger?: 'skip' | 'catch_up_once';
+  webhook_slug?: string | null;
+  webhook_secret?: string | null;
+  rotate_webhook_secret?: boolean;
+  clear_webhook?: boolean;
+  hive_allow?: string[];
+  max_policy?: 'plan' | 'ask' | 'auto' | null;
+}
+
+export interface WorkflowGcResultDto {
+  ok: boolean;
+  dry_run: boolean;
+  count: number;
+  removed: string[];
 }

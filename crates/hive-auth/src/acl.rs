@@ -94,6 +94,8 @@ impl Action {
             || clean.starts_with("api/auth/approve")
             || clean.starts_with("api/auth/login-ticket")
             || clean.starts_with("api/auth/sessions")
+            || clean == "api/workflows/triggers"
+            || clean.starts_with("api/workflows/triggers/")
         {
             return Self::InternalAdmin;
         }

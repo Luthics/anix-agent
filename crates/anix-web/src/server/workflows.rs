@@ -11,14 +11,17 @@ use std::time::Duration;
 use anix_hive::{NotificationRecord, NotifyPayload, WorkflowTriggerRequest};
 use anix_workflow::ask::{AnswerCallerKind, answer_waiting_ask_checked};
 use anix_workflow::config::{
-    CronExpr, default_workflows_config_path, load_workflows_config, matches_hive_allowlist,
-    save_workflows_config, verify_webhook_auth,
+    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, WebhookTriggerSpec,
+    WorkflowTriggerEntry, default_workflows_config_path, generate_webhook_secret,
+    load_workflows_config, matches_hive_allowlist, save_workflows_config, validate_webhook_slug,
+    verify_webhook_auth,
 };
 use anix_workflow::proc_tree::{is_pid_alive, kill_pid_tree};
 use anix_workflow::runner::{spawn_detached_run_process, trigger_workflow_run};
 use anix_workflow::spec::{
     OnInterruptPolicy, discover_workflows, resolve_inputs, resolve_workflow_target,
 };
+use anix_workflow::step::is_risky_step_argv;
 use anix_workflow::store::{AskKind, CreateRunOptions, RunMeta, RunStatus, RunStore};
 use anix_workflow::wait::complete_due_wait;
 use axum::Json;
@@ -726,6 +729,8 @@ pub(super) async fn api_get_workflow_run(
     let mut plan_steps: Vec<PlanStep> = Vec::new();
     for sid in &index.step_order {
         if let Some(s) = index.finished_steps.get(sid) {
+            let has_stdout =
+                !s.output_omitted && (s.stdout_b64.is_some() || s.stdout_artifact.is_some());
             steps.push(serde_json::json!({
                 "step_id": s.step_id,
                 "kind": "step",
@@ -734,6 +739,8 @@ pub(super) async fn api_get_workflow_run(
                 "keep_exit": s.keep_exit,
                 "duration_ms": s.duration_ms,
                 "argv": s.argv,
+                "output_omitted": s.output_omitted,
+                "has_stdout": has_stdout,
             }));
             plan_steps.push(PlanStep {
                 title: format!("{} (exit {}, {}ms)", s.step_id, s.exit_code, s.duration_ms),
@@ -796,6 +803,33 @@ pub(super) async fn api_get_workflow_run(
         })
         .unwrap_or_default();
 
+    let drift_preview = if meta.status == RunStatus::DriftDetected {
+        let drift_anchor = meta.drift.as_ref().map(|d| d.step_id.as_str());
+        let mut started = false;
+        let mut affected = Vec::new();
+        if let Some(anchor) = drift_anchor {
+            for sid in &index.step_order {
+                if sid == anchor {
+                    started = true;
+                }
+                if started && let Some(s) = index.finished_steps.get(sid) {
+                    affected.push(serde_json::json!({
+                        "step_id": s.step_id,
+                        "argv": s.argv,
+                        "exit_code": s.exit_code,
+                        "risk": is_risky_step_argv(&s.argv, s.exit_code),
+                    }));
+                }
+            }
+        }
+        Some(serde_json::json!({
+            "drift_step": drift_anchor,
+            "affected_steps": affected,
+        }))
+    } else {
+        None
+    };
+
     let linked_approvals = collect_linked_session_approvals(&state.engine, &meta);
     Json(serde_json::json!({
         "meta": meta,
@@ -804,8 +838,72 @@ pub(super) async fn api_get_workflow_run(
         "incomplete_steps": index.incomplete_steps,
         "stderr_tail": stderr_tail,
         "linked_session_approvals": linked_approvals,
+        "drift_preview": drift_preview,
     }))
     .into_response()
+}
+
+/// Inspect cached stdout for a single committed step (`wf logs --step <step_id>`).
+pub(super) async fn api_get_workflow_step_output(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((raw_id, step_id)): Path<(String, String)>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let store = RunStore::open_default();
+    let run_id = match store.resolve_run_id(&raw_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::NOT_FOUND, err),
+    };
+    let index = match store.read_journal(&run_id) {
+        Ok(i) => i,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(step) = index.finished_steps.get(step_id.as_str()) else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("step `{step_id}` not found in workflow run `{run_id}`"),
+        );
+    };
+    if step.output_omitted {
+        return Json(serde_json::json!({
+            "ok": true,
+            "run_id": run_id,
+            "step_id": step.step_id,
+            "output_omitted": true,
+            "stdout": "",
+            "total_bytes": 0,
+            "truncated": false,
+        }))
+        .into_response();
+    }
+    match store.load_step_stdout(&run_id, step) {
+        Ok(bytes) => {
+            const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+            let total_bytes = bytes.len();
+            let truncated = total_bytes > MAX_PREVIEW_BYTES;
+            let slice = if truncated {
+                &bytes[..MAX_PREVIEW_BYTES]
+            } else {
+                &bytes[..]
+            };
+            let stdout = String::from_utf8_lossy(slice).into_owned();
+            Json(serde_json::json!({
+                "ok": true,
+                "run_id": run_id,
+                "step_id": step.step_id,
+                "output_omitted": false,
+                "stdout": stdout,
+                "total_bytes": total_bytes,
+                "truncated": truncated,
+            }))
+            .into_response()
+        }
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1035,6 +1133,331 @@ pub(super) async fn api_toggle_workflow_trigger(
         "ok": true,
         "name": req.name.trim(),
         "enabled": req.enabled,
+    }))
+    .into_response()
+}
+
+fn format_trigger_redacted(name: &str, e: &WorkflowTriggerEntry) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "path": e.path,
+        "cwd": e.cwd,
+        "enabled": e.enabled,
+        "schedule": e.schedule,
+        "concurrency": e.concurrency,
+        "missed_trigger": e.missed_trigger,
+        "webhook": e.webhook.as_ref().map(|w| serde_json::json!({
+            "slug": w.slug,
+            "path": format!("/api/workflows/hooks/{}", w.slug),
+            "configured": true,
+        })),
+        "hive": e.hive,
+        "max_policy": e.max_policy,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UpsertWorkflowTriggerRequest {
+    path: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default = "default_resume_true")]
+    enabled: bool,
+    #[serde(default)]
+    schedule: Option<String>,
+    #[serde(default)]
+    concurrency: Option<String>,
+    #[serde(default)]
+    missed_trigger: Option<String>,
+    #[serde(default)]
+    webhook_slug: Option<String>,
+    #[serde(default)]
+    webhook_secret: Option<String>,
+    #[serde(default)]
+    rotate_webhook_secret: bool,
+    #[serde(default)]
+    clear_webhook: bool,
+    #[serde(default)]
+    hive_allow: Vec<String>,
+    #[serde(default)]
+    max_policy: Option<String>,
+}
+
+/// Local human administrator trigger create/update (`PUT /api/workflows/triggers/{name}`).
+/// Rejects remote mesh callers and agent callers; returns plaintext `webhook_secret` ONLY when
+/// freshly generated or explicitly rotated (never exposed by `GET /api/workflows`).
+pub(super) async fn api_put_workflow_trigger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(req): Json<UpsertWorkflowTriggerRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (_, is_remote) = verified_audit_caller(&state, &headers);
+    if is_remote || headers.contains_key("x-anix-agent-caller") {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "workflow triggers may only be configured by the local human administrator",
+        );
+    }
+
+    let name = match anix_workflow::validate_step_key(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid trigger name: {err}"),
+            );
+        }
+    };
+
+    let default_cwd = PathBuf::from(state.engine.host_info().cwd);
+    let resolved_path = match resolve_workflow_target(req.path.trim(), &default_cwd) {
+        Ok(d) => std::fs::canonicalize(&d.path).unwrap_or(d.path),
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+
+    let schedule = req
+        .schedule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref cron) = schedule
+        && let Err(err) = CronExpr::parse(cron)
+    {
+        return json_err(StatusCode::BAD_REQUEST, err);
+    }
+
+    let concurrency = match req.concurrency.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match ConcurrencyPolicy::parse_str(raw) {
+            Ok(c) => c,
+            Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        },
+        _ => ConcurrencyPolicy::Skip,
+    };
+
+    let missed_trigger = match req
+        .missed_trigger
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("skip") => MissedTriggerPolicy::Skip,
+        Some("catch_up_once") => MissedTriggerPolicy::CatchUpOnce,
+        Some(other) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid missed_trigger `{other}` (expected `skip` or `catch_up_once`)"),
+            );
+        }
+    };
+
+    let max_policy = match req
+        .max_policy
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(ref mp) if matches!(mp.as_str(), "plan" | "ask" | "auto") => Some(mp.clone()),
+        Some(other) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid max_policy `{other}` (expected `plan`, `ask`, or `auto`)"),
+            );
+        }
+    };
+
+    let cfg_path = default_workflows_config_path();
+    let mut cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let existing = cfg.workflows.get(&name).cloned();
+
+    let mut returned_secret: Option<String> = None;
+    let webhook = if req.clear_webhook {
+        None
+    } else if let Some(raw_slug) = req
+        .webhook_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let slug = match validate_webhook_slug(raw_slug) {
+            Ok(s) => s,
+            Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+        };
+        let slug_taken = cfg.workflows.iter().any(|(other_name, other_entry)| {
+            other_name != &name
+                && other_entry
+                    .webhook
+                    .as_ref()
+                    .is_some_and(|w| w.slug.eq_ignore_ascii_case(&slug))
+        });
+        if slug_taken {
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("webhook slug `{slug}` is already used by another trigger"),
+            );
+        }
+        let secret = if req.rotate_webhook_secret {
+            let s = generate_webhook_secret();
+            returned_secret = Some(s.clone());
+            s
+        } else if let Some(explicit) = req
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            returned_secret = Some(explicit.to_owned());
+            explicit.to_owned()
+        } else if let Some(prev) = existing.as_ref().and_then(|e| e.webhook.as_ref()) {
+            prev.secret.clone()
+        } else {
+            let s = generate_webhook_secret();
+            returned_secret = Some(s.clone());
+            s
+        };
+        Some(WebhookTriggerSpec { slug, secret })
+    } else {
+        None
+    };
+
+    let clean_hive_allow: Vec<String> = req
+        .hive_allow
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let hive = if !clean_hive_allow.is_empty() {
+        Some(HiveTriggerSpec {
+            allow: clean_hive_allow,
+            max_policy: max_policy.clone().or_else(|| Some("ask".to_owned())),
+        })
+    } else {
+        None
+    };
+
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| existing.as_ref().and_then(|e| e.cwd.clone()))
+        .or(Some(default_cwd));
+
+    let entry = WorkflowTriggerEntry {
+        path: resolved_path,
+        cwd,
+        enabled: req.enabled,
+        schedule,
+        concurrency,
+        missed_trigger,
+        webhook,
+        hive,
+        default_inputs: existing
+            .as_ref()
+            .map(|e| e.default_inputs.clone())
+            .unwrap_or_default(),
+        max_policy,
+    };
+    cfg.workflows.insert(name.clone(), entry.clone());
+    if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "name": name,
+        "trigger": format_trigger_redacted(&name, &entry),
+        "webhook_secret": returned_secret,
+    }))
+    .into_response()
+}
+
+/// Local human administrator trigger delete (`DELETE /api/workflows/triggers/{name}`).
+pub(super) async fn api_delete_workflow_trigger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (_, is_remote) = verified_audit_caller(&state, &headers);
+    if is_remote || headers.contains_key("x-anix-agent-caller") {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "workflow triggers may only be removed by the local human administrator",
+        );
+    }
+    let name = raw_name.trim();
+    let cfg_path = default_workflows_config_path();
+    let mut cfg = match load_workflows_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    if cfg.workflows.remove(name).is_none() {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("workflow trigger `{name}` not found"),
+        );
+    }
+    if let Err(err) = save_workflows_config(&cfg_path, &cfg) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "name": name,
+        "removed": true,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct GcWorkflowRunsRequest {
+    #[serde(default)]
+    keep_days: Option<u64>,
+    #[serde(default)]
+    keep_max: Option<usize>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Prune old terminal workflow runs (`POST /api/workflows/gc`).
+pub(super) async fn api_gc_workflow_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: Option<Json<GcWorkflowRunsRequest>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if headers.contains_key("x-anix-agent-caller") {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "agent callers may not invoke workflow GC",
+        );
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let keep_days = req.keep_days.unwrap_or(30);
+    let keep_max = req.keep_max.unwrap_or(200);
+    let store = RunStore::open_default();
+    let removed = store.gc_runs(keep_days, keep_max, req.dry_run);
+    Json(serde_json::json!({
+        "ok": true,
+        "dry_run": req.dry_run,
+        "count": removed.len(),
+        "removed": removed,
     }))
     .into_response()
 }

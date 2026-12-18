@@ -180,6 +180,7 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{*rest}", "api/sessions")
         .replace("{id}", "test-id")
         .replace("{item_id}", "1")
+        .replace("{step_id}", "s1#1")
         .replace("{name}", "main")
         .replace("{slug}", "demo-hook");
     if base == "/api/file" {
@@ -282,10 +283,17 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/workflows/run", Method::POST, false),
     ("/api/workflows/runs", Method::GET, true),
     ("/api/workflows/runs/{id}", Method::GET, true),
+    (
+        "/api/workflows/runs/{id}/steps/{step_id}",
+        Method::GET,
+        true,
+    ),
     ("/api/workflows/runs/{id}/answer", Method::POST, false),
     ("/api/workflows/runs/{id}/resume", Method::POST, false),
     ("/api/workflows/runs/{id}/cancel", Method::POST, true),
     ("/api/workflows/triggers", Method::POST, false),
+    ("/api/workflows/triggers/{name}", Method::PUT, false),
+    ("/api/workflows/gc", Method::POST, false),
     ("/api/diff", Method::GET, true),
     ("/api/files", Method::GET, true),
     ("/api/file", Method::GET, true),
@@ -1374,6 +1382,7 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
     );
 
     let web_ok = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1385,6 +1394,267 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
         .await
         .unwrap();
     assert_eq!(web_ok.status(), StatusCode::OK);
+
+    // 5. Trigger CRUD (PUT/DELETE): creates secret once, preserves without leaking on update,
+    //    rotates explicitly, rejects agent caller & duplicate slug, deletes cleanly.
+    let agent_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/workflows/triggers/nightly-ci")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-anix-agent-caller", "s-agent")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": script_path,
+                        "schedule": "0 2 * * *",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_put.status(), StatusCode::FORBIDDEN);
+
+    let create_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/workflows/triggers/nightly-ci")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": script_path,
+                        "schedule": "0 2 * * 1-5",
+                        "concurrency": "queue",
+                        "webhook_slug": "nightly-hook",
+                        "hive_allow": ["node:esp32-s3", "tag:sensor"],
+                        "max_policy": "ask",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_tr.status(), StatusCode::OK);
+    let tr_json: serde_json::Value =
+        serde_json::from_slice(&create_tr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let initial_secret = tr_json["webhook_secret"]
+        .as_str()
+        .expect("fresh webhook secret returned once")
+        .to_owned();
+    assert!(initial_secret.starts_with("whsec_"));
+
+    // Updating schedule without rotate_webhook_secret preserves secret without returning plaintext.
+    let update_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/workflows/triggers/nightly-ci")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": script_path,
+                        "schedule": "30 3 * * *",
+                        "webhook_slug": "nightly-hook",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_tr.status(), StatusCode::OK);
+    let tr_upd: serde_json::Value =
+        serde_json::from_slice(&update_tr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(tr_upd["webhook_secret"].is_null());
+
+    // Explicit secret rotation issues a brand-new secret.
+    let rot_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/workflows/triggers/nightly-ci")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": script_path,
+                        "webhook_slug": "nightly-hook",
+                        "rotate_webhook_secret": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rot_tr.status(), StatusCode::OK);
+    let tr_rot: serde_json::Value =
+        serde_json::from_slice(&rot_tr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let rotated_secret = tr_rot["webhook_secret"].as_str().unwrap();
+    assert_ne!(rotated_secret, initial_secret);
+
+    let del_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/workflows/triggers/nightly-ci")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_tr.status(), StatusCode::OK);
+
+    // 6. Step cached stdout fetch (`GET /api/workflows/runs/{id}/steps/{step_id}`) & drift_preview.
+    let mut step_meta = store
+        .create_run(
+            "inspect-demo",
+            &script_path,
+            &harness.root,
+            anix_workflow::spec::WorkflowScope::Adhoc,
+            "manual",
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    {
+        let _lk = store.lock_journal(&step_meta.run_id).unwrap();
+        let (b64, art) = store
+            .store_step_stdout(&step_meta.run_id, "build#1", b"build ok\n", false)
+            .unwrap();
+        store
+            .append_journal_locked(
+                &step_meta.run_id,
+                &anix_workflow::store::JournalEntry::StepFinished {
+                    step_id: "build#1".into(),
+                    step_key: "build".into(),
+                    ordinal: 1,
+                    argv: vec![
+                        "anix-agent".into(),
+                        "hive".into(),
+                        "call".into(),
+                        "esp32".into(),
+                        "relay".into(),
+                    ],
+                    argv_hash: "h1".into(),
+                    keep_exit: false,
+                    exit_code: 0,
+                    duration_ms: 42,
+                    stdout_b64: b64,
+                    stdout_artifact: art,
+                    output_omitted: false,
+                    ts: workbench_proto::now_rfc3339(),
+                },
+            )
+            .unwrap();
+    }
+    step_meta.status = anix_workflow::store::RunStatus::DriftDetected;
+    step_meta.drift = Some(anix_workflow::store::DriftInfo {
+        step_id: "build#1".into(),
+        old_argv: vec!["anix-agent".into(), "hive".into(), "call".into()],
+        new_argv: vec![
+            "anix-agent".into(),
+            "hive".into(),
+            "call".into(),
+            "v2".into(),
+        ],
+        old_hash: "h1".into(),
+        new_hash: "h2".into(),
+        hint: None,
+    });
+    store.save_meta(&step_meta).unwrap();
+
+    let step_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/workflows/runs/{}/steps/build%231",
+                    step_meta.run_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(step_out.status(), StatusCode::OK);
+    let step_json: serde_json::Value =
+        serde_json::from_slice(&step_out.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(step_json["stdout"], "build ok\n");
+    assert_eq!(step_json["output_omitted"], false);
+
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/workflows/runs/{}", step_meta.run_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: serde_json::Value =
+        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(detail_json["drift_preview"]["drift_step"], "build#1");
+    assert!(
+        detail_json["drift_preview"]["affected_steps"][0]["risk"]
+            .as_str()
+            .is_some(),
+        "hive call step must be flagged risky in drift_preview"
+    );
+
+    // 7. GC endpoint prunes terminal runs when keep_max=0 while keeping active/drifted runs.
+    let mut done_meta = store
+        .create_run(
+            "old-done",
+            &script_path,
+            &harness.root,
+            anix_workflow::spec::WorkflowScope::Adhoc,
+            "manual",
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    done_meta.status = anix_workflow::store::RunStatus::Completed;
+    store.save_meta(&done_meta).unwrap();
+
+    let gc_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/gc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"keep_days":30,"keep_max":0,"dry_run":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gc_resp.status(), StatusCode::OK);
+    let gc_json: serde_json::Value =
+        serde_json::from_slice(&gc_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(gc_json["count"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        !store.meta_path(&done_meta.run_id).exists(),
+        "terminal run must be pruned"
+    );
+    assert!(
+        store.meta_path(&step_meta.run_id).exists(),
+        "non-terminal drifted run must never be pruned by GC"
+    );
 
     unsafe {
         restore_env("ANIX_WF_HOME", prev_wf_home);

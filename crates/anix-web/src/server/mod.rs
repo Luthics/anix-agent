@@ -473,6 +473,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workflows/runs", get(api_list_workflow_runs))
         .route("/api/workflows/runs/{id}", get(api_get_workflow_run))
         .route(
+            "/api/workflows/runs/{id}/steps/{step_id}",
+            get(api_get_workflow_step_output),
+        )
+        .route(
             "/api/workflows/runs/{id}/answer",
             post(api_answer_workflow_run),
         )
@@ -485,6 +489,11 @@ pub fn build_router(state: AppState) -> Router {
             post(api_cancel_workflow_run),
         )
         .route("/api/workflows/triggers", post(api_toggle_workflow_trigger))
+        .route(
+            "/api/workflows/triggers/{name}",
+            put(api_put_workflow_trigger).delete(api_delete_workflow_trigger),
+        )
+        .route("/api/workflows/gc", post(api_gc_workflow_runs))
         .route(
             "/api/workflows/hooks/{slug}",
             post(api_workflow_webhook).layer(DefaultBodyLimit::max(1024 * 1024)),

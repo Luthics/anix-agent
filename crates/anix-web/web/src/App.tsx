@@ -110,6 +110,7 @@ export function App() {
     }
     return null;
   });
+  const [workflowNodeId, setWorkflowNodeId] = useState<string | null>(null);
   const [usageNodeId, setUsageNodeId] = useState<string | null>(() =>
     initialRoute.view === 'usage' ? initialRoute.usageNodeId : null,
   );
@@ -1449,6 +1450,13 @@ export function App() {
           <WorkflowsView
             isMobile={isMobile}
             onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            gateways={hiveMesh.gateways}
+            localGatewayId={localGatewayId}
+            selectedNodeId={workflowNodeId}
+            onSelectNodeId={(nid) => {
+              setWorkflowNodeId(nid);
+              setWorkflowRunId(null);
+            }}
             selectedRunId={workflowRunId}
             onSelectRunId={setWorkflowRunId}
             onOpenSession={handleOpenAgentSession}
