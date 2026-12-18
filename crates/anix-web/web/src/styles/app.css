@@ -10470,16 +10470,28 @@ body[data-ds-dark-theme] .anix-usage-bar-row-fill {
 }
 
 .anix-attn-rhythm-head {
-  flex-wrap: nowrap;
-  min-height: 20px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 24px;
 }
 
 .anix-attn-rhythm-title-wrap {
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
   flex-wrap: nowrap;
   align-items: baseline;
   gap: 8px;
+}
+
+.anix-attn-rhythm-seg {
+  flex: none;
+}
+
+.anix-attn-rhythm-seg .anix-usage-seg-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .anix-attn-rhythm-title-wrap .anix-usage-panel-title {

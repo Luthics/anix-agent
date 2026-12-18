@@ -37,6 +37,13 @@ export interface HourlyAttentionSlot {
   byKind: Record<AttentionKind, number>;
 }
 
+export type HourlyRhythmMode = 'avg' | 'total' | 'last24h';
+
+export interface HourlyRhythmSlot extends HourlyAttentionSlot {
+  /** Un-averaged cumulative seconds for this hour across the active window (useful for hover tooltips in `avg` mode). */
+  sumTotalSecs: number;
+}
+
 export interface MergedAttentionSummary {
   totalSecs: number;
   rawSecs: number;
@@ -213,6 +220,95 @@ export function formatHourlyAxisTick(secs: number): string {
   return fmtDuration(secs);
 }
 
+function accumulateHourlySlots(blocks: LocalTimelineBlock[]): HourlyAttentionSlot[] {
+  const hourly: HourlyAttentionSlot[] = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    totalSecs: 0,
+    desktopSecs: 0,
+    mobileSecs: 0,
+    byKind: { reading: 0, composing: 0, reviewing: 0, browsing: 0 },
+  }));
+
+  for (const blk of blocks) {
+    // Distribute block duration accurately across touched local clock hours `[0..23]`.
+    let mCursor = blk.startMin;
+    while (mCursor < blk.endMin - 1e-6) {
+      const hr = Math.min(23, Math.max(0, Math.floor(mCursor / 60)));
+      const hrEnd = Math.min(blk.endMin, (hr + 1) * 60);
+      const secPortion = Math.max(0, (hrEnd - mCursor) * 60);
+      if (secPortion > 0) {
+        const slot = hourly[hr];
+        slot.totalSecs += secPortion;
+        if (blk.span.device === 'mobile') slot.mobileSecs += secPortion;
+        else slot.desktopSecs += secPortion;
+        const k: AttentionKind =
+          blk.span.kind === 'composing' ||
+          blk.span.kind === 'reviewing' ||
+          blk.span.kind === 'browsing'
+            ? blk.span.kind
+            : 'reading';
+        slot.byKind[k] += secPortion;
+      }
+      mCursor = hrEnd;
+    }
+  }
+
+  return hourly;
+}
+
+/**
+ * Derive the 24 hourly rhythm slots for the requested display mode:
+ * - `avg`: active-day daily average (`sum / max(1, activeDays)`), naturally bounded to `<= 60m`
+ * - `total`: cumulative sum across the selected time window
+ * - `last24h`: rolling `[now - 24h, now]` clipped spans mapped onto local clock hours `[0..23]`
+ */
+export function computeHourlyRhythm(
+  summary: MergedAttentionSummary,
+  mode: HourlyRhythmMode,
+  nowUnixSecs: number = Math.floor(Date.now() / 1000),
+  tzOffsetMinutes: number = -new Date().getTimezoneOffset(),
+): HourlyRhythmSlot[] {
+  if (mode === 'total') {
+    return summary.hourly.map((slot) => ({
+      ...slot,
+      byKind: { ...slot.byKind },
+      sumTotalSecs: slot.totalSecs,
+    }));
+  }
+
+  if (mode === 'last24h') {
+    const cutoff = nowUnixSecs - 86_400;
+    const clipped: AttentionSpanDto[] = [];
+    for (const span of summary.spans) {
+      const start = Math.max(span.start, cutoff);
+      const end = Math.min(span.end, nowUnixSecs);
+      if (end > start) {
+        clipped.push({ ...span, start, end });
+      }
+    }
+    const blocks = splitSpansByLocalDay(clipped, tzOffsetMinutes);
+    return accumulateHourlySlots(blocks).map((slot) => ({
+      ...slot,
+      sumTotalSecs: slot.totalSecs,
+    }));
+  }
+
+  const divisor = Math.max(1, summary.activeDays);
+  return summary.hourly.map((slot) => ({
+    hour: slot.hour,
+    totalSecs: slot.totalSecs / divisor,
+    desktopSecs: slot.desktopSecs / divisor,
+    mobileSecs: slot.mobileSecs / divisor,
+    byKind: {
+      reading: slot.byKind.reading / divisor,
+      composing: slot.byKind.composing / divisor,
+      reviewing: slot.byKind.reviewing / divisor,
+      browsing: slot.byKind.browsing / divisor,
+    },
+    sumTotalSecs: slot.totalSecs,
+  }));
+}
+
 /**
  * Split spans across local midnight boundaries so every day row accurately spans `[00:00, 24:00]`
  * in the user's local timezone (even when Hive servers run in UTC).
@@ -378,15 +474,8 @@ export function summarizeAttentionSpans(
       : 0;
 
   // Build 24h local distribution & per-local-day timeline tracks.
-  const hourly: HourlyAttentionSlot[] = Array.from({ length: 24 }, (_, hour) => ({
-    hour,
-    totalSecs: 0,
-    desktopSecs: 0,
-    mobileSecs: 0,
-    byKind: { reading: 0, composing: 0, reviewing: 0, browsing: 0 },
-  }));
-
   const blocks = splitSpansByLocalDay(spans, tzOffsetMinutes);
+  const hourly = accumulateHourlySlots(blocks);
   const dayMap = new Map<string, LocalDayAttention>();
 
   for (const blk of blocks) {
@@ -406,28 +495,6 @@ export function summarizeAttentionSpans(
     if (blk.span.device === 'mobile') day.mobileSecs += blk.durationSecs;
     else day.desktopSecs += blk.durationSecs;
     day.blocks.push(blk);
-
-    // Distribute block duration accurately across touched local clock hours `[0..23]`.
-    let mCursor = blk.startMin;
-    while (mCursor < blk.endMin - 1e-6) {
-      const hr = Math.min(23, Math.max(0, Math.floor(mCursor / 60)));
-      const hrEnd = Math.min(blk.endMin, (hr + 1) * 60);
-      const secPortion = Math.max(0, (hrEnd - mCursor) * 60);
-      if (secPortion > 0) {
-        const slot = hourly[hr];
-        slot.totalSecs += secPortion;
-        if (blk.span.device === 'mobile') slot.mobileSecs += secPortion;
-        else slot.desktopSecs += secPortion;
-        const k: AttentionKind =
-          blk.span.kind === 'composing' ||
-          blk.span.kind === 'reviewing' ||
-          blk.span.kind === 'browsing'
-            ? blk.span.kind
-            : 'reading';
-        slot.byKind[k] += secPortion;
-      }
-      mCursor = hrEnd;
-    }
   }
 
   // Count per-day session switches.

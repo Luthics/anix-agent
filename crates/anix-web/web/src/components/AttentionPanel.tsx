@@ -13,11 +13,13 @@ import {
 import { clearNodeAttentionHistory } from '../api';
 import { BACKEND_DISPLAY_LABELS } from '../lib/acpProfiles';
 import {
+  computeHourlyRhythm,
   computeHourlyScaleMaxSecs,
   fmtDuration,
   fmtLocalClockRange,
   formatHourlyAxisTick,
   summarizeAttentionSpans,
+  type HourlyRhythmMode,
   type LocalTimelineBlock,
 } from '../lib/attentionMath';
 import { fmtRelativeTime } from '../lib/format';
@@ -100,6 +102,7 @@ export function AttentionPanel({
     [t],
   );
   const [colorMode, setColorMode] = useState<ColorMode>('kind');
+  const [rhythmMode, setRhythmMode] = useState<HourlyRhythmMode>('avg');
   const [hoveredBlock, setHoveredBlock] = useState<LocalTimelineBlock | null>(null);
   const [expandedDay, setExpandedDay] = useState<string | null>(null);
   const [showAllDays, setShowAllDays] = useState(false);
@@ -154,12 +157,16 @@ export function AttentionPanel({
     summary.totalSecs >= 300 ? (summary.contextSwitches / (summary.totalSecs / 3600)).toFixed(1) : null;
 
   const visibleDays = showAllDays ? summary.dailyRows : summary.dailyRows.slice(0, 7);
+  const hourlySlots = useMemo(
+    () => computeHourlyRhythm(summary, rhythmMode),
+    [summary, rhythmMode],
+  );
   const hourScaleMaxSecs = useMemo(
     () =>
       computeHourlyScaleMaxSecs(
-        summary.hourly.reduce((m, slot) => Math.max(m, slot.totalSecs), 0),
+        hourlySlots.reduce((m, slot) => Math.max(m, slot.totalSecs), 0),
       ),
-    [summary.hourly],
+    [hourlySlots],
   );
 
   const activityItems = useMemo(() => {
@@ -226,8 +233,26 @@ export function AttentionPanel({
 
   const hoveredHourSlot =
     hoveredHour !== null && hoveredHour >= 0 && hoveredHour < 24
-      ? summary.hourly[hoveredHour]
+      ? hourlySlots[hoveredHour]
       : null;
+  const rhythmSubtitle =
+    rhythmMode === 'last24h'
+      ? t('attention.rhythm_sub_24h')
+      : rhythmMode === 'total'
+        ? t('attention.rhythm_sub_total', { days: Math.max(1, summary.activeDays) })
+        : summary.activeDays > 1
+          ? t('attention.rhythm_sub_avg', { days: summary.activeDays })
+          : t('attention.rhythm_sub');
+  const hoveredHourSummary = hoveredHourSlot
+    ? `${String(hoveredHourSlot.hour).padStart(2, '0')}:00–${String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 · ${
+        rhythmMode === 'avg' && summary.activeDays > 1
+          ? t('attention.rhythm_hover_avg', {
+              avg: fmtDuration(hoveredHourSlot.totalSecs),
+              total: fmtDuration(hoveredHourSlot.sumTotalSecs),
+            })
+          : fmtDuration(hoveredHourSlot.totalSecs)
+      } (${fmtDuration(hoveredHourSlot.desktopSecs)} ${t('attention.device_desktop')} · ${fmtDuration(hoveredHourSlot.mobileSecs)} ${t('attention.device_mobile')})`
+    : null;
 
   return (
     <div className="anix-attn-stack">
@@ -571,22 +596,38 @@ export function AttentionPanel({
           <div className="anix-usage-panel-head anix-attn-rhythm-head">
             <div className="anix-usage-panel-title-wrap anix-attn-rhythm-title-wrap">
               <span className="anix-usage-panel-title">{t('attention.rhythm_title')}</span>
-              {hoveredHourSlot && hoveredHourSlot.totalSecs > 0 ? (
+              {hoveredHourSlot && hoveredHourSlot.totalSecs > 0 && hoveredHourSummary ? (
                 <span
                   className="anix-usage-panel-hover-inline anix-attn-rhythm-sub"
-                  title={`${String(hoveredHourSlot.hour).padStart(2, '0')}:00–${String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 · ${fmtDuration(hoveredHourSlot.totalSecs)} (${fmtDuration(hoveredHourSlot.desktopSecs)} ${t('attention.device_desktop')} · ${fmtDuration(hoveredHourSlot.mobileSecs)} ${t('attention.device_mobile')})`}
+                  title={hoveredHourSummary}
                 >
-                  {String(hoveredHourSlot.hour).padStart(2, '0')}:00–
-                  {String((hoveredHourSlot.hour + 1) % 24).padStart(2, '0')}:00 ·{' '}
-                  {fmtDuration(hoveredHourSlot.totalSecs)} ({fmtDuration(hoveredHourSlot.desktopSecs)}{' '}
-                  {t('attention.device_desktop')} · {fmtDuration(hoveredHourSlot.mobileSecs)}{' '}
-                  {t('attention.device_mobile')})
+                  {hoveredHourSummary}
                 </span>
               ) : (
-                <span className="anix-usage-meta-mono anix-attn-rhythm-sub">
-                  {t('attention.rhythm_sub')}
+                <span className="anix-usage-meta-mono anix-attn-rhythm-sub" title={rhythmSubtitle}>
+                  {rhythmSubtitle}
                 </span>
               )}
+            </div>
+            <div
+              className="anix-usage-seg is-subtle anix-attn-rhythm-seg"
+              role="group"
+              aria-label={t('attention.rhythm_title')}
+            >
+              {(['avg', 'total', 'last24h'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`anix-usage-seg-btn${rhythmMode === mode ? ' active' : ''}`}
+                  onClick={() => setRhythmMode(mode)}
+                >
+                  {mode === 'avg'
+                    ? t('attention.rhythm_mode_avg')
+                    : mode === 'total'
+                      ? t('attention.rhythm_mode_total')
+                      : t('attention.rhythm_mode_24h')}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -610,7 +651,7 @@ export function AttentionPanel({
               </div>
 
               <div className="anix-attn-hourly-plot">
-                {summary.hourly.map((slot) => {
+                {hourlySlots.map((slot) => {
                   const totalPct =
                     hourScaleMaxSecs > 0 && slot.totalSecs > 0
                       ? Math.min(100, Math.max(2, (slot.totalSecs / hourScaleMaxSecs) * 100))

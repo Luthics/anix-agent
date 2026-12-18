@@ -17,6 +17,7 @@ import {
   parseDisplayPrefs,
 } from '../src/hooks/useDisplayPrefs';
 import {
+  computeHourlyRhythm,
   computeHourlyScaleMaxSecs,
   deduplicateAttentionSpans,
   fmtDuration,
@@ -415,5 +416,49 @@ describe('AttentionPanel pure math', () => {
     expect(formatHourlyAxisTick(1800)).toBe('30m');
     expect(formatHourlyAxisTick(3600)).toBe('60m');
     expect(formatHourlyAxisTick(5400)).toBe('1h 30m');
+  });
+
+  test('computeHourlyRhythm derives active-day avg, cumulative total, and rolling 24h cleanly', () => {
+    const day1Start = Date.UTC(2026, 11, 17, 13, 0, 0) / 1000; // 21:00 UTC+8
+    const day2Start = Date.UTC(2026, 11, 18, 13, 0, 0) / 1000; // 21:00 UTC+8
+    const summary = summarizeAttentionSpans(
+      [
+        {
+          start: day1Start,
+          end: day1Start + 1800, // 30m desktop reading
+          device: 'desktop',
+          kind: 'reading',
+          view: 'workbench',
+          session_id: 's1',
+        },
+        {
+          start: day2Start,
+          end: day2Start + 3000, // 50m mobile reviewing
+          device: 'mobile',
+          kind: 'reviewing',
+          view: 'workbench',
+          session_id: 's1',
+        },
+      ],
+      480,
+    );
+    expect(summary.activeDays).toBe(2);
+
+    const avg = computeHourlyRhythm(summary, 'avg', day2Start + 3600, 480);
+    expect(avg[21].totalSecs).toBe(2400); // (1800 + 3000) / 2 = 40m/day
+    expect(avg[21].sumTotalSecs).toBe(4800); // 80m cumulative
+    expect(avg[21].desktopSecs).toBe(900);
+    expect(avg[21].mobileSecs).toBe(1500);
+    expect(computeHourlyScaleMaxSecs(avg[21].totalSecs)).toBe(3600);
+
+    const total = computeHourlyRhythm(summary, 'total', day2Start + 3600, 480);
+    expect(total[21].totalSecs).toBe(4800);
+    expect(computeHourlyScaleMaxSecs(total[21].totalSecs)).toBe(5400);
+
+    // At day2Start + 3600 (day2 22:00 UTC+8), rolling 24h starts at day1 22:00 UTC+8 (excludes day1 21:00-21:30).
+    const last24h = computeHourlyRhythm(summary, 'last24h', day2Start + 3600, 480);
+    expect(last24h[21].totalSecs).toBe(3000);
+    expect(last24h[21].desktopSecs).toBe(0);
+    expect(last24h[21].mobileSecs).toBe(3000);
   });
 });
