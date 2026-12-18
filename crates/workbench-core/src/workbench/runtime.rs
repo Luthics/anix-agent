@@ -3,7 +3,7 @@
 //! Strictly free of `ratatui` / `crossterm` dependencies so TUI, WebUI, and Desktop clients share
 //! the exact same event reduction, telemetry, billing, approval, and timeline logic.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -47,27 +47,73 @@ pub struct ToolRunState {
     pub duration: Option<Duration>,
 }
 
+/// Maximum inter-delta silence still counted as continuous streaming decode.
+/// Pauses longer than this (rate-limit stalls, silent tool-call JSON buffering, or
+/// background waits inside an ACP turn) are excluded from active streaming duration so
+/// live and final TPS never collapse to single digits.
+const STREAM_GAP_BREAK_MS: u64 = 3_000;
+
+/// Sliding window for live streaming TPS readout.
+const LIVE_TPS_WINDOW_MS: u64 = 3_000;
+
+/// Cap on retained delta samples in the live TPS sliding window.
+const MAX_LIVE_TPS_SAMPLES: usize = 128;
+
+/// Estimate token count for a streamed text/reasoning chunk using script-aware weights.
+///
+/// Pure ASCII/Latin/code averages ~3.5 chars/token (preserving existing calibration),
+/// while CJK ideographs/kana/hangul average ~0.85 tokens/char across modern BPE tokenizers.
+pub fn estimate_stream_tokens(text: &str) -> f64 {
+    let mut tokens = 0.0_f64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            tokens += 1.0 / 3.5;
+        } else if ch >= '\u{2E80}' {
+            // CJK Unified Ideographs, Hiragana/Katakana, Hangul, CJK punctuation & fullwidth forms.
+            tokens += 0.85;
+        } else {
+            // Accented Latin, Cyrillic, Greek, symbols.
+            tokens += 0.55;
+        }
+    }
+    tokens
+}
+
 /// Tracks per-turn & per-cycle LLM throughput (TPS), TTFT, and non-overlapping LLM vs. tool
-/// durations so tool execution, interactive approval waits, and inter-turn gaps never drag down
-/// live throughput telemetry.
+/// durations so tool execution, interactive approval waits, silent stalls, and ACP multi-tool
+/// loops never inflate or drag down live/final throughput telemetry.
 #[derive(Debug, Default, Clone)]
 pub struct TurnTpsTracker {
     /// Start of the current LLM API request (`LlmRequestStart`).
     llm_req_started_at: Option<Instant>,
-    /// Start of current TTFT wait (set on `CycleStart`, `LlmRequestStart`, and when all tools end).
+    /// Start of current explicit TTFT wait (set on `CycleStart` and `LlmRequestStart`).
     turn_wait_since: Option<Instant>,
+    /// Start of post-tool wait after `active_tools` returns to `0` (used to account for
+    /// silent ACP tool-only turns without overwriting `last_ttft_ms` on buffered chunks).
+    post_tool_wait_since: Option<Instant>,
+    /// TTFT measured for the current turn (if any), subtracted from `req_ms` when computing
+    /// decode duration for turns with large unstreamed reasoning/tool-call output.
+    turn_ttft_ms: Option<u64>,
+    /// First TTFT measured in this cycle (used when whole-cycle unstreamed fallback runs).
+    cycle_first_ttft_ms: Option<u64>,
     /// Start of the active LLM streaming window (only `Some` while receiving deltas for this turn).
     stream_started_at: Option<Instant>,
-    /// Timestamp of the latest received delta in this turn (prevents live TPS decay while tool
-    /// call JSON arguments stream silently before `LlmResponse`).
+    /// Timestamp of the latest received delta in this turn.
     stream_last_delta_at: Option<Instant>,
-    /// Streamed reasoning + text characters for the current LLM turn only.
-    stream_chars: usize,
+    /// Active streaming decode duration (ms) in this turn, excluding `>STREAM_GAP_BREAK_MS` stalls.
+    turn_active_stream_ms: u64,
+    /// Estimated streamed reasoning + text tokens for the current LLM turn only.
+    stream_est_tokens: f64,
+    /// Recent `(timestamp, est_tokens)` samples for sliding-window live TPS.
+    recent_deltas: VecDeque<(Instant, f64)>,
     /// Wall-clock start of the active tool execution span (`active_tools` transitioning `0 -> 1`).
     tool_phase_started_at: Option<Instant>,
-    /// Accumulated LLM generation duration (ms) across completed turns in this cycle (excludes
-    /// tool execution, interactive approvals, and inter-turn TTFT gaps).
+    /// Accumulated active streaming decode duration (ms) across turns in this cycle.
     cycle_gen_ms: u64,
+    /// Accumulated estimated tokens streamed via deltas across turns in this cycle.
+    cycle_stream_tokens: f64,
+    /// Accumulated LLM duration (ms) spent in silent tool-call turns (no streamed deltas).
+    cycle_silent_llm_ms: u64,
     /// Accumulated LLM request duration (ms) across completed turns in this cycle.
     cycle_llm_ms: u64,
     /// Accumulated non-overlapping wall-clock tool execution duration (ms) in this cycle.
@@ -83,11 +129,18 @@ impl TurnTpsTracker {
     pub fn on_cycle_start(&mut self, now: Instant) {
         self.llm_req_started_at = None;
         self.turn_wait_since = Some(now);
+        self.post_tool_wait_since = None;
+        self.turn_ttft_ms = None;
+        self.cycle_first_ttft_ms = None;
         self.stream_started_at = None;
         self.stream_last_delta_at = None;
-        self.stream_chars = 0;
+        self.turn_active_stream_ms = 0;
+        self.stream_est_tokens = 0.0;
+        self.recent_deltas.clear();
         self.tool_phase_started_at = None;
         self.cycle_gen_ms = 0;
+        self.cycle_stream_tokens = 0.0;
+        self.cycle_silent_llm_ms = 0;
         self.cycle_llm_ms = 0;
         self.cycle_tool_ms = 0;
     }
@@ -101,20 +154,76 @@ impl TurnTpsTracker {
         }
         self.llm_req_started_at = Some(now);
         self.turn_wait_since = Some(now);
+        self.post_tool_wait_since = None;
+        self.turn_ttft_ms = None;
         self.stream_started_at = None;
         self.stream_last_delta_at = None;
-        self.stream_chars = 0;
+        self.turn_active_stream_ms = 0;
+        self.stream_est_tokens = 0.0;
+        self.recent_deltas.clear();
     }
 
-    pub fn on_stream_delta(&mut self, char_count: usize, now: Instant) {
-        if let Some(since) = self.turn_wait_since.take() {
-            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
+    /// Record a streamed text or reasoning chunk using script-aware token weighting.
+    pub fn on_stream_text(&mut self, text: &str, now: Instant) {
+        let est = estimate_stream_tokens(text);
+        if est > 0.0 {
+            self.on_stream_tokens(est, now);
         }
+    }
+
+    /// Record a streamed delta by raw character count (ASCII ~3.5 chars/token calibration).
+    pub fn on_stream_delta(&mut self, char_count: usize, now: Instant) {
+        if char_count > 0 {
+            self.on_stream_tokens(char_count as f64 / 3.5, now);
+        }
+    }
+
+    fn on_stream_tokens(&mut self, est_tokens: f64, now: Instant) {
+        if let Some(since) = self.turn_wait_since.take() {
+            let ttft = now.saturating_duration_since(since).as_millis() as u64;
+            self.last_ttft_ms = Some(ttft);
+            self.turn_ttft_ms = Some(ttft);
+            if self.cycle_first_ttft_ms.is_none() {
+                self.cycle_first_ttft_ms = Some(ttft);
+            }
+        }
+        // Clear any pending post-tool wait now that streaming started for the post-tool turn.
+        self.post_tool_wait_since = None;
+
         if self.stream_started_at.is_none() {
             self.stream_started_at = Some(now);
+            self.turn_active_stream_ms = 0;
+            self.recent_deltas.clear();
+        } else if let Some(prev) = self.stream_last_delta_at {
+            let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
+            if dt_ms <= STREAM_GAP_BREAK_MS {
+                self.turn_active_stream_ms = self.turn_active_stream_ms.saturating_add(dt_ms);
+            } else {
+                // Exclude multi-second silent stalls from both active decode time and the live
+                // sliding window so TPS reflects actual burst throughput rather than stall time.
+                self.recent_deltas.clear();
+            }
         }
         self.stream_last_delta_at = Some(now);
-        self.stream_chars = self.stream_chars.saturating_add(char_count);
+        self.stream_est_tokens += est_tokens;
+        self.recent_deltas.push_back((now, est_tokens));
+        self.prune_recent_deltas(now);
+    }
+
+    fn prune_recent_deltas(&mut self, now: Instant) {
+        let window = Duration::from_millis(LIVE_TPS_WINDOW_MS);
+        while self.recent_deltas.len() > 2 {
+            let Some(&(front_ts, _)) = self.recent_deltas.front() else {
+                break;
+            };
+            if now.saturating_duration_since(front_ts) > window
+                || self.recent_deltas.len() > MAX_LIVE_TPS_SAMPLES
+            {
+                self.recent_deltas.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn on_llm_response(&mut self, usage: Option<&TokenUsage>, now: Instant) {
@@ -122,75 +231,112 @@ impl TurnTpsTracker {
             .llm_req_started_at
             .take()
             .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-        let raw_gen_ms = self
-            .stream_started_at
-            .take()
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let had_stream = self.stream_started_at.take().is_some();
+        let active_ms = std::mem::take(&mut self.turn_active_stream_ms);
         let wait_ms = self
             .turn_wait_since
             .take()
+            .or_else(|| self.post_tool_wait_since.take())
             .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let turn_ttft = self.turn_ttft_ms.take();
         self.stream_last_delta_at = None;
-        let chars = std::mem::take(&mut self.stream_chars);
+        let est_tokens = std::mem::take(&mut self.stream_est_tokens);
+        self.recent_deltas.clear();
 
-        let turn_req_ms = req_ms.or(raw_gen_ms).or(wait_ms);
-        // Prefer pure decode duration (first delta -> llm_response) when streaming lasted >=100ms;
-        // fall back to full request duration for oneshot/single-chunk responses or silent tool calls.
-        let turn_gen_ms = match raw_gen_ms {
-            Some(g) if g >= 100 => Some(g),
-            _ => turn_req_ms
+        let turn_req_ms = req_ms
+            .or_else(|| had_stream.then_some(active_ms))
+            .or(wait_ms);
+
+        let output_tokens = usage.map(effective_output_tokens).unwrap_or(0);
+        // Detect turns where the provider emitted substantial unstreamed output (e.g. hidden
+        // reasoning tokens or tool-call JSON arguments without text deltas). In those cases
+        // dividing all `output_tokens` by a tiny visible-text burst wildly inflates TPS.
+        let heavily_unstreamed = output_tokens > 0
+            && (est_tokens < 1.0 || (output_tokens as f64) > (est_tokens * 2.5).max(32.0));
+
+        let non_ttft_req_ms = turn_req_ms.map(|r| match turn_ttft {
+            Some(ttft) if r > ttft.saturating_add(100) => r - ttft,
+            _ => r,
+        });
+
+        let turn_gen_ms = if had_stream && active_ms >= 100 && !heavily_unstreamed {
+            Some(active_ms)
+        } else if heavily_unstreamed {
+            non_ttft_req_ms
                 .filter(|&r| r > 0)
-                .or_else(|| raw_gen_ms.filter(|&g| g > 0)),
+                .map(|r| r.max(active_ms))
+                .or_else(|| (active_ms > 0).then_some(active_ms))
+        } else {
+            turn_req_ms
+                .filter(|&r| r > 0)
+                .or_else(|| (active_ms > 0).then_some(active_ms))
         };
 
         if let Some(r) = turn_req_ms {
             self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r);
         }
-        if let Some(g) = turn_gen_ms {
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(g);
+        if had_stream {
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(active_ms);
+            self.cycle_stream_tokens += est_tokens;
+        } else if let Some(r) = turn_req_ms.filter(|&ms| ms > 0) {
+            self.cycle_silent_llm_ms = self.cycle_silent_llm_ms.saturating_add(r);
         }
 
-        if let Some(u) = usage
-            && u.output_tokens > 0
+        if output_tokens > 0
             && let Some(ms) = turn_gen_ms
             && ms > 0
         {
-            self.last_tps = Some(u.output_tokens as f64 / (ms as f64 / 1000.0));
-        } else if chars >= 8
-            && let Some(ms) = raw_gen_ms
-            && ms >= 250
-        {
-            self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+            self.last_tps = Some(output_tokens as f64 / (ms as f64 / 1000.0));
+        } else if est_tokens >= 2.0 && active_ms >= 250 {
+            self.last_tps = Some(est_tokens / (active_ms as f64 / 1000.0));
         }
     }
 
     pub fn on_tool_start(&mut self, active_tools_before: usize, now: Instant) {
         if let Some(since) = self.turn_wait_since.take() {
-            self.last_ttft_ms = Some(now.saturating_duration_since(since).as_millis() as u64);
-        }
-        // Defensive fallback if a trace stream emits `ToolStart` without a preceding `LlmResponse`:
-        // freeze the current LLM stream window immediately so tool time is never counted in TPS.
-        let had_stream = self.stream_started_at.is_some();
-        if let Some(started) = self.stream_started_at.take() {
-            let end_at = self.stream_last_delta_at.take().unwrap_or(now);
-            let ms = end_at.saturating_duration_since(started).as_millis() as u64;
-            let wall_ms = now.saturating_duration_since(started).as_millis() as u64;
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(wall_ms);
-            let chars = std::mem::take(&mut self.stream_chars);
-            if chars >= 8 && ms >= 250 {
-                self.last_tps = Some((chars as f64 / 3.5) / (ms as f64 / 1000.0));
+            let ttft = now.saturating_duration_since(since).as_millis() as u64;
+            self.last_ttft_ms = Some(ttft);
+            self.turn_ttft_ms = Some(ttft);
+            if self.cycle_first_ttft_ms.is_none() {
+                self.cycle_first_ttft_ms = Some(ttft);
             }
-        } else {
-            self.stream_last_delta_at = None;
-            self.stream_chars = 0;
         }
+        let post_tool_ms = self
+            .post_tool_wait_since
+            .take()
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+
+        // Defensive fallback if a trace stream emits `ToolStart` without a preceding `LlmResponse`
+        // (standard for ACP backends): freeze the active stream window immediately so tool time
+        // and pre-tool pauses are never counted in TPS.
+        let had_stream = self.stream_started_at.take().is_some();
+        let active_ms = std::mem::take(&mut self.turn_active_stream_ms);
+        self.stream_last_delta_at = None;
+        let est_tokens = std::mem::take(&mut self.stream_est_tokens);
+        self.recent_deltas.clear();
+        self.turn_ttft_ms = None;
+
+        if had_stream {
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(active_ms);
+            self.cycle_stream_tokens += est_tokens;
+            if est_tokens >= 2.0 && active_ms >= 250 {
+                self.last_tps = Some(est_tokens / (active_ms as f64 / 1000.0));
+            }
+        }
+
         if let Some(req_start) = self.llm_req_started_at.take() {
             let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
             self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
-            if !had_stream {
-                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            if !had_stream && r_ms > 0 {
+                self.cycle_silent_llm_ms = self.cycle_silent_llm_ms.saturating_add(r_ms);
             }
+        } else if !had_stream && let Some(ms) = post_tool_ms.filter(|&m| m > 0) {
+            // ACP multi-tool cycle: a silent tool-only LLM call ran between the previous tool_end
+            // and this tool_start without emitting `LlmRequestStart` or text deltas.
+            self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(ms);
+            self.cycle_silent_llm_ms = self.cycle_silent_llm_ms.saturating_add(ms);
         }
+
         if active_tools_before == 0 && self.tool_phase_started_at.is_none() {
             self.tool_phase_started_at = Some(now);
         }
@@ -203,7 +349,9 @@ impl TurnTpsTracker {
                     .cycle_tool_ms
                     .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
             }
-            self.turn_wait_since = Some(now);
+            // Track post-tool wait separately from `turn_wait_since` so buffered ACP chunks
+            // arriving right after `tool_end` do not overwrite real TTFT with fake ~20ms values.
+            self.post_tool_wait_since = Some(now);
         }
     }
 
@@ -218,16 +366,25 @@ impl TurnTpsTracker {
                 .cycle_tool_ms
                 .saturating_add(now.saturating_duration_since(phase_start).as_millis() as u64);
         }
-        let had_stream = self.stream_started_at.is_some();
-        if let Some(started) = self.stream_started_at.take() {
-            let ms = now.saturating_duration_since(started).as_millis() as u64;
-            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(ms);
+        let had_stream = self.stream_started_at.take().is_some();
+        let active_ms = std::mem::take(&mut self.turn_active_stream_ms);
+        let est_tokens = std::mem::take(&mut self.stream_est_tokens);
+        self.recent_deltas.clear();
+        if had_stream {
+            self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(active_ms);
+            self.cycle_stream_tokens += est_tokens;
         }
         if let Some(req_start) = self.llm_req_started_at.take() {
             let r_ms = now.saturating_duration_since(req_start).as_millis() as u64;
             self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
-            if !had_stream {
-                self.cycle_gen_ms = self.cycle_gen_ms.saturating_add(r_ms);
+            if !had_stream && r_ms > 0 {
+                self.cycle_silent_llm_ms = self.cycle_silent_llm_ms.saturating_add(r_ms);
+            }
+        } else if !had_stream && let Some(since) = self.post_tool_wait_since.take() {
+            let r_ms = now.saturating_duration_since(since).as_millis() as u64;
+            if r_ms > 0 {
+                self.cycle_llm_ms = self.cycle_llm_ms.saturating_add(r_ms);
+                self.cycle_silent_llm_ms = self.cycle_silent_llm_ms.saturating_add(r_ms);
             }
         }
 
@@ -247,34 +404,64 @@ impl TurnTpsTracker {
         }
         self.last_tool_ms = Some(tool_ms);
 
-        if let Some(cu) = cycle_usage
-            && cu.output_tokens > 0
-        {
-            let denom_ms = if self.cycle_gen_ms >= 100 {
+        let output_tokens = cycle_usage.map(effective_output_tokens).unwrap_or(0);
+        if output_tokens > 0 {
+            let unstreamed_ratio_high = self.cycle_stream_tokens < 1.0
+                || (output_tokens as f64) > (self.cycle_stream_tokens * 2.5).max(32.0);
+            let combined_gen_ms = self.cycle_gen_ms.saturating_add(self.cycle_silent_llm_ms);
+
+            let denom_ms = if self.cycle_gen_ms >= 100
+                && self.cycle_silent_llm_ms == 0
+                && !unstreamed_ratio_high
+            {
+                // Virtually all output tokens arrived via active deltas: use pure active decode
+                // time (excludes TTFT, tool execution, and >3s silent pauses).
                 Some(self.cycle_gen_ms)
+            } else if unstreamed_ratio_high || self.cycle_silent_llm_ms > 0 {
+                // Significant tokens were generated outside visible deltas (ACP multi-tool JSON
+                // or hidden thinking): prefer total non-tool LLM time minus first-turn TTFT,
+                // bounded below by `combined_gen_ms` so pauses aren't double-excluded.
+                let wall_non_tool = total_ms
+                    .map(|tot| tot.saturating_sub(tool_ms))
+                    .or(llm_ms)
+                    .unwrap_or(combined_gen_ms);
+                let net_llm = match self.cycle_first_ttft_ms {
+                    Some(ttft) if wall_non_tool > ttft.saturating_add(100) => wall_non_tool - ttft,
+                    _ => wall_non_tool,
+                };
+                let d = net_llm.max(combined_gen_ms);
+                (d > 0).then_some(d)
             } else {
                 llm_ms
                     .filter(|&ms| ms > 0)
-                    .or_else(|| (self.cycle_gen_ms > 0).then_some(self.cycle_gen_ms))
+                    .or_else(|| (combined_gen_ms > 0).then_some(combined_gen_ms))
             };
+
             if let Some(ms) = denom_ms {
-                self.last_tps = Some(cu.output_tokens as f64 / (ms as f64 / 1000.0));
+                self.last_tps = Some(output_tokens as f64 / (ms as f64 / 1000.0));
             }
         }
 
         self.turn_wait_since = None;
+        self.post_tool_wait_since = None;
+        self.turn_ttft_ms = None;
         self.stream_started_at = None;
         self.stream_last_delta_at = None;
-        self.stream_chars = 0;
+        self.turn_active_stream_ms = 0;
+        self.stream_est_tokens = 0.0;
         self.llm_req_started_at = None;
         self.tool_phase_started_at = None;
     }
 
     pub fn on_abort_or_idle(&mut self) {
         self.turn_wait_since = None;
+        self.post_tool_wait_since = None;
+        self.turn_ttft_ms = None;
         self.stream_started_at = None;
         self.stream_last_delta_at = None;
-        self.stream_chars = 0;
+        self.turn_active_stream_ms = 0;
+        self.stream_est_tokens = 0.0;
+        self.recent_deltas.clear();
         self.llm_req_started_at = None;
         self.tool_phase_started_at = None;
     }
@@ -288,18 +475,26 @@ impl TurnTpsTracker {
         if busy
             && !has_active_tools
             && !awaiting_approval
-            && let Some(since) = self.stream_started_at
-            && let Some(last_delta) = self.stream_last_delta_at
-            && self.stream_chars >= 8
+            && self.stream_started_at.is_some()
+            && self.recent_deltas.len() >= 2
         {
-            let secs = last_delta.saturating_duration_since(since).as_secs_f64();
-            if secs >= 0.25 {
-                // Approximate ~3.5 chars/token over the exact [first_delta, last_delta] window
-                // until exact `llm_response` / `cycle_usage` arrives.
-                return Some((self.stream_chars as f64 / 3.5) / secs);
+            let first_ts = self.recent_deltas.front().map(|(t, _)| *t)?;
+            let last_ts = self.recent_deltas.back().map(|(t, _)| *t)?;
+            let secs = last_ts.saturating_duration_since(first_ts).as_secs_f64();
+            let est_tokens: f64 = self.recent_deltas.iter().map(|(_, tok)| *tok).sum();
+            if secs >= 0.25 && est_tokens >= 2.0 {
+                return Some(est_tokens / secs);
             }
         }
         self.last_tps
+    }
+}
+
+fn effective_output_tokens(u: &TokenUsage) -> u64 {
+    if u.output_tokens > 0 {
+        u.output_tokens
+    } else {
+        u.reasoning_tokens.unwrap_or(0)
     }
 }
 
@@ -1554,7 +1749,7 @@ impl SessionRuntime {
             }
             WorkerEvent::ReasoningDelta { worker_id, text } => {
                 if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_stream_delta(text.chars().count(), now);
+                    st.tps.on_stream_text(&text, now);
                     st.receiving_reasoning = true;
                     st.streaming_reasoning.push_str(&text);
                 }
@@ -1563,7 +1758,7 @@ impl SessionRuntime {
             }
             WorkerEvent::TextDelta { worker_id, text } => {
                 let (cur_model, cur_prov) = if let Some(st) = self.workers.get_mut(&worker_id) {
-                    st.tps.on_stream_delta(text.chars().count(), now);
+                    st.tps.on_stream_text(&text, now);
                     st.receiving_reasoning = false;
                     st.turn_reply_buf.push_str(&text);
                     (

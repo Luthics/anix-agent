@@ -3600,6 +3600,105 @@ mod tps_tests {
     }
 
     #[test]
+    fn cjk_streaming_uses_script_weighted_tokens_and_sliding_window() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        t.on_llm_request_start(t0);
+        // 100 Chinese characters over 1.0s ≈ 85 tokens/s (previously ~28.5 t/s under `/3.5`).
+        let chunk = "中".repeat(25);
+        t.on_stream_text(&chunk, t0 + Duration::from_millis(500));
+        t.on_stream_text(&chunk, t0 + Duration::from_millis(833));
+        t.on_stream_text(&chunk, t0 + Duration::from_millis(1166));
+        t.on_stream_text(&chunk, t0 + Duration::from_millis(1500));
+
+        let live = t.live_tps(true, false, false).expect("live cjk tps");
+        assert!(
+            (live - 85.0).abs() < 2.0,
+            "expected ~85 t/s for CJK stream, got {live}"
+        );
+    }
+
+    #[test]
+    fn silent_stall_mid_stream_is_excluded_from_decode_tps() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        t.on_llm_request_start(t0);
+        // Brief preamble ("正在处理") followed by a 25s silent wait, then 2.0s real burst of 160 est tokens.
+        t.on_stream_text("正在处理", t0 + Duration::from_millis(500));
+        let burst = "a".repeat(280); // 80 est tokens per chunk
+        t.on_stream_text(&burst, t0 + Duration::from_millis(25_500));
+        t.on_stream_text(&burst, t0 + Duration::from_millis(27_500));
+
+        // Live sliding window excludes the 25s stall -> ~80 t/s instead of ~6 t/s!
+        let live = t.live_tps(true, false, false).expect("live burst tps");
+        assert!(
+            (live - 80.0).abs() < 2.0,
+            "expected ~80 t/s excluding 25s stall, got {live}"
+        );
+
+        t.on_llm_response(Some(&usage_out(164)), t0 + Duration::from_millis(27_500));
+        t.on_cycle_end(
+            Some(Duration::from_millis(27_500)),
+            Some(&usage_out(164)),
+            t0 + Duration::from_millis(27_500),
+        );
+        let final_tps = t.last_tps.expect("final tps");
+        assert!(
+            (final_tps - 82.0).abs() < 2.0,
+            "expected ~82 t/s excluding 25s stall, got {final_tps}"
+        );
+    }
+
+    #[test]
+    fn acp_multi_tool_cycle_and_hidden_reasoning_do_not_inflate_tps_or_corrupt_ttft() {
+        let mut t = TurnTpsTracker::default();
+        let t0 = Instant::now();
+
+        t.on_cycle_start(t0);
+        t.on_llm_request_start(t0);
+        // Real TTFT = 1200ms, followed by brief 500ms text before Tool 1.
+        t.on_stream_text(&"a".repeat(70), t0 + Duration::from_millis(1_200));
+        t.on_stream_text(&"a".repeat(70), t0 + Duration::from_millis(1_700));
+        assert_eq!(t.last_ttft_ms, Some(1_200));
+
+        // Tool 1 runs for 10s.
+        t.on_tool_start(0, t0 + Duration::from_millis(1_700));
+        t.on_tool_end(0, t0 + Duration::from_millis(11_700));
+
+        // Silent ACP Turn 2 generates tool-call JSON for 8s without streaming text deltas.
+        t.on_tool_start(0, t0 + Duration::from_millis(19_700));
+        t.on_tool_end(0, t0 + Duration::from_millis(25_700));
+
+        // Buffered text chunk arrives 27ms after Tool 2 ends -> MUST NOT overwrite real 1200ms TTFT!
+        t.on_stream_text(&"a".repeat(140), t0 + Duration::from_millis(25_727));
+        t.on_stream_text(&"a".repeat(140), t0 + Duration::from_millis(26_727));
+        assert_eq!(
+            t.last_ttft_ms,
+            Some(1_200),
+            "post-tool buffered chunk must not overwrite real TTFT"
+        );
+
+        // ACP emits single cumulative usage (1200 output tokens across all turns including tool JSON).
+        // Total elapsed = 26.727s, tools = 16.0s -> net non-tool LLM time minus 1.2s TTFT ≈ 9.527s
+        // -> realistic ~126 t/s instead of inflated 1200 / 1.5s = 800 t/s!
+        t.on_llm_response(Some(&usage_out(1_200)), t0 + Duration::from_millis(26_727));
+        t.on_cycle_end(
+            Some(Duration::from_millis(26_727)),
+            Some(&usage_out(1_200)),
+            t0 + Duration::from_millis(26_727),
+        );
+        let final_tps = t.last_tps.expect("final acp tps");
+        assert!(
+            (100.0..=145.0).contains(&final_tps),
+            "expected realistic ~126 t/s (not ~800 t/s inflation), got {final_tps}"
+        );
+    }
+
+    #[test]
     fn live_llm_response_updates_usage_context_and_reconciles_turns_without_double_count() {
         let mut session_usage = TokenUsage::default();
         let mut session_cost_usd = None;
