@@ -571,6 +571,7 @@ impl WorkbenchEngine {
                             prof,
                             req.spec.acp_resume_session.as_deref(),
                             req.spec.acp_mode.as_deref(),
+                            Some(req.spec.cwd.as_path()),
                         )
                     {
                         req.spec.acp_mux_sock = Some(sock);
@@ -1299,7 +1300,8 @@ impl WorkbenchEngine {
                         st.handle.alive
                             && !st.handle.busy
                             && !st.awaiting_user_cycle
-                            && st.queued_prompts.is_empty()
+                            && !st.active_cycle_running
+                            && !st.compacting
                             && workbench_proto::acp_mode_requires_pool_switch(
                                 sess.meta.acp_profile.as_deref(),
                                 st.handle.spec.acp_mode.as_deref(),
@@ -1323,6 +1325,45 @@ impl WorkbenchEngine {
                             });
                         }
                     } else {
+                        if let Some(sess) = guard.host.session_mut(session_id) {
+                            let target_mode = sess.meta.acp_mode.clone().unwrap_or_default();
+                            let target_policy = workbench_proto::policy_for_acp_mode(&target_mode);
+                            if sess.approvals.policy != target_policy
+                                || sess.meta.approval_policy != target_policy
+                            {
+                                sess.approvals.policy = target_policy;
+                                sess.meta.approval_policy = target_policy;
+                                if sess.persisted {
+                                    deferred_meta
+                                        .push((sess.session_dir.clone(), sess.meta.clone()));
+                                }
+                                let drained = sess.approvals.drain_auto_decidable_front_ids();
+                                let remaining = sess.approvals.len();
+                                for aid in drained {
+                                    to_emit.push(ServerEvent::ApprovalResolved {
+                                        session_id: session_id.to_owned(),
+                                        approval_id: aid,
+                                        remaining_count: remaining,
+                                    });
+                                }
+                            }
+                            let target_bypass = sess.meta.acp_profile.as_deref().is_some_and(|p| {
+                                workbench_proto::is_agy_bypass_mode(p, Some(target_mode.as_str()))
+                            });
+                            let msg = if target_bypass {
+                                "Moved session to agy-yolo pool (--dangerously-skip-permissions)."
+                                    .to_owned()
+                            } else {
+                                format!("Returned session to standard agy pool (`{target_mode}`).")
+                            };
+                            let patch =
+                                sess.timeline
+                                    .push_notice(NoticeSeverity::Muted, Some("main"), msg);
+                            to_emit.push(ServerEvent::TimelinePatches {
+                                session_id: session_id.to_owned(),
+                                patches: vec![patch],
+                            });
+                        }
                         sessions_changed = true;
                     }
                 }
@@ -3472,9 +3513,24 @@ impl WorkbenchEngine {
                                 .to_owned(),
                         );
                     }
+                    let acp_profile = sess.meta.acp_profile.clone();
+                    let target_acp_mode = sess.meta.acp_mode.clone();
                     let Some(st) = sess.workers.get_mut(&wid) else {
                         return Err(format!("worker `{wid}` is not running"));
                     };
+                    if wid == "main"
+                        && st.handle.alive
+                        && workbench_proto::acp_mode_requires_pool_switch(
+                            acp_profile.as_deref(),
+                            st.handle.spec.acp_mode.as_deref(),
+                            target_acp_mode.as_deref(),
+                        )
+                    {
+                        return Err(
+                            "ACP permission pool switch is pending after the current turn; queued messages will run on the new pool instead of steering the outgoing pool"
+                                .to_owned(),
+                        );
+                    }
                     if st.handle.alive && st.handle.busy && !st.queued_prompts.is_empty() {
                         if let Some(ref mid) = message_id {
                             st.handle
@@ -3533,9 +3589,13 @@ impl WorkbenchEngine {
                     };
                     let target = message_id.trim();
                     let removed_disk = st.handle.remove_queued_inbox_prompt(target);
+                    let before_held = st.held_maildir_envelopes.len();
+                    st.held_maildir_envelopes
+                        .retain(|(id, _)| id.as_deref() != Some(target));
+                    let removed_held = st.held_maildir_envelopes.len() != before_held;
                     let before = st.queued_prompts.len();
                     st.queued_prompts.retain(|q| q.id != target);
-                    if removed_disk || st.queued_prompts.len() != before {
+                    if removed_disk || removed_held || st.queued_prompts.len() != before {
                         to_emit.push(ServerEvent::WorkersUpdated {
                             session_id: session_id.clone(),
                             focused_worker: sess.focused_worker.clone(),
@@ -3602,7 +3662,12 @@ impl WorkbenchEngine {
                         // immediately launch the next queued turn (clients restore queued text
                         // back into the composer draft so nothing is lost).
                         let returned_count = st.queued_prompts.len();
-                        let discarded = st.handle.discard_queued_inbox_prompts();
+                        let held_count = st.held_maildir_envelopes.len();
+                        let discarded = st
+                            .handle
+                            .discard_queued_inbox_prompts()
+                            .saturating_add(held_count);
+                        st.held_maildir_envelopes.clear();
                         st.queued_prompts.clear();
                         st.awaiting_user_cycle = false;
                         st.awaiting_compact = false;
@@ -3801,50 +3866,108 @@ impl WorkbenchEngine {
                     } else {
                         policy
                     };
-                    sess.approvals.policy = effective_policy;
-                    sess.meta.approval_policy = effective_policy;
+                    let prev_policy = sess.approvals.policy;
+                    let prev_meta_policy = sess.meta.approval_policy;
+                    let prev_acp_mode = sess.meta.acp_mode.clone();
+                    let prev_cap_mode = sess
+                        .capabilities
+                        .mode
+                        .as_ref()
+                        .and_then(|m| m.current.clone());
                     let wire_mode = requested_mode
                         .clone()
                         .unwrap_or_else(|| acp_mode_for_policy(effective_policy).to_owned());
-                    if acp_profile.is_some() {
-                        sess.meta.acp_mode = Some(wire_mode.clone());
-                        if let Some(ref mut mode_spec) = sess.capabilities.mode {
-                            mode_spec.current = Some(wire_mode.clone());
-                        }
-                    }
-                    let drained = sess.approvals.drain_auto_decidable_front_ids();
-                    let remaining = sess.approvals.len();
-                    if sess.persisted {
-                        self.persist_meta_sync(&sess.session_dir, &sess.meta);
-                    }
+                    let is_widening = policy_permissiveness(effective_policy)
+                        > policy_permissiveness(prev_policy);
 
+                    let live_acp_state = acp_profile.as_deref().and_then(|prof| {
+                        sess.workers
+                            .get("main")
+                            .filter(|w| w.handle.alive)
+                            .map(|w| {
+                                let needs_pool_switch =
+                                    workbench_proto::acp_mode_requires_pool_switch(
+                                        Some(prof),
+                                        w.handle.spec.acp_mode.as_deref(),
+                                        Some(wire_mode.as_str()),
+                                    );
+                                (
+                                    prof.to_owned(),
+                                    needs_pool_switch,
+                                    w.handle.busy,
+                                    w.awaiting_user_cycle,
+                                    w.active_cycle_running,
+                                    w.compacting,
+                                )
+                            })
+                    });
+
+                    let mut drained: Vec<String> = Vec::new();
+                    let mut remaining = sess.approvals.len();
                     let mut respawn_now = false;
-                    // Sync explicit backend mode (or logical policy) live to any running ACP worker.
-                    if let Some(ref prof) = acp_profile
-                        && let Some(w) = sess.workers.get("main")
-                        && w.handle.alive
+
+                    if let Some((
+                        prof,
+                        needs_pool_switch,
+                        is_busy,
+                        awaiting_cycle,
+                        active_cycle,
+                        compacting,
+                    )) = live_acp_state
                     {
-                        let needs_pool_switch = workbench_proto::acp_mode_requires_pool_switch(
-                            Some(prof.as_str()),
-                            w.handle.spec.acp_mode.as_deref(),
-                            Some(wire_mode.as_str()),
-                        );
                         if needs_pool_switch {
                             let target_bypass = workbench_proto::is_agy_bypass_mode(
                                 prof.as_str(),
                                 Some(wire_mode.as_str()),
                             );
-                            if !w.handle.busy
-                                && !w.awaiting_user_cycle
-                                && w.queued_prompts.is_empty()
-                            {
-                                respawn_now = true;
-                            } else {
+                            // Stash any unread prompts out of `<inbox>/new/` immediately so the
+                            // outgoing pool (e.g. `agy-yolo`) cannot consume them before switching.
+                            if let Some(w) = sess.workers.get_mut("main") {
+                                let stashed = w.handle.stash_queued_inbox_prompts();
+                                let stashed_count = stashed.len();
+                                w.held_maildir_envelopes.extend(stashed);
+                                if active_cycle {
+                                    // Outgoing worker only needs to finish its active turn; clear
+                                    // `awaiting_user_cycle` so `Idle` triggers pool respawn right
+                                    // before held prompts are re-delivered to the new pool.
+                                    w.awaiting_user_cycle = false;
+                                } else if !compacting {
+                                    if !is_busy && !awaiting_cycle {
+                                        respawn_now = true;
+                                    } else if awaiting_cycle
+                                        && stashed_count > w.queued_prompts.len()
+                                    {
+                                        // We intercepted even the unstarted initial prompt before
+                                        // the outgoing worker read it; respawn immediately.
+                                        w.awaiting_user_cycle = false;
+                                        w.handle.busy = false;
+                                        respawn_now = true;
+                                    }
+                                }
+                            }
+
+                            // Tighten immediately when exiting Turbo (fail-closed); when entering
+                            // Turbo, do NOT widen Host approvals until the `agy-yolo` respawn
+                            // actually succeeds.
+                            if !target_bypass {
+                                sess.approvals.policy = effective_policy;
+                                sess.meta.approval_policy = effective_policy;
+                                drained = sess.approvals.drain_auto_decidable_front_ids();
+                                remaining = sess.approvals.len();
+                            }
+                            sess.meta.acp_mode = Some(wire_mode.clone());
+                            if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                                mode_spec.current = Some(wire_mode.clone());
+                            }
+                            if !respawn_now {
+                                if sess.persisted {
+                                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                                }
                                 let msg = if target_bypass {
-                                    "Switched to Turbo (No review) — will move to the no-review agy-yolo pool once the current turn finishes.".to_owned()
+                                    "Switching to Turbo (No review) — will move to the no-review agy-yolo pool once the current turn finishes.".to_owned()
                                 } else {
                                     format!(
-                                        "Switched to `{wire_mode}` — will return to the standard agy pool once the current turn finishes."
+                                        "Switching to `{wire_mode}` — queued prompts are held and will run on the standard agy pool once the current turn finishes."
                                     )
                                 };
                                 let patch = sess.timeline.push_notice(
@@ -3858,22 +3981,71 @@ impl WorkbenchEngine {
                                 });
                             }
                         } else {
+                            // In-place ACP mode switch via `set_config`.
+                            let has_backend_modes = sess.capabilities.mode.is_some();
+                            if has_backend_modes
+                                && let Some(ref mode_spec) = sess.capabilities.mode
+                                && !mode_spec.options.is_empty()
+                                && is_widening
+                                && !is_valid_acp_mode_request(&wire_mode, &mode_spec.options)
+                            {
+                                return Err(format!(
+                                    "ACP backend does not advertise mode `{wire_mode}`"
+                                ));
+                            }
                             let body = serde_json::json!({
                                 "mode": wire_mode,
                             })
                             .to_string();
-                            let _ = w.handle.send_control("set_config", &body);
+                            if let Some(w) = sess.workers.get("main") {
+                                w.handle
+                                    .send_control("set_config", &body)
+                                    .map_err(|e| format!("failed sending ACP mode switch: {e}"))?;
+                            }
+
+                            // Never widen permissions before the ACP backend confirms via
+                            // `RunStart` — except mid-turn `Ask -> Auto` when a pending approval
+                            // is actively blocking the bridge from reading `set_config` until the
+                            // turn unblocks (and `RunStart` still reconciles/rolls back after).
+                            let defer_until_confirm = has_backend_modes
+                                && is_widening
+                                && ((!is_busy && !awaiting_cycle)
+                                    || prev_policy == ApprovalPolicy::Plan
+                                    || sess.approvals.is_empty());
+
+                            if !defer_until_confirm {
+                                sess.approvals.policy = effective_policy;
+                                sess.meta.approval_policy = effective_policy;
+                                sess.meta.acp_mode = Some(wire_mode.clone());
+                                if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                                    mode_spec.current = Some(wire_mode.clone());
+                                }
+                                drained = sess.approvals.drain_auto_decidable_front_ids();
+                                remaining = sess.approvals.len();
+                                if sess.persisted {
+                                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                                }
+                            }
+                        }
+                    } else {
+                        // Native `anix` or ACP session without a live worker: apply immediately.
+                        sess.approvals.policy = effective_policy;
+                        sess.meta.approval_policy = effective_policy;
+                        if acp_profile.is_some() {
+                            sess.meta.acp_mode = Some(wire_mode.clone());
+                            if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                                mode_spec.current = Some(wire_mode.clone());
+                            }
+                        }
+                        drained = sess.approvals.drain_auto_decidable_front_ids();
+                        remaining = sess.approvals.len();
+                        if sess.persisted {
+                            self.persist_meta_sync(&sess.session_dir, &sess.meta);
                         }
                     }
-                    for approval_id in drained {
-                        to_emit.push(ServerEvent::ApprovalResolved {
-                            session_id: session_id.clone(),
-                            approval_id,
-                            remaining_count: remaining,
-                        });
-                    }
+
                     if respawn_now {
-                        respawn_worker_locked(
+                        if let Err(err) = respawn_worker_locked(
                             &mut guard,
                             &session_id,
                             "main",
@@ -3882,12 +4054,33 @@ impl WorkbenchEngine {
                             None,
                             None,
                             None,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        ) {
+                            // Roll back mode/policy if pool switch respawn failed.
+                            if let Some(sess) = guard.host.session_mut(&session_id) {
+                                sess.approvals.policy = prev_policy;
+                                sess.meta.approval_policy = prev_meta_policy;
+                                sess.meta.acp_mode = prev_acp_mode;
+                                if let Some(ref mut mode_spec) = sess.capabilities.mode {
+                                    mode_spec.current = prev_cap_mode;
+                                }
+                                if sess.persisted {
+                                    self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                                }
+                            }
+                            return Err(err.to_string());
+                        }
                         let target_bypass = acp_profile.as_deref().is_some_and(|prof| {
                             workbench_proto::is_agy_bypass_mode(prof, Some(wire_mode.as_str()))
                         });
                         if let Some(sess) = guard.host.session_mut(&session_id) {
+                            sess.approvals.policy = effective_policy;
+                            sess.meta.approval_policy = effective_policy;
+                            let post_drained = sess.approvals.drain_auto_decidable_front_ids();
+                            drained.extend(post_drained);
+                            remaining = sess.approvals.len();
+                            if sess.persisted {
+                                self.persist_meta_sync(&sess.session_dir, &sess.meta);
+                            }
                             let msg = if target_bypass {
                                 "Switched to Turbo (No review) — moved session to agy-yolo pool (--dangerously-skip-permissions).".to_owned()
                             } else {
@@ -3903,6 +4096,13 @@ impl WorkbenchEngine {
                                 patches: vec![patch],
                             });
                         }
+                    }
+                    for approval_id in drained {
+                        to_emit.push(ServerEvent::ApprovalResolved {
+                            session_id: session_id.clone(),
+                            approval_id,
+                            remaining_count: remaining,
+                        });
                     }
                     if let Some(sess) = guard.host.session(&session_id) {
                         to_emit.push(ServerEvent::WorkersUpdated {
@@ -4633,7 +4833,8 @@ fn ensure_main_worker_ready_locked(guard: &mut EngineInner, session_id: &str) ->
             Some(st) => {
                 let switch = !st.handle.busy
                     && !st.awaiting_user_cycle
-                    && st.queued_prompts.is_empty()
+                    && !st.active_cycle_running
+                    && !st.compacting
                     && workbench_proto::acp_mode_requires_pool_switch(
                         sess.meta.acp_profile.as_deref(),
                         st.handle.spec.acp_mode.as_deref(),
@@ -4879,6 +5080,13 @@ fn respawn_worker_locked(
         None
     };
     let prev_turns = if keep_plan { old.total_turns } else { 0 };
+    let (mut held_envelopes, held_queued) = if keep_plan {
+        let mut envs = std::mem::take(&mut old.held_maildir_envelopes);
+        envs.extend(old.handle.stash_queued_inbox_prompts());
+        (envs, std::mem::take(&mut old.queued_prompts))
+    } else {
+        (Vec::new(), Vec::new())
+    };
     old.handle
         .stop(workbench_core::platform::StopSignal::Terminate);
     if worker_id == "main"
@@ -5008,6 +5216,16 @@ fn respawn_worker_locked(
     if prev_turns > 0 {
         runtime.total_turns = prev_turns;
     }
+    if !held_envelopes.is_empty() {
+        runtime.queued_prompts = held_queued;
+        runtime.awaiting_user_cycle = true;
+        if runtime.busy_since.is_none() {
+            runtime.busy_since = Some(Instant::now());
+        }
+        for (_, raw) in held_envelopes.drain(..) {
+            let _ = runtime.handle.redeliver_raw_maildir(&raw);
+        }
+    }
     guard
         .host
         .session_mut(session_id)
@@ -5015,6 +5233,35 @@ fn respawn_worker_locked(
         .workers
         .insert(worker_id.to_owned(), runtime);
     Ok(())
+}
+
+fn policy_permissiveness(p: ApprovalPolicy) -> u8 {
+    match p {
+        ApprovalPolicy::Plan => 0,
+        ApprovalPolicy::Ask => 1,
+        ApprovalPolicy::Auto => 2,
+    }
+}
+
+fn is_valid_acp_mode_request(wire_mode: &str, options: &[workbench_proto::ModeOptionInfo]) -> bool {
+    let trimmed = wire_mode.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if options
+        .iter()
+        .any(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+    // Logical policies (`plan`/`ask`/`auto`) map to backend-specific mode IDs inside `anix-acp`.
+    let target_policy = workbench_proto::policy_for_acp_mode(trimmed);
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "plan" | "ask" | "auto"
+    ) && options
+        .iter()
+        .any(|opt| workbench_proto::policy_for_acp_mode(&opt.id) == target_policy)
 }
 
 use hydration::{

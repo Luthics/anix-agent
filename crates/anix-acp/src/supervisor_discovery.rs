@@ -27,7 +27,7 @@ pub struct AgentEntry {
 pub fn discover_agents() -> Vec<AgentEntry> {
     let mut entries = Vec::new();
 
-    for name in ["agy", "codex", "claude", "gemini", "dsh"] {
+    for name in ["agy", "codex", "claude", "dsh"] {
         if let Ok(p) = load_profile(name) {
             let resolved = resolve_command_on_path(&p.command);
             entries.push(AgentEntry {

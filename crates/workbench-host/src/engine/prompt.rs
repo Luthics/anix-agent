@@ -222,25 +222,35 @@ impl WorkbenchEngine {
             } else {
                 PromptDelivery::Queue
             };
+            let acp_profile = sess.meta.acp_profile.clone();
+            let target_acp_mode = sess.meta.acp_mode.clone();
             let Some(st) = sess.workers.get_mut(&wid) else {
                 return Err(format!("worker `{wid}` is not running"));
             };
-            let defer_into_queue =
-                st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
-            st.awaiting_user_cycle = true;
-            if st.busy_since.is_none() {
-                st.busy_since = Some(Instant::now());
-            }
-            let msg_id = st
-                .handle
-                .send_prompt_with_delivery_and_media(
-                    &payload,
-                    &maildir_from,
-                    &media,
-                    effective_delivery,
-                )
-                .map_err(|e| e.to_string())?;
-            if defer_into_queue {
+            let pending_pool_switch = wid == "main"
+                && st.handle.alive
+                && workbench_proto::acp_mode_requires_pool_switch(
+                    acp_profile.as_deref(),
+                    st.handle.spec.acp_mode.as_deref(),
+                    target_acp_mode.as_deref(),
+                );
+            if pending_pool_switch {
+                // Hold queued prompts in memory instead of writing to `<inbox>/new/` while the
+                // outgoing ACP pool (e.g. `agy-yolo` Turbo) finishes its active turn, so queued
+                // work can never be picked up or steered into the outgoing pool.
+                let (msg_id, raw_envelope) =
+                    workbench_core::worker::WorkerHandle::format_prompt_maildir(
+                        &payload,
+                        &maildir_from,
+                        None,
+                        &media,
+                        PromptDelivery::Queue,
+                    );
+                if st.busy_since.is_none() {
+                    st.busy_since = Some(Instant::now());
+                }
+                st.held_maildir_envelopes
+                    .push((Some(msg_id.clone()), raw_envelope));
                 st.queued_prompts
                     .push(workbench_core::workbench::QueuedPrompt {
                         id: msg_id,
@@ -251,25 +261,52 @@ impl WorkbenchEngine {
                         custom_notice,
                     });
             } else {
-                let mut send_patches = sess.timeline.finalize_streams(&wid);
-                if let Some(notice) = custom_notice {
-                    send_patches.push(sess.timeline.push_notice(
-                        NoticeSeverity::Info,
-                        Some(&wid),
-                        notice,
-                    ));
+                let defer_into_queue =
+                    st.active_cycle_running || st.awaiting_user_cycle || st.compacting;
+                st.awaiting_user_cycle = true;
+                if st.busy_since.is_none() {
+                    st.busy_since = Some(Instant::now());
                 }
-                send_patches.push(sess.timeline.push_user_message_with_origin(
-                    &wid,
-                    display,
-                    Some(origin),
-                    false,
-                    timeline_media,
-                ));
-                to_emit.push(ServerEvent::TimelinePatches {
-                    session_id: canonical_id.clone(),
-                    patches: send_patches,
-                });
+                let msg_id = st
+                    .handle
+                    .send_prompt_with_delivery_and_media(
+                        &payload,
+                        &maildir_from,
+                        &media,
+                        effective_delivery,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if defer_into_queue {
+                    st.queued_prompts
+                        .push(workbench_core::workbench::QueuedPrompt {
+                            id: msg_id,
+                            origin,
+                            preview: truncate_line(&display, 80),
+                            display,
+                            media: timeline_media,
+                            custom_notice,
+                        });
+                } else {
+                    let mut send_patches = sess.timeline.finalize_streams(&wid);
+                    if let Some(notice) = custom_notice {
+                        send_patches.push(sess.timeline.push_notice(
+                            NoticeSeverity::Info,
+                            Some(&wid),
+                            notice,
+                        ));
+                    }
+                    send_patches.push(sess.timeline.push_user_message_with_origin(
+                        &wid,
+                        display,
+                        Some(origin),
+                        false,
+                        timeline_media,
+                    ));
+                    to_emit.push(ServerEvent::TimelinePatches {
+                        session_id: canonical_id.clone(),
+                        patches: send_patches,
+                    });
+                }
             }
             to_emit.push(ServerEvent::WorkersUpdated {
                 session_id: canonical_id.clone(),

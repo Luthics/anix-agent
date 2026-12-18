@@ -591,6 +591,10 @@ pub struct WorkerRuntime {
     pub total_tools: u64,
     pub last_exit_code: Option<i32>,
     pub queued_prompts: Vec<QueuedPrompt>,
+    /// Raw Maildir prompt envelopes `(message_id, raw_content)` held in memory while an ACP
+    /// permission-pool switch (e.g. exiting `agy-yolo` Turbo) is waiting for the active turn to
+    /// finish, so queued work never runs on the outgoing pool and is re-delivered after respawn.
+    pub held_maildir_envelopes: Vec<(Option<String>, String)>,
     pub detail_log: Vec<DetailEntry>,
     /// Per-turn LLM usage records (with timestamps & model identity) for accurate tiered /
     /// time-scheduled / expression billing across turns.
@@ -648,6 +652,7 @@ impl WorkerRuntime {
             total_tools: 0,
             last_exit_code: None,
             queued_prompts: Vec::new(),
+            held_maildir_envelopes: Vec::new(),
             detail_log: Vec::new(),
             turn_usage_log,
         }
@@ -1356,11 +1361,10 @@ impl SessionRuntime {
                                 meta.active_mode.as_deref(),
                                 self.meta.acp_mode.as_deref(),
                             )
-                            && self.workers.get(&worker_id).is_some_and(|st| {
-                                st.handle.busy
-                                    || st.awaiting_user_cycle
-                                    || !st.queued_prompts.is_empty()
-                            });
+                            && self
+                                .workers
+                                .get(&worker_id)
+                                .is_some_and(|st| st.handle.busy || st.awaiting_user_cycle);
                         let preserved_mode = defer_pool_mode_override
                             .then(|| self.meta.acp_mode.clone())
                             .flatten();

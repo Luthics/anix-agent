@@ -57,7 +57,7 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         command: BuiltinSlashCommand::Acp,
         name: "/acp",
-        args_hint: "[agy|claude|codex|gemini|load|off]",
+        args_hint: "[agy|claude|codex|dsh|load|off]",
         description: "Switch backend to an ACP agent, load an external session via ACP, or return to anix",
         execute_on_enter: false,
     },
@@ -1523,7 +1523,6 @@ fn compute_completion(
             ),
             ("claude", "Claude Code via claude-agent-acp", true, false),
             ("codex", "OpenAI Codex via codex-acp", true, false),
-            ("gemini", "Gemini CLI ACP mode", true, false),
             (
                 "dsh",
                 "DeepSeek Harness native ACP server (`dsh --profile acp`)",
@@ -1571,7 +1570,7 @@ fn compute_completion(
             append_space: false,
         })
         .collect(),
-        ("/acp", 1, Some("agy" | "claude" | "codex" | "gemini" | "dsh")) => [(
+        ("/acp", 1, Some("agy" | "claude" | "codex" | "dsh")) => [(
             "load",
             "Open session picker to continue an existing conversation via ACP session/load",
         )]

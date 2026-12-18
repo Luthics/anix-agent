@@ -878,46 +878,68 @@ impl WorkerHandle {
         removed
     }
 
-    /// Deliver a prompt with an optional `Anix-Reply-To` Maildir path.
-    pub fn send_prompt_with_reply_to(
-        &mut self,
-        text: &str,
-        from: &str,
-        reply_to: Option<&Path>,
-    ) -> io::Result<String> {
-        self.send_prompt_with_reply_and_media(
-            text,
-            from,
-            reply_to,
-            &[],
-            workbench_proto::PromptDelivery::Queue,
-        )
+    /// Stash all unread non-control prompt envelopes out of `<inbox>/new/` in FIFO filename order
+    /// (leaving `Anix-Control: set_config` intact and removing stray `steer_queued` signals).
+    /// Used when an ACP permission-pool switch is pending so the outgoing worker cannot execute
+    /// queued prompts under the wrong permission pool.
+    pub fn stash_queued_inbox_prompts(&self) -> Vec<(Option<String>, String)> {
+        if self.remote.is_some() {
+            return Vec::new();
+        }
+        let new_dir = self.spec.inbox_dir.join("new");
+        let Ok(entries) = std::fs::read_dir(&new_dir) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        paths.sort();
+
+        let mut stashed = Vec::new();
+        for path in paths {
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut control: Option<String> = None;
+            let mut msg_id: Option<String> = None;
+            for line in raw.lines().take_while(|l| !l.trim().is_empty()) {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("anix-control:") {
+                    control = Some(line["anix-control:".len()..].trim().to_ascii_lowercase());
+                } else if lower.starts_with("anix-message-id:") {
+                    let val = line["anix-message-id:".len()..].trim();
+                    if !val.is_empty() {
+                        msg_id = Some(val.to_owned());
+                    }
+                }
+            }
+            match control.as_deref() {
+                Some("set_config") => continue,
+                Some("steer_queued") => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                _ => {
+                    if std::fs::remove_file(&path).is_ok() {
+                        stashed.push((msg_id, raw));
+                    }
+                }
+            }
+        }
+        stashed
     }
 
-    fn send_prompt_with_reply_and_media(
-        &mut self,
+    /// Format a prompt Maildir envelope without writing it to disk (used to hold queued prompts
+    /// in memory while an ACP permission-pool respawn is pending).
+    pub fn format_prompt_maildir(
         text: &str,
         from: &str,
         reply_to: Option<&Path>,
         media: &[(String, PathBuf)],
         delivery: workbench_proto::PromptDelivery,
-    ) -> io::Result<String> {
+    ) -> (String, String) {
         let msg_id = format!("ui_{}", Uuid::new_v4().simple());
-        if let Some(remote) = &self.remote {
-            remote
-                .client
-                .send(&ClientCommand::SendPrompt {
-                    session_id: remote.session_id.clone(),
-                    worker_id: Some(self.spec.id.clone()),
-                    text: text.to_owned(),
-                    media_ids: Vec::new(),
-                    local_media: media.to_vec(),
-                    delivery,
-                })
-                .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
-            self.busy = true;
-            return Ok(msg_id);
-        }
         let mut extra_headers = std::collections::BTreeMap::new();
         extra_headers.insert(
             "delivery".to_owned(),
@@ -954,6 +976,60 @@ impl WorkerHandle {
                 format!("{extra}\n{base}")
             }
         };
+        (msg_id, encoded)
+    }
+
+    /// Re-deliver a previously stashed raw Maildir prompt envelope into `<inbox>/new/`.
+    pub fn redeliver_raw_maildir(&mut self, raw: &str) -> io::Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
+        deliver_maildir_raw(&self.spec.inbox_dir, raw)?;
+        self.busy = true;
+        Ok(())
+    }
+
+    /// Deliver a prompt with an optional `Anix-Reply-To` Maildir path.
+    pub fn send_prompt_with_reply_to(
+        &mut self,
+        text: &str,
+        from: &str,
+        reply_to: Option<&Path>,
+    ) -> io::Result<String> {
+        self.send_prompt_with_reply_and_media(
+            text,
+            from,
+            reply_to,
+            &[],
+            workbench_proto::PromptDelivery::Queue,
+        )
+    }
+
+    fn send_prompt_with_reply_and_media(
+        &mut self,
+        text: &str,
+        from: &str,
+        reply_to: Option<&Path>,
+        media: &[(String, PathBuf)],
+        delivery: workbench_proto::PromptDelivery,
+    ) -> io::Result<String> {
+        if let Some(remote) = &self.remote {
+            let msg_id = format!("ui_{}", Uuid::new_v4().simple());
+            remote
+                .client
+                .send(&ClientCommand::SendPrompt {
+                    session_id: remote.session_id.clone(),
+                    worker_id: Some(self.spec.id.clone()),
+                    text: text.to_owned(),
+                    media_ids: Vec::new(),
+                    local_media: media.to_vec(),
+                    delivery,
+                })
+                .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
+            self.busy = true;
+            return Ok(msg_id);
+        }
+        let (msg_id, encoded) = Self::format_prompt_maildir(text, from, reply_to, media, delivery);
         deliver_maildir_raw(&self.spec.inbox_dir, &encoded)?;
         self.busy = true;
         Ok(msg_id)

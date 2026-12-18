@@ -64,7 +64,7 @@ pub struct Cli {
     #[arg(long = "anix-bin", value_name = "PATH")]
     pub anix_bin: Option<PathBuf>,
 
-    /// Drive an ACP coding agent via built-in `anix-agent acp bridge` (e.g. `agy`, `claude`, `codex`, `gemini`, or `.toml` path).
+    /// Drive an ACP coding agent via built-in `anix-agent acp bridge` (e.g. `agy`, `claude`, `codex`, `dsh`, or `.toml` path).
     #[arg(long = "acp", value_name = "PROFILE")]
     pub acp: Option<String>,
 

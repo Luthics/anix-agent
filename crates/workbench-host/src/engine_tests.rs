@@ -318,3 +318,274 @@ fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_ori
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch() {
+    use workbench_core::workbench::QueuedPrompt;
+    use workbench_proto::{
+        AcpRunStartMeta, BackendCapabilities, ClientCommand, ModeControlSpec, ModeOptionInfo,
+        PromptDelivery, PromptOrigin,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("ax-acp-mode-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    #[cfg(unix)]
+    let fake_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-acp");
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_bin = {
+        let p = tmp.join("fake-acp.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_bin.clone()),
+        acp_bin: Some(fake_bin),
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Plan),
+    })
+    .expect("start engine");
+
+    let sid = engine.active_session_id();
+    let inbox_dir = {
+        let mut guard = engine.lock_inner();
+        {
+            let sess = guard.host.session_mut(&sid).unwrap();
+            sess.meta.acp_profile = Some("agy".into());
+            sess.meta.acp_mode = Some("plan".into());
+            sess.meta.approval_policy = ApprovalPolicy::Plan;
+            sess.approvals.policy = ApprovalPolicy::Plan;
+        }
+        ensure_main_worker_ready_locked(&mut guard, &sid).expect("spawn fake acp worker");
+
+        let sess = guard.host.session_mut(&sid).unwrap();
+        let mut caps = BackendCapabilities::for_acp("agy", None);
+        caps.supports_native_steer = true;
+        caps.mode = Some(Box::new(ModeControlSpec {
+            config_id: Some("mode".into()),
+            current: Some("plan".into()),
+            options: vec![
+                ModeOptionInfo {
+                    id: "plan".into(),
+                    label: "Plan".into(),
+                    description: None,
+                    group: None,
+                },
+                ModeOptionInfo {
+                    id: "review".into(),
+                    label: "Review".into(),
+                    description: None,
+                    group: None,
+                },
+                ModeOptionInfo {
+                    id: "auto".into(),
+                    label: "Auto".into(),
+                    description: None,
+                    group: None,
+                },
+                workbench_proto::agy_bypass_mode_option(),
+            ],
+        }));
+        sess.capabilities = caps;
+        let w = sess.workers.get_mut("main").unwrap();
+        w.handle.alive = true;
+        w.handle.busy = false;
+        w.handle.spec.acp_mode = Some("plan".into());
+        w.busy_since = None;
+        sess.main_inbox_dir()
+    };
+
+    // 1. Astra #14: Widening `Plan -> Auto` on an idle ACP worker sends `set_config`, but must
+    //    NOT widen Host `approvals.policy` until ACP confirms via `RunStart`.
+    engine
+        .execute_command(ClientCommand::SetPolicy {
+            session_id: sid.clone(),
+            policy: ApprovalPolicy::Auto,
+            mode: Some("auto".into()),
+        })
+        .expect("widening set_policy succeeds");
+    {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&sid).unwrap();
+        assert_eq!(
+            sess.approvals.policy,
+            ApprovalPolicy::Plan,
+            "widening must wait for ACP RunStart confirmation"
+        );
+        assert_eq!(sess.meta.approval_policy, ApprovalPolicy::Plan);
+    }
+    let new_files: Vec<String> = std::fs::read_dir(inbox_dir.join("new"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    assert!(
+        new_files
+            .iter()
+            .any(|raw| raw.contains("Anix-Control: set_config") && raw.contains("\"auto\"")),
+        "expected set_config mode=auto in inbox: {new_files:?}"
+    );
+
+    // Once ACP confirms `active_mode = auto` in `RunStart`, Host updates policy cleanly.
+    {
+        let mut guard = engine.lock_inner();
+        let sess = guard.host.session_mut(&sid).unwrap();
+        let inst_id = sess.workers.get("main").unwrap().handle.instance_id;
+        sess.apply_worker_event(
+            workbench_core::worker::WorkerMessage {
+                instance_id: inst_id,
+                event: workbench_core::worker::WorkerEvent::RunStart {
+                    worker_id: "main".into(),
+                    model: "gemini-4-neon".into(),
+                    provider: "acp:agy".into(),
+                    shell: "acp".into(),
+                    leaf_id: None,
+                    session_usage: None,
+                    session_cost_usd: None,
+                    context: None,
+                    acp_meta: Some(Box::new(AcpRunStartMeta {
+                        session_id: None,
+                        available_models: Vec::new(),
+                        model_options: Vec::new(),
+                        thought_level: None,
+                        thought_config_id: None,
+                        available_thought_levels: Vec::new(),
+                        mode_config_id: Some("mode".into()),
+                        active_mode: Some("auto".into()),
+                        mode_options: Vec::new(),
+                        supports_load_session: true,
+                        supports_native_steer: true,
+                        available_commands: Vec::new(),
+                    })),
+                },
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(sess.approvals.policy, ApprovalPolicy::Auto);
+        assert_eq!(sess.meta.acp_mode.as_deref(), Some("auto"));
+    }
+
+    // 2. Narrowing `Auto -> Plan` takes effect immediately (fail-closed).
+    engine
+        .execute_command(ClientCommand::SetPolicy {
+            session_id: sid.clone(),
+            policy: ApprovalPolicy::Plan,
+            mode: Some("plan".into()),
+        })
+        .expect("narrowing set_policy succeeds");
+    {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&sid).unwrap();
+        assert_eq!(sess.approvals.policy, ApprovalPolicy::Plan);
+    }
+
+    // 3. Astra #15: Exiting `agy-yolo` Turbo while busy with a queued prompt must immediately
+    //    stash the queued prompt off `<inbox>/new/`, hold newly submitted prompts off disk too,
+    //    and reject `SteerQueued` into the outgoing pool.
+    {
+        let mut guard = engine.lock_inner();
+        let sess = guard.host.session_mut(&sid).unwrap();
+        sess.meta.acp_mode = Some(workbench_proto::AGY_BYPASS_MODE_ID.into());
+        sess.meta.approval_policy = ApprovalPolicy::Auto;
+        sess.approvals.policy = ApprovalPolicy::Auto;
+        let w = sess.workers.get_mut("main").unwrap();
+        w.handle.spec.acp_mode = Some(workbench_proto::AGY_BYPASS_MODE_ID.into());
+        w.handle.busy = true;
+        w.active_cycle_running = true;
+        w.awaiting_user_cycle = true;
+        let q1_id = w
+            .handle
+            .send_prompt_with_delivery_and_media(
+                "queued on turbo",
+                "human",
+                &[],
+                PromptDelivery::Queue,
+            )
+            .expect("enqueue initial prompt");
+        w.queued_prompts.push(QueuedPrompt {
+            id: q1_id,
+            origin: PromptOrigin::Human,
+            preview: "queued on turbo".into(),
+            display: "queued on turbo".into(),
+            media: Vec::new(),
+            custom_notice: None,
+        });
+    }
+
+    engine
+        .execute_command(ClientCommand::SetPolicy {
+            session_id: sid.clone(),
+            policy: ApprovalPolicy::Ask,
+            mode: Some("review".into()),
+        })
+        .expect("exit turbo while busy");
+
+    // Submit a second follow-up while the pool switch is still pending.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "second queued after exit turbo".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Steer,
+            },
+            PromptOrigin::Human,
+        )
+        .expect("hold second queued prompt");
+
+    // SteerQueued must be rejected while pool switch is pending.
+    let steer_err = engine
+        .execute_command(ClientCommand::SteerQueued {
+            session_id: sid.clone(),
+            worker_id: Some("main".into()),
+            message_id: None,
+        })
+        .expect_err("steer must not run queued prompts on outgoing agy-yolo pool");
+    assert!(steer_err.contains("pool switch"));
+
+    {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&sid).unwrap();
+        assert_eq!(sess.approvals.policy, ApprovalPolicy::Ask);
+        assert_eq!(sess.meta.acp_mode.as_deref(), Some("review"));
+        let w = sess.workers.get("main").unwrap();
+        assert!(
+            !w.awaiting_user_cycle,
+            "awaiting_user_cycle must be cleared so Idle triggers pool switch right after active turn"
+        );
+        assert_eq!(w.queued_prompts.len(), 2);
+        assert_eq!(w.held_maildir_envelopes.len(), 2);
+        assert!(w.held_maildir_envelopes[0].1.contains("queued on turbo"));
+        assert!(
+            w.held_maildir_envelopes[1]
+                .1
+                .contains("second queued after exit turbo")
+        );
+    }
+
+    // Confirm ZERO prompt envelopes remain on disk in `<inbox>/new/` (only `set_config` controls).
+    let remaining_prompts: Vec<String> = std::fs::read_dir(inbox_dir.join("new"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter(|raw| !raw.contains("Anix-Control: set_config"))
+        .collect();
+    assert!(
+        remaining_prompts.is_empty(),
+        "outgoing agy-yolo inbox must contain zero prompt files: {remaining_prompts:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

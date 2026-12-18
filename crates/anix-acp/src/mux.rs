@@ -1001,21 +1001,28 @@ impl AcpMuxPool {
     /// on first use. Returns `Ok(None)` when multiplexing is disabled for this profile (so the
     /// caller falls back to dedicated per-session spawning).
     pub fn ensure_mux_socket(&self, profile: &str) -> Result<Option<PathBuf>, String> {
-        self.ensure_mux_socket_for_session(profile, None, None)
+        self.ensure_mux_socket_for_session(profile, None, None, None)
     }
 
-    /// Resolve the mux pool key and effective launch profile for a session.
+    /// Resolve the mux pool key, effective launch profile, and optional per-pool upstream `cwd`
+    /// override for a session.
     ///
     /// - When resuming an Antigravity Desktop conversation (`~/.gemini/antigravity`), routes to
     ///   `agy-antigravity` with `--app-data-dir antigravity`.
     /// - When an Antigravity (`agy`) session selects `bypassPermissions` (Turbo / no-review),
     ///   routes to a dedicated `*-yolo` mux pool launched with `--dangerously-skip-permissions` so
     ///   normal `Ask`/`Auto`/`Plan` sessions stay isolated on the standard `agy` mux.
+    /// - Antigravity (`agy acp --stdio`) tracks `Active Workspaces` and `<user_rules>` (`AGENTS.md`)
+    ///   process-globally across all sessions on the same server, so `agy` mux pools are further
+    ///   partitioned by canonical `session_cwd` and spawned with that directory as `current_dir`.
+    ///   Sibling sessions in the same project still share one `agy` process while cross-project
+    ///   sessions never leak workspaces or rules into each other.
     pub fn resolve_mux_launch(
         profile: &str,
         resume_session: Option<&str>,
         mode: Option<&str>,
-    ) -> Result<Option<(String, profiles::AgentProfile)>, String> {
+        session_cwd: Option<&Path>,
+    ) -> Result<Option<(String, profiles::AgentProfile, Option<PathBuf>)>, String> {
         let mut spec = profiles::load_profile(profile)?;
         if !spec.multiplex {
             return Ok(None);
@@ -1042,28 +1049,45 @@ impl AcpMuxPool {
             }
             mux_key = format!("{mux_key}-yolo");
         }
-        Ok(Some((mux_key, spec)))
+        let mut upstream_cwd = None;
+        if mux_profile_isolates_cwd(&spec)
+            && let Some(cwd) = session_cwd.filter(|p| !p.as_os_str().is_empty())
+        {
+            let resolved = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let cwd_hash = fnv1a_64_hex12(&normalize_mux_cwd_key(&resolved));
+            mux_key = format!("{mux_key}-{cwd_hash}");
+            upstream_cwd = Some(resolved);
+        }
+        Ok(Some((mux_key, spec, upstream_cwd)))
     }
 
     /// Session-aware variant of [`Self::ensure_mux_socket`] supporting per-session mux pool routing
-    /// (Antigravity Desktop data dir + per-session `agy` `--dangerously-skip-permissions` pool).
+    /// (Antigravity Desktop data dir, per-session `agy` `--dangerously-skip-permissions` pool, and
+    /// per-project `cwd` isolation for `agy`).
     pub fn ensure_mux_socket_for_session(
         &self,
         profile: &str,
         resume_session: Option<&str>,
         mode: Option<&str>,
+        session_cwd: Option<&Path>,
     ) -> Result<Option<PathBuf>, String> {
         if !is_multiplex_env_enabled() {
             return Ok(None);
         }
-        let Some((mux_key, spec)) = Self::resolve_mux_launch(profile, resume_session, mode)? else {
+        let effective_session_cwd = session_cwd
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&self.default_cwd);
+        let Some((mux_key, spec, upstream_cwd)) =
+            Self::resolve_mux_launch(profile, resume_session, mode, Some(effective_session_cwd))?
+        else {
             return Ok(None);
         };
+        let spawn_cwd = upstream_cwd.as_deref().unwrap_or(&self.default_cwd);
         self.ensure_mux_for_command(
             &mux_key,
             &spec.command,
             spec.args,
-            &self.default_cwd,
+            spawn_cwd,
             default_idle_sleep(),
         )
         .map(Some)
@@ -1170,46 +1194,123 @@ impl Drop for AcpMuxPool {
     }
 }
 
+fn mux_profile_isolates_cwd(spec: &profiles::AgentProfile) -> bool {
+    spec.name.eq_ignore_ascii_case("agy")
+}
+
+fn normalize_mux_cwd_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn fnv1a_64_hex12(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resolve_mux_launch_splits_agy_bypass_into_dedicated_yolo_pool() {
-        let (std_key, std_spec) = AcpMuxPool::resolve_mux_launch("agy", None, Some("auto"))
-            .expect("resolve standard agy")
-            .expect("agy multiplexes");
-        assert_eq!(std_key, "agy");
-        assert!(
-            !std_spec
-                .args
-                .iter()
-                .any(|a| a == "--dangerously-skip-permissions")
-        );
+    fn resolve_mux_launch_splits_agy_bypass_and_isolates_agy_cwd() {
+        let dir_a = Path::new("/tmp/anix-mux-test-alpha");
+        let dir_a_slash = Path::new("/tmp/anix-mux-test-alpha/");
+        let dir_b = Path::new("/tmp/anix-mux-test-beta");
 
-        let (yolo_key, yolo_spec) =
-            AcpMuxPool::resolve_mux_launch("agy", None, Some(workbench_proto::AGY_BYPASS_MODE_ID))
-                .expect("resolve bypass agy")
+        let (std_a_key, std_a_spec, std_a_cwd) =
+            AcpMuxPool::resolve_mux_launch("agy", None, Some("auto"), Some(dir_a))
+                .expect("resolve standard agy alpha")
                 .expect("agy multiplexes");
-        assert_eq!(yolo_key, "agy-yolo");
+        let (std_a_slash_key, _, _) =
+            AcpMuxPool::resolve_mux_launch("agy", None, Some("auto"), Some(dir_a_slash))
+                .expect("resolve standard agy alpha with slash")
+                .expect("agy multiplexes");
+        let (std_b_key, _, std_b_cwd) =
+            AcpMuxPool::resolve_mux_launch("agy", None, Some("auto"), Some(dir_b))
+                .expect("resolve standard agy beta")
+                .expect("agy multiplexes");
+
+        assert!(std_a_key.starts_with("agy-"));
+        assert!(!std_a_key.starts_with("agy-yolo-"));
+        assert_eq!(std_a_key, std_a_slash_key);
+        assert_ne!(std_a_key, std_b_key);
+        assert_eq!(std_a_cwd.as_deref(), Some(dir_a));
+        assert_eq!(std_b_cwd.as_deref(), Some(dir_b));
         assert!(
-            yolo_spec
+            !std_a_spec
                 .args
                 .iter()
                 .any(|a| a == "--dangerously-skip-permissions")
         );
 
-        // Non-agy profiles are unaffected by agy bypass routing.
-        let (codex_key, codex_spec) = AcpMuxPool::resolve_mux_launch(
+        let (yolo_a_key, yolo_a_spec, yolo_a_cwd) = AcpMuxPool::resolve_mux_launch(
+            "agy",
+            None,
+            Some(workbench_proto::AGY_BYPASS_MODE_ID),
+            Some(dir_a),
+        )
+        .expect("resolve bypass agy alpha")
+        .expect("agy multiplexes");
+        let (yolo_b_key, _, _) = AcpMuxPool::resolve_mux_launch(
+            "agy",
+            None,
+            Some(workbench_proto::AGY_BYPASS_MODE_ID),
+            Some(dir_b),
+        )
+        .expect("resolve bypass agy beta")
+        .expect("agy multiplexes");
+
+        assert!(yolo_a_key.starts_with("agy-yolo-"));
+        assert_ne!(yolo_a_key, yolo_b_key);
+        assert_ne!(yolo_a_key, std_a_key);
+        assert_eq!(yolo_a_cwd.as_deref(), Some(dir_a));
+        assert!(
+            yolo_a_spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        // Non-agy profiles stay shared across workspaces and unaffected by agy bypass routing.
+        let (codex_a_key, codex_a_spec, codex_a_cwd) = AcpMuxPool::resolve_mux_launch(
             "codex",
             None,
             Some(workbench_proto::AGY_BYPASS_MODE_ID),
+            Some(dir_a),
         )
-        .expect("resolve codex")
+        .expect("resolve codex alpha")
         .expect("codex multiplexes");
-        assert_eq!(codex_key, "codex");
+        let (codex_b_key, _, codex_b_cwd) =
+            AcpMuxPool::resolve_mux_launch("codex", None, Some("auto"), Some(dir_b))
+                .expect("resolve codex beta")
+                .expect("codex multiplexes");
+        assert_eq!(codex_a_key, "codex");
+        assert_eq!(codex_b_key, "codex");
+        assert!(codex_a_cwd.is_none());
+        assert!(codex_b_cwd.is_none());
         assert!(
-            !codex_spec
+            !codex_a_spec
                 .args
                 .iter()
                 .any(|a| a == "--dangerously-skip-permissions")

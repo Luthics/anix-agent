@@ -106,14 +106,13 @@ fn resolve_dsh_desktop_cli() -> Option<PathBuf> {
 
 const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("agy", include_str!("../profiles/agy.toml")),
-    ("gemini", include_str!("../profiles/gemini.toml")),
     ("codex", include_str!("../profiles/codex.toml")),
     ("claude", include_str!("../profiles/claude.toml")),
     ("dsh", include_str!("../profiles/dsh.toml")),
 ];
 
 /// Load a profile from an explicit `.toml` path, `./profiles/`, `~/.config/anix-agent/profiles/`,
-/// next to the binary, or the compiled-in default profiles (`agy`, `gemini`, `codex`, `claude`).
+/// next to the binary, or the compiled-in default profiles (`agy`, `codex`, `claude`, `dsh`).
 pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     let direct = PathBuf::from(spec);
     if direct.is_file() {
@@ -155,7 +154,7 @@ pub fn load_profile(spec: &str) -> Result<AgentProfile, String> {
     }
 
     Err(format!(
-        "profile `{spec}` not found (checked: {}; built-ins: agy, gemini, codex, claude, dsh)",
+        "profile `{spec}` not found (checked: {}; built-ins: agy, codex, claude, dsh)",
         candidates
             .iter()
             .map(|p| p.display().to_string())

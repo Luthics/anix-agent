@@ -2164,8 +2164,8 @@ impl Workbench {
                 Color::Cyan,
                 format!(
                     "backend: {cur}\n\
-                     usage: /acp <agy|claude|codex|gemini|path.toml|off> [session_id]\n\
-                     tip:   /acp load [agy|claude|codex] opens the ACP session picker (Enter runs native session/load; Ctrl+I imports statically)"
+                     usage: /acp <agy|claude|codex|dsh|path.toml|off> [session_id]\n\
+                     tip:   /acp load [agy|claude|codex|dsh] opens the ACP session picker (Enter runs native session/load; Ctrl+I imports statically)"
                 ),
             );
         }

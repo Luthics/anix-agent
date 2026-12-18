@@ -454,7 +454,7 @@ pub enum SessionAction {
     },
     /// Create and delegate a new first-class Workbench session (local or `--node <peer>`).
     Create {
-        /// Target agent backend (`agy`, `codex`, `claude`, `gemini`, or `anix`).
+        /// Target agent backend (`agy`, `codex`, `claude`, `dsh`, or `anix`).
         #[arg(long = "profile", default_value = "anix")]
         profile: String,
         /// Target working directory (defaults to current working directory locally; REQUIRED with `--node` when `--policy` allows writes).

@@ -12,7 +12,7 @@ use crate::supervisor::{DelegateRequest, discover_agents, run_once};
 
 #[derive(Debug, Subcommand)]
 pub enum AcpCommand {
-    /// List available heterogeneous coding agents (`agy`, `codex`, `claude`, `gemini`, `anix`).
+    /// List available heterogeneous coding agents (`agy`, `codex`, `claude`, `dsh`, `anix`).
     List {
         /// Output machine-readable JSON.
         #[arg(long = "json")]
@@ -20,7 +20,7 @@ pub enum AcpCommand {
     },
     /// Run a one-shot delegated sub-task on any ACP profile or native `anix`.
     Run {
-        /// Target backend (`codex`, `agy`, `claude`, `gemini`, `anix`, or `.toml` path).
+        /// Target backend (`codex`, `agy`, `claude`, `dsh`, `anix`, or `.toml` path).
         #[arg(long = "profile")]
         profile: String,
         /// Workspace isolation mode (`direct` | `worktree`).
@@ -55,7 +55,7 @@ pub enum AcpCommand {
     Mcp,
     /// Probe an ACP server's negotiated capabilities, commands, and mediation behavior.
     Probe {
-        /// Load command/args from a profile (`agy`, `gemini`, `codex`, `claude`, or path to `.toml`).
+        /// Load command/args from a profile (`agy`, `codex`, `claude`, `dsh`, or path to `.toml`).
         #[arg(long = "profile")]
         profile: Option<String>,
         /// Working directory passed to `session/new` (defaults to current directory).
@@ -90,7 +90,7 @@ pub struct BridgeCliArgs {
     /// Maildir inbox directory watched for incoming `Anix-*` envelopes.
     #[arg(long = "inbox")]
     inbox: PathBuf,
-    /// Load command/args from a profile (`agy`, `gemini`, `codex`, `claude`, or path to `.toml`).
+    /// Load command/args from a profile (`agy`, `codex`, `claude`, `dsh`, or path to `.toml`).
     #[arg(long = "profile")]
     profile: Option<String>,
     /// Peer display name used in `Anix-From: anix-acp:<name>` and logs.
@@ -392,13 +392,13 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 && workbench_proto::is_agy_bypass_mode(prof, mode.as_deref())
             {
                 agy_skip_permissions = true;
-                if mux_sock.is_none() && !args.iter().any(|a| a == "--dangerously-skip-permissions")
-                {
+                // Always populate dedicated-process args even when `mux_sock` is set so a
+                // runtime Mux connection fallback preserves `--dangerously-skip-permissions`.
+                if !args.iter().any(|a| a == "--dangerously-skip-permissions") {
                     args.push("--dangerously-skip-permissions".to_owned());
                 }
             }
-            if mux_sock.is_none()
-                && let Some(prof) = profile.as_deref()
+            if let Some(prof) = profile.as_deref()
                 && let Some(app_dir) = crate::profiles::detect_agy_app_data_dir_override(
                     prof,
                     resume_session.as_deref(),
@@ -407,6 +407,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                     .iter()
                     .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
             {
+                // Preserve Desktop app-data-dir override on dedicated spawn AND Mux fallback.
                 args.push("--app-data-dir".to_owned());
                 args.push(app_dir.to_owned());
             }

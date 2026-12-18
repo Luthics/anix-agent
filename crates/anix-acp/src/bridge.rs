@@ -257,51 +257,22 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         });
     }
 
-    let mut proc = if let Some(ref mux_sock) = opts.mux_sock {
-        match AcpProcess::connect_mux(mux_sock, &opts.cwd, opts.permission, false, opts.raw_trace) {
-            Ok(p) => p,
-            Err(mux_err) => {
-                trace.emit(
-                    "warning",
-                    json!({ "message": format!("ACP mux unavailable ({mux_err}); falling back to dedicated process") }),
-                );
-                match AcpProcess::spawn(
-                    &opts.command,
-                    &opts.args,
-                    &opts.cwd,
-                    opts.permission,
-                    false,
-                    opts.show_stderr,
-                    opts.raw_trace,
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let msg = if let Some(ref hint) = opts.install_hint {
-                            format!("{err}\nInstall hint: {hint}")
-                        } else {
-                            err
-                        };
-                        trace.emit(
-                            "provider_error",
-                            json!({ "code": "spawn_failed", "message": msg }),
-                        );
-                        trace.emit("run_end", json!({ "exit_code": 1 }));
-                        return Err(msg);
-                    }
-                }
-            }
-        }
-    } else {
+    let spawn_dedicated = |trace: &TraceSink| -> Result<(AcpProcess, bool), String> {
+        let spawn_args = build_dedicated_spawn_args(opts);
+        let skip_perms = opts.name.eq_ignore_ascii_case("agy")
+            && spawn_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions");
         match AcpProcess::spawn(
             &opts.command,
-            &opts.args,
+            &spawn_args,
             &opts.cwd,
             opts.permission,
             false,
             opts.show_stderr,
             opts.raw_trace,
         ) {
-            Ok(p) => p,
+            Ok(p) => Ok((p, skip_perms)),
             Err(err) => {
                 let msg = if let Some(ref hint) = opts.install_hint {
                     format!("{err}\nInstall hint: {hint}")
@@ -313,9 +284,27 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     json!({ "code": "spawn_failed", "message": msg }),
                 );
                 trace.emit("run_end", json!({ "exit_code": 1 }));
-                return Err(msg);
+                Err(msg)
             }
         }
+    };
+
+    let (mut proc, effective_agy_skip_permissions) = if let Some(ref mux_sock) = opts.mux_sock {
+        match AcpProcess::connect_mux(mux_sock, &opts.cwd, opts.permission, false, opts.raw_trace) {
+            Ok(p) => (
+                p,
+                opts.name.eq_ignore_ascii_case("agy") && opts.agy_skip_permissions,
+            ),
+            Err(mux_err) => {
+                trace.emit(
+                    "warning",
+                    json!({ "message": format!("ACP mux unavailable ({mux_err}); falling back to dedicated process") }),
+                );
+                spawn_dedicated(&trace)?
+            }
+        }
+    } else {
+        spawn_dedicated(&trace)?
     };
 
     if let Some(ref ipc_path) = opts.approve_ipc {
@@ -540,13 +529,17 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     };
 
     let mut session_opts = extract_session_options(&session.raw, &opts.name);
-    reconcile_agy_bypass_mode(&opts.name, opts.agy_skip_permissions, &mut session_opts);
+    reconcile_agy_bypass_mode(
+        &opts.name,
+        effective_agy_skip_permissions,
+        &mut session_opts,
+    );
 
     apply_session_config(
         &mut proc,
         &session.session_id,
         &opts.name,
-        opts.agy_skip_permissions,
+        effective_agy_skip_permissions,
         &mut session_opts,
         opts.model.as_deref(),
         opts.effort.as_deref(),
@@ -699,7 +692,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                             &mut proc,
                             &session.session_id,
                             &opts.name,
-                            opts.agy_skip_permissions,
+                            effective_agy_skip_permissions,
                             &mut session_opts,
                             req_model,
                             req_effort,
@@ -1325,24 +1318,11 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
 
         match turn_res {
             Ok(turn) => {
-                for raw_sup in &turn.superseded_usages {
-                    if let Some(u) = parse_acp_usage(raw_sup) {
-                        accumulate_usage(&mut session_usage, &u);
-                    }
-                }
-                let mut cycle_usage = turn.usage.as_ref().and_then(parse_acp_usage);
-                if let Some(cost_usd) = last_usage_update_cost {
-                    if let Some(ref mut u) = cycle_usage {
-                        if u.cost.is_none() {
-                            u.cost = Some(cost_usd);
-                        }
-                    } else if cost_usd > 0.0 {
-                        cycle_usage = Some(TokenUsage {
-                            cost: Some(cost_usd),
-                            ..TokenUsage::default()
-                        });
-                    }
-                }
+                let cycle_usage = merge_turn_cycle_usage(
+                    &turn.superseded_usages,
+                    turn.usage.as_ref(),
+                    last_usage_update_cost,
+                );
                 if let Some(ref u) = cycle_usage {
                     accumulate_usage(&mut session_usage, u);
                 }
@@ -2773,6 +2753,68 @@ fn parse_acp_usage(v: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// Reconstruct dedicated-process launch arguments for direct spawns and Mux fallback so
+/// `agy` bypass-permission and Desktop `--app-data-dir` overrides are never dropped when
+/// `AcpProcess::connect_mux` fails.
+fn build_dedicated_spawn_args(opts: &BridgeOptions) -> Vec<String> {
+    let mut args = opts.args.clone();
+    if opts.name.eq_ignore_ascii_case("agy") {
+        let want_bypass = opts.agy_skip_permissions
+            || workbench_proto::is_agy_bypass_mode(&opts.name, opts.mode.as_deref());
+        if want_bypass && !args.iter().any(|a| a == "--dangerously-skip-permissions") {
+            args.push("--dangerously-skip-permissions".to_owned());
+        }
+        if let Some(app_dir) = crate::profiles::detect_agy_app_data_dir_override(
+            &opts.name,
+            opts.resume_session.as_deref(),
+        ) && !args
+            .iter()
+            .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
+        {
+            args.push("--app-data-dir".to_owned());
+            args.push(app_dir.to_owned());
+        }
+    }
+    args
+}
+
+/// Combine any superseded concurrent-steer usages (`agy`) with the final `session/prompt`
+/// usage and optional fallback cost from `usage_update` into one authoritative cycle total.
+fn merge_turn_cycle_usage(
+    superseded_usages: &[Value],
+    final_usage: Option<&Value>,
+    last_usage_update_cost: Option<f64>,
+) -> Option<TokenUsage> {
+    let mut cycle_usage: Option<TokenUsage> = None;
+    for raw_sup in superseded_usages {
+        if let Some(u) = parse_acp_usage(raw_sup) {
+            match cycle_usage {
+                Some(ref mut acc) => accumulate_usage(acc, &u),
+                None => cycle_usage = Some(u),
+            }
+        }
+    }
+    if let Some(u) = final_usage.and_then(parse_acp_usage) {
+        match cycle_usage {
+            Some(ref mut acc) => accumulate_usage(acc, &u),
+            None => cycle_usage = Some(u),
+        }
+    }
+    if let Some(cost_usd) = last_usage_update_cost {
+        if let Some(ref mut u) = cycle_usage {
+            if u.cost.is_none() {
+                u.cost = Some(cost_usd);
+            }
+        } else if cost_usd > 0.0 {
+            cycle_usage = Some(TokenUsage {
+                cost: Some(cost_usd),
+                ..TokenUsage::default()
+            });
+        }
+    }
+    cycle_usage
+}
+
 fn accumulate_usage(acc: &mut TokenUsage, delta: &TokenUsage) {
     acc.input_tokens = acc.input_tokens.saturating_add(delta.input_tokens);
     acc.output_tokens = acc.output_tokens.saturating_add(delta.output_tokens);
@@ -3469,5 +3511,90 @@ mod tests {
             resolve_acp_effort_value("xhigh", &opts.available_thought_levels),
             "max"
         );
+    }
+
+    #[test]
+    fn build_dedicated_spawn_args_preserves_agy_bypass_on_mux_fallback() {
+        let mk_opts = |name: &str, command: &str, args: Vec<&str>| BridgeOptions {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            args: args.into_iter().map(str::to_owned).collect(),
+            inbox: PathBuf::from("/tmp/inbox"),
+            cwd: PathBuf::from("/tmp"),
+            notify: None,
+            log_path: None,
+            trace_fd: None,
+            approve_ipc: None,
+            worker_id: "main".to_owned(),
+            model: None,
+            effort: None,
+            mode: None,
+            agy_skip_permissions: false,
+            resume_session: None,
+            permission: PermissionPolicy::ReadOnly,
+            advertise_fs: false,
+            advertise_terminal: false,
+            mcp_servers: Vec::new(),
+            enable_orchestrator_mcp: false,
+            disable_elicitation: false,
+            turn_timeout_sec: 60,
+            poll_interval_ms: 50,
+            max_cycles: None,
+            show_stderr: false,
+            raw_trace: false,
+            install_hint: None,
+            mux_sock: None,
+        };
+
+        let mut opts = mk_opts("agy", "agy", vec!["acp", "--stdio"]);
+        opts.mux_sock = Some(PathBuf::from("/tmp/missing-mux.sock"));
+        opts.mode = Some(workbench_proto::AGY_BYPASS_MODE_ID.to_owned());
+        opts.agy_skip_permissions = true;
+
+        let spawn_args = build_dedicated_spawn_args(&opts);
+        assert!(
+            spawn_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "mux fallback must retain --dangerously-skip-permissions: {spawn_args:?}"
+        );
+        assert_eq!(
+            spawn_args
+                .iter()
+                .filter(|a| a.as_str() == "--dangerously-skip-permissions")
+                .count(),
+            1,
+            "flag must not be duplicated"
+        );
+
+        // Non-agy profiles must never receive agy-only bypass flags.
+        let mut codex_opts = mk_opts("codex", "codex-acp", vec![]);
+        codex_opts.agy_skip_permissions = true;
+        assert!(build_dedicated_spawn_args(&codex_opts).is_empty());
+    }
+
+    #[test]
+    fn merge_turn_cycle_usage_folds_superseded_steer_usages_and_cost() {
+        let superseded = vec![json!({
+            "inputTokens": 200,
+            "cachedReadTokens": 1000,
+            "outputTokens": 450,
+            "thoughtTokens": 120,
+            "totalTokens": 1650
+        })];
+        let final_u = json!({
+            "inputTokens": 150,
+            "cachedReadTokens": 1500,
+            "outputTokens": 180,
+            "thoughtTokens": 30,
+            "totalTokens": 1830
+        });
+        let merged = merge_turn_cycle_usage(&superseded, Some(&final_u), Some(0.012))
+            .expect("merged cycle usage");
+        assert_eq!(merged.input_tokens, 2850);
+        assert_eq!(merged.cached_tokens, Some(2500));
+        assert_eq!(merged.output_tokens, 630);
+        assert_eq!(merged.reasoning_tokens, Some(150));
+        assert_eq!(merged.cost, Some(0.012));
     }
 }
