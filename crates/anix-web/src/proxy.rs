@@ -123,6 +123,15 @@ pub async fn is_web_socket_alive(path: &Path) -> bool {
 }
 
 fn is_public_auth_path(path: &str) -> bool {
+    if let Some(slug) = path.strip_prefix("/api/workflows/hooks/") {
+        return !slug.is_empty()
+            && slug.len() <= 64
+            && !slug.contains('/')
+            && !slug.contains("..")
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    }
     matches!(
         path,
         "/api/auth/status"
@@ -628,7 +637,11 @@ mod tests {
             out
         }
 
-        // 1. `/api/host` without cookie -> 401
+        // 1. `/api/host` without cookie -> 401; webhook slug path is public-with-secret
+        assert!(is_public_auth_path("/api/workflows/hooks/gh-pr"));
+        assert!(!is_public_auth_path("/api/workflows/hooks/"));
+        assert!(!is_public_auth_path("/api/workflows/hooks/../triggers"));
+        assert!(!is_public_auth_path("/api/workflows/hooks/a/b"));
         let r1 = http_req(
             proxy_addr,
             "GET /api/host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

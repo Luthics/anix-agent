@@ -473,7 +473,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workflows/runs", get(api_list_workflow_runs))
         .route("/api/workflows/runs/{id}", get(api_get_workflow_run))
         .route(
-            "/api/workflows/runs/{id}/steps/{step_id}",
+            "/api/workflows/runs/{id}/step-output",
             get(api_get_workflow_step_output),
         )
         .route(

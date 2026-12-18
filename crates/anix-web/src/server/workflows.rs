@@ -843,15 +843,28 @@ pub(super) async fn api_get_workflow_run(
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct WorkflowStepOutputQuery {
+    step: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
 /// Inspect cached stdout for a single committed step (`wf logs --step <step_id>`).
+/// Passes `step` via query string (`?step=prep%231`) so `#` in step IDs never collides with
+/// URL fragments across older Hive/HTTP proxies.
 pub(super) async fn api_get_workflow_step_output(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((raw_id, step_id)): Path<(String, String)>,
-    Query(q): Query<TokenQuery>,
+    Path(raw_id): Path<String>,
+    Query(q): Query<WorkflowStepOutputQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
+    }
+    let step_id = q.step.trim();
+    if step_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "missing `step` query parameter");
     }
     let store = RunStore::open_default();
     let run_id = match store.resolve_run_id(&raw_id) {
@@ -862,7 +875,7 @@ pub(super) async fn api_get_workflow_step_output(
         Ok(i) => i,
         Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
-    let Some(step) = index.finished_steps.get(step_id.as_str()) else {
+    let Some(step) = index.finished_steps.get(step_id) else {
         return json_err(
             StatusCode::NOT_FOUND,
             format!("step `{step_id}` not found in workflow run `{run_id}`"),

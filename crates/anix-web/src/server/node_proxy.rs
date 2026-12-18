@@ -321,7 +321,16 @@ async fn api_node_http_proxy_inner(
 
     let (parts, body) = req.into_parts();
     let human_ingress = is_trusted_human_ingress(state, &parts.headers);
-    let clean_rest = rest.trim_start_matches('/');
+    // Preserve raw percent-encoding (e.g. `%23` for `#`) from the incoming URI path so `#` is
+    // never decoded and truncated as a URL fragment on the forwarded upstream request.
+    let raw_rest = parts
+        .uri
+        .path()
+        .strip_prefix("/api/nodes/")
+        .and_then(|after_nodes| after_nodes.split_once('/').map(|(_, tail)| tail))
+        .unwrap_or(rest)
+        .trim_start_matches('/');
+    let clean_rest = raw_rest;
     let query_str = parts.uri.query().map(ToOwned::to_owned);
 
     // 1. Try direct TCP (+ APQT/1) with HTTP/1.1 keep-alive pooling when a direct address is known;

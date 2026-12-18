@@ -1736,9 +1736,15 @@ async fn handle_workbench_http(
     };
     let verified_caller = caller_ext.unwrap_or(VerifiedCaller::LocalAdmin);
     let (parts, body) = req.into_parts();
+    let raw_rest = parts
+        .uri
+        .path()
+        .strip_prefix("/v1/workbench/")
+        .unwrap_or(clean_rest)
+        .trim_start_matches('/');
     let path_and_query = match parts.uri.query() {
-        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
-        _ => format!("/{clean_rest}"),
+        Some(q) if !q.is_empty() => format!("/{raw_rest}?{q}"),
+        _ => format!("/{raw_rest}"),
     };
     let src_headers: Vec<(HeaderName, HeaderValue)> = parts
         .headers

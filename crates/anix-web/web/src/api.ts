@@ -1456,7 +1456,7 @@ export function fetchWorkflowStepOutput(
   nodeId: string | null = null,
 ): Promise<WorkflowStepOutputDto> {
   return requestJson<WorkflowStepOutputDto>(
-    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}`,
+    `${nodePrefix(nodeId)}/api/workflows/runs/${encodeURIComponent(runId)}/step-output?step=${encodeURIComponent(stepId)}`,
     { timeoutMs: 10_000 },
   );
 }

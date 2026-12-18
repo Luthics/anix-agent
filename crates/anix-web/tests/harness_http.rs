@@ -185,6 +185,8 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{slug}", "demo-hook");
     if base == "/api/file" {
         format!("{base}?path=README.md")
+    } else if base.ends_with("/step-output") {
+        format!("{base}?step=s1%231")
     } else {
         base
     }
@@ -283,11 +285,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/workflows/run", Method::POST, false),
     ("/api/workflows/runs", Method::GET, true),
     ("/api/workflows/runs/{id}", Method::GET, true),
-    (
-        "/api/workflows/runs/{id}/steps/{step_id}",
-        Method::GET,
-        true,
-    ),
+    ("/api/workflows/runs/{id}/step-output", Method::GET, true),
     ("/api/workflows/runs/{id}/answer", Method::POST, false),
     ("/api/workflows/runs/{id}/resume", Method::POST, false),
     ("/api/workflows/runs/{id}/cancel", Method::POST, true),
@@ -1578,7 +1576,7 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
             Request::builder()
                 .method(Method::GET)
                 .uri(format!(
-                    "/api/workflows/runs/{}/steps/build%231",
+                    "/api/workflows/runs/{}/step-output?step=build%231",
                     step_meta.run_id
                 ))
                 .body(Body::empty())
