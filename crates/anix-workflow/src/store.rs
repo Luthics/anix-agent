@@ -1,0 +1,888 @@
+//! Private `0700`/`0600` workflow run directory, append-only `steps.jsonl` journal (`flock` + `fsync`),
+//! `script.snapshot`, per-attempt `(key, per_key_ordinal)` allocation, drift truncation, and GC.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::proc_tree::{FileLock, ensure_dir_0700, is_pid_alive, open_append_0600};
+use crate::spec::{OnInterruptPolicy, WorkflowMetadata, WorkflowScope};
+use crate::{ENV_WF_HOME, JOURNAL_VERSION, MAX_INLINE_STDOUT_BYTES};
+
+/// Lifecycle state of a workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Waiting,
+    DriftDetected,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::DriftDetected => "drift_detected",
+            Self::Interrupted => "interrupted",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Kind of human-in-the-loop prompt paused on `wf ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AskKind {
+    Approve,
+    Choices { choices: Vec<String> },
+    Schema { schema: serde_json::Value },
+}
+
+/// Persisted state for a paused `wf ask` waiting on human decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingAskState {
+    pub step_id: String,
+    pub prompt: String,
+    pub ask: AskKind,
+    pub allow_agent: bool,
+    pub created_at: String,
+    #[serde(default)]
+    pub ask_unavailable: bool,
+}
+
+/// Diagnostic details recorded when replay encounters a changed `argv_hash` or stdin hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftInfo {
+    pub step_id: String,
+    pub old_argv: Vec<String>,
+    pub new_argv: Vec<String>,
+    pub old_hash: String,
+    pub new_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Durable metadata persisted at `runs/<run_id>/meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMeta {
+    pub journal_version: u32,
+    pub run_id: String,
+    pub name: String,
+    pub status: RunStatus,
+    pub script_path: PathBuf,
+    pub cwd: PathBuf,
+    pub scope: WorkflowScope,
+    #[serde(default)]
+    pub trigger_kind: String,
+    #[serde(default)]
+    pub on_interrupt: OnInterruptPolicy,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    pub metadata: WorkflowMetadata,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_pid: Option<u32>,
+    #[serde(default)]
+    pub attempt_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_ask: Option<WaitingAskState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<DriftInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// Single append-only record written to `steps.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JournalEntry {
+    Header {
+        v: u32,
+        run_id: String,
+        created_at: String,
+    },
+    StepStarted {
+        step_id: String,
+        step_key: String,
+        ordinal: u64,
+        argv: Vec<String>,
+        argv_hash: String,
+        keep_exit: bool,
+        ts: String,
+    },
+    StepFinished {
+        step_id: String,
+        step_key: String,
+        ordinal: u64,
+        argv: Vec<String>,
+        argv_hash: String,
+        keep_exit: bool,
+        exit_code: i32,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_artifact: Option<String>,
+        #[serde(default)]
+        output_omitted: bool,
+        ts: String,
+    },
+    StepFailed {
+        step_id: String,
+        step_key: String,
+        ordinal: u64,
+        argv: Vec<String>,
+        argv_hash: String,
+        exit_code: i32,
+        duration_ms: u64,
+        ts: String,
+    },
+    AskResolved {
+        step_id: String,
+        step_key: String,
+        ordinal: u64,
+        prompt_hash: String,
+        answer: String,
+        ts: String,
+    },
+}
+
+impl JournalEntry {
+    pub fn step_id(&self) -> Option<&str> {
+        match self {
+            Self::Header { .. } => None,
+            Self::StepStarted { step_id, .. }
+            | Self::StepFinished { step_id, .. }
+            | Self::StepFailed { step_id, .. }
+            | Self::AskResolved { step_id, .. } => Some(step_id.as_str()),
+        }
+    }
+}
+
+/// Materialized view of `steps.jsonl` for replay and status display.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayIndex {
+    pub finished_steps: BTreeMap<String, CommittedStep>,
+    pub resolved_asks: BTreeMap<String, CommittedAsk>,
+    /// Steps that recorded `StepStarted` without a subsequent `StepFinished` or `StepFailed`.
+    pub incomplete_steps: BTreeMap<String, Vec<String>>,
+    /// Ordered list of committed step IDs for drift truncation & status display.
+    pub step_order: Vec<String>,
+    /// Raw lines parsed from `steps.jsonl` (used for surgical drift truncation).
+    pub entries: Vec<JournalEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommittedStep {
+    pub step_id: String,
+    pub argv: Vec<String>,
+    pub argv_hash: String,
+    pub keep_exit: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout_b64: Option<String>,
+    pub stdout_artifact: Option<String>,
+    pub output_omitted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommittedAsk {
+    pub step_id: String,
+    pub prompt_hash: String,
+    pub answer: String,
+}
+
+/// Control signal written by `wf ask` / `wf step` / `wf stop` so the runner cleanly terminates
+/// the script process tree without relying on shell exit codes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlSignal {
+    /// `"suspend_ask"` | `"ask_unavailable"` | `"drift_detected"` | `"stop_ok"` | `"stop_fail"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Per-attempt ordinal counter & consumed-step tracker stored under `attempts/<attempt_id>.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AttemptState {
+    pub counts: BTreeMap<String, u64>,
+    pub consumed: Vec<String>,
+    #[serde(default)]
+    pub drift_truncated: bool,
+}
+
+/// Directory-backed workflow run store (`0700`/`0600`, `flock` + `fsync`).
+#[derive(Debug, Clone)]
+pub struct RunStore {
+    root: PathBuf,
+}
+
+impl RunStore {
+    /// Open the default store (`$ANIX_WF_HOME/runs` or `${XDG_DATA_HOME:-~/.local/share}/anix/workflows/runs`).
+    pub fn open_default() -> Self {
+        let root = std::env::var(ENV_WF_HOME)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|p| PathBuf::from(p).join("runs"))
+            .unwrap_or_else(|| {
+                workbench_proto::xdg_data_root()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("anix")
+                    .join("workflows")
+                    .join("runs")
+            });
+        Self { root }
+    }
+
+    pub fn from_root(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn runs_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn run_dir(&self, run_id: &str) -> PathBuf {
+        self.root.join(run_id)
+    }
+
+    pub fn meta_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("meta.json")
+    }
+
+    pub fn snapshot_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("script.snapshot")
+    }
+
+    pub fn journal_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("steps.jsonl")
+    }
+
+    pub fn journal_lock_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("steps.lock")
+    }
+
+    pub fn locks_dir(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("locks")
+    }
+
+    pub fn artifacts_dir(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("artifacts")
+    }
+
+    pub fn attempts_dir(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("attempts")
+    }
+
+    pub fn control_signal_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("control").join("signal.json")
+    }
+
+    pub fn inputs_file_path(&self, run_id: &str) -> PathBuf {
+        self.artifacts_dir(run_id).join("inputs.json")
+    }
+
+    pub fn stderr_log_path(&self, run_id: &str) -> PathBuf {
+        self.artifacts_dir(run_id).join("stderr.log")
+    }
+
+    /// Create a fresh run directory, snapshot the workflow script, persist `inputs.json`,
+    /// initialize `steps.jsonl` with a versioned header, and save `meta.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_run(
+        &self,
+        name: &str,
+        script_path: &Path,
+        cwd: &Path,
+        scope: WorkflowScope,
+        trigger_kind: &str,
+        inputs: BTreeMap<String, String>,
+        metadata: WorkflowMetadata,
+    ) -> Result<RunMeta, String> {
+        let short = &Uuid::new_v4().simple().to_string()[..10];
+        let run_id = format!("wfr-{short}");
+        let rdir = self.run_dir(&run_id);
+        for sub in [
+            rdir.clone(),
+            self.locks_dir(&run_id),
+            self.artifacts_dir(&run_id),
+            self.attempts_dir(&run_id),
+            rdir.join("control"),
+        ] {
+            ensure_dir_0700(&sub)
+                .map_err(|e| format!("failed creating run dir `{}`: {e}", sub.display()))?;
+        }
+
+        // Snapshot entry script with private mode (preserving +x on Unix if set).
+        let raw_script = fs::read(script_path)
+            .map_err(|e| format!("failed reading workflow `{}`: {e}", script_path.display()))?;
+        let snap_path = self.snapshot_path(&run_id);
+        workbench_proto::write_file_atomic_0600(&snap_path, &raw_script)
+            .map_err(|e| format!("failed writing script.snapshot: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Ok(md) = fs::metadata(script_path)
+                && md.permissions().mode() & 0o111 != 0
+            {
+                let _ = fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // Persist inputs as JSON file (`$ANIX_WF_INPUT_FILE`).
+        let inputs_json = serde_json::to_string_pretty(&inputs)
+            .map_err(|e| format!("failed encoding inputs: {e}"))?;
+        workbench_proto::write_file_atomic_0600(
+            &self.inputs_file_path(&run_id),
+            inputs_json.as_bytes(),
+        )
+        .map_err(|e| format!("failed writing inputs.json: {e}"))?;
+
+        let now = workbench_proto::now_rfc3339();
+        let header = JournalEntry::Header {
+            v: JOURNAL_VERSION,
+            run_id: run_id.clone(),
+            created_at: now.clone(),
+        };
+        self.append_journal_locked(&run_id, &header)?;
+
+        let meta = RunMeta {
+            journal_version: JOURNAL_VERSION,
+            run_id: run_id.clone(),
+            name: name.to_owned(),
+            status: RunStatus::Running,
+            script_path: script_path.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            scope,
+            trigger_kind: trigger_kind.to_owned(),
+            on_interrupt: metadata.on_interrupt,
+            inputs,
+            metadata,
+            created_at: now.clone(),
+            updated_at: now,
+            runner_pid: None,
+            attempt_seq: 0,
+            waiting_ask: None,
+            drift: None,
+            stop_reason: None,
+            exit_code: None,
+        };
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    /// Refresh `script.snapshot` from `meta.script_path` (explicit `wf resume --reload`).
+    pub fn reload_snapshot(&self, meta: &RunMeta) -> Result<(), String> {
+        let raw_script = fs::read(&meta.script_path)
+            .map_err(|e| format!("failed reading `{}`: {e}", meta.script_path.display()))?;
+        let snap_path = self.snapshot_path(&meta.run_id);
+        workbench_proto::write_file_atomic_0600(&snap_path, &raw_script)
+            .map_err(|e| format!("failed updating script.snapshot: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Ok(md) = fs::metadata(&meta.script_path)
+                && md.permissions().mode() & 0o111 != 0
+            {
+                let _ = fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_meta(&self, run_id: &str) -> Result<RunMeta, String> {
+        let path = self.meta_path(run_id);
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("workflow run `{run_id}` not found: {e}"))?;
+        let mut meta: RunMeta = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt meta.json for `{run_id}`: {e}"))?;
+        if meta.journal_version > JOURNAL_VERSION {
+            return Err(format!(
+                "workflow run `{run_id}` uses unsupported journal_version={} (this binary supports <= {JOURNAL_VERSION})",
+                meta.journal_version
+            ));
+        }
+        if meta.status == RunStatus::Running
+            && let Some(pid) = meta.runner_pid
+            && !is_pid_alive(pid)
+        {
+            meta.status = RunStatus::Interrupted;
+            meta.runner_pid = None;
+            meta.updated_at = workbench_proto::now_rfc3339();
+            let _ = self.save_meta(&meta);
+        }
+        Ok(meta)
+    }
+
+    pub fn save_meta(&self, meta: &RunMeta) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(meta)
+            .map_err(|e| format!("failed serializing RunMeta: {e}"))?;
+        workbench_proto::write_file_atomic_0600(&self.meta_path(&meta.run_id), json.as_bytes())
+            .map_err(|e| format!("failed writing meta.json: {e}"))
+    }
+
+    /// Resolve a full run ID or unique prefix (e.g. `wfr-3a9b`).
+    pub fn resolve_run_id(&self, needle: &str) -> Result<String, String> {
+        let trimmed = needle.trim();
+        if trimmed.is_empty() {
+            return Err("run ID must not be empty".to_owned());
+        }
+        if self.meta_path(trimmed).is_file() {
+            return Ok(trimmed.to_owned());
+        }
+        let mut matches = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.root) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(trimmed)
+                    && entry.path().join("meta.json").is_file()
+                {
+                    matches.push(name.to_owned());
+                }
+            }
+        }
+        matches.sort();
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(format!("workflow run `{trimmed}` not found")),
+            _ => Err(format!(
+                "ambiguous run prefix `{trimmed}` matches: {}",
+                matches.join(", ")
+            )),
+        }
+    }
+
+    /// List all stored runs ordered newest-first.
+    pub fn list_runs(&self) -> Vec<RunMeta> {
+        let mut runs = Vec::new();
+        let Ok(rd) = fs::read_dir(&self.root) else {
+            return runs;
+        };
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(meta) = self.load_meta(name)
+            {
+                runs.push(meta);
+            }
+        }
+        runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        runs
+    }
+
+    pub fn lock_journal(&self, run_id: &str) -> Result<FileLock, String> {
+        FileLock::lock_exclusive(&self.journal_lock_path(run_id))
+            .map_err(|e| format!("failed locking workflow journal for `{run_id}`: {e}"))
+    }
+
+    /// Read and materialize `steps.jsonl` (fail-closed on unknown `journal_version`).
+    pub fn read_journal(&self, run_id: &str) -> Result<ReplayIndex, String> {
+        let path = self.journal_path(run_id);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ReplayIndex::default()),
+            Err(err) => return Err(format!("failed reading steps.jsonl: {err}")),
+        };
+        let mut idx = ReplayIndex::default();
+        for (lineno, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: JournalEntry = serde_json::from_str(trimmed).map_err(|e| {
+                format!(
+                    "corrupt steps.jsonl line {} in run `{run_id}`: {e}",
+                    lineno + 1
+                )
+            })?;
+            match &entry {
+                JournalEntry::Header { v, .. } => {
+                    if *v > JOURNAL_VERSION {
+                        return Err(format!(
+                            "steps.jsonl uses unsupported journal version {v} (supported <= {JOURNAL_VERSION})"
+                        ));
+                    }
+                }
+                JournalEntry::StepStarted { step_id, argv, .. } => {
+                    idx.incomplete_steps.insert(step_id.clone(), argv.clone());
+                }
+                JournalEntry::StepFinished {
+                    step_id,
+                    argv,
+                    argv_hash,
+                    keep_exit,
+                    exit_code,
+                    duration_ms,
+                    stdout_b64,
+                    stdout_artifact,
+                    output_omitted,
+                    ..
+                } => {
+                    idx.incomplete_steps.remove(step_id);
+                    if !idx.finished_steps.contains_key(step_id) {
+                        idx.step_order.push(step_id.clone());
+                    }
+                    idx.finished_steps.insert(
+                        step_id.clone(),
+                        CommittedStep {
+                            step_id: step_id.clone(),
+                            argv: argv.clone(),
+                            argv_hash: argv_hash.clone(),
+                            keep_exit: *keep_exit,
+                            exit_code: *exit_code,
+                            duration_ms: *duration_ms,
+                            stdout_b64: stdout_b64.clone(),
+                            stdout_artifact: stdout_artifact.clone(),
+                            output_omitted: *output_omitted,
+                        },
+                    );
+                }
+                JournalEntry::StepFailed { step_id, .. } => {
+                    idx.incomplete_steps.remove(step_id);
+                }
+                JournalEntry::AskResolved {
+                    step_id,
+                    prompt_hash,
+                    answer,
+                    ..
+                } => {
+                    if !idx.resolved_asks.contains_key(step_id) {
+                        idx.step_order.push(step_id.clone());
+                    }
+                    idx.resolved_asks.insert(
+                        step_id.clone(),
+                        CommittedAsk {
+                            step_id: step_id.clone(),
+                            prompt_hash: prompt_hash.clone(),
+                            answer: answer.clone(),
+                        },
+                    );
+                }
+            }
+            idx.entries.push(entry);
+        }
+        Ok(idx)
+    }
+
+    /// Append a single JSONL line to `steps.jsonl` and `fsync` (caller MUST hold `lock_journal`).
+    pub fn append_journal_locked(&self, run_id: &str, entry: &JournalEntry) -> Result<(), String> {
+        let mut line =
+            serde_json::to_string(entry).map_err(|e| format!("failed encoding journal: {e}"))?;
+        line.push('\n');
+        let mut file = open_append_0600(&self.journal_path(run_id))
+            .map_err(|e| format!("failed opening steps.jsonl: {e}"))?;
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("failed writing/syncing steps.jsonl: {e}"))
+    }
+
+    /// Truncate `steps.jsonl` starting at the first entry belonging to `target_step_id`,
+    /// preserving the header and every earlier step (used ONLY on explicit `--from-drift`).
+    pub fn truncate_journal_from_step_locked(
+        &self,
+        run_id: &str,
+        target_step_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let idx = self.read_journal(run_id)?;
+        let mut kept = Vec::new();
+        let mut invalidated = Vec::new();
+        let mut cutting = false;
+        for entry in idx.entries {
+            if !cutting && entry.step_id() == Some(target_step_id) {
+                cutting = true;
+            }
+            if cutting {
+                if let Some(sid) = entry.step_id()
+                    && !invalidated.iter().any(|s| s == sid)
+                {
+                    invalidated.push(sid.to_owned());
+                }
+            } else {
+                kept.push(entry);
+            }
+        }
+        let mut buf = String::new();
+        for entry in &kept {
+            let line = serde_json::to_string(entry)
+                .map_err(|e| format!("failed encoding journal: {e}"))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        workbench_proto::write_file_atomic_0600(&self.journal_path(run_id), buf.as_bytes())
+            .map_err(|e| format!("failed rewriting truncated steps.jsonl: {e}"))?;
+        Ok(invalidated)
+    }
+
+    /// Allocate the next `(step_key, per_key_ordinal)` for `attempt_id` under journal lock,
+    /// failing fast if another live process currently holds ANY `locks/<step_key>#*.lock`.
+    pub fn allocate_step_ordinal_locked(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        step_key: &str,
+    ) -> Result<(u64, String, AttemptState), String> {
+        let locks_dir = self.locks_dir(run_id);
+        let prefix = format!("{step_key}#");
+        if let Ok(rd) = fs::read_dir(&locks_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                    && name.starts_with(&prefix)
+                    && name.ends_with(".lock")
+                    && FileLock::is_locked_by_other(&p)
+                {
+                    return Err(format!(
+                        "concurrent duplicate step key `{step_key}` detected (another `{name}` is currently running); use distinct step keys for parallel `& wait` branches"
+                    ));
+                }
+            }
+        }
+        let mut state = self.load_attempt_state(run_id, attempt_id);
+        let next = state
+            .counts
+            .entry(step_key.to_owned())
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
+        let ordinal = *next;
+        let step_id = format!("{step_key}#{ordinal}");
+        self.save_attempt_state(run_id, attempt_id, &state)?;
+        Ok((ordinal, step_id, state))
+    }
+
+    pub fn load_attempt_state(&self, run_id: &str, attempt_id: &str) -> AttemptState {
+        let path = self.attempts_dir(run_id).join(format!("{attempt_id}.json"));
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_attempt_state(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        state: &AttemptState,
+    ) -> Result<(), String> {
+        let path = self.attempts_dir(run_id).join(format!("{attempt_id}.json"));
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("failed encoding attempt state: {e}"))?;
+        workbench_proto::write_file_atomic_0600(&path, json.as_bytes())
+            .map_err(|e| format!("failed saving attempt state: {e}"))
+    }
+
+    pub fn mark_step_consumed_locked(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        step_id: &str,
+    ) -> Result<(), String> {
+        let mut state = self.load_attempt_state(run_id, attempt_id);
+        if !state.consumed.iter().any(|s| s == step_id) {
+            state.consumed.push(step_id.to_owned());
+            self.save_attempt_state(run_id, attempt_id, &state)?;
+        }
+        Ok(())
+    }
+
+    pub fn try_acquire_step_lock(&self, run_id: &str, step_id: &str) -> Result<FileLock, String> {
+        let lock_path = self.locks_dir(run_id).join(format!("{step_id}.lock"));
+        match FileLock::try_lock_exclusive(&lock_path) {
+            Ok(Some(guard)) => Ok(guard),
+            Ok(None) => Err(format!(
+                "step `{step_id}` is already locked by another active process"
+            )),
+            Err(err) => Err(format!("failed acquiring step lock `{step_id}`: {err}")),
+        }
+    }
+
+    /// Encode stdout bytes either inline (base64, <= 1 MiB) or spilled to `artifacts/<step_id>.out`.
+    pub fn store_step_stdout(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        bytes: &[u8],
+        omit_output: bool,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        if omit_output {
+            return Ok((None, None));
+        }
+        if bytes.len() <= MAX_INLINE_STDOUT_BYTES {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok((Some(b64), None))
+        } else {
+            let safe_name = format!("{}.out", step_id.replace('#', "_"));
+            let dest = self.artifacts_dir(run_id).join(&safe_name);
+            workbench_proto::write_file_atomic_0600(&dest, bytes)
+                .map_err(|e| format!("failed spilling step stdout artifact: {e}"))?;
+            Ok((None, Some(safe_name)))
+        }
+    }
+
+    /// Read cached stdout bytes for a committed step (inline base64 or spilled artifact file).
+    pub fn load_step_stdout(&self, run_id: &str, step: &CommittedStep) -> Result<Vec<u8>, String> {
+        if step.output_omitted {
+            return Ok(Vec::new());
+        }
+        if let Some(ref b64) = step.stdout_b64 {
+            return base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("corrupt cached stdout for `{}`: {e}", step.step_id));
+        }
+        if let Some(ref art) = step.stdout_artifact {
+            let path = self.artifacts_dir(run_id).join(art);
+            return fs::read(&path)
+                .map_err(|e| format!("missing stdout artifact `{}`: {e}", path.display()));
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn write_control_signal(&self, run_id: &str, sig: &ControlSignal) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(sig)
+            .map_err(|e| format!("failed encoding control signal: {e}"))?;
+        workbench_proto::write_file_atomic_0600(&self.control_signal_path(run_id), json.as_bytes())
+            .map_err(|e| format!("failed writing control signal: {e}"))
+    }
+
+    pub fn read_control_signal(&self, run_id: &str) -> Option<ControlSignal> {
+        let raw = fs::read_to_string(self.control_signal_path(run_id)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn clear_control_signal(&self, run_id: &str) {
+        let _ = fs::remove_file(self.control_signal_path(run_id));
+    }
+
+    /// Prune old terminal workflow runs (`completed` / `failed` / `cancelled`).
+    /// Never removes `running`, `waiting`, `interrupted`, or `drift_detected` runs.
+    pub fn gc_runs(&self, keep_days: u64, keep_max: usize, dry_run: bool) -> Vec<String> {
+        let now_secs = workbench_proto::now_unix_secs();
+        let cutoff = now_secs.saturating_sub(keep_days.saturating_mul(86_400) as i64);
+        let mut terminal: Vec<RunMeta> = self
+            .list_runs()
+            .into_iter()
+            .filter(|m| m.status.is_terminal())
+            .collect();
+        // Already sorted newest-first by `updated_at`.
+        let mut to_remove = Vec::new();
+        for (idx, meta) in terminal.drain(..).enumerate() {
+            let ts = workbench_proto::parse_rfc3339_unix(&meta.updated_at).unwrap_or(now_secs);
+            if idx >= keep_max || ts < cutoff {
+                to_remove.push(meta.run_id);
+            }
+        }
+        if !dry_run {
+            for id in &to_remove {
+                let _ = fs::remove_dir_all(self.run_dir(id));
+            }
+        }
+        to_remove
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_version_check_fails_closed_and_truncate_keeps_prefix() {
+        let tmp = std::env::temp_dir().join(format!("anix-wf-store-{}", Uuid::new_v4().simple()));
+        let store = RunStore::from_root(tmp.join("runs"));
+        let script = tmp.join("demo.sh");
+        ensure_dir_0700(&tmp).unwrap();
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+
+        let meta = store
+            .create_run(
+                "demo",
+                &script,
+                &tmp,
+                WorkflowScope::Adhoc,
+                "manual",
+                BTreeMap::new(),
+                WorkflowMetadata::default(),
+            )
+            .unwrap();
+
+        {
+            let _lk = store.lock_journal(&meta.run_id).unwrap();
+            store
+                .append_journal_locked(
+                    &meta.run_id,
+                    &JournalEntry::StepFinished {
+                        step_id: "s1#1".into(),
+                        step_key: "s1".into(),
+                        ordinal: 1,
+                        argv: vec!["echo".into(), "1".into()],
+                        argv_hash: "h1".into(),
+                        keep_exit: false,
+                        exit_code: 0,
+                        duration_ms: 5,
+                        stdout_b64: Some("MQo=".into()),
+                        stdout_artifact: None,
+                        output_omitted: false,
+                        ts: workbench_proto::now_rfc3339(),
+                    },
+                )
+                .unwrap();
+            store
+                .append_journal_locked(
+                    &meta.run_id,
+                    &JournalEntry::StepFinished {
+                        step_id: "s2#1".into(),
+                        step_key: "s2".into(),
+                        ordinal: 1,
+                        argv: vec!["echo".into(), "2".into()],
+                        argv_hash: "h2".into(),
+                        keep_exit: false,
+                        exit_code: 0,
+                        duration_ms: 5,
+                        stdout_b64: Some("Mgo=".into()),
+                        stdout_artifact: None,
+                        output_omitted: false,
+                        ts: workbench_proto::now_rfc3339(),
+                    },
+                )
+                .unwrap();
+
+            let cut = store
+                .truncate_journal_from_step_locked(&meta.run_id, "s2#1")
+                .unwrap();
+            assert_eq!(cut, vec!["s2#1".to_owned()]);
+        }
+
+        let idx = store.read_journal(&meta.run_id).unwrap();
+        assert!(idx.finished_steps.contains_key("s1#1"));
+        assert!(!idx.finished_steps.contains_key("s2#1"));
+
+        // Inject unknown future journal version -> must fail-closed!
+        fs::write(
+            store.journal_path(&meta.run_id),
+            r#"{"kind":"header","v":99,"run_id":"x","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(store.read_journal(&meta.run_id).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

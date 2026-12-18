@@ -11,6 +11,7 @@ fn main() -> ExitCode {
         Some(SubCommand::Web(args)) => return anix_web::run(*args),
         Some(SubCommand::Session(args)) => return anix_web::run_session(*args),
         Some(SubCommand::Hive { command }) => return anix_hive::cli::run(*command),
+        Some(SubCommand::Wf(args)) => return anix_workflow::cli::run(*args),
         Some(SubCommand::Acp { command }) => return anix_acp::cli::run(*command),
         Some(SubCommand::ApproveWrap {
             ipc,

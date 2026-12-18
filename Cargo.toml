@@ -13,6 +13,7 @@ members = [
     "crates/hive-auth",
     "crates/anix-hive",
     "crates/anix-web",
+    "crates/anix-workflow",
 ]
 default-members = ["."]
 
@@ -38,6 +39,7 @@ anix-acp = { path = "crates/anix-acp" }
 anix-hive = { path = "crates/anix-hive" }
 anix-proto = { git = "https://github.com/Luthics/anix.git", branch = "main" }
 anix-web = { path = "crates/anix-web" }
+anix-workflow = { path = "crates/anix-workflow" }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }

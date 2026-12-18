@@ -28,7 +28,51 @@ Be concise, accurate, and pragmatic. Inspect before editing, verify changes with
 
 Workbench capabilities:
 - Your `shell` tool runs through the user's approval policy (`ask`/`auto`/`plan`); if a command is denied or edited, respect the user's feedback and never bypass approval.
-- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace direct|worktree] [--policy plan|ask|auto] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive describe <node>`, `anix-agent hive call <node> <tool> --args '<json>'`, `anix-agent hive notify <node> --title <t> \"<body>\"`, and `anix-agent session [--node <peer>] list|read|send [--wait] [--json] [--message-id <id>]` to collaborate across sessions, Hive servers, and IoT/edge devices; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+- Built-in CLI helpers on `$PATH`: `asub \"<prompt>\"` (fresh sub-agent, add `--fork` to inherit context or `--async` for background `$ANIX_INBOX` wakeup; supports `& wait` parallelism); `anix-agent acp list` & `anix-agent acp run --profile <agy|codex|claude> [--workspace direct|worktree] [--policy plan|ask|auto] [--model <id>] \"<task>\"` to delegate to heterogeneous external ACP agents; `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive describe <node>`, `anix-agent hive call <node> <tool> --args '<json>'`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent session [--node <peer>] list|read|send [--wait] [--json] [--message-id <id>]`, and `anix-agent wf ls|run|resume|status|step|ask` for POSIX durable workflows across sessions, Hive servers, and IoT/edge devices; `aview <image|pdf>` to visually inspect local images/PDFs; `aplan` (`aplan <<'EOF'\n- [x] ...\n- [~] ...\n- [ ] ...\nEOF`, or `aplan clear`) to update the live TUI progress checklist without bloating history; `aclr -t <turn_id> \"<summary>\"` to fold dead-end exploration without breaking prompt cache (see `<runtime_tips>` for full recipes).
+";
+
+const BUILTIN_HOW_TO_WORKFLOW_TIP: &str = "\
+<!-- anix-agent-builtin-tip:v1 -->
+# How to Build POSIX Durable Workflows (`anix-agent wf`)
+
+Anix workflows are ordinary executable scripts (`sh`/`bash`/`python3`/`bun`) wrapped in a private (`0600`) step journal (`steps.jsonl`). Semantics are **best-effort durable, at-least-once**.
+
+## 1. Script Layout (`./.anix/workflows/` or `~/.config/anix/workflows/`)
+Use comment-fenced metadata (project scripts are **manual-run only** — never declare inline cron/webhook triggers):
+
+```sh
+#!/usr/bin/env bash
+# --- anix-workflow ---
+# name: goal-fix-and-signal
+# description: Verify loop on remote Hive node + ESP32 indicator + human approval gate
+# interpreter: bash
+# inputs:
+#   node: { type: string, default: \"luthics-yii\" }
+#   esp:  { type: string, default: \"esp32-s3\" }
+# ---
+set -euo pipefail
+
+anix-agent wf step led-busy -- anix-agent hive call \"$ANIX_INPUT_ESP\" rgb_led --args '{\"r\":0,\"g\":120,\"b\":255}'
+sid=$(anix-agent wf step init -- anix-agent session create --node \"$ANIX_INPUT_NODE\" --profile codex --workspace worktree --policy auto --json \"Prepare workspace\" | jq -r .id)
+
+until anix-agent wf step verify --keep-exit -- anix-agent hive exec \"$ANIX_INPUT_NODE\" -- cargo test; do
+  anix-agent wf step fix -- anix-agent session send --wait --json --message-id \"$ANIX_WF_STEP_KEY\" \"$sid\" \"Fix failing tests\"
+done
+
+choice=$(anix-agent wf ask ship --choices Ship,Hold \"Tests green — ship release?\")
+[ \"$choice\" = \"Ship\" ] || anix-agent wf stop \"held by human\"
+anix-agent wf step led-ok -- anix-agent hive call \"$ANIX_INPUT_ESP\" rgb_led --args '{\"r\":0,\"g\":255,\"b\":80}'
+```
+
+## 2. Core Primitives & Rules
+- `anix-agent wf step <key> [--keep-exit] [--stdin] [--retry N] [--timeout SEC] [--no-cache-output] -- <argv...>`:
+  - Direct `exec(argv)` (no implicit shell); stdin defaults to `/dev/null` unless `--stdin` is passed.
+  - Keyed by `(key, per_key_ordinal)` (e.g. `verify#1`, `verify#2`): loops work automatically, distinct parallel `& wait` keys never collide, concurrent duplicate keys fail fast.
+  - Capture volatile values (`date`, `git rev-parse HEAD`, UUIDs) inside `wf step` — replay drift fails fast (`drift_detected`) unless resumed explicitly with `anix-agent wf resume <run_id> --from-drift [--dry-run] [--yes]`.
+  - Nested `wf step`/`wf ask` inside an active step (`$ANIX_WF_STEP_KEY` set) is forbidden.
+- `anix-agent wf ask <key> (--approve | --choices a,b | --schema file.json) \"<prompt>\"`:
+  - Prompts on interactive TTY or suspends the script process tree cleanly (exit 75); answer via `anix-agent wf answer <run_id> <value> --resume`.
+- `anix-agent wf run [--detached] <name-or-path>` / `wf status <id>` / `wf logs <id>` / `wf cancel <id>` / `wf gc`.
 ";
 
 /// Persistent metadata stored per interactive session (`meta.json`).
@@ -651,6 +695,24 @@ impl SessionStore {
             let mut f = crate::platform::open_exec_file(&mut opts, &dest)?;
             f.write_all(BUILTIN_DEFAULT_AGENT.as_bytes())?;
             f.flush()?;
+        }
+        // Best-effort install `how-to-workflow.md` into `<config>/tips/` for `30-tips` discovery
+        // without overwriting any user-customized file.
+        if let Some(config_anix) = self.config_agents_dir.parent() {
+            let tip_path = config_anix.join("tips").join("how-to-workflow.md");
+            let should_write_tip = match fs::read_to_string(&tip_path) {
+                Err(_) => true,
+                Ok(existing) => {
+                    existing.starts_with("<!-- anix-agent-builtin-tip:")
+                        && existing != BUILTIN_HOW_TO_WORKFLOW_TIP
+                }
+            };
+            if should_write_tip {
+                let _ = workbench_proto::write_file_atomic_0600(
+                    &tip_path,
+                    BUILTIN_HOW_TO_WORKFLOW_TIP.as_bytes(),
+                );
+            }
         }
         Ok(dest)
     }

@@ -58,6 +58,7 @@ dependencies = [
  "anix-hive",
  "anix-proto",
  "anix-web",
+ "anix-workflow",
  "clap",
  "crossterm",
  "libc",
@@ -138,6 +139,22 @@ dependencies = [
  "uuid",
  "workbench-core",
  "workbench-host",
+ "workbench-proto",
+]
+
+[[package]]
+name = "anix-workflow"
+version = "0.0.20"
+dependencies = [
+ "base64",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "uuid",
+ "windows-sys 0.59.0",
  "workbench-proto",
 ]
 

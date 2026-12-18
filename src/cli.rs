@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anix_acp::cli::AcpCommand;
 use anix_hive::cli::HiveCommand;
 use anix_web::{DaemonCliArgs, SessionCliArgs, WebCliArgs};
+use anix_workflow::cli::WfCliArgs;
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
 
@@ -103,12 +104,16 @@ pub enum SubCommand {
     #[command(name = "session")]
     Session(Box<SessionCliArgs>),
 
-    /// Hive Agent Mesh (status, join, exec, notify, inbox, ping, auth, deploy, debug).
+    /// Hive Agent Mesh (status, join, exec, describe, call, notify, inbox, ping, auth, deploy, debug).
     #[command(name = "hive")]
     Hive {
         #[command(subcommand)]
         command: Box<HiveCommand>,
     },
+
+    /// POSIX-native best-effort durable workflows (`ls`, `run`, `resume`, `status`, `logs`, `answer`, `cancel`, `gc`, `step`, `ask`, `stop`).
+    #[command(name = "wf")]
+    Wf(Box<WfCliArgs>),
 
     /// Heterogeneous local ACP agents (`list`, `run`, `probe`).
     #[command(name = "acp")]
