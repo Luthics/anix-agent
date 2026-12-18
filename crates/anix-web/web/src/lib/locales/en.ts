@@ -65,6 +65,7 @@ export const EN_MESSAGES = {
   'sidebar.pill_running': 'running',
   'sidebar.draft_badge': 'draft',
   'sidebar.draft_prefix': 'Draft:',
+  'sidebar.mark_unread': 'Mark as unread',
   'sidebar.no_sessions': 'No matching sessions',
   'sidebar.show_more': 'Show {count} more',
   'sidebar.show_less': 'Show less',
@@ -72,6 +73,9 @@ export const EN_MESSAGES = {
 
   // Header
   'header.rename_tip': 'Click to rename session',
+  'header.mark_unread_tip': 'Mark session as unread',
+  'header.already_unread_tip': 'Session is marked unread',
+  'header.fork_session_tip': 'Fork into a new session',
   'header.connecting': 'Connecting…',
   'header.reconnecting': 'Reconnecting…',
   'header.search': 'Search…',
@@ -127,6 +131,9 @@ export const EN_MESSAGES = {
   'timeline.badge_subagent': 'Subagent',
   'timeline.badge_approval': 'Approval',
   'timeline.image_unavailable': 'Image unavailable on disk: {path}',
+  'timeline.quote_selection': 'Quote',
+  'timeline.rewind_and_edit': 'Rewind & edit this prompt',
+  'timeline.fork_from_here': 'Fork into a new session from here',
 
   // Approval & Elicitation Banners
   'approval.title': 'Approval Required',
@@ -288,6 +295,16 @@ export const EN_MESSAGES = {
   'settings.display_expand_thinking_desc': 'Keep reasoning sections open instead of collapsed',
   'settings.display_expand_tools': 'Expand tool calls by default',
   'settings.display_expand_tools_desc': 'Show tool command & output automatically',
+  'settings.display_send_key': 'Send shortcut',
+  'settings.display_send_key_mod_desc': '⌘/Ctrl+Enter sends message; Enter inserts a newline',
+  'settings.display_send_key_enter_desc': 'Enter sends message; Shift+Enter inserts a newline',
+  'settings.display_desktop_notify': 'Background desktop notifications',
+  'settings.display_desktop_notify_desc':
+    'Show OS notifications for approvals, questions, and completed replies while this tab is hidden',
+  'settings.display_desktop_notify_blocked':
+    'Browser blocked desktop notifications — enable them in site settings',
+  'settings.display_desktop_notify_unsupported':
+    'This browser does not support desktop notifications',
 
   // External Language Pack Manager
   'locale.section_title': 'Language & External Packs',

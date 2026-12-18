@@ -11,6 +11,7 @@ import {
   FilePlus2,
   FileText,
   Folder,
+  GitFork,
   Globe,
   HelpCircle,
   Image,
@@ -18,6 +19,8 @@ import {
   Lightbulb,
   ListChecks,
   Loader2,
+  Quote,
+  RotateCcw,
   Search,
   ShieldAlert,
   Terminal,
@@ -29,6 +32,7 @@ import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../l
 import { fmtBytes, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { renderMarkdownHtml, resolveMarkdownImageSrc } from '../lib/markdown';
+import { formatQuotedSelection } from '../lib/messageActions';
 import { hydrateRichContent } from '../lib/richRender';
 import {
   extractToolImagePaths,
@@ -57,9 +61,13 @@ interface TimelineProps {
   expandThinkingByDefault?: boolean;
   expandToolsByDefault?: boolean;
   loadingEarlier?: boolean;
+  forkingSession?: boolean;
   onInspectCompaction?: () => void;
   onLoadEarlier?: () => void | Promise<void>;
   onHydrateItem?: (itemId: string) => void | Promise<void>;
+  onQuoteText?: (quotedMarkdown: string) => void;
+  onForkFromMessage?: (humanIndex: number | null, messageText: string) => void;
+  onRewindAndEditMessage?: (humanIndex: number | null, messageText: string) => void;
 }
 
 const PROCESS_TITLE_MINIMUM_MS = 150;
@@ -718,6 +726,12 @@ const TimelineRow = memo(function TimelineRow({
   onToggleExpanded,
   onInspectCompaction,
   onHydrateItem,
+  humanTurnIndex,
+  canRewindMessage,
+  canForkMessage,
+  forkingSession,
+  onRewindMessage,
+  onForkMessage,
 }: {
   item: TimelineItem;
   isLast: boolean;
@@ -728,6 +742,12 @@ const TimelineRow = memo(function TimelineRow({
   onToggleExpanded: (id: string) => void;
   onInspectCompaction?: () => void;
   onHydrateItem?: (id: string) => void | Promise<void>;
+  humanTurnIndex?: number | null;
+  canRewindMessage?: boolean;
+  canForkMessage?: boolean;
+  forkingSession?: boolean;
+  onRewindMessage?: (humanIndex: number | null, messageText: string) => void;
+  onForkMessage?: (humanIndex: number | null, messageText: string) => void;
 }) {
   const { t } = useI18n();
   switch (item.kind) {
@@ -827,7 +847,32 @@ const TimelineRow = memo(function TimelineRow({
             {item.text && <div>{item.text}</div>}
           </div>
           <div className="anix-msg-actions">
-            <CopyIconButton text={item.text} title="Copy message" />
+            {canRewindMessage && onRewindMessage && (
+              <button
+                type="button"
+                className="anix-msg-action-btn"
+                title={t('timeline.rewind_and_edit')}
+                onClick={() => onRewindMessage(humanTurnIndex ?? null, item.text)}
+              >
+                <RotateCcw size={13} />
+              </button>
+            )}
+            {canForkMessage && onForkMessage && (
+              <button
+                type="button"
+                className="anix-msg-action-btn"
+                disabled={Boolean(forkingSession)}
+                title={t('timeline.fork_from_here')}
+                onClick={() => onForkMessage(humanTurnIndex ?? null, item.text)}
+              >
+                {forkingSession ? (
+                  <Loader2 size={13} className="anix-spin" />
+                ) : (
+                  <GitFork size={13} />
+                )}
+              </button>
+            )}
+            <CopyIconButton text={item.text} title={t('timeline.copy_message')} />
           </div>
         </div>
       );
@@ -929,11 +974,21 @@ export function Timeline({
   expandThinkingByDefault = false,
   expandToolsByDefault = false,
   loadingEarlier = false,
+  forkingSession = false,
   onInspectCompaction,
   onLoadEarlier,
   onHydrateItem,
+  onQuoteText,
+  onForkFromMessage,
+  onRewindAndEditMessage,
 }: TimelineProps) {
+  const { t } = useI18n();
   const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
+  const [quotePopup, setQuotePopup] = useState<{
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [lightbox, setLightbox] = useState<
     | { kind: 'image'; src: string; alt?: string }
     | { kind: 'svg'; html: string }
@@ -967,6 +1022,69 @@ export function Timeline({
   const isBusy = Boolean(focusedWorker?.busy);
   const acpProfile =
     snapshot.capabilities.kind.type === 'acp' ? snapshot.capabilities.kind.profile : null;
+
+  const { humanUserIndexByItemId, lastHumanUserItemId } = useMemo(() => {
+    const map = new Map<string, number>();
+    let idx = 0;
+    let lastId: string | null = null;
+    for (const it of items) {
+      if (it.kind === 'user_message' && (!it.origin || it.origin.kind === 'human')) {
+        map.set(it.id, idx);
+        lastId = it.id;
+        idx += 1;
+      }
+    }
+    return { humanUserIndexByItemId: map, lastHumanUserItemId: lastId };
+  }, [items]);
+
+  // Floating "Quote" popover whenever the user highlights text inside the timeline.
+  useEffect(() => {
+    if (!onQuoteText) {
+      setQuotePopup(null);
+      return;
+    }
+    const updateSelectionPopup = () => {
+      const root = scrollRef.current;
+      const sel = window.getSelection();
+      if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setQuotePopup(null);
+        return;
+      }
+      const raw = sel.toString();
+      if (raw.trim().length < 2) {
+        setQuotePopup(null);
+        return;
+      }
+      if (!root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) {
+        setQuotePopup(null);
+        return;
+      }
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        setQuotePopup(null);
+        return;
+      }
+      const x = Math.min(window.innerWidth - 72, Math.max(72, rect.left + rect.width / 2));
+      const y = Math.max(54, rect.top - 38);
+      setQuotePopup({ text: raw, x, y });
+    };
+    const clearIfCollapsed = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) setQuotePopup(null);
+    };
+    const onScrollHide = () => setQuotePopup(null);
+    const el = scrollRef.current;
+    document.addEventListener('mouseup', updateSelectionPopup);
+    document.addEventListener('keyup', updateSelectionPopup);
+    document.addEventListener('selectionchange', clearIfCollapsed);
+    el?.addEventListener('scroll', onScrollHide, { passive: true });
+    return () => {
+      document.removeEventListener('mouseup', updateSelectionPopup);
+      document.removeEventListener('keyup', updateSelectionPopup);
+      document.removeEventListener('selectionchange', clearIfCollapsed);
+      el?.removeEventListener('scroll', onScrollHide);
+    };
+  }, [onQuoteText, sessionId]);
 
   const toggleExpanded = useCallback((id: string) => {
     setExpandedIds((prev) => {
@@ -1385,6 +1503,29 @@ export function Timeline({
                       onInspectCompaction={
                         snapshot.capabilities.supports_wal_tree ? onInspectCompaction : undefined
                       }
+                      humanTurnIndex={
+                        snapshot.timeline.truncated
+                          ? null
+                          : (humanUserIndexByItemId.get(row.item.id) ?? null)
+                      }
+                      canRewindMessage={Boolean(
+                        onRewindAndEditMessage &&
+                          snapshot.capabilities.supports_wal_tree &&
+                          snapshot.capabilities.supports_rewind &&
+                          !isBusy &&
+                          humanUserIndexByItemId.has(row.item.id),
+                      )}
+                      canForkMessage={Boolean(
+                        onForkFromMessage &&
+                          snapshot.capabilities.supports_fork &&
+                          !isBusy &&
+                          humanUserIndexByItemId.has(row.item.id) &&
+                          (snapshot.capabilities.supports_wal_tree ||
+                            row.item.id === lastHumanUserItemId),
+                      )}
+                      forkingSession={forkingSession}
+                      onRewindMessage={onRewindAndEditMessage}
+                      onForkMessage={onForkFromMessage}
                     />
                   )}
                 </div>
@@ -1425,6 +1566,24 @@ export function Timeline({
           })()}
         </div>
       </div>
+
+      {quotePopup && onQuoteText && (
+        <button
+          type="button"
+          className="anix-quote-popover"
+          style={{ left: quotePopup.x, top: quotePopup.y }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const formatted = formatQuotedSelection(quotePopup.text);
+            if (formatted) onQuoteText(formatted);
+            window.getSelection()?.removeAllRanges();
+            setQuotePopup(null);
+          }}
+        >
+          <Quote size={12.5} />
+          <span>{t('timeline.quote_selection')}</span>
+        </button>
+      )}
 
       {showJump && (
         <button

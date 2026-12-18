@@ -5,6 +5,7 @@ export type HiveActiveWindow = '1h' | '6h' | '24h' | '7d' | 'all' | 'live';
 export type ChatWidthPreset = 'default' | 'wide' | 'full';
 export type TranscriptMode = 'compact' | 'standard' | 'detailed';
 export type FoldedRepliesMode = 'all' | 'final';
+export type SendKeyMode = 'mod_enter' | 'enter';
 
 export interface DisplayPrefs {
   /** Time window for showing agents on the Hive honeycomb canvas (`24h` default). Busy / pending / unread agents are always shown. */
@@ -43,6 +44,10 @@ export interface DisplayPrefs {
   expandToolsByDefault: boolean;
   /** Record local WebUI reading & attention spans (desktop + mobile/PWA) for Usage -> Attention. */
   trackAttention: boolean;
+  /** Composer submit shortcut (`mod_enter` = ⌘/Ctrl+Enter, `enter` = Enter / Shift+Enter newline). */
+  sendKeyMode: SendKeyMode;
+  /** Trigger browser desktop notifications while the tab is hidden (`document.hidden`). */
+  desktopNotifications: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
@@ -63,6 +68,8 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   expandThinkingByDefault: false,
   expandToolsByDefault: false,
   trackAttention: true,
+  sendKeyMode: 'mod_enter',
+  desktopNotifications: false,
 };
 
 export const COMPACT_MODE_PATCH: Partial<DisplayPrefs> = {
@@ -126,6 +133,7 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
     const validWidths: ChatWidthPreset[] = ['default', 'wide', 'full'];
     const validTranscriptModes: TranscriptMode[] = ['compact', 'standard', 'detailed'];
     const validFoldedReplies: FoldedRepliesMode[] = ['all', 'final'];
+    const validSendKeys: SendKeyMode[] = ['mod_enter', 'enter'];
     const validFontSizes = [13, 14, 15] as const;
     const validCodeSizes = [11, 12, 13] as const;
     const expandThinkingByDefault =
@@ -198,6 +206,13 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
         typeof parsed.trackAttention === 'boolean'
           ? parsed.trackAttention
           : DEFAULT_DISPLAY_PREFS.trackAttention,
+      sendKeyMode: validSendKeys.includes(parsed.sendKeyMode as SendKeyMode)
+        ? (parsed.sendKeyMode as SendKeyMode)
+        : DEFAULT_DISPLAY_PREFS.sendKeyMode,
+      desktopNotifications:
+        typeof parsed.desktopNotifications === 'boolean'
+          ? parsed.desktopNotifications
+          : DEFAULT_DISPLAY_PREFS.desktopNotifications,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;

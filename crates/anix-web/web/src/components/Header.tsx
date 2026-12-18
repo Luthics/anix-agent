@@ -6,7 +6,10 @@ import {
   FileDiff,
   Folder,
   GitBranch,
+  GitFork,
   ListCollapse,
+  Loader2,
+  Mail,
   Menu,
   Network,
   PanelRight,
@@ -38,6 +41,10 @@ interface HeaderProps {
   onToggleInspector: (tab: InspectorTab) => void;
   onFocusWorker: (workerId: string) => void;
   onRenameSession: (title: string) => void;
+  onForkSession?: () => void;
+  forkingSession?: boolean;
+  isActiveUnread?: boolean;
+  onMarkUnread?: () => void;
   unreadNotifications: number;
   onOpenNotifications: () => void;
   onOpenSecurity: () => void;
@@ -59,6 +66,10 @@ export function Header({
   onToggleInspector,
   onFocusWorker,
   onRenameSession,
+  onForkSession,
+  forkingSession = false,
+  isActiveUnread = false,
+  onMarkUnread,
   unreadNotifications,
   onOpenNotifications,
   onOpenSecurity,
@@ -202,6 +213,32 @@ export function Header({
         {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
 
         <div className="anix-header-group" role="group" aria-label="Cluster utilities">
+          {!isHero && snapshot && snapshot.persisted && onMarkUnread && (
+            <button
+              type="button"
+              className={`anix-icon-btn${isActiveUnread ? ' active' : ''}`}
+              onClick={onMarkUnread}
+              disabled={isActiveUnread}
+              title={isActiveUnread ? t('header.already_unread_tip') : t('header.mark_unread_tip')}
+            >
+              <Mail size={15} />
+            </button>
+          )}
+          {!isHero && snapshot && snapshot.capabilities.supports_fork && onForkSession && (
+            <button
+              type="button"
+              className="anix-icon-btn"
+              onClick={onForkSession}
+              disabled={forkingSession}
+              title={t('header.fork_session_tip')}
+            >
+              {forkingSession ? (
+                <Loader2 size={15} className="anix-spin" />
+              ) : (
+                <GitFork size={15} />
+              )}
+            </button>
+          )}
           <button
             type="button"
             className={`anix-icon-btn${isCompactMode ? ' active' : ''}`}

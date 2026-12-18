@@ -60,6 +60,7 @@ import {
   type DisplayPrefs,
   type FoldedRepliesMode,
   type HiveActiveWindow,
+  type SendKeyMode,
   type TranscriptMode,
 } from '../hooks/useDisplayPrefs';
 import type { ThemePref } from '../hooks/useTheme';
@@ -1351,6 +1352,78 @@ export function SettingsModal({
                       type="checkbox"
                       checked={displayPrefs.expandThinkingByDefault}
                       onChange={(e) => onUpdateDisplayPrefs({ expandThinkingByDefault: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">{t('settings.display_send_key')}</span>
+                    <span className="anix-disp-row-desc">
+                      {displayPrefs.sendKeyMode === 'enter'
+                        ? t('settings.display_send_key_enter_desc')
+                        : t('settings.display_send_key_mod_desc')}
+                    </span>
+                  </div>
+                  <div className="anix-disp-seg">
+                    {(
+                      [
+                        ['mod_enter', '⌘ / Ctrl + ↵'],
+                        ['enter', 'Enter'],
+                      ] as const satisfies ReadonlyArray<readonly [SendKeyMode, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`anix-disp-seg-btn${displayPrefs.sendKeyMode === val ? ' active' : ''}`}
+                        onClick={() => onUpdateDisplayPrefs({ sendKeyMode: val })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">
+                      {t('settings.display_desktop_notify')}
+                    </span>
+                    <span className="anix-disp-row-desc">
+                      {t('settings.display_desktop_notify_desc')}
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.desktopNotifications}
+                      onChange={(e) => {
+                        const want = e.target.checked;
+                        if (!want) {
+                          onUpdateDisplayPrefs({ desktopNotifications: false });
+                          return;
+                        }
+                        if (typeof Notification === 'undefined') {
+                          onToast(t('settings.display_desktop_notify_unsupported'), 'error');
+                          return;
+                        }
+                        if (Notification.permission === 'granted') {
+                          onUpdateDisplayPrefs({ desktopNotifications: true });
+                          return;
+                        }
+                        if (Notification.permission === 'denied') {
+                          onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                          return;
+                        }
+                        void Notification.requestPermission().then((perm) => {
+                          if (perm === 'granted') {
+                            onUpdateDisplayPrefs({ desktopNotifications: true });
+                          } else {
+                            onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                          }
+                        });
+                      }}
                     />
                     <span className="anix-toggle-track" />
                   </label>

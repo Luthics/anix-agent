@@ -50,6 +50,7 @@ import {
   writeLegacyDraft,
 } from '../lib/draftSync';
 import { useI18n } from '../lib/i18n';
+import type { SendKeyMode } from '../hooks/useDisplayPrefs';
 import type {
   ApprovalPolicy,
   ContextBreakdownDto,
@@ -74,6 +75,9 @@ interface ComposerProps {
   onOpenHiveView: () => void;
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
+  sendKeyMode?: SendKeyMode;
+  externalInsert?: { id: number; text: string; mode: 'quote' | 'replace' } | null;
+  onConsumeExternalInsert?: () => void;
   sending?: boolean;
   onSyncDraft?: (sessionId: string, text: string, nodeId: string | null) => void;
   onSend: (
@@ -170,6 +174,9 @@ export function Composer({
   onOpenHiveView,
   onOpenNewModal,
   compactMetrics = false,
+  sendKeyMode = 'mod_enter',
+  externalInsert = null,
+  onConsumeExternalInsert,
   sending = false,
   onSyncDraft,
   onSend,
@@ -367,6 +374,54 @@ export function Composer({
       }
     };
   }, []);
+
+  // Prior human prompts in this session for Up/Down history recall.
+  const promptHistory = useMemo(() => {
+    const out: string[] = [];
+    for (const item of snapshot?.timeline.items ?? []) {
+      if (item.kind !== 'user_message') continue;
+      if (item.origin && item.origin.kind !== 'human') continue;
+      const trimmed = item.text.trim();
+      if (!trimmed) continue;
+      if (out[out.length - 1] !== trimmed) {
+        out.push(trimmed);
+      }
+    }
+    return out;
+  }, [snapshot?.timeline.items]);
+  const historyIdxRef = useRef(-1);
+  const historyStashRef = useRef('');
+
+  useEffect(() => {
+    historyIdxRef.current = -1;
+    historyStashRef.current = '';
+  }, [draftKey]);
+
+  // Apply external quote / rewind-edit insertions into composer draft and focus textarea.
+  const lastExternalInsertIdRef = useRef(0);
+  useEffect(() => {
+    if (!externalInsert || externalInsert.id === lastExternalInsertIdRef.current) return;
+    lastExternalInsertIdRef.current = externalInsert.id;
+    historyIdxRef.current = -1;
+    const nextValue =
+      externalInsert.mode === 'replace'
+        ? externalInsert.text
+        : textRef.current.trim().length > 0
+          ? `${textRef.current.trimEnd()}\n\n${externalInsert.text}`
+          : externalInsert.text;
+    updateComposerText(nextValue, true);
+    setCursor(nextValue.length);
+    setPaletteDismissed(true);
+    onConsumeExternalInsert?.();
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      }
+    });
+  }, [externalInsert, onConsumeExternalInsert]);
 
   const isBusy = Boolean(focusedWorker?.busy);
   const workerTotalTurns = focusedWorker?.total_turns ?? 0;
@@ -1529,11 +1584,14 @@ export function Composer({
               ? `Initializing ${acpProfile} ACP bridge — type to queue your first prompt…`
               : isBusy
                 ? supportsNativeSteer
-                  ? 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
+                  ? sendKeyMode === 'enter'
+                    ? 'Type to queue next message… (Enter queues · ⌥M sends now)'
+                    : 'Type to queue next message… (⌘/Ctrl+Enter queues · ⌥M sends now)'
                   : 'Type to queue next message for after this turn…'
                 : 'Ask anything, type / for commands or @ for files…'
           }
           onChange={(e) => {
+            historyIdxRef.current = -1;
             updateComposerText(e.target.value);
             setCursor(e.target.selectionStart ?? e.target.value.length);
             setPaletteDismissed(false);
@@ -1600,7 +1658,78 @@ export function Composer({
               }
             }
 
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            // Recall prior human prompts with Up/Down when input is empty or actively browsing history.
+            if (
+              e.key === 'ArrowUp' &&
+              !e.shiftKey &&
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.altKey &&
+              promptHistory.length > 0
+            ) {
+              const el = e.currentTarget;
+              const atFirstLine =
+                el.selectionStart === el.selectionEnd &&
+                !el.value.slice(0, el.selectionStart).includes('\n');
+              if (atFirstLine && (el.value.length === 0 || historyIdxRef.current >= 0)) {
+                e.preventDefault();
+                if (historyIdxRef.current === -1) {
+                  historyStashRef.current = textRef.current;
+                  historyIdxRef.current = promptHistory.length - 1;
+                } else if (historyIdxRef.current > 0) {
+                  historyIdxRef.current -= 1;
+                }
+                const recalled = promptHistory[historyIdxRef.current] ?? '';
+                updateComposerText(recalled);
+                setCursor(recalled.length);
+                setPaletteDismissed(true);
+                requestAnimationFrame(() => {
+                  const box = textareaRef.current;
+                  if (box) box.setSelectionRange(recalled.length, recalled.length);
+                });
+                return;
+              }
+            }
+
+            if (
+              e.key === 'ArrowDown' &&
+              !e.shiftKey &&
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.altKey &&
+              historyIdxRef.current >= 0
+            ) {
+              const el = e.currentTarget;
+              const atLastLine =
+                el.selectionStart === el.selectionEnd &&
+                !el.value.slice(el.selectionEnd).includes('\n');
+              if (atLastLine) {
+                e.preventDefault();
+                let nextVal: string;
+                if (historyIdxRef.current < promptHistory.length - 1) {
+                  historyIdxRef.current += 1;
+                  nextVal = promptHistory[historyIdxRef.current] ?? '';
+                } else {
+                  historyIdxRef.current = -1;
+                  nextVal = historyStashRef.current;
+                }
+                updateComposerText(nextVal);
+                setCursor(nextVal.length);
+                setPaletteDismissed(true);
+                requestAnimationFrame(() => {
+                  const box = textareaRef.current;
+                  if (box) box.setSelectionRange(nextVal.length, nextVal.length);
+                });
+                return;
+              }
+            }
+
+            if (
+              e.key === 'Enter' &&
+              (e.ctrlKey ||
+                e.metaKey ||
+                (sendKeyMode === 'enter' && !e.shiftKey && !e.altKey))
+            ) {
               e.preventDefault();
               void handleSend();
             }
@@ -2049,9 +2178,15 @@ export function Composer({
                   ? 'Sending message…'
                   : isBusy
                     ? supportsNativeSteer
-                      ? 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
-                      : 'Queue next message for after this turn (Ctrl/⌘+Enter)'
-                    : 'Send message (Ctrl/⌘+Enter)'
+                      ? sendKeyMode === 'enter'
+                        ? 'Queue next message (Enter · ⌥M to send immediately)'
+                        : 'Queue next message (Ctrl/⌘+Enter · ⌥M to send immediately)'
+                      : sendKeyMode === 'enter'
+                        ? 'Queue next message for after this turn (Enter)'
+                        : 'Queue next message for after this turn (Ctrl/⌘+Enter)'
+                    : sendKeyMode === 'enter'
+                      ? 'Send message (Enter · Shift+Enter for newline)'
+                      : 'Send message (Ctrl/⌘+Enter)'
               }
             >
               {sending ? (

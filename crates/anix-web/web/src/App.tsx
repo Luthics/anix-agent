@@ -24,6 +24,8 @@ import {
   deleteSession,
   detachSession,
   fetchHiveNotifications,
+  fetchWalTree,
+  markSessionUnread,
   testNodeProviders,
   type NotificationRecordDto,
 } from './api';
@@ -32,6 +34,11 @@ import { useClusterSessions } from './hooks/useClusterSessions';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import { copyTextToClipboard } from './lib/clipboard';
 import { cleanSessionTitle } from './lib/format';
+import {
+  detectDesktopNotificationTriggers,
+  resolveWalTurnTarget,
+  type SessionNotifyPrevState,
+} from './lib/messageActions';
 import {
   COMPACT_MODE_PATCH,
   isCompactModeEnabled,
@@ -128,6 +135,15 @@ export function App() {
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [refreshingModels, setRefreshingModels] = useState(false);
+  const [forkingSession, setForkingSession] = useState(false);
+  const [composerExternalInsert, setComposerExternalInsert] = useState<{
+    id: number;
+    text: string;
+    mode: 'quote' | 'replace';
+  } | null>(null);
+  const composerInsertSeqRef = useRef(0);
+  const manuallyUnreadKeysRef = useRef<Set<string>>(new Set());
+  const notifyPrevStateRef = useRef<Map<string, SessionNotifyPrevState>>(new Map());
 
   const {
     host,
@@ -151,6 +167,8 @@ export function App() {
     cancelQueued,
     selectSession,
     markRead,
+    markUnread,
+    forkActiveSession,
     loadEarlierHistory,
     hydrateTimelineItem,
     createNewSession,
@@ -244,6 +262,102 @@ export function App() {
     [refreshAgents, pushToast],
   );
 
+  const handleMarkUnreadClusterSession = useCallback(
+    (hostNodeId: string | null, sessionId: string) => {
+      const key = `${hostNodeId ?? '__local__'}:${sessionId}`;
+      manuallyUnreadKeysRef.current.add(key);
+      if (hostNodeId === activeNodeId) {
+        void markUnread(sessionId).then((ok) => {
+          if (ok) pushToast('Marked session as unread', 'info');
+        });
+      } else {
+        void markSessionUnread(sessionId, hostNodeId)
+          .then(() => {
+            void refreshAgents();
+            pushToast('Marked session as unread', 'info');
+          })
+          .catch((e: Error) => pushToast(e.message, 'error'));
+      }
+    },
+    [activeNodeId, markUnread, refreshAgents, pushToast],
+  );
+
+  const triggerComposerInsert = useCallback((text: string, mode: 'quote' | 'replace') => {
+    composerInsertSeqRef.current += 1;
+    setComposerExternalInsert({ id: composerInsertSeqRef.current, text, mode });
+  }, []);
+
+  const handleForkSession = useCallback(
+    async (opts: { leaf_id?: number; title?: string } = {}) => {
+      if (!snapshot || forkingSession) return;
+      setForkingSession(true);
+      try {
+        const forked = await forkActiveSession(snapshot.session_id, opts);
+        pushToast(`Forked into ${cleanSessionTitle(forked.title)}`, 'success');
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : 'Failed to fork session', 'error');
+      } finally {
+        setForkingSession(false);
+      }
+    },
+    [snapshot, forkingSession, forkActiveSession, pushToast],
+  );
+
+  const handleForkFromMessage = useCallback(
+    async (humanIndex: number | null, messageText: string) => {
+      if (!snapshot || forkingSession) return;
+      if (!snapshot.capabilities.supports_wal_tree) {
+        // ACP `session/fork` forks the active conversation tip cleanly via the backend.
+        await handleForkSession();
+        return;
+      }
+      try {
+        const tree = await fetchWalTree(snapshot.session_id, undefined, activeNodeId);
+        const resolved = resolveWalTurnTarget(tree.nodes, humanIndex ?? -1, messageText);
+        if (!resolved) {
+          await handleForkSession();
+          return;
+        }
+        await handleForkSession({ leaf_id: resolved.forkLeafId });
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : 'Failed to resolve branch point', 'error');
+      }
+    },
+    [snapshot, forkingSession, activeNodeId, handleForkSession, pushToast],
+  );
+
+  const handleRewindAndEditMessage = useCallback(
+    async (humanIndex: number | null, messageText: string) => {
+      if (!snapshot || !snapshot.capabilities.supports_wal_tree) return;
+      try {
+        const tree = await fetchWalTree(snapshot.session_id, undefined, activeNodeId);
+        const resolved = resolveWalTurnTarget(tree.nodes, humanIndex ?? -1, messageText);
+        if (!resolved) {
+          pushToast('Could not locate WAL node for this message', 'error');
+          return;
+        }
+        if (resolved.rewindLeafId === null) {
+          pushToast(
+            'First turn has no earlier leaf to rewind to — copied prompt to input instead',
+            'info',
+          );
+          triggerComposerInsert(messageText, 'replace');
+          return;
+        }
+        sendCommand({
+          type: 'rewind_leaf',
+          session_id: snapshot.session_id,
+          leaf_id: resolved.rewindLeafId,
+        });
+        triggerComposerInsert(messageText, 'replace');
+        pushToast(`Rewound to leaf #${resolved.rewindLeafId} — edit and resend`, 'info');
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : 'Failed to rewind session', 'error');
+      }
+    },
+    [snapshot, activeNodeId, sendCommand, triggerComposerInsert, pushToast],
+  );
+
   const refreshNotifications = useCallback(async () => {
     if (authRequired) return;
     try {
@@ -291,8 +405,14 @@ export function App() {
     const activeSid = snapshot.session_id;
     const activeItem = sessions.find((s) => s.id === activeSid);
     if (!activeItem?.has_unread) return;
+    if (manuallyUnreadKeysRef.current.has(`${activeNodeId ?? '__local__'}:${activeSid}`)) {
+      return;
+    }
     const syncReadIfVisible = () => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        !manuallyUnreadKeysRef.current.has(`${activeNodeId ?? '__local__'}:${activeSid}`)
+      ) {
         markRead(activeSid);
       }
     };
@@ -303,7 +423,15 @@ export function App() {
       document.removeEventListener('visibilitychange', syncReadIfVisible);
       window.removeEventListener('focus', syncReadIfVisible);
     };
-  }, [authRequired, activeView, activeLightNodeId, snapshot?.session_id, sessions, markRead]);
+  }, [
+    authRequired,
+    activeView,
+    activeLightNodeId,
+    activeNodeId,
+    snapshot?.session_id,
+    sessions,
+    markRead,
+  ]);
 
   // Track real human attention (reading, composing, reviewing approvals, browsing) on both
   // desktop browsers and mobile Safari / Chrome / PWA.
@@ -567,6 +695,7 @@ export function App() {
 
   const handleOpenAgentSession = useCallback(
     (hostNodeId: string | null, sessionId: string) => {
+      manuallyUnreadKeysRef.current.delete(`${hostNodeId ?? '__local__'}:${sessionId}`);
       setActiveLightNodeId(null);
       if (hostNodeId === activeNodeId) {
         selectSession(sessionId);
@@ -706,9 +835,10 @@ export function App() {
       delivery: 'queue' | 'steer' = 'queue',
     ): Promise<boolean> => {
       if (!snapshot) return false;
+      manuallyUnreadKeysRef.current.delete(`${activeNodeId ?? '__local__'}:${snapshot.session_id}`);
       return sendPrompt(snapshot.session_id, snapshot.focused_worker, text, mediaIds, delivery);
     },
-    [sendPrompt, snapshot],
+    [activeNodeId, sendPrompt, snapshot],
   );
 
   const handleSteerQueued = useCallback(
@@ -1032,6 +1162,52 @@ export function App() {
     }
   }, [displayPrefs.showDevControls, inspectorTab]);
 
+  // Browser desktop notifications on rising-edge approvals, questions, and completed replies
+  // strictly when the tab is hidden (`document.hidden`) and the user opted in.
+  useEffect(() => {
+    const { triggers, nextMap } = detectDesktopNotificationTriggers(
+      notifyPrevStateRef.current,
+      allClusterSessions,
+    );
+    notifyPrevStateRef.current = nextMap;
+
+    if (
+      triggers.length === 0 ||
+      !displayPrefs.desktopNotifications ||
+      typeof Notification === 'undefined' ||
+      Notification.permission !== 'granted' ||
+      !document.hidden
+    ) {
+      return;
+    }
+
+    for (const trig of triggers) {
+      const { entry, kind } = trig;
+      const titleName = cleanSessionTitle(entry.session.title);
+      const nodeSuffix = entry.isLocal ? '' : ` · ${entry.nodeId}`;
+      const title =
+        kind === 'approval'
+          ? `Approval needed · ${titleName}${nodeSuffix}`
+          : kind === 'elicitation'
+            ? `Input needed · ${titleName}${nodeSuffix}`
+            : `Reply ready · ${titleName}${nodeSuffix}`;
+      const body =
+        kind === 'approval' || kind === 'elicitation'
+          ? entry.session.active_activity || entry.session.cwd
+          : entry.session.last_preview || entry.session.cwd;
+      try {
+        const n = new Notification(title, { body, tag: `anix-${trig.key}-${kind}` });
+        n.onclick = () => {
+          window.focus();
+          handleOpenAgentSession(entry.hostNodeId, entry.session.id);
+          n.close();
+        };
+      } catch {
+        // Ignore browser notification construction errors on restricted mobile contexts.
+      }
+    }
+  }, [allClusterSessions, displayPrefs.desktopNotifications, handleOpenAgentSession]);
+
   const composerElement = (variant: 'hero' | 'docked') => (
     <Composer
       variant={variant}
@@ -1059,6 +1235,9 @@ export function App() {
         setNewModalOpen(true);
       }}
       compactMetrics={displayPrefs.compactMetrics}
+      sendKeyMode={displayPrefs.sendKeyMode}
+      externalInsert={composerExternalInsert}
+      onConsumeExternalInsert={() => setComposerExternalInsert(null)}
       sending={sendingPrompt}
       onSyncDraft={syncSessionDraft}
       onSend={handleSend}
@@ -1147,6 +1326,7 @@ export function App() {
         }}
         onDeleteClusterSession={handleDeleteClusterSession}
         onDetachClusterSession={handleDetachClusterSession}
+        onMarkUnreadClusterSession={handleMarkUnreadClusterSession}
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
@@ -1305,6 +1485,13 @@ export function App() {
                   session_id: snapshot.session_id,
                   title,
                 });
+              }}
+              onForkSession={() => void handleForkSession()}
+              forkingSession={forkingSession}
+              isActiveUnread={Boolean(activeSessionMeta?.has_unread)}
+              onMarkUnread={() => {
+                if (!snapshot) return;
+                handleMarkUnreadClusterSession(activeNodeId, snapshot.session_id);
               }}
               unreadNotifications={unreadNotifications}
               onOpenNotifications={() => {
@@ -1482,9 +1669,15 @@ export function App() {
                   expandThinkingByDefault={displayPrefs.expandThinkingByDefault}
                   expandToolsByDefault={displayPrefs.expandToolsByDefault}
                   loadingEarlier={loadingEarlier}
+                  forkingSession={forkingSession}
                   onInspectCompaction={() => setInspectorTab('tree')}
                   onLoadEarlier={loadEarlierHistory}
                   onHydrateItem={hydrateTimelineItem}
+                  onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
+                  onForkFromMessage={(idx, text) => void handleForkFromMessage(idx, text)}
+                  onRewindAndEditMessage={(idx, text) =>
+                    void handleRewindAndEditMessage(idx, text)
+                  }
                 />
                 <ApprovalBanner
                   approvals={snapshot.pending_approvals}

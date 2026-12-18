@@ -8,7 +8,9 @@ import {
   fetchSessionHistory,
   fetchSessions,
   fetchTimelineItem,
+  forkSession as apiForkSession,
   markSessionRead,
+  markSessionUnread,
   cancelSessionQueued,
   sendSessionPrompt,
   steerSessionQueued,
@@ -356,6 +358,29 @@ export function useWorkbench(
     [activeNodeId],
   );
 
+  const markUnread = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      if (!sessionId) return false;
+      const cacheKey = activeNodeId ?? '__local__';
+      setSessions((prev) => {
+        const next = prev.map((s) =>
+          s.id === sessionId ? { ...s, has_unread: true } : s,
+        );
+        sessionsCacheRef.current.set(cacheKey, next);
+        return next;
+      });
+      try {
+        await markSessionUnread(sessionId, activeNodeId);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to mark session unread';
+        pushToast(msg, 'error');
+        return false;
+      }
+    },
+    [activeNodeId, pushToast],
+  );
+
   const retryNode = useCallback(() => {
     setNodeError(null);
     setRetryEpoch((n) => n + 1);
@@ -470,6 +495,42 @@ export function useWorkbench(
       void runRefreshSessions(false);
     }, delay);
   }, [runRefreshSessions]);
+
+  const forkActiveSession = useCallback(
+    async (
+      sessionId: string,
+      opts: { leaf_id?: number; title?: string } = {},
+    ): Promise<SessionSnapshot> => {
+      const epoch = nodeEpochRef.current;
+      const targetNode = activeNodeIdRef.current;
+      const forked = await apiForkSession(sessionId, opts, targetNode);
+      if (nodeEpochRef.current !== epoch) return forked;
+      activeSessionIdRef.current = forked.session_id;
+      snapshotSessionIdRef.current = forked.session_id;
+      hasSnapshotRef.current = true;
+      lastSeqRef.current = 0;
+      pendingPatchesRef.current.clear();
+      setSwitchingSessionId(null);
+      setSnapshot(forked);
+      setSnapshotNodeId(targetNode);
+      putSnapshotCache(targetNode, forked, 0);
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe',
+            session_id: forked.session_id,
+            limit_turns: DEFAULT_TURN_WINDOW,
+            limit_items: DEFAULT_ITEM_CAP,
+            slim: true,
+          }),
+        );
+      }
+      scheduleRefreshSessions();
+      return forked;
+    },
+    [putSnapshotCache, scheduleRefreshSessions],
+  );
 
   const flushPendingPatches = useCallback(() => {
     rafRef.current = null;
@@ -1476,6 +1537,8 @@ export function useWorkbench(
     cancelQueued,
     selectSession,
     markRead,
+    markUnread,
+    forkActiveSession,
     loadEarlierHistory,
     hydrateTimelineItem,
     createNewSession,

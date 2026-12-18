@@ -1440,6 +1440,29 @@ a:hover {
   color: var(--dsw-alias-label-tertiary);
 }
 
+.anix-quote-popover {
+  position: fixed;
+  z-index: 60;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+  transition: transform 80ms ease, background-color 120ms ease;
+}
+
+.anix-quote-popover:hover {
+  background: var(--dsw-alias-bg-layer-3);
+}
+
 .anix-msg-action-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);

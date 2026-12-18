@@ -354,6 +354,34 @@ export function markSessionRead(
   );
 }
 
+export function markSessionUnread(
+  sessionId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; changed: boolean }> {
+  return requestJson<{ ok: boolean; changed: boolean }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/unread`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export function forkSession(
+  sessionId: string,
+  payload: { leaf_id?: number; title?: string } = {},
+  nodeId: string | null = activeApiNodeId,
+): Promise<SessionSnapshot> {
+  return requestJson<SessionSnapshot>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/fork`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 50_000,
+    },
+  );
+}
+
 export function deleteSession(
   sessionId: string,
   nodeId: string | null = activeApiNodeId,

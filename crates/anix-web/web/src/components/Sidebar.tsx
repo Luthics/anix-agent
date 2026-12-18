@@ -10,6 +10,7 @@ import {
   Layers,
   ListFilter,
   Loader2,
+  Mail,
   MessageSquare,
   Monitor,
   Moon,
@@ -86,6 +87,7 @@ interface SidebarProps {
   onOpenNewModal: (cwd?: string, hostNodeId?: string | null) => void;
   onDeleteClusterSession: (hostNodeId: string | null, sessionId: string) => void;
   onDetachClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
+  onMarkUnreadClusterSession?: (hostNodeId: string | null, sessionId: string) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
@@ -193,6 +195,7 @@ export function Sidebar({
   onOpenNewModal,
   onDeleteClusterSession,
   onDetachClusterSession,
+  onMarkUnreadClusterSession,
   onToast,
   themePref,
   onChangeTheme,
@@ -663,8 +666,24 @@ export function Sidebar({
             <span className="anix-session-time">{fmtRelativeTime(s.updated_at)}</span>
           )}
 
-          {(!isChild || !isSelected || (hasParentBinding && Boolean(onDetachClusterSession))) && (
+          {(!isChild ||
+            !isSelected ||
+            (hasParentBinding && Boolean(onDetachClusterSession)) ||
+            (!isUnread && Boolean(onMarkUnreadClusterSession))) && (
             <span className="anix-session-actions">
+              {!isUnread && onMarkUnreadClusterSession && (
+                <button
+                  type="button"
+                  className="anix-row-action-btn"
+                  title={t('sidebar.mark_unread')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMarkUnreadClusterSession(entry.hostNodeId, s.id);
+                  }}
+                >
+                  <Mail size={12.5} />
+                </button>
+              )}
               {hasParentBinding && onDetachClusterSession && (
                 <button
                   type="button"
