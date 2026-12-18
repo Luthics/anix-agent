@@ -2539,6 +2539,9 @@ mod tests {
             node_id: Some("worker-1".into()),
             session_id: Some("s-caller".into()),
             hop: 1,
+            intent: None,
+            message_id: None,
+            in_reply_to: None,
         };
         tl.push_user_message_with_origin(
             "main",

@@ -32,12 +32,12 @@ pub use paths::{
     xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
 };
 pub use protocol::{
-    ActiveSubagentSnapshot, ActiveToolSnapshot, ClientCommand, ContextBreakdownDto,
-    CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse, ExternalSessionDto,
-    HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery, PromptOrigin,
-    QueuedPromptSnapshot, RemoteChildRef, ServerEvent, SessionListItem, SessionSnapshot,
-    SubagentEvent, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse, WorkerSnapshot,
-    extract_framed_prompt, format_model_prompt, is_active_delegate_activity,
+    ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent, ClientCommand,
+    ContextBreakdownDto, CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse,
+    ExternalSessionDto, HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery,
+    PromptOrigin, QueuedPromptSnapshot, RemoteChildRef, ServerEvent, SessionListItem,
+    SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
+    WorkerSnapshot, extract_framed_prompt, format_model_prompt, is_active_delegate_activity,
     is_active_mcp_tool_activity, is_delegated_session_item, resolve_active_mcp_caller_session_id,
     resolve_delegated_parent_session_id,
 };

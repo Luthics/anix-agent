@@ -189,6 +189,12 @@ pub(super) struct SendSessionMessageRequest {
     /// Delivery mode when the worker is currently busy (`queue` default, `steer` for immediate native steer).
     #[serde(default)]
     delivery: workbench_proto::PromptDelivery,
+    /// Optional peer collaboration intent (`request` | `notice` | `reply`).
+    #[serde(default)]
+    intent: Option<workbench_proto::AgentMessageIntent>,
+    /// Optional original peer `message_id` when sending `intent = "reply"`.
+    #[serde(default)]
+    in_reply_to: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -487,21 +493,9 @@ pub(super) async fn api_send_session_message(
             .into_response();
     }
 
-    let prompt_origin =
-        resolve_send_prompt_origin(&state, &headers, req.from_session.as_deref(), req.hop);
-    let next_hop = match &prompt_origin {
-        workbench_proto::PromptOrigin::Agent { hop, .. } => *hop,
-        _ => 0,
-    };
-    let clean_text = text.to_owned();
-
-    let engine = state.engine.clone();
     let target_sid = id.clone();
     let worker_id_probe = req.worker_id.clone();
-    let requested_delivery = req.delivery;
-    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 120));
-    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
-    let (target_was_busy, pre_supports_native_steer, initial_turns) = {
+    let pre = {
         let eng = state.engine.clone();
         let sid_q = target_sid.clone();
         let wid_q = worker_id_probe.clone();
@@ -509,9 +503,151 @@ pub(super) async fn api_send_session_message(
             .await
             .ok()
             .flatten()
-            .map(|(busy, steer, _queued, turns)| (busy, steer, turns))
-            .unwrap_or((false, false, 0))
+            .unwrap_or_default()
     };
+
+    let clean_in_reply_to = req
+        .in_reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_intent = match req.intent {
+        Some(i) => Some(i),
+        None if clean_in_reply_to.is_some() => Some(workbench_proto::AgentMessageIntent::Reply),
+        None => None,
+    };
+    let effective_intent = if pre.is_delegated && requested_intent.is_some() {
+        // Delegated subagents run with `--no-mcp` and report via parent-owned wakeups; never
+        // attach peer `anix.send` reply instructions to messages entering a delegated child.
+        Some(workbench_proto::AgentMessageIntent::DelegatedTask)
+    } else {
+        requested_intent
+    };
+    let is_peer_protocol = matches!(
+        effective_intent,
+        Some(
+            workbench_proto::AgentMessageIntent::Request
+                | workbench_proto::AgentMessageIntent::Notice
+                | workbench_proto::AgentMessageIntent::Reply
+        )
+    );
+    let issued_message_id = is_peer_protocol.then(|| {
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        format!("pm_{}", &raw[..12])
+    });
+
+    let prompt_origin = resolve_send_prompt_origin(
+        &state,
+        &headers,
+        req.from_session.as_deref(),
+        req.hop,
+        effective_intent,
+        issued_message_id.clone(),
+        clean_in_reply_to.clone(),
+    );
+
+    if let workbench_proto::PromptOrigin::Agent {
+        ref node_id,
+        ref session_id,
+        intent,
+        ..
+    } = prompt_origin
+    {
+        let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
+        let is_same_node = node_id.as_deref().is_none_or(|n| {
+            n.is_empty() || n.eq_ignore_ascii_case("local") || local_node == Some(n)
+        });
+        if is_same_node && session_id.as_deref() == Some(target_sid.as_str()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "cannot send an agent message to the same session"
+                })),
+            )
+                .into_response();
+        }
+        if !pre.is_delegated
+            && intent == Some(workbench_proto::AgentMessageIntent::Request)
+            && session_id.is_none()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "cannot send `intent=request` without an identifiable sender session (pass `intent=notice` for one-way notifications)"
+                })),
+            )
+                .into_response();
+        }
+        let sender_key = match (node_id.as_deref(), session_id.as_deref()) {
+            (Some(n), Some(s)) => format!("{n}:{s}"),
+            (Some(n), None) => format!("{n}:*"),
+            (None, Some(s)) => format!("local:{s}"),
+            (None, None) => "local:*".to_owned(),
+        };
+        let guard_outcome = state
+            .peer_guard
+            .lock()
+            .map(|mut g| {
+                g.check_and_record(
+                    &sender_key,
+                    &target_sid,
+                    intent,
+                    clean_in_reply_to.as_deref(),
+                    text,
+                    Instant::now(),
+                )
+            })
+            .unwrap_or(PeerGuardOutcome::Allow);
+        match guard_outcome {
+            PeerGuardOutcome::Allow => {}
+            PeerGuardOutcome::DuplicateReply => {
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "id": target_sid,
+                    "session_id": target_sid,
+                    "mode": "prompt",
+                    "status": "duplicate_reply",
+                    "duplicate_reply": true,
+                    "in_reply_to": clean_in_reply_to,
+                }))
+                .into_response();
+            }
+            PeerGuardOutcome::RateLimited(err) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let next_hop = match &prompt_origin {
+        workbench_proto::PromptOrigin::Agent { hop, .. } => *hop,
+        _ => 0,
+    };
+    let clean_text = text.to_owned();
+
+    let engine = state.engine.clone();
+    let requested_delivery = req.delivery;
+    let wait_s = req.wait_s.filter(|&s| s > 0).map(|s| s.clamp(1, 120));
+    let mut rx = wait_s.map(|_| state.engine.subscribe_events());
+    let target_was_busy = pre.is_busy;
+    let pre_supports_native_steer = pre.supports_native_steer;
+    let initial_turns = pre.turns;
+    let caller_is_parent = is_true_parent_owner(
+        &state,
+        &headers,
+        req.from_session.as_deref(),
+        pre.parent_node.as_deref(),
+        pre.parent_session_id.as_deref(),
+    );
     let submission = workbench_host::PromptSubmission {
         session_id: id,
         worker_id: req.worker_id,
@@ -526,7 +662,8 @@ pub(super) async fn api_send_session_message(
     {
         Ok(Ok(_)) => {
             if let (Some(secs), Some(ref mut event_rx)) = (wait_s, rx.as_mut()) {
-                let _waiter = WaiterGuard::enter(&state.active_waiters, &target_sid);
+                let _waiter = caller_is_parent
+                    .then(|| WaiterGuard::enter(&state.active_waiters, &target_sid));
                 match wait_for_session_turn_end(
                     &state.engine,
                     &target_sid,
@@ -538,11 +675,14 @@ pub(super) async fn api_send_session_message(
                 .await
                 {
                     Ok(mut snap) => {
-                        record_delivered_completion_wakeup(
-                            &state.delivered_wakeup_keys,
-                            &target_sid,
-                            &snap,
-                        );
+                        if caller_is_parent {
+                            record_delivered_completion_wakeup(
+                                &state.delivered_wakeup_keys,
+                                &target_sid,
+                                &snap,
+                            );
+                        }
+                        strip_stale_summary_if_not_fresh(&mut snap, &pre);
                         let remaining_queued = snap
                             .get("queued_count")
                             .and_then(serde_json::Value::as_u64)
@@ -562,6 +702,12 @@ pub(super) async fn api_send_session_message(
                             obj.insert("ok".to_owned(), serde_json::json!(true));
                             obj.insert("mode".to_owned(), serde_json::json!("prompt"));
                             obj.insert("hop".to_owned(), serde_json::json!(next_hop));
+                            if let Some(ref mid) = issued_message_id {
+                                obj.insert("message_id".to_owned(), serde_json::json!(mid));
+                            }
+                            if let Some(it) = effective_intent {
+                                obj.insert("intent".to_owned(), serde_json::json!(it.as_str()));
+                            }
                             report.apply_to_json(obj);
                         }
                         return Json(snap).into_response();
@@ -585,7 +731,7 @@ pub(super) async fn api_send_session_message(
                 .await
                 .ok()
                 .flatten()
-                .map(|(_busy, steer, queued, _turns)| (steer, queued))
+                .map(|p| (p.supports_native_steer, p.queued_count))
                 .unwrap_or((pre_supports_native_steer, usize::from(target_was_busy)))
             };
             let report = build_send_delivery_report(
@@ -597,9 +743,17 @@ pub(super) async fn api_send_session_message(
             );
             let mut resp = serde_json::Map::new();
             resp.insert("ok".to_owned(), serde_json::json!(true));
-            resp.insert("mode".to_owned(), serde_json::json!("prompt"));
+            resp.insert("id".to_owned(), serde_json::json!(target_sid));
             resp.insert("session_id".to_owned(), serde_json::json!(target_sid));
+            resp.insert("status".to_owned(), serde_json::json!("accepted"));
+            resp.insert("mode".to_owned(), serde_json::json!("prompt"));
             resp.insert("hop".to_owned(), serde_json::json!(next_hop));
+            if let Some(ref mid) = issued_message_id {
+                resp.insert("message_id".to_owned(), serde_json::json!(mid));
+            }
+            if let Some(it) = effective_intent {
+                resp.insert("intent".to_owned(), serde_json::json!(it.as_str()));
+            }
             report.apply_to_json(&mut resp);
             Json(serde_json::Value::Object(resp)).into_response()
         }
@@ -716,6 +870,43 @@ pub(super) struct DelegateSessionApiRequest {
 pub(super) struct WaitSessionApiRequest {
     #[serde(default)]
     timeout_s: Option<u64>,
+    #[serde(default)]
+    from_session: Option<String>,
+}
+
+/// Remove stale `summary` / `summary_id` from a synchronous `send` response whenever the target
+/// is still running, waiting on approval, or did not produce a newer assistant reply than before
+/// our prompt was submitted.
+pub(super) fn strip_stale_summary_if_not_fresh(
+    snap: &mut serde_json::Value,
+    pre: &workbench_host::SessionDeliveryProbe,
+) {
+    let status = snap
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("running");
+    let has_apr = snap
+        .get("has_pending_approval")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let new_reply_seq = snap
+        .get("reply_seq")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let new_completion_seq = snap
+        .get("completion_seq")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let new_summary_id = snap.get("summary_id").and_then(serde_json::Value::as_str);
+    let produced_fresh_reply = status != "running"
+        && !has_apr
+        && (new_reply_seq > pre.reply_seq
+            || new_completion_seq > pre.completion_seq
+            || (new_summary_id.is_some() && new_summary_id != pre.last_summary_id.as_deref()));
+    if !produced_fresh_reply && let Some(obj) = snap.as_object_mut() {
+        obj.remove("summary");
+        obj.remove("summary_id");
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1007,7 +1198,7 @@ pub(super) async fn api_delegate_session(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "`profile` is required (e.g. `codex`, `agy`, `claude`, `gemini`, or `anix`)"
+                "error": "`profile` is required (e.g. `codex`, `agy`, `claude`, `dsh`, or `anix`)"
             })),
         )
             .into_response();
@@ -1201,6 +1392,9 @@ pub(super) async fn api_delegate_session(
         node_id: parent_node.clone(),
         session_id: parent_sid.clone(),
         hop: 1,
+        intent: Some(workbench_proto::AgentMessageIntent::DelegatedTask),
+        message_id: None,
+        in_reply_to: None,
     };
     let send_res = tokio::task::spawn_blocking(move || {
         eng_send.submit_prompt(
@@ -1320,8 +1514,24 @@ pub(super) async fn api_session_wait(
         serde_json::from_slice(&body).unwrap_or_default()
     };
     let timeout_s = req.timeout_s.unwrap_or(45).clamp(1, 120);
+    let pre = {
+        let eng = state.engine.clone();
+        let sid_q = id.clone();
+        tokio::task::spawn_blocking(move || eng.session_delivery_state(&sid_q, None))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    let caller_is_parent = is_true_parent_owner(
+        &state,
+        &headers,
+        req.from_session.as_deref(),
+        pre.parent_node.as_deref(),
+        pre.parent_session_id.as_deref(),
+    );
     let mut rx = state.engine.subscribe_events();
-    let _waiter = WaiterGuard::enter(&state.active_waiters, &id);
+    let _waiter = caller_is_parent.then(|| WaiterGuard::enter(&state.active_waiters, &id));
     match wait_for_session_turn_end(
         &state.engine,
         &id,
@@ -1333,7 +1543,15 @@ pub(super) async fn api_session_wait(
     .await
     {
         Ok(mut snap) => {
-            record_delivered_completion_wakeup(&state.delivered_wakeup_keys, &id, &snap);
+            if caller_is_parent {
+                record_delivered_completion_wakeup(&state.delivered_wakeup_keys, &id, &snap);
+            }
+            if snap.get("status").and_then(serde_json::Value::as_str) == Some("running")
+                && let Some(obj) = snap.as_object_mut()
+            {
+                obj.remove("summary");
+                obj.remove("summary_id");
+            }
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("ok".to_owned(), serde_json::json!(true));
             }

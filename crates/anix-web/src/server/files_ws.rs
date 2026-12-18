@@ -442,6 +442,9 @@ pub(super) async fn ws_handler(
             node_id: is_remote.then_some(verified_caller),
             session_id: None,
             hop: 1,
+            intent: None,
+            message_id: None,
+            in_reply_to: None,
         }
     };
     let limit_turns = params

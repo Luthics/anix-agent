@@ -114,6 +114,7 @@ impl IsolatedHarness {
             shutdown_notify: None,
             active_waiters: Arc::new(StdMutex::new(HashMap::new())),
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(anix_web::server::PeerMessageGuard::default())),
         }
     }
 }

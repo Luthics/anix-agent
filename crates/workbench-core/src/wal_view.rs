@@ -1641,6 +1641,9 @@ mod tests {
             node_id: Some("worker-1".into()),
             session_id: Some("s-caller".into()),
             hop: 1,
+            intent: None,
+            message_id: None,
+            in_reply_to: None,
         };
         let batch = format!(
             "<input source=\"1.msg\" from=\"user\">\nhuman msg\n</input>\n\n<input source=\"2.msg\" from=\"{}\">\n{}\n</input>",

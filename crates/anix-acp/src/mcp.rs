@@ -152,7 +152,12 @@ fn decorate_remote_snapshot(val: &mut Value, node: Option<&str>) {
         return;
     };
     if let Some(obj) = val.as_object_mut() {
-        if let Some(sid) = obj.get("id").and_then(Value::as_str).map(str::to_owned)
+        let bare_sid = obj
+            .get("id")
+            .or_else(|| obj.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(sid) = bare_sid
             && !sid.contains(':')
         {
             obj.insert("id".to_owned(), json!(format!("{n}:{sid}")));
@@ -348,9 +353,39 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             let wait_s = args
                 .get("wait_s")
                 .and_then(Value::as_u64)
-                .unwrap_or(45)
-                .clamp(1, 120);
-            let steer = args.get("steer").and_then(Value::as_bool).unwrap_or(true);
+                .unwrap_or(0)
+                .clamp(0, 120);
+            let in_reply_to = args
+                .get("in_reply_to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let intent_raw = args
+                .get("intent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let intent = match intent_raw {
+                Some(raw) => match workbench_proto::AgentMessageIntent::parse_str(raw) {
+                    Some(
+                        i @ (workbench_proto::AgentMessageIntent::Request
+                        | workbench_proto::AgentMessageIntent::Notice
+                        | workbench_proto::AgentMessageIntent::Reply),
+                    ) => i,
+                    _ => {
+                        return Err(format!(
+                            "invalid `intent` `{raw}` (expected `request`, `notice`, or `reply`)"
+                        ));
+                    }
+                },
+                None if in_reply_to.is_some() => workbench_proto::AgentMessageIntent::Reply,
+                None => workbench_proto::AgentMessageIntent::Request,
+            };
+            let default_steer = intent != workbench_proto::AgentMessageIntent::Reply;
+            let steer = args
+                .get("steer")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_steer);
             let (node, sid) = parse_node_target(raw_id);
             let env_from_sid = std::env::var("ANIX_SESSION_ID")
                 .ok()
@@ -375,8 +410,15 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             }
             let prefix = daemon_node_prefix(node);
             let path = format!("{prefix}/api/sessions/{sid}/send");
-            let payload =
-                build_send_payload(message, wait_s, steer, from_session.as_deref()).to_string();
+            let payload = build_send_payload(
+                message,
+                wait_s,
+                steer,
+                from_session.as_deref(),
+                Some(intent),
+                in_reply_to,
+            )
+            .to_string();
             let (status, resp_body) =
                 daemon_ipc_json(web_sock, "POST", &path, Some(&payload), wait_s + 25)?;
             let mut parsed: Value = serde_json::from_str(&resp_body)
@@ -410,6 +452,11 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                         .collect()
                 })
                 .unwrap_or_default();
+            let env_wait_caller = std::env::var("ANIX_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let wait_caller = infer_local_wait_caller(web_sock, env_wait_caller.as_deref());
             if ids.is_empty()
                 && let Ok((200, body)) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 10)
                 && let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body)
@@ -419,10 +466,20 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                         .get("is_busy")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let parent_sid = item
+                        .get("parent_session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let is_del = item.get("delegated_by").is_some_and(|v| !v.is_null())
-                        || item.get("parent_session_id").is_some_and(|v| !v.is_null());
+                        || parent_sid.is_some();
+                    let owned_by_caller = match wait_caller.as_deref() {
+                        Some(caller) => parent_sid == Some(caller),
+                        None => true,
+                    };
                     if is_busy
                         && is_del
+                        && owned_by_caller
                         && let Some(sid) = item.get("id").and_then(Value::as_str)
                     {
                         ids.push(sid.to_owned());
@@ -432,6 +489,11 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
             if ids.is_empty() {
                 return Ok(json!({ "children": [], "note": "no active delegated sessions" }));
             }
+            let local_node_for_wait = if ids.iter().any(|r| parse_node_target(r).0.is_some()) {
+                fetch_local_hive_node_id(web_sock)
+            } else {
+                None
+            };
             let deadline = Instant::now() + Duration::from_secs(timeout_s);
             let mut children = Vec::with_capacity(ids.len());
             for raw_id in ids {
@@ -442,7 +504,20 @@ fn handle_daemon_tool_call(web_sock: &Path, name: &str, args: Value) -> Result<V
                 let (node, sid) = parse_node_target(&raw_id);
                 let prefix = daemon_node_prefix(node);
                 let path = format!("{prefix}/api/sessions/{sid}/wait");
-                let payload = json!({ "timeout_s": rem }).to_string();
+                let mut wait_body = serde_json::Map::new();
+                wait_body.insert("timeout_s".to_owned(), json!(rem));
+                if let Some(ref caller) = wait_caller {
+                    let full_caller = if node.is_some()
+                        && !caller.contains(':')
+                        && let Some(ref ln) = local_node_for_wait
+                    {
+                        format!("{ln}:{caller}")
+                    } else {
+                        caller.clone()
+                    };
+                    wait_body.insert("from_session".to_owned(), json!(full_caller));
+                }
+                let payload = Value::Object(wait_body).to_string();
                 let (status, resp_body) =
                     daemon_ipc_json(web_sock, "POST", &path, Some(&payload), rem + 20)?;
                 let mut parsed: Value = serde_json::from_str(&resp_body).unwrap_or_else(
@@ -714,6 +789,17 @@ fn infer_local_send_caller(
     )
 }
 
+fn infer_local_wait_caller(web_sock: &Path, explicit_from: Option<&str>) -> Option<String> {
+    if let Some(raw) = explicit_from.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_owned());
+    }
+    let (200, body) = daemon_ipc_json(web_sock, "GET", "/api/sessions", None, 5).ok()? else {
+        return None;
+    };
+    let sessions = serde_json::from_str::<Vec<workbench_proto::SessionListItem>>(&body).ok()?;
+    workbench_proto::resolve_active_mcp_caller_session_id("wait", None, None, &sessions)
+}
+
 fn validate_mcp_remote_delegate_cwd(
     node: Option<&str>,
     policy: Option<&str>,
@@ -739,6 +825,8 @@ fn build_send_payload(
     wait_s: u64,
     steer: bool,
     from_session: Option<&str>,
+    intent: Option<workbench_proto::AgentMessageIntent>,
+    in_reply_to: Option<&str>,
 ) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("text".to_owned(), json!(message));
@@ -749,6 +837,12 @@ fn build_send_payload(
     );
     if let Some(from) = from_session.map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("from_session".to_owned(), json!(from));
+    }
+    if let Some(it) = intent {
+        obj.insert("intent".to_owned(), json!(it.as_str()));
+    }
+    if let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("in_reply_to".to_owned(), json!(irt));
     }
     Value::Object(obj)
 }
@@ -809,18 +903,48 @@ mod tests {
         );
 
         let send_tool = arr.iter().find(|t| t["name"] == "send").expect("send tool");
-        assert!(
-            send_tool["description"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Defaults to `steer: true`")
+        let send_desc = send_tool["description"].as_str().unwrap_or("");
+        assert!(send_desc.contains("wait_s: 0"));
+        assert!(send_desc.contains("intent"));
+        assert_eq!(
+            send_tool["inputSchema"]["properties"]["intent"]["enum"],
+            json!(["request", "notice", "reply"])
         );
 
-        let p_default = build_send_payload("stop now", 10, true, Some("s-caller"));
+        let p_default = build_send_payload(
+            "stop now",
+            0,
+            true,
+            Some("s-caller"),
+            Some(workbench_proto::AgentMessageIntent::Request),
+            None,
+        );
         assert_eq!(p_default["delivery"], "steer");
+        assert_eq!(p_default["wait_s"], 0);
+        assert_eq!(p_default["intent"], "request");
+
+        let p_reply = build_send_payload(
+            "done",
+            0,
+            false,
+            Some("s-rd"),
+            Some(workbench_proto::AgentMessageIntent::Reply),
+            Some("pm-123"),
+        );
+        assert_eq!(p_reply["delivery"], "queue");
+        assert_eq!(p_reply["intent"], "reply");
+        assert_eq!(p_reply["in_reply_to"], "pm-123");
         assert_eq!(p_default["from_session"], "s-caller");
-        let p_queue = build_send_payload("after turn", 45, false, None);
+        let p_queue = build_send_payload(
+            "after turn",
+            45,
+            false,
+            None,
+            Some(workbench_proto::AgentMessageIntent::Notice),
+            None,
+        );
         assert_eq!(p_queue["delivery"], "queue");
+        assert_eq!(p_queue["intent"], "notice");
         assert!(p_queue.get("from_session").is_none());
     }
 

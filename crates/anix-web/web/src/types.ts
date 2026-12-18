@@ -78,6 +78,8 @@ export interface ActiveToolSnapshot {
   category?: ToolCategory;
 }
 
+export type AgentMessageIntent = 'request' | 'notice' | 'reply' | 'delegated_task';
+
 export type PromptOrigin =
   | { kind: 'human' }
   | {
@@ -85,6 +87,9 @@ export type PromptOrigin =
       node_id?: string | null;
       session_id?: string | null;
       hop?: number;
+      intent?: AgentMessageIntent | null;
+      message_id?: string | null;
+      in_reply_to?: string | null;
     }
   | {
       kind: 'subagent';

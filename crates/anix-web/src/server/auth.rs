@@ -278,10 +278,18 @@ pub(super) fn resolve_send_prompt_origin(
     headers: &HeaderMap,
     from_session: Option<&str>,
     hop: u8,
+    intent: Option<workbench_proto::AgentMessageIntent>,
+    message_id: Option<String>,
+    in_reply_to: Option<String>,
 ) -> workbench_proto::PromptOrigin {
     let (verified_caller, is_remote) = verified_audit_caller(state, headers);
     let clean_from = from_session.map(str::trim).filter(|s| !s.is_empty());
-    if clean_from.is_none() && hop == 0 && is_trusted_human_ingress(state, headers) {
+    if clean_from.is_none()
+        && hop == 0
+        && intent.is_none()
+        && in_reply_to.is_none()
+        && is_trusted_human_ingress(state, headers)
+    {
         return workbench_proto::PromptOrigin::Human;
     }
     let (node_id, session_id) = if is_remote {
@@ -308,5 +316,58 @@ pub(super) fn resolve_send_prompt_origin(
         node_id,
         session_id,
         hop: hop.saturating_add(1),
+        intent,
+        message_id,
+        in_reply_to,
+    }
+}
+
+/// Returns `true` only when the HTTP caller matches the target delegated child's true owning
+/// parent session so third-party peer `send`/`wait` calls cannot suppress the real parent's
+/// automatic wakeup or mark its completion as consumed.
+pub(super) fn is_true_parent_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+    from_session: Option<&str>,
+    parent_node: Option<&str>,
+    parent_session_id: Option<&str>,
+) -> bool {
+    let Some(expected_parent_sid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let (verified_caller, is_remote) = verified_audit_caller(state, headers);
+    let clean_from = from_session.map(str::trim).filter(|s| !s.is_empty());
+    let local_node = state.hive.as_ref().map(|h| h.mesh_shared.node_id.as_str());
+    let expected_remote_node = parent_node
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local") && local_node != Some(*n));
+
+    if let Some(exp_node) = expected_remote_node {
+        if !is_remote || !verified_caller.eq_ignore_ascii_case(exp_node) {
+            return false;
+        }
+        let caller_sid = clean_from.map(|raw| {
+            raw.rsplit_once(':')
+                .map(|(_, s)| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw)
+        });
+        // Remote owning node: match parent session ID when provided; if omitted on a legacy
+        // client from the owning node, preserve existing behavior.
+        caller_sid.is_none_or(|sid| sid == expected_parent_sid)
+    } else {
+        if is_remote {
+            return false;
+        }
+        let Some(raw) = clean_from else {
+            return false;
+        };
+        let caller_sid = raw
+            .rsplit_once(':')
+            .map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw);
+        caller_sid == expected_parent_sid
     }
 }

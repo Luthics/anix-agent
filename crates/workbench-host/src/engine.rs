@@ -5365,6 +5365,7 @@ mod journal_writer_tests {
 
 #[path = "engine/delegation.rs"]
 mod delegation;
+pub use delegation::SessionDeliveryProbe;
 mod hydration;
 #[path = "engine/prompt.rs"]
 mod prompt;

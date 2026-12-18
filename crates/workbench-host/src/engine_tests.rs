@@ -243,6 +243,9 @@ fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_ori
         node_id: Some("peer-node".into()),
         session_id: Some("s-caller".into()),
         hop: 2,
+        intent: None,
+        message_id: None,
+        in_reply_to: None,
     };
     engine
         .submit_prompt(

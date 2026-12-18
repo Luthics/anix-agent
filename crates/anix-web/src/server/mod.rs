@@ -131,6 +131,102 @@ pub struct AppState {
     /// parent (either synchronously by `/delegate` / `/send?wait_s` / `/wait`, or asynchronously by
     /// `run_delegated_parent_wakeup_loop`) so a late `WorkersUpdated` event never double-notifies.
     pub delivered_wakeup_keys: Arc<StdMutex<HashMap<String, (String, String)>>>,
+    /// Bounded in-memory guard for peer-to-peer agent `send` messages: deduplicates repeated
+    /// replies to the same `in_reply_to` request ID and enforces per-session-pair loop/flood limits.
+    pub peer_guard: Arc<StdMutex<PeerMessageGuard>>,
+}
+
+/// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
+#[derive(Debug, Default)]
+pub struct PeerMessageGuard {
+    /// `(sender_key, target_sid, in_reply_to)` -> timestamp of first accepted reply.
+    replied_ids: HashMap<(String, String, String), Instant>,
+    /// `(sender_key, target_sid)` -> recent `(timestamp, text_hash)` deliveries in the sliding window.
+    recent_sends: HashMap<(String, String), Vec<(Instant, u64)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PeerGuardOutcome {
+    Allow,
+    DuplicateReply,
+    RateLimited(String),
+}
+
+impl PeerMessageGuard {
+    const REPLY_DEDUP_WINDOW: Duration = Duration::from_secs(600);
+    const DUPLICATE_TEXT_WINDOW: Duration = Duration::from_secs(15);
+    const PAIR_RATE_WINDOW: Duration = Duration::from_secs(60);
+    const MAX_MESSAGES_PER_PAIR_WINDOW: usize = 8;
+
+    fn hash_text(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.trim().hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn check_and_record(
+        &mut self,
+        sender_key: &str,
+        target_sid: &str,
+        intent: Option<workbench_proto::AgentMessageIntent>,
+        in_reply_to: Option<&str>,
+        text: &str,
+        now: Instant,
+    ) -> PeerGuardOutcome {
+        // Prune expired state lazily to keep memory strictly bounded.
+        if self.replied_ids.len() > 256 {
+            self.replied_ids
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Self::REPLY_DEDUP_WINDOW);
+        }
+        if self.recent_sends.len() > 256 {
+            self.recent_sends.retain(|_, v| {
+                v.retain(|(ts, _)| now.saturating_duration_since(*ts) < Self::PAIR_RATE_WINDOW);
+                !v.is_empty()
+            });
+        }
+
+        if intent == Some(workbench_proto::AgentMessageIntent::Reply)
+            && let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let rkey = (sender_key.to_owned(), target_sid.to_owned(), irt.to_owned());
+            if let Some(prev) = self.replied_ids.get(&rkey)
+                && now.saturating_duration_since(*prev) < Self::REPLY_DEDUP_WINDOW
+            {
+                return PeerGuardOutcome::DuplicateReply;
+            }
+        }
+
+        let pkey = (sender_key.to_owned(), target_sid.to_owned());
+        let text_hash = Self::hash_text(text);
+        let history = self.recent_sends.entry(pkey).or_default();
+        history.retain(|(ts, _)| now.saturating_duration_since(*ts) < Self::PAIR_RATE_WINDOW);
+
+        if history.iter().any(|(ts, h)| {
+            *h == text_hash && now.saturating_duration_since(*ts) < Self::DUPLICATE_TEXT_WINDOW
+        }) {
+            return PeerGuardOutcome::RateLimited(
+                "duplicate peer message suppressed within 15s to prevent agent loop".to_owned(),
+            );
+        }
+        if history.len() >= Self::MAX_MESSAGES_PER_PAIR_WINDOW {
+            return PeerGuardOutcome::RateLimited(format!(
+                "peer message rate limit exceeded (max {}/min per session pair) to prevent agent loop",
+                Self::MAX_MESSAGES_PER_PAIR_WINDOW
+            ));
+        }
+
+        history.push((now, text_hash));
+        if intent == Some(workbench_proto::AgentMessageIntent::Reply)
+            && let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.replied_ids.insert(
+                (sender_key.to_owned(), target_sid.to_owned(), irt.to_owned()),
+                now,
+            );
+        }
+        PeerGuardOutcome::Allow
+    }
 }
 
 /// Lenient boolean query-parameter deserializer so Axum `Query<T>` endpoints accept both

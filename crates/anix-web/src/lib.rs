@@ -1741,6 +1741,9 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 delivered_wakeup_keys: Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
+                peer_guard: Arc::new(std::sync::Mutex::new(
+                    crate::server::PeerMessageGuard::default(),
+                )),
             };
             {
                 let wakeup_state = internal_state.clone();

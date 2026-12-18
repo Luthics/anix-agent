@@ -7,6 +7,21 @@ use workbench_proto::{ApprovalPolicy, RemoteChildRef, ServerEvent, SnapshotOptio
 
 use super::WorkbenchEngine;
 
+/// Lightweight snapshot of a target session's delivery, reply watermark, and delegation ownership.
+#[derive(Debug, Clone, Default)]
+pub struct SessionDeliveryProbe {
+    pub is_busy: bool,
+    pub supports_native_steer: bool,
+    pub queued_count: usize,
+    pub turns: u64,
+    pub reply_seq: u64,
+    pub completion_seq: u64,
+    pub last_summary_id: Option<String>,
+    pub is_delegated: bool,
+    pub parent_session_id: Option<String>,
+    pub parent_node: Option<String>,
+}
+
 impl WorkbenchEngine {
     /// Detach a delegated subagent session from its parent so it becomes a standalone root session
     /// and stops emitting `[Subagent Turn Completed]` / `[Subagent Approval Required]` wakeups.
@@ -180,31 +195,72 @@ impl WorkbenchEngine {
         }))
     }
 
-    /// Lightweight in-memory probe of a session worker's `(is_busy, supports_native_steer, queued_count, turns)`
-    /// without cloning timelines or spawning `git diff`.
+    /// Lightweight in-memory probe of a session worker's delivery state, reply watermark, and
+    /// delegation ownership without cloning timelines or spawning `git diff`.
+    ///
+    /// Defaults to `"main"` when `worker_id` is omitted, matching non-human `submit_prompt`
+    /// delivery so background sends/waits never inspect a human-focused auxiliary worker by mistake.
     pub fn session_delivery_state(
         &self,
         session_id: &str,
         worker_id: Option<&str>,
-    ) -> Option<(bool, bool, usize, u64)> {
+    ) -> Option<SessionDeliveryProbe> {
         let guard = self.lock_inner();
-        let sess = guard.host.session(session_id)?;
-        let wid = worker_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&sess.focused_worker);
-        let st = sess.workers.get(wid);
-        let is_busy = st.is_some_and(|w| {
-            w.active_cycle_running || w.awaiting_user_cycle || w.compacting || w.handle.busy
-        });
-        let queued_count = st.map(|w| w.queued_prompts.len()).unwrap_or(0);
-        let turns = st.map(|w| w.total_turns).unwrap_or(0);
-        Some((
-            is_busy,
-            sess.capabilities.supports_native_steer,
-            queued_count,
-            turns,
-        ))
+        if let Some(sess) = guard.host.session(session_id) {
+            let wid = worker_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main");
+            let st = sess.workers.get(wid);
+            let is_busy = st.is_some_and(|w| {
+                w.active_cycle_running || w.awaiting_user_cycle || w.compacting || w.handle.busy
+            });
+            let queued_count = st.map(|w| w.queued_prompts.len()).unwrap_or(0);
+            let turns = st.map(|w| w.total_turns).unwrap_or(0);
+            let last_summary_id = sess.timeline.items().iter().rev().find_map(|item| {
+                if let workbench_proto::TimelineItemKind::AssistantMessage { text, .. } = &item.kind
+                    && !text.trim().is_empty()
+                {
+                    Some(item.id.clone())
+                } else {
+                    None
+                }
+            });
+            return Some(SessionDeliveryProbe {
+                is_busy,
+                supports_native_steer: sess.capabilities.supports_native_steer,
+                queued_count,
+                turns,
+                reply_seq: sess.meta.reply_seq,
+                completion_seq: sess.meta.completion_seq,
+                last_summary_id,
+                is_delegated: sess.meta.parent_session_id.is_some()
+                    || sess.meta.delegated_by.is_some(),
+                parent_session_id: sess.meta.parent_session_id.clone(),
+                parent_node: sess.meta.parent_node.clone(),
+            });
+        }
+        guard
+            .host
+            .store
+            .find_session(session_id)
+            .map(|(_, meta)| SessionDeliveryProbe {
+                is_busy: false,
+                supports_native_steer: meta.acp_profile.as_deref().is_some_and(|p| {
+                    matches!(
+                        p.trim().to_ascii_lowercase().as_str(),
+                        "agy" | "codex" | "claude"
+                    )
+                }),
+                queued_count: 0,
+                turns: 0,
+                reply_seq: meta.reply_seq,
+                completion_seq: meta.completion_seq,
+                last_summary_id: None,
+                is_delegated: meta.parent_session_id.is_some() || meta.delegated_by.is_some(),
+                parent_session_id: meta.parent_session_id,
+                parent_node: meta.parent_node,
+            })
     }
 
     /// Persist a parent-side ownership record for a remote delegated subagent so the parent's

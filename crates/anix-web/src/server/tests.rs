@@ -827,16 +827,20 @@ mod light_node_tests {
             shutdown_notify: None,
             active_waiters: Arc::new(StdMutex::new(HashMap::new())),
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
+            peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
         };
 
         // 1. Direct local IPC (`host.web.sock`, MCP/CLI) without `x-anix-ingress: human` -> Agent.
         let bare_hdrs = HeaderMap::new();
         assert_eq!(
-            resolve_send_prompt_origin(&state, &bare_hdrs, None, 0),
+            resolve_send_prompt_origin(&state, &bare_hdrs, None, 0, None, None, None),
             workbench_proto::PromptOrigin::Agent {
                 node_id: None,
                 session_id: None,
                 hop: 1,
+                intent: None,
+                message_id: None,
+                in_reply_to: None,
             }
         );
 
@@ -844,17 +848,28 @@ mod light_node_tests {
         let mut human_hdrs = HeaderMap::new();
         human_hdrs.insert("x-anix-ingress", HeaderValue::from_static("human"));
         assert_eq!(
-            resolve_send_prompt_origin(&state, &human_hdrs, None, 0),
+            resolve_send_prompt_origin(&state, &human_hdrs, None, 0, None, None, None),
             workbench_proto::PromptOrigin::Human
         );
 
         // 3. Even with `x-anix-ingress: human`, explicit `from_session` forces Agent provenance.
         assert_eq!(
-            resolve_send_prompt_origin(&state, &human_hdrs, Some("s-caller"), 0),
+            resolve_send_prompt_origin(
+                &state,
+                &human_hdrs,
+                Some("s-caller"),
+                0,
+                Some(workbench_proto::AgentMessageIntent::Request),
+                Some("pm_abc".into()),
+                None,
+            ),
             workbench_proto::PromptOrigin::Agent {
                 node_id: None,
                 session_id: Some("s-caller".into()),
                 hop: 1,
+                intent: Some(workbench_proto::AgentMessageIntent::Request),
+                message_id: Some("pm_abc".into()),
+                in_reply_to: None,
             }
         );
 
@@ -866,15 +881,126 @@ mod light_node_tests {
             HeaderValue::from_static("real-admin"),
         );
         assert_eq!(
-            resolve_send_prompt_origin(&state, &remote_hdrs, Some("spoofed-node:s-42"), 1),
+            resolve_send_prompt_origin(
+                &state,
+                &remote_hdrs,
+                Some("spoofed-node:s-42"),
+                1,
+                Some(workbench_proto::AgentMessageIntent::Reply),
+                Some("pm_r1".into()),
+                Some("pm_orig".into()),
+            ),
             workbench_proto::PromptOrigin::Agent {
                 node_id: Some("real-admin".into()),
                 session_id: Some("s-42".into()),
                 hop: 2,
+                intent: Some(workbench_proto::AgentMessageIntent::Reply),
+                message_id: Some("pm_r1".into()),
+                in_reply_to: Some("pm_orig".into()),
             }
         );
 
-        // 5. `remote_completion_seq` strictly reads persisted `completion_seq` (no legacy fallback).
+        // 5. `is_true_parent_owner` isolates third-party peer waits/sends from owning parent.
+        assert!(is_true_parent_owner(
+            &state,
+            &bare_hdrs,
+            Some("s-parent"),
+            None,
+            Some("s-parent"),
+        ));
+        assert!(!is_true_parent_owner(
+            &state,
+            &bare_hdrs,
+            Some("s-other-peer"),
+            None,
+            Some("s-parent"),
+        ));
+        assert!(is_true_parent_owner(
+            &state,
+            &remote_hdrs,
+            Some("real-admin:s-parent"),
+            Some("real-admin"),
+            Some("s-parent"),
+        ));
+        assert!(!is_true_parent_owner(
+            &state,
+            &remote_hdrs,
+            Some("real-admin:s-other"),
+            Some("real-admin"),
+            Some("s-parent"),
+        ));
+
+        // 6. `PeerMessageGuard` deduplicates replies and rate-limits loops / identical bursts.
+        let mut guard = PeerMessageGuard::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            guard.check_and_record(
+                "local:s-a",
+                "s-b",
+                Some(workbench_proto::AgentMessageIntent::Reply),
+                Some("pm_1"),
+                "research summary",
+                t0,
+            ),
+            PeerGuardOutcome::Allow
+        );
+        assert_eq!(
+            guard.check_and_record(
+                "local:s-a",
+                "s-b",
+                Some(workbench_proto::AgentMessageIntent::Reply),
+                Some("pm_1"),
+                "different text for same reply",
+                t0 + Duration::from_secs(1),
+            ),
+            PeerGuardOutcome::DuplicateReply
+        );
+        assert!(matches!(
+            guard.check_and_record(
+                "local:s-a",
+                "s-b",
+                Some(workbench_proto::AgentMessageIntent::Request),
+                None,
+                "research summary",
+                t0 + Duration::from_secs(2),
+            ),
+            PeerGuardOutcome::RateLimited(_)
+        ));
+
+        // 7. `strip_stale_summary_if_not_fresh` drops previous-turn summary on running/stale snaps.
+        let pre = workbench_host::SessionDeliveryProbe {
+            reply_seq: 47,
+            completion_seq: 13,
+            last_summary_id: Some("msg-2093".into()),
+            ..Default::default()
+        };
+        let mut running_snap = serde_json::json!({
+            "status": "running",
+            "reply_seq": 47,
+            "completion_seq": 13,
+            "summary_id": "msg-2093",
+            "summary": "stale previous reply"
+        });
+        strip_stale_summary_if_not_fresh(&mut running_snap, &pre);
+        assert!(running_snap.get("summary").is_none());
+        assert!(running_snap.get("summary_id").is_none());
+
+        let mut fresh_snap = serde_json::json!({
+            "status": "done",
+            "reply_seq": 48,
+            "completion_seq": 14,
+            "summary_id": "msg-2110",
+            "summary": "fresh training system research"
+        });
+        strip_stale_summary_if_not_fresh(&mut fresh_snap, &pre);
+        assert_eq!(
+            fresh_snap
+                .get("summary")
+                .and_then(serde_json::Value::as_str),
+            Some("fresh training system research")
+        );
+
+        // 8. `remote_completion_seq` strictly reads persisted `completion_seq` (no legacy fallback).
         assert_eq!(
             remote_completion_seq(
                 &serde_json::json!({ "completion_seq": 5, "reply_seq": 4, "turns": 3 })

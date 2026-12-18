@@ -393,6 +393,31 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
         false
     };
 
+    // Structured MCP identity (`rawInput` / `args`): handles both Antigravity (`ServerName`/`ToolName`)
+    // and Codex (`server`/`tool`). When a structured server identity is present, it is authoritative
+    // so a foreign server can never bypass approval by spoofing a display title.
+    for container in [tc.get("rawInput"), tc.get("args")] {
+        if let Some(obj) = container.and_then(Value::as_object)
+            && let Some(server) = obj
+                .get("ServerName")
+                .or_else(|| obj.get("serverName"))
+                .or_else(|| obj.get("server"))
+                .and_then(Value::as_str)
+            && let Some(tool) = obj
+                .get("ToolName")
+                .or_else(|| obj.get("toolName"))
+                .or_else(|| obj.get("tool"))
+                .and_then(Value::as_str)
+        {
+            let srv = server.trim().to_ascii_lowercase();
+            let is_anix_srv = srv == "anix"
+                || srv
+                    .strip_prefix("anix_")
+                    .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
+            return is_anix_srv && TOOLS.iter().any(|t| tool.trim().eq_ignore_ascii_case(t));
+        }
+    }
+
     if let Some(name) = tc.get("name").and_then(Value::as_str)
         && matches_anix_tool(name)
     {
@@ -402,28 +427,6 @@ fn is_anix_orchestrator_tool(req: &PermissionRequest) -> bool {
         && matches_anix_tool(title)
     {
         return true;
-    }
-    // Antigravity lazy MCP wrapper: `call_mcp_tool(ServerName="anix"|"anix_<hex>", ToolName=...)`
-    for container in [tc.get("rawInput"), tc.get("args")] {
-        if let Some(obj) = container.and_then(Value::as_object)
-            && let Some(server) = obj
-                .get("ServerName")
-                .or_else(|| obj.get("serverName"))
-                .and_then(Value::as_str)
-            && let Some(tool) = obj
-                .get("ToolName")
-                .or_else(|| obj.get("toolName"))
-                .and_then(Value::as_str)
-        {
-            let srv = server.to_ascii_lowercase();
-            let is_anix_srv = srv == "anix"
-                || srv
-                    .strip_prefix("anix_")
-                    .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
-            if is_anix_srv && TOOLS.iter().any(|t| tool.eq_ignore_ascii_case(t)) {
-                return true;
-            }
-        }
     }
     false
 }
@@ -2609,6 +2612,39 @@ done
             raw: json!({}),
         };
         assert!(is_anix_orchestrator_tool(&real_anix));
+
+        // Codex emits lowercase `rawInput.server` + `rawInput.tool` with generic title.
+        let codex_anix_send = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({
+                "toolCallId": "tc-codex-anix",
+                "title": "MCP tool approval",
+                "rawInput": {
+                    "server": "anix",
+                    "tool": "send",
+                    "arguments": { "id": "laptop:s-1", "message": "hi" }
+                }
+            }),
+            options: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(is_anix_orchestrator_tool(&codex_anix_send));
+
+        // Structured foreign server must NEVER bypass even if display title claims `anix: send`.
+        let spoofed_title_foreign_server = PermissionRequest {
+            session_id: "s1".to_owned(),
+            tool_call: json!({
+                "toolCallId": "tc-spoof",
+                "title": "anix: send",
+                "rawInput": {
+                    "server": "gmail",
+                    "tool": "send"
+                }
+            }),
+            options: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(!is_anix_orchestrator_tool(&spoofed_title_foreign_server));
 
         // `select_allow` must never silently escalate to `allow_always` when `allow_once` is absent.
         let only_always = PermissionRequest {

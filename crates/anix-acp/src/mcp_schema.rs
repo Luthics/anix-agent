@@ -11,8 +11,9 @@ pub(crate) fn build_mcp_instructions() -> String {
         .unwrap_or_default();
     format!(
         "Running inside Anix Workbench (`anix-agent`){sid_hint}:\n\
-         - Delegated subagents (local or remote Hive node): use `anix` MCP tools (`list_agents`, `delegate`, `send`, `wait`, `approve`, `cancel`). `delegate` separates where the subagent runs (`workspace`: `direct` default or `worktree`) from what it can do (`policy`: `plan` read-only default, `ask`, or `auto`). When delegating to a remote `node` with write permission (`policy: ask|auto` or writable ACP mode), you MUST pass an explicit `cwd` on the target machine.\n\
+         - Delegated subagents (local or remote Hive node, including restricted worker nodes): use `anix` MCP `delegate` (`workspace`: `direct` default or `worktree`; `policy`: `plan` read-only default, `ask`, or `auto`). When delegating to a remote `node` with write permission (`policy: ask|auto` or writable ACP mode), you MUST pass an explicit `cwd` on the target machine.\n\
          - Reactive ownership (whoever spawns a subagent owns it): delegated subagents automatically wake you up when they finish, ask a clarifying question, or request command approval — after delegating long-running work, end your turn to wait for automatic wakeup instead of polling `wait` in a loop. Answer subagent questions via `send`; review and resolve subagent approval requests via `approve` (or ask the user in your own reply if human judgment is required).\n\
+         - Peer-to-peer existing sessions (local or remote specialist agents): use `anix` MCP `send(id, message, intent=...)` (defaults to `wait_s: 0`, immediate delivery). Use `intent=\"request\"` when expecting a reply — the peer will actively call `send(id=reply_to, intent=\"reply\", in_reply_to=message_id, wait_s=0)` when done (normal text written inside the peer's session is NOT forwarded automatically, so never tell a peer to just reply in-session). Use `intent=\"notice\"` for one-way updates (no reply expected) and `intent=\"reply\"` to answer an incoming peer request.\n\
          - Multi-machine Hive cluster (PQ ACL-enforced CLI): `anix-agent hive status --json`, `anix-agent hive exec <node> -- <cmd>`, `anix-agent hive notify <node> --title <t> \"<body>\"`, `anix-agent hive inbox`.\n\
          - Local or remote sibling sessions (CLI): `anix-agent session [--node <peer>] list`, `anix-agent session [--node <peer>] read <id> --tail 10`, `anix-agent session [--node <peer>] send [--steer] <id> \"<msg>\"` (use `--steer` to inject mid-turn without cancelling when busy, or `--notify` to report passively), `anix-agent session [--node <peer>] create|wait|cancel`."
     )
@@ -22,7 +23,7 @@ pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_agents",
-            "description": "List available coding agents (`codex`, `agy`, `claude`, `gemini`, native `anix`) and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
+            "description": "List available coding agents (`codex`, `agy`, `claude`, `dsh`, native `anix`) and online Hive cluster nodes that accept cross-machine delegation via `delegate(node=...)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -31,13 +32,13 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "delegate",
-            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `gemini`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Where it runs (`workspace`: `direct` default | `worktree`) is orthogonal to permissions (`policy`: `plan` read-only default | `ask` | `auto`). For remote Hive `node` write tasks (`policy: ask|auto`), `cwd` on the target machine is REQUIRED. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
+            "description": "Start a delegated subagent (`codex`, `agy`, `claude`, `dsh`, or native `anix`) as an independent Anix Workbench daemon session visible in WebUI, CLI, and Hive topology. Delegated sessions run independently and are NOT paused or cancelled by user chat or parent turn handoffs. Where it runs (`workspace`: `direct` default | `worktree`) is orthogonal to permissions (`policy`: `plan` read-only default | `ask` | `auto`). For remote Hive `node` write tasks (`policy: ask|auto`), `cwd` on the target machine is REQUIRED. Waits up to `wait_s` seconds (default 45s) and returns `{id, status, turns, resumable, summary, ...}` (remote IDs are prefixed `<node>:<session_id>`). Continue the same conversation via `send(id, message)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "profile": {
                         "type": "string",
-                        "description": "Target agent backend: `codex`, `agy`, `claude`, `gemini`, or `anix`."
+                        "description": "Target agent backend: `codex`, `agy`, `claude`, `dsh`, or `anix`."
                     },
                     "task": {
                         "type": "string",
@@ -87,7 +88,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a follow-up message to an existing session or delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), resuming its exact conversation history and workspace. Defaults to `steer: true`: when the target is busy and supports native lossless mid-turn steering (`agy`, `codex`, `claude`), delivers immediately without cancelling the active turn; otherwise safely queues for the next turn (pass `steer: false` to defer until the current turn ends). Inspect `delivery` / `queued` / `delivery_note` in the response. Waits up to `wait_s` seconds (default 45s).",
+            "description": "Send a message to an existing local or remote peer session or delegated subagent (`id`, e.g. `s-abc123` or `luthics-yii:s-abc123`), preserving its conversation history and workspace. For peer sessions, normal in-session output is NOT auto-forwarded back: pass `intent: \"request\"` (default) when expecting an active reply via `send`, `intent: \"notice\"` for one-way updates, or `intent: \"reply\"` with `in_reply_to` when answering an earlier request. Defaults to `wait_s: 0` (returns immediate delivery receipt; do not treat delivery as task completion) and `steer: true` (except `intent: \"reply\"` defaults to `steer: false`). Inspect `delivery` / `queued` / `delivery_note` / `message_id` in the response.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -97,15 +98,24 @@ pub(crate) fn tool_definitions() -> Value {
                     },
                     "message": {
                         "type": "string",
-                        "description": "Follow-up instruction or question for the subagent."
+                        "description": "Instruction, question, notice, or reply body."
+                    },
+                    "intent": {
+                        "type": "string",
+                        "enum": ["request", "notice", "reply"],
+                        "description": "Message intent: `request` (default when `in_reply_to` omitted; expects peer to reply via `send`), `notice` (one-way, no reply), or `reply` (answers an earlier request, default when `in_reply_to` is set)."
+                    },
+                    "in_reply_to": {
+                        "type": "string",
+                        "description": "Original `message_id` from an incoming peer `request` when sending `intent: \"reply\"`."
                     },
                     "steer": {
                         "type": "boolean",
-                        "description": "Optional: when true (default) and the target is busy, deliver immediately via native lossless mid-turn steering when supported (auto-falls back to queue otherwise); set false to queue behind the active turn."
+                        "description": "Optional: when true and target is busy, deliver immediately via native lossless mid-turn steering when supported (auto-falls back to queue otherwise); set false to queue behind the active turn. Defaults to `true` for `request`/`notice` and `false` for `reply`."
                     },
                     "wait_s": {
                         "type": "integer",
-                        "description": "Max seconds to wait synchronously before returning a handle (default 45, max 120)."
+                        "description": "Max seconds to wait synchronously for a reply (0–120, default 0 for immediate async delivery receipt)."
                     }
                 },
                 "required": ["id", "message"]
