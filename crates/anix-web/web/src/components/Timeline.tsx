@@ -797,12 +797,19 @@ const TimelineRow = memo(function TimelineRow({
       }
       if (origin && origin.kind === 'subagent') {
         const childRef = origin.node_id ? `${origin.node_id}:${origin.session_id}` : origin.session_id;
-        const isApproval = origin.event === 'approval_required';
+        const isApproval =
+          origin.event === 'approval_required' ||
+          origin.event === 'workflow_paused' ||
+          origin.event === 'workflow_failed';
+        const isWorkflowEv =
+          origin.event === 'workflow_paused' ||
+          origin.event === 'workflow_finished' ||
+          origin.event === 'workflow_failed';
         const firstLine =
           item.text
             .split('\n')
             .map((l) => l.trim())
-            .find((l) => l && !l.startsWith('[Subagent ')) || '';
+            .find((l) => l && !l.startsWith('[Subagent ') && !l.startsWith('[Workflow ')) || '';
         const showBody = isApproval || expanded;
         return (
           <div className="anix-origin-row">
@@ -818,9 +825,11 @@ const TimelineRow = memo(function TimelineRow({
                   <span className={`anix-origin-badge ${isApproval ? 'approval' : 'subagent'}`}>
                     {isApproval ? <ShieldAlert size={12.5} /> : <Check size={12.5} />}
                     <span>
-                      {isApproval
-                        ? `${t('timeline.badge_approval')} · ${childRef}`
-                        : `${t('timeline.badge_subagent')} · ${childRef}`}
+                      {isWorkflowEv
+                        ? `${t('timeline.badge_workflow')} · ${childRef}`
+                        : isApproval
+                          ? `${t('timeline.badge_approval')} · ${childRef}`
+                          : `${t('timeline.badge_subagent')} · ${childRef}`}
                     </span>
                   </span>
                 </button>

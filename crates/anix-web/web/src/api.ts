@@ -21,6 +21,9 @@ import type {
   TimelineItem,
   UploadedMediaDto,
   WalTreeResponse,
+  WorkflowRunDetailDto,
+  WorkflowRunSummaryDto,
+  WorkflowsListResponseDto,
 } from './types';
 
 let activeApiNodeId: string | null = null;
@@ -1412,4 +1415,84 @@ export function deleteLocalePack(code: string): Promise<{ ok: boolean; removed: 
     `/api/locales/${encodeURIComponent(code)}`,
     { method: 'DELETE', timeoutMs: 8_000 },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Durable Workflows (`/api/workflows/*`)
+// ---------------------------------------------------------------------------
+
+export function fetchWorkflows(): Promise<WorkflowsListResponseDto> {
+  return requestJson<WorkflowsListResponseDto>('/api/workflows', { timeoutMs: 8_000 });
+}
+
+export function fetchWorkflowRuns(): Promise<{ runs: WorkflowRunSummaryDto[] }> {
+  return requestJson<{ runs: WorkflowRunSummaryDto[] }>('/api/workflows/runs', {
+    timeoutMs: 8_000,
+  });
+}
+
+export function fetchWorkflowRunDetail(runId: string): Promise<WorkflowRunDetailDto> {
+  return requestJson<WorkflowRunDetailDto>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function runWorkflow(
+  target: string,
+  inputs: Record<string, string> = {},
+  cwd?: string,
+): Promise<{ ok: boolean; run_id: string; name: string; status: string; runner_pid?: number }> {
+  return requestJson('/api/workflows/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, inputs, cwd }),
+    timeoutMs: 12_000,
+  });
+}
+
+export function answerWorkflowRun(
+  runId: string,
+  value: string,
+  resume = true,
+): Promise<{ ok: boolean; run_id: string; step_id: string; answer: string; resumed: boolean }> {
+  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/answer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value, resume }),
+    timeoutMs: 12_000,
+  });
+}
+
+export function resumeWorkflowRun(
+  runId: string,
+  opts: { from_drift?: boolean; reload?: boolean } = {},
+): Promise<{ ok: boolean; run_id: string; status: string }> {
+  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/resume`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts),
+    timeoutMs: 12_000,
+  });
+}
+
+export function cancelWorkflowRun(
+  runId: string,
+): Promise<{ ok: boolean; run_id: string; status: string }> {
+  return requestJson(`/api/workflows/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    timeoutMs: 10_000,
+  });
+}
+
+export function toggleWorkflowTrigger(
+  name: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; name: string; enabled: boolean }> {
+  return requestJson('/api/workflows/triggers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, enabled }),
+    timeoutMs: 8_000,
+  });
 }

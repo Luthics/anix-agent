@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -50,7 +51,7 @@ export type PaletteScope = 'all' | 'attention' | 'sessions' | 'nodes' | 'actions
 interface CommandPaletteModalProps {
   open: boolean;
   onClose: () => void;
-  activeView: 'chat' | 'hive' | 'usage';
+  activeView: 'chat' | 'hive' | 'workflows' | 'usage';
   activeNodeId: string | null;
   activeSessionId: string | null;
   gateways: GlobalMeshNode[];
@@ -65,7 +66,7 @@ interface CommandPaletteModalProps {
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onSwitchNode: (nodeId: string | null) => void;
   onFocusNodeInHive: (nodeId: string) => void;
-  onChangeView: (view: 'chat' | 'hive' | 'usage') => void;
+  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'usage') => void;
   onOpenNewSession: () => void;
   onOpenExternalImport: () => void;
   onOpenSpawnModal: () => void;
@@ -492,6 +493,19 @@ export function CommandPaletteModal({
           icon: activeView === 'hive' ? <MessageSquare size={15} /> : <Network size={15} />,
           searchText: 'hive topology canvas mesh map chat view switch',
           onSelect: () => runAndClose(() => onChangeView(activeView === 'hive' ? 'chat' : 'hive')),
+        },
+        {
+          id: 'act:workflows',
+          title: activeView === 'workflows' ? 'Switch to Chat Workbench' : 'Durable Workflows & Triggers',
+          subtitle:
+            activeView === 'workflows'
+              ? 'Return to active agent conversation'
+              : 'Inspect POSIX durable workflows, cron/webhook triggers, and human approval gates',
+          shortcut: activeView === 'workflows' ? '⌘1' : '⌘4',
+          icon: activeView === 'workflows' ? <MessageSquare size={15} /> : <Workflow size={15} />,
+          searchText: 'workflow pipeline cron webhook trigger durable approval gate step',
+          onSelect: () =>
+            runAndClose(() => onChangeView(activeView === 'workflows' ? 'chat' : 'workflows')),
         },
         {
           id: 'act:usage-analytics',

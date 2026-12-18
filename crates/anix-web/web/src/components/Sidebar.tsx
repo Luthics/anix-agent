@@ -27,6 +27,7 @@ import {
   Sun,
   Trash2,
   Unlink,
+  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -66,8 +67,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'hive' | 'usage';
-  onChangeView: (view: 'chat' | 'hive' | 'usage') => void;
+  activeView: 'chat' | 'hive' | 'workflows' | 'usage';
+  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'usage') => void;
   hiveOnlineCount: number;
   activeNodeId: string | null;
   localGatewayId: string;
@@ -928,6 +929,16 @@ export function Sidebar({
 
         <button
           type="button"
+          className={`anix-rail-btn${activeView === 'workflows' ? ' active' : ''}`}
+          title={t('sidebar.workflows_tip')}
+          style={{ marginTop: 4 }}
+          onClick={() => onChangeView('workflows')}
+        >
+          <Workflow size={17} />
+        </button>
+
+        <button
+          type="button"
           className={`anix-rail-btn${activeView === 'usage' ? ' active' : ''}`}
           title={t('sidebar.usage_analytics_tip')}
           style={{ marginTop: 4 }}
@@ -1066,6 +1077,20 @@ export function Sidebar({
                   {hiveOnlineCount}
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'workflows'}
+              className={`anix-mode-tab${activeView === 'workflows' ? ' active' : ''}`}
+              onClick={() => {
+                onChangeView('workflows');
+                if (isMobile) onCloseMobile();
+              }}
+              title={t('sidebar.workflows_tip')}
+            >
+              <Workflow size={13} />
+              <span>{t('nav.workflows')}</span>
             </button>
             <button
               type="button"

@@ -37,6 +37,11 @@ describe('parseAppRoute & formatAppRoute', () => {
       view: 'usage',
       usageNodeId: 'mac-pro',
     });
+    expect(parseAppRoute('/workflows')).toEqual({ view: 'workflows', workflowRunId: null });
+    expect(parseAppRoute('/workflows/wfr-3a9b')).toEqual({
+      view: 'workflows',
+      workflowRunId: 'wfr-3a9b',
+    });
     expect(parseAppRoute('/iot/esp32-s3-desk')).toEqual({
       view: 'iot',
       lightNodeId: 'esp32-s3-desk',
@@ -53,6 +58,8 @@ describe('parseAppRoute & formatAppRoute', () => {
       { view: 'hive', selectedHiveNodeId: 'cdn-01' },
       { view: 'usage', usageNodeId: null },
       { view: 'usage', usageNodeId: 'luthics-yii' },
+      { view: 'workflows', workflowRunId: null },
+      { view: 'workflows', workflowRunId: 'wfr-abc123' },
       { view: 'iot', lightNodeId: 'esp32-lamp#1' },
     ];
     for (const r of routes) {

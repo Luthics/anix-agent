@@ -18,6 +18,7 @@ import { Sidebar, type SidebarViewMode } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
 import { Timeline } from './components/Timeline';
 import { UsageDashboard } from './components/UsageDashboard';
+import { WorkflowsView } from './components/WorkflowsView';
 import {
   ackHiveNotification,
   deleteHiveNotification,
@@ -89,9 +90,26 @@ export function App() {
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'usage'>(() =>
-    initialRoute.view === 'hive' ? 'hive' : initialRoute.view === 'usage' ? 'usage' : 'chat',
+  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'workflows' | 'usage'>(() =>
+    initialRoute.view === 'hive'
+      ? 'hive'
+      : initialRoute.view === 'workflows'
+        ? 'workflows'
+        : initialRoute.view === 'usage'
+          ? 'usage'
+          : 'chat',
   );
+  const [workflowRunId, setWorkflowRunId] = useState<string | null>(() => {
+    if (initialRoute.view === 'workflows') {
+      if (initialRoute.workflowRunId) return initialRoute.workflowRunId;
+      try {
+        return new URLSearchParams(window.location.search).get('run');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  });
   const [usageNodeId, setUsageNodeId] = useState<string | null>(() =>
     initialRoute.view === 'usage' ? initialRoute.usageNodeId : null,
   );
@@ -496,15 +514,19 @@ export function App() {
         ? selectedHiveNodeId
           ? `Hive · ${selectedHiveNodeId}`
           : 'Hive'
-        : activeView === 'usage'
-          ? usageNodeId
-            ? `Usage · ${usageNodeId}`
-            : 'Token Usage'
-          : activeLightNodeId
-            ? activeLightNodeId
-            : snapshot?.title
-              ? cleanSessionTitle(snapshot.title, '')
-              : '';
+        : activeView === 'workflows'
+          ? workflowRunId
+            ? `Workflow · ${workflowRunId}`
+            : 'Workflows'
+          : activeView === 'usage'
+            ? usageNodeId
+              ? `Usage · ${usageNodeId}`
+              : 'Token Usage'
+            : activeLightNodeId
+              ? activeLightNodeId
+              : snapshot?.title
+                ? cleanSessionTitle(snapshot.title, '')
+                : '';
 
     const baseTitle = contextTitle ? `${contextTitle} · Anix` : 'Anix';
     document.title =
@@ -523,12 +545,13 @@ export function App() {
     unreadNotifications,
     activeView,
     selectedHiveNodeId,
+    workflowRunId,
     usageNodeId,
     activeLightNodeId,
     snapshot?.title,
   ]);
 
-  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'usage') => {
+  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'usage') => {
     setActiveView(view);
   }, []);
 
@@ -538,15 +561,17 @@ export function App() {
     const targetPath =
       activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
-        : activeView === 'usage'
-          ? formatAppRoute({ view: 'usage', usageNodeId })
-          : activeLightNodeId
-            ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
-            : formatAppRoute({
-                view: 'chat',
-                nodeId: activeNodeId,
-                sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
-              });
+        : activeView === 'workflows'
+          ? formatAppRoute({ view: 'workflows', workflowRunId })
+          : activeView === 'usage'
+            ? formatAppRoute({ view: 'usage', usageNodeId })
+            : activeLightNodeId
+              ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
+              : formatAppRoute({
+                  view: 'chat',
+                  nodeId: activeNodeId,
+                  sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
+                });
 
     const curPath = window.location.pathname;
     const curHash = window.location.hash;
@@ -572,7 +597,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedHiveNodeId, workflowRunId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -597,6 +622,11 @@ export function App() {
       if (route.view === 'usage') {
         setActiveView('usage');
         setUsageNodeId(route.usageNodeId);
+        return;
+      }
+      if (route.view === 'workflows') {
+        setActiveView('workflows');
+        setWorkflowRunId(route.workflowRunId);
         return;
       }
       if (route.view === 'iot') {
@@ -791,6 +821,9 @@ export function App() {
       } else if (mod && e.key === '3') {
         e.preventDefault();
         handleChangeView('usage');
+      } else if (mod && e.key === '4') {
+        e.preventDefault();
+        handleChangeView('workflows');
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         if (activeView === 'chat') {
@@ -1411,6 +1444,17 @@ export function App() {
             onToast={pushToast}
           />
         </>
+      ) : activeView === 'workflows' ? (
+        <main className="anix-center">
+          <WorkflowsView
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            selectedRunId={workflowRunId}
+            onSelectRunId={setWorkflowRunId}
+            onOpenSession={handleOpenAgentSession}
+            onToast={pushToast}
+          />
+        </main>
       ) : activeView === 'usage' ? (
         <main className="anix-center">
           <UsageDashboard

@@ -67,6 +67,7 @@ function labelForSpan(span: AttentionSpanDto): string {
   if (span.session_title?.trim()) return span.session_title.trim();
   if (span.session_id?.trim()) return span.session_id.trim();
   if (span.view === 'hive') return 'Hive Topology';
+  if (span.view === 'workflows') return 'Workflows';
   if (span.view === 'usage') return 'Usage & Attention';
   if (span.view === 'iot') return 'IoT Console';
   return 'Workbench';

@@ -95,7 +95,12 @@ export type PromptOrigin =
       kind: 'subagent';
       node_id?: string | null;
       session_id: string;
-      event: 'completed' | 'approval_required';
+      event:
+        | 'completed'
+        | 'approval_required'
+        | 'workflow_paused'
+        | 'workflow_finished'
+        | 'workflow_failed';
     }
   | {
       kind: 'workflow';
@@ -896,4 +901,151 @@ export interface LocalePackDto {
   name: string;
   version: number;
   messages: Record<string, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Durable Workflows (`/api/workflows/*`)
+// ---------------------------------------------------------------------------
+
+export interface WorkflowInputSpecDto {
+  name: string;
+  required: boolean;
+  default?: string | null;
+  description?: string | null;
+}
+
+export interface WorkflowMetadataDto {
+  name?: string | null;
+  description?: string | null;
+  interpreter?: string | null;
+  on_interrupt?: 'fail' | 'resume';
+  inputs: WorkflowInputSpecDto[];
+}
+
+export interface DiscoveredWorkflowDto {
+  name: string;
+  path: string;
+  scope: 'project' | 'user' | 'adhoc';
+  metadata: WorkflowMetadataDto;
+}
+
+export interface WorkflowTriggerDto {
+  name: string;
+  path: string;
+  cwd?: string | null;
+  enabled: boolean;
+  schedule?: string | null;
+  concurrency: 'skip' | 'queue' | 'replace';
+  missed_trigger: 'skip' | 'catch_up_once';
+  webhook?: {
+    slug: string;
+    path: string;
+    configured: boolean;
+  } | null;
+  hive?: {
+    allow: string[];
+    max_policy?: string | null;
+  } | null;
+  max_policy?: string | null;
+}
+
+export interface WorkflowsListResponseDto {
+  workflows: DiscoveredWorkflowDto[];
+  triggers: WorkflowTriggerDto[];
+  config_path: string;
+}
+
+export type WorkflowAskKindDto =
+  | { kind: 'approve' }
+  | { kind: 'choices'; choices: string[] }
+  | { kind: 'schema'; schema: unknown };
+
+export interface WaitingAskStateDto {
+  step_id: string;
+  prompt: string;
+  ask: WorkflowAskKindDto;
+  allow_agent: boolean;
+  created_at: string;
+  ask_unavailable: boolean;
+  assurance: 'signed' | 'session' | 'any';
+  epoch: number;
+}
+
+export interface WorkflowDriftInfoDto {
+  step_id: string;
+  old_argv: string[];
+  new_argv: string[];
+  old_hash: string;
+  new_hash: string;
+  hint?: string | null;
+}
+
+export type WorkflowRunStatus =
+  | 'running'
+  | 'waiting'
+  | 'drift_detected'
+  | 'interrupted'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface WorkflowRunMetaDto {
+  run_id: string;
+  name: string;
+  status: WorkflowRunStatus;
+  script_path: string;
+  cwd: string;
+  scope: 'project' | 'user' | 'adhoc';
+  trigger_kind: string;
+  inputs: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+  runner_pid?: number | null;
+  attempt_seq: number;
+  waiting_ask?: WaitingAskStateDto | null;
+  drift?: WorkflowDriftInfoDto | null;
+  stop_reason?: string | null;
+  exit_code?: number | null;
+  parent_session_id?: string | null;
+  max_policy?: string | null;
+  caller_node?: string | null;
+  waiting_until_unix?: number | null;
+  waiting_wait_step_id?: string | null;
+  linked_sessions?: string[];
+  queued?: boolean;
+}
+
+export interface WorkflowLinkedApprovalDto {
+  session_id: string;
+  title: string;
+  has_pending_approval: boolean;
+  has_pending_elicitation: boolean;
+  is_busy: boolean;
+}
+
+export interface WorkflowRunSummaryDto {
+  meta: WorkflowRunMetaDto;
+  step_count: number;
+  linked_session_approvals: WorkflowLinkedApprovalDto[];
+}
+
+export interface WorkflowStepDto {
+  step_id: string;
+  kind: 'step' | 'ask' | 'wait';
+  status: string;
+  exit_code?: number;
+  keep_exit?: boolean;
+  duration_ms?: number;
+  argv?: string[];
+  answer?: string;
+  wake_at_unix?: number;
+}
+
+export interface WorkflowRunDetailDto {
+  meta: WorkflowRunMetaDto;
+  steps: WorkflowStepDto[];
+  plan_steps: PlanStep[];
+  incomplete_steps: Record<string, string[]>;
+  stderr_tail: string;
+  linked_session_approvals: WorkflowLinkedApprovalDto[];
 }
