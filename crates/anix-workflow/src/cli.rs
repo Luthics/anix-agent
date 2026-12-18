@@ -194,7 +194,7 @@ pub enum WfCommand {
         /// Wait durably for a Workbench session ID (or unique prefix) to finish its active turn.
         #[arg(long = "session", value_name = "SESSION_ID")]
         session: Option<String>,
-        /// Optional remote Hive node hosting `--session` (e.g. `--node luthics-yii`).
+        /// Optional remote Hive node hosting `--session` (defaults to `$ANIX_NODE`, e.g. `--node luthics-yii`).
         #[arg(long = "node", value_name = "NODE")]
         node: Option<String>,
         /// Maximum duration to wait for `--session` before waking with exit code 124 (default `12h`).

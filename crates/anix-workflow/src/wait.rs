@@ -257,12 +257,18 @@ pub fn run_wait(opts: WaitOptions) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let node = match opts
+        let env_node = std::env::var("ANIX_NODE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let raw_node = opts
             .node
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .map(str::to_owned)
+            .or(env_node);
+        let node = match raw_node.as_deref() {
             Some(raw_n) => match validate_safe_token(raw_n, "node ID") {
                 Ok(n) => Some(n),
                 Err(err) => {

@@ -395,8 +395,8 @@ fn run_web_action(action: &WebAction, cli: &WebCliArgs) -> ExitCode {
 /// CLI arguments for `anix-agent session` (inspect & message local or remote workbench sessions).
 #[derive(Debug, Clone, Args)]
 pub struct SessionCliArgs {
-    /// Target a remote Hive node instead of the local daemon (e.g. `--node luthics-yii`).
-    #[arg(long = "node", value_name = "NODE", global = true)]
+    /// Target a remote Hive node instead of the local daemon (e.g. `--node luthics-yii` or `ANIX_NODE`).
+    #[arg(long = "node", value_name = "NODE", global = true, env = "ANIX_NODE")]
     pub node: Option<String>,
 
     /// Custom host daemon attach socket path (defaults to `~/.local/state/anix-agent/host.sock`).

@@ -38,8 +38,10 @@ MAX_ROUNDS="${ANIX_INPUT_MAX_ROUNDS:-3}"
 AUDIT_PROFILE="${ANIX_INPUT_AUDIT_PROFILE:-agy}"
 AUDIT_POLICY="${ANIX_INPUT_AUDIT_POLICY:-auto}"
 EXEC_WAIT="${ANIX_INPUT_EXECUTOR_WAIT:-12h}"
-TARGET_NODE="${ANIX_INPUT_NODE:-}"
 WORK_CWD="${ANIX_INPUT_CWD:-$(pwd)}"
+if [ -n "${ANIX_INPUT_NODE:-}" ]; then
+  export ANIX_NODE="$ANIX_INPUT_NODE"
+fi
 
 if [ -z "$EXEC_SID" ]; then
   echo "error: --input executor_session=<SID> is required" >&2
@@ -161,24 +163,13 @@ while [ "$ROUND" -le "$MAX_ROUNDS" ]; do
   ROUNDS_RUN="$ROUND"
 
   # 2. Dispatch work to executor session (idempotent message-id prevents duplicate sends on replay).
-  if [ -n "$TARGET_NODE" ]; then
-    "$ANIX" wf step dispatch -- \
-      "$ANIX" session --node "$TARGET_NODE" send \
-        --message-id "$ANIX_WF_RUN_ID:exec:$ROUND" \
-        "$EXEC_SID" "$CURRENT_PROMPT" >/dev/null
-  else
-    "$ANIX" wf step dispatch -- \
-      "$ANIX" session send \
-        --message-id "$ANIX_WF_RUN_ID:exec:$ROUND" \
-        "$EXEC_SID" "$CURRENT_PROMPT" >/dev/null
-  fi
+  "$ANIX" wf step dispatch -- \
+    "$ANIX" session send \
+      --message-id "$ANIX_WF_RUN_ID:exec:$ROUND" \
+      "$EXEC_SID" "$CURRENT_PROMPT" >/dev/null
 
   # 3. Durable zero-idle wait for executor turn to settle (suspends script process tree while busy).
-  if [ -n "$TARGET_NODE" ]; then
-    "$ANIX" wf wait exec-turn --session "$EXEC_SID" --node "$TARGET_NODE" --max "$EXEC_WAIT"
-  else
-    "$ANIX" wf wait exec-turn --session "$EXEC_SID" --max "$EXEC_WAIT"
-  fi
+  "$ANIX" wf wait exec-turn --session "$EXEC_SID" --max "$EXEC_WAIT"
 
   # 4. Run deterministic verification script (`--keep-exit` caches pass/fail observation deterministically).
   VERIFY_OUT=""
@@ -190,13 +181,8 @@ while [ "$ROUND" -le "$MAX_ROUNDS" ]; do
 
   # 4b. Collect objective executor tool trace (commands, exit codes, timestamps ONLY —
   #     all assistant narration & reasoning stripped) so process claims can be audited cleanly.
-  if [ -n "$TARGET_NODE" ]; then
-    EXEC_TOOLS=$("$ANIX" wf step exec-tools -- \
-      "$ANIX" session --node "$TARGET_NODE" read "$EXEC_SID" --tail 2 --tools-only --json)
-  else
-    EXEC_TOOLS=$("$ANIX" wf step exec-tools -- \
-      "$ANIX" session read "$EXEC_SID" --tail 2 --tools-only --json)
-  fi
+  EXEC_TOOLS=$("$ANIX" wf step exec-tools -- \
+    "$ANIX" session read "$EXEC_SID" --tail 2 --tools-only --json)
 
   # 5. Launch a FRESH, ISOLATED audit session (`--no-parent`, configurable `--policy`, default `auto`
   #    with explicit read-only prompt instruction so inspection tools like git/wc/od/sqlite3 can run).
@@ -219,31 +205,17 @@ $VERIFY_OUT
 Objective executor tool trace (assistant narration stripped):
 $EXEC_TOOLS"
 
-  if [ -n "$TARGET_NODE" ]; then
-    AUDIT_JSON=$("$ANIX" wf step audit -- \
-      "$ANIX" session --node "$TARGET_NODE" create \
-        --no-parent \
-        --profile "$AUDIT_PROFILE" \
-        --policy "$AUDIT_POLICY" \
-        --cwd "$WORK_CWD" \
-        --title "Audit #$ROUND ($ANIX_WF_RUN_ID)" \
-        --message-id "$ANIX_WF_RUN_ID:audit:$ROUND" \
-        --output-schema "$SCHEMA_FILE" \
-        --print-final \
-        "$AUDIT_PROMPT")
-  else
-    AUDIT_JSON=$("$ANIX" wf step audit -- \
-      "$ANIX" session create \
-        --no-parent \
-        --profile "$AUDIT_PROFILE" \
-        --policy "$AUDIT_POLICY" \
-        --cwd "$WORK_CWD" \
-        --title "Audit #$ROUND ($ANIX_WF_RUN_ID)" \
-        --message-id "$ANIX_WF_RUN_ID:audit:$ROUND" \
-        --output-schema "$SCHEMA_FILE" \
-        --print-final \
-        "$AUDIT_PROMPT")
-  fi
+  AUDIT_JSON=$("$ANIX" wf step audit -- \
+    "$ANIX" session create \
+      --no-parent \
+      --profile "$AUDIT_PROFILE" \
+      --policy "$AUDIT_POLICY" \
+      --cwd "$WORK_CWD" \
+      --title "Audit #$ROUND ($ANIX_WF_RUN_ID)" \
+      --message-id "$ANIX_WF_RUN_ID:audit:$ROUND" \
+      --output-schema "$SCHEMA_FILE" \
+      --print-final \
+      "$AUDIT_PROMPT")
 
   AUDIT_VERDICT=$(parse_audit_verdict "$AUDIT_JSON")
   LAST_AUDIT_REPORT=$(parse_audit_report "$AUDIT_JSON")
