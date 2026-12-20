@@ -426,6 +426,7 @@ pub(crate) fn effort_sort_rank(name: &str) -> u8 {
         "xhigh" => 7,
         "max" => 8,
         "ultra" => 9,
+        "persistent" => 10,
         _ => 50,
     }
 }

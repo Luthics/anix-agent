@@ -72,7 +72,7 @@ pub(crate) fn tool_definitions() -> Value {
                     },
                     "effort": {
                         "type": "string",
-                        "description": "Optional reasoning effort level (e.g. `low`, `medium`, `high`, `xhigh`, `max`)."
+                        "description": "Optional reasoning effort level (e.g. `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`)."
                     },
                     "context_files": {
                         "type": "array",

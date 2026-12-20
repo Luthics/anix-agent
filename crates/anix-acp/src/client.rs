@@ -82,6 +82,33 @@ pub(crate) fn kill_child_tree(child: &mut Child) {
 
 const TIMEOUT_ERROR: &str = "timed out waiting for ACP server response";
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rolling UTF-8 tail caps for single-turn `PromptTurnResult` buffers so 12-24h persistent turns
+/// never grow process RAM unboundedly (every live chunk is already emitted incrementally via `on_event`).
+const MAX_TURN_TEXT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TURN_THOUGHT_BUFFER_BYTES: usize = 256 * 1024;
+
+fn push_bounded_utf8_tail(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if chunk.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let mut start = chunk.len() - max_bytes;
+        while start < chunk.len() && !chunk.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.clear();
+        buf.push_str(&chunk[start..]);
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
 
 enum NextEventError {
     Timeout,
@@ -1782,8 +1809,16 @@ impl AcpProcess {
                 }
                 AcpEvent::SessionUpdate { ref update, .. } => {
                     match update {
-                        SessionUpdate::AgentMessageChunk { text: chunk } => text.push_str(chunk),
-                        SessionUpdate::AgentThoughtChunk { text: chunk } => thought.push_str(chunk),
+                        SessionUpdate::AgentMessageChunk { text: chunk } => {
+                            push_bounded_utf8_tail(&mut text, chunk, MAX_TURN_TEXT_BUFFER_BYTES);
+                        }
+                        SessionUpdate::AgentThoughtChunk { text: chunk } => {
+                            push_bounded_utf8_tail(
+                                &mut thought,
+                                chunk,
+                                MAX_TURN_THOUGHT_BUFFER_BYTES,
+                            );
+                        }
                         _ => {}
                     }
                     self.record_update_metrics(update);
@@ -2695,5 +2730,19 @@ done
             raw: json!({}),
         };
         assert_eq!(select_allow(&only_always), PermissionOutcome::Cancelled);
+    }
+
+    #[test]
+    fn push_bounded_utf8_tail_preserves_valid_utf8_and_recent_tail() {
+        let mut buf = String::new();
+        push_bounded_utf8_tail(&mut buf, "你好世界", 6);
+        assert_eq!(buf, "世界");
+
+        push_bounded_utf8_tail(&mut buf, "abc", 6);
+        assert_eq!(buf, "界abc");
+
+        let mut big = String::from("prefix-");
+        push_bounded_utf8_tail(&mut big, "0123456789", 5);
+        assert_eq!(big, "56789");
     }
 }

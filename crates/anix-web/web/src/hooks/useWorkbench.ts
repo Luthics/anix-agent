@@ -38,6 +38,36 @@ export type WsStatus = 'connecting' | 'connected' | 'reconnecting';
 
 export function applyTimelinePatches(items: TimelineItem[], patches: TimelinePatch[]): TimelineItem[] {
   if (patches.length === 0) return items;
+
+  // O(1) fast path: all incoming patches are `append_delta` targeting the trailing item
+  // (the overwhelming majority of frames during long streaming/persistent runs).
+  if (items.length > 0) {
+    const tailIdx = items.length - 1;
+    const tail = items[tailIdx];
+    if (tail.kind === 'reasoning' || tail.kind === 'assistant_message') {
+      let allTailDeltas = true;
+      let nextSeq = tail.seq;
+      let deltaBuf = '';
+      for (let i = 0; i < patches.length; i++) {
+        const p = patches[i];
+        if (p.op !== 'append_delta' || p.id !== tail.id) {
+          allTailDeltas = false;
+          break;
+        }
+        if (p.seq > nextSeq) {
+          nextSeq = p.seq;
+          deltaBuf += p.delta;
+        }
+      }
+      if (allTailDeltas) {
+        if (deltaBuf.length === 0 && nextSeq === tail.seq) return items;
+        const next = items.slice();
+        next[tailIdx] = { ...tail, seq: nextSeq, text: tail.text + deltaBuf, streaming: true };
+        return next;
+      }
+    }
+  }
+
   let next = items.slice();
   const idxById = new Map<string, number>();
   for (let i = 0; i < next.length; i++) {
@@ -173,6 +203,125 @@ const DEFAULT_ITEM_CAP = 120;
 const SNAPSHOT_LRU_MAX = 16;
 const SUPPORTS_WS_GZIP = typeof DecompressionStream === 'function';
 
+/**
+ * Live-stream memory bounds for multi-hour persistent sessions:
+ * - Settled `tool_call` / `reasoning` items older than `LIVE_KEEP_FULL_TAIL` are slimmed in place
+ *   with `omitted_bytes` (clicking them transparently re-hydrates via `/items/:id`).
+ * - When following the bottom of an unexpanded live stream, growing past `LIVE_ITEM_HIGH_WATER`
+ *   slides the active window down to `LIVE_ITEM_KEEP` and marks `truncated = true` so earlier
+ *   items remain one click away via "Show earlier history".
+ */
+export const LIVE_ITEM_HIGH_WATER = 420;
+export const LIVE_ITEM_KEEP = 260;
+export const LIVE_KEEP_FULL_TAIL = 24;
+const LIVE_SLIM_REASONING_THRESHOLD = 480;
+const LIVE_SLIM_REASONING_PREVIEW = 240;
+const LIVE_SLIM_TOOL_INPUT_THRESHOLD = 1024;
+const LIVE_SLIM_TOOL_INPUT_PREVIEW = 512;
+const LIVE_SLIM_TOOL_OUTPUT_THRESHOLD = 512;
+const LIVE_SLIM_TOOL_OUTPUT_PREVIEW = 256;
+const PURE_DELTA_COALESCE_MS = 50;
+
+export function coalescePendingPatches(target: TimelinePatch[], incoming: TimelinePatch[]): void {
+  for (let i = 0; i < incoming.length; i++) {
+    const p = incoming[i];
+    const prev = target.length > 0 ? target[target.length - 1] : null;
+    if (
+      prev &&
+      prev.op === 'append_delta' &&
+      p.op === 'append_delta' &&
+      prev.id === p.id &&
+      prev.field === p.field &&
+      p.seq > prev.seq
+    ) {
+      target[target.length - 1] = {
+        ...prev,
+        seq: p.seq,
+        delta: prev.delta + p.delta,
+      };
+    } else {
+      target.push(p);
+    }
+  }
+}
+
+export interface CompactLiveTimelineOptions {
+  allowWindowTrim: boolean;
+  hydratedIds?: ReadonlySet<string>;
+  highWater?: number;
+  keepItems?: number;
+  keepFullTail?: number;
+}
+
+export function compactLiveTimeline(
+  items: TimelineItem[],
+  opts: CompactLiveTimelineOptions,
+): { items: TimelineItem[]; trimmed: boolean } {
+  const highWater = opts.highWater ?? LIVE_ITEM_HIGH_WATER;
+  const keepItems = opts.keepItems ?? LIVE_ITEM_KEEP;
+  const keepFullTail = opts.keepFullTail ?? LIVE_KEEP_FULL_TAIL;
+  const hydrated = opts.hydratedIds;
+
+  let trimmed = false;
+  let working = items;
+
+  if (opts.allowWindowTrim && working.length > highWater && keepItems > 0 && keepItems < working.length) {
+    const rawCut = working.length - keepItems;
+    let cut = rawCut;
+    // Prefer slicing on a `user_message` boundary near `rawCut` without shrinking below half of `keepItems`.
+    const maxSnap = working.length - Math.max(1, Math.floor(keepItems / 2));
+    for (let i = rawCut; i < maxSnap; i++) {
+      if (working[i].kind === 'user_message') {
+        cut = i;
+        break;
+      }
+    }
+    working = working.slice(cut);
+    trimmed = cut > 0;
+  }
+
+  const slimEnd = Math.max(0, working.length - keepFullTail);
+  if (slimEnd === 0) {
+    return { items: working, trimmed };
+  }
+
+  let slimmedArr: TimelineItem[] | null = null;
+  for (let i = 0; i < slimEnd; i++) {
+    const it = working[i];
+    if (hydrated?.has(it.id)) continue;
+    if (it.kind === 'reasoning') {
+      if (it.streaming || (it.omitted_bytes ?? 0) > 0) continue;
+      if (it.text.length <= LIVE_SLIM_REASONING_THRESHOLD) continue;
+      const preview = `${it.text.slice(0, LIVE_SLIM_REASONING_PREVIEW)}…`;
+      const omitted = it.text.length - LIVE_SLIM_REASONING_PREVIEW;
+      if (!slimmedArr) slimmedArr = working.slice();
+      slimmedArr[i] = { ...it, text: preview, omitted_bytes: omitted };
+    } else if (it.kind === 'tool_call') {
+      if (it.running || it.waiting || (it.omitted_bytes ?? 0) > 0) continue;
+      const outLen = it.output?.length ?? 0;
+      const inLen = it.input?.length ?? 0;
+      if (outLen <= LIVE_SLIM_TOOL_OUTPUT_THRESHOLD && inLen <= LIVE_SLIM_TOOL_INPUT_THRESHOLD) {
+        continue;
+      }
+      let omitted = 0;
+      let nextOutput = it.output;
+      if (it.output && outLen > LIVE_SLIM_TOOL_OUTPUT_THRESHOLD) {
+        nextOutput = `${it.output.slice(0, LIVE_SLIM_TOOL_OUTPUT_PREVIEW)}…`;
+        omitted += outLen - LIVE_SLIM_TOOL_OUTPUT_PREVIEW;
+      }
+      let nextInput = it.input;
+      if (it.input && inLen > LIVE_SLIM_TOOL_INPUT_THRESHOLD) {
+        nextInput = `${it.input.slice(0, LIVE_SLIM_TOOL_INPUT_PREVIEW)}…`;
+        omitted += inLen - LIVE_SLIM_TOOL_INPUT_PREVIEW;
+      }
+      if (!slimmedArr) slimmedArr = working.slice();
+      slimmedArr[i] = { ...it, output: nextOutput, input: nextInput, omitted_bytes: omitted };
+    }
+  }
+
+  return { items: slimmedArr ?? working, trimmed };
+}
+
 function snapshotCacheKey(nodeId: string | null, sessionId: string): string {
   return `${nodeId ?? '__local__'}:${sessionId}`;
 }
@@ -280,9 +429,14 @@ export function useWorkbench(
   const activeSessionIdRef = useRef<string | null>(initialSessionId);
   const stopWsReconnectRef = useRef(false);
   const expandedSessionsRef = useRef<Set<string>>(new Set());
+  const manualHistorySessionsRef = useRef<Set<string>>(new Set());
+  const hydratedItemIdsRef = useRef<Set<string>>(new Set());
+  const followingBottomRef = useRef<boolean>(true);
   const lastSeqRef = useRef<number>(0);
   const pendingPatchesRef = useRef<Map<string, TimelinePatch[]>>(new Map());
   const rafRef = useRef<number | null>(null);
+  const patchTimerRef = useRef<number | null>(null);
+  const lastPatchFlushAtRef = useRef<number>(0);
   const toastSeqRef = useRef(1);
   const refreshTimerRef = useRef<number | null>(null);
   const sessionsRefreshInflightEpochRef = useRef<number | null>(null);
@@ -534,8 +688,17 @@ export function useWorkbench(
     [putSnapshotCache, scheduleRefreshSessions],
   );
 
+  const setTimelineFollowingBottom = useCallback((following: boolean) => {
+    followingBottomRef.current = following;
+  }, []);
+
   const flushPendingPatches = useCallback(() => {
     rafRef.current = null;
+    if (patchTimerRef.current !== null) {
+      window.clearTimeout(patchTimerRef.current);
+      patchTimerRef.current = null;
+    }
+    lastPatchFlushAtRef.current = performance.now();
     const sid = activeSessionIdRef.current;
     if (!sid) {
       pendingPatchesRef.current.clear();
@@ -548,18 +711,32 @@ export function useWorkbench(
     setSnapshot((prev) => {
       if (!prev || prev.session_id !== sid) return prev;
       const hadReset = batch.some((p) => p.op === 'reset');
-      const items = applyTimelinePatches(prev.timeline.items, batch);
+      if (hadReset) {
+        manualHistorySessionsRef.current.delete(sid);
+        hydratedItemIdsRef.current.clear();
+      }
+      const patched = applyTimelinePatches(prev.timeline.items, batch);
       const lastSeq = batch[batch.length - 1];
       const seq = 'seq' in lastSeq ? lastSeq.seq : lastSeq.item.seq;
-      const deltaLen = items.length - prev.timeline.items.length;
+      const deltaLen = patched.length - prev.timeline.items.length;
       const prevTotal = prev.timeline.total_items ?? prev.timeline.items.length;
+      const allowWindowTrim =
+        !hadReset &&
+        deltaLen > 0 &&
+        followingBottomRef.current &&
+        !expandedSessionsRef.current.has(sid) &&
+        !manualHistorySessionsRef.current.has(sid);
+      const compacted = compactLiveTimeline(patched, {
+        allowWindowTrim,
+        hydratedIds: hydratedItemIdsRef.current,
+      });
       const nextSnap: SessionSnapshot = {
         ...prev,
         timeline: {
           seq,
-          items,
-          truncated: hadReset ? false : prev.timeline.truncated,
-          total_items: hadReset ? items.length : Math.max(items.length, prevTotal + deltaLen),
+          items: compacted.items,
+          truncated: hadReset ? false : prev.timeline.truncated || compacted.trimmed,
+          total_items: hadReset ? compacted.items.length : Math.max(compacted.items.length, prevTotal + deltaLen),
         },
       };
       putSnapshotCache(activeNodeIdRef.current, nextSnap, lastSeqRef.current);
@@ -570,14 +747,36 @@ export function useWorkbench(
   const queuePatches = useCallback(
     (sessionId: string, patches: TimelinePatch[]) => {
       if (sessionId !== activeSessionIdRef.current) return;
-      const existing = pendingPatchesRef.current.get(sessionId);
+      let existing = pendingPatchesRef.current.get(sessionId);
       if (existing) {
-        existing.push(...patches);
+        coalescePendingPatches(existing, patches);
       } else {
-        pendingPatchesRef.current.set(sessionId, patches.slice());
+        existing = [];
+        coalescePendingPatches(existing, patches);
+        pendingPatchesRef.current.set(sessionId, existing);
       }
-      if (rafRef.current === null) {
+      const hasStructural = patches.some((p) => p.op !== 'append_delta');
+      if (hasStructural) {
+        if (patchTimerRef.current !== null) {
+          window.clearTimeout(patchTimerRef.current);
+          patchTimerRef.current = null;
+        }
+        if (rafRef.current === null) {
+          rafRef.current = window.requestAnimationFrame(flushPendingPatches);
+        }
+        return;
+      }
+      if (rafRef.current !== null || patchTimerRef.current !== null) return;
+      const elapsed = performance.now() - lastPatchFlushAtRef.current;
+      if (elapsed >= PURE_DELTA_COALESCE_MS) {
         rafRef.current = window.requestAnimationFrame(flushPendingPatches);
+      } else {
+        patchTimerRef.current = window.setTimeout(() => {
+          patchTimerRef.current = null;
+          if (rafRef.current === null) {
+            rafRef.current = window.requestAnimationFrame(flushPendingPatches);
+          }
+        }, Math.max(4, Math.ceil(PURE_DELTA_COALESCE_MS - elapsed)));
       }
     },
     [flushPendingPatches],
@@ -686,6 +885,8 @@ export function useWorkbench(
         return;
       }
       activeSessionIdRef.current = sessionId;
+      followingBottomRef.current = true;
+      hydratedItemIdsRef.current.clear();
       // Always reset session seq cursor on explicit switch and request an authoritative slim
       // snapshot (stale-while-revalidate): cached preview renders in 0ms while the ~15 KB fresh
       // snapshot guarantees zero missed messages and zero `since_seq` / `SessionsChanged` races.
@@ -884,6 +1085,7 @@ export function useWorkbench(
             total_items: Math.max(page.total_items, mergedItems.length),
           },
         };
+        manualHistorySessionsRef.current.add(sid);
         if (!page.has_more) {
           expandedSessionsRef.current.add(sid);
         }
@@ -920,6 +1122,7 @@ export function useWorkbench(
       try {
         const fullItem = await fetchTimelineItem(sid, itemId, targetNode);
         if (nodeEpochRef.current !== epoch || activeSessionIdRef.current !== sid) return;
+        hydratedItemIdsRef.current.add(itemId);
         setSnapshot((prev) => {
           if (!prev || prev.session_id !== sid) return prev;
           const idx = prev.timeline.items.findIndex((it) => it.id === itemId);
@@ -1482,6 +1685,10 @@ export function useWorkbench(
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      if (patchTimerRef.current !== null) {
+        window.clearTimeout(patchTimerRef.current);
+        patchTimerRef.current = null;
+      }
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -1543,6 +1750,7 @@ export function useWorkbench(
     forkActiveSession,
     loadEarlierHistory,
     hydrateTimelineItem,
+    setTimelineFollowingBottom,
     createNewSession,
     removeSession,
     refreshSessions,

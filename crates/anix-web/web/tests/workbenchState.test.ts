@@ -11,6 +11,8 @@ import {
 } from '../src/api';
 import {
   applyTimelinePatches,
+  coalescePendingPatches,
+  compactLiveTimeline,
   decodeWsMessageData,
   preserveHydratedItems,
 } from '../src/hooks/useWorkbench';
@@ -100,6 +102,69 @@ describe('useWorkbench timeline reducer & WS codec', () => {
     // Reset replaces all items.
     const reset = applyTimelinePatches(state, [{ op: 'reset', items: init }]);
     expect(reset).toEqual(init);
+  });
+
+  test('coalescePendingPatches merges adjacent same-id append_delta and fast-path applies cleanly', () => {
+    const queue: import('../src/types').TimelinePatch[] = [];
+    coalescePendingPatches(queue, [
+      { op: 'append_delta', id: 'a1', field: 'text', delta: 'foo', seq: 2 },
+      { op: 'append_delta', id: 'a1', field: 'text', delta: 'bar', seq: 3 },
+      { op: 'finalize', id: 'a1', seq: 4 },
+    ]);
+    expect(queue.length).toBe(2);
+    expect(queue[0]).toEqual({ op: 'append_delta', id: 'a1', field: 'text', delta: 'foobar', seq: 3 });
+
+    const base: TimelineItem[] = [
+      { kind: 'assistant_message', id: 'a1', seq: 1, worker_id: 'main', text: 'start:', streaming: true },
+    ];
+    const next = applyTimelinePatches(base, [
+      { op: 'append_delta', id: 'a1', field: 'text', delta: 'A', seq: 2 },
+      { op: 'append_delta', id: 'a1', field: 'text', delta: 'B', seq: 3 },
+      { op: 'append_delta', id: 'a1', field: 'text', delta: 'STALE', seq: 2 },
+    ]);
+    expect(next[0].kind === 'assistant_message' && next[0].text).toBe('start:AB');
+    expect(next[0].seq).toBe(3);
+  });
+
+  test('compactLiveTimeline slims old settled payloads, preserves hydrated/tail items, and windows when following bottom', () => {
+    const bigOut = 'X'.repeat(1200);
+    const bigThink = 'T'.repeat(900);
+    const items: TimelineItem[] = [
+      { kind: 'user_message', id: 'u0', seq: 1, worker_id: 'main', text: 'goal', queued: false },
+      { kind: 'tool_call', id: 't-old', seq: 2, worker_id: 'main', call_id: 'c0', name: 'shell', cmd: 'echo', output: bigOut, running: false },
+      { kind: 'tool_call', id: 't-hydrated', seq: 3, worker_id: 'main', call_id: 'c1', name: 'shell', cmd: 'echo', output: bigOut, running: false },
+      { kind: 'reasoning', id: 'r-old', seq: 4, worker_id: 'main', text: bigThink, streaming: false },
+      { kind: 'tool_call', id: 't-tail', seq: 5, worker_id: 'main', call_id: 'c2', name: 'shell', cmd: 'echo', output: bigOut, running: false },
+      { kind: 'assistant_message', id: 'a-tail', seq: 6, worker_id: 'main', text: 'summary', streaming: false },
+    ];
+
+    const resNoTrim = compactLiveTimeline(items, {
+      allowWindowTrim: false,
+      hydratedIds: new Set(['t-hydrated']),
+      highWater: 4,
+      keepItems: 3,
+      keepFullTail: 2,
+    });
+    expect(resNoTrim.trimmed).toBe(false);
+    expect(resNoTrim.items.length).toBe(6);
+    const tOld = resNoTrim.items[1];
+    const tHyd = resNoTrim.items[2];
+    const rOld = resNoTrim.items[3];
+    const tTail = resNoTrim.items[4];
+    expect(tOld.kind === 'tool_call' && (tOld.omitted_bytes ?? 0) > 0 && tOld.output.length < 300).toBe(true);
+    expect(tHyd.kind === 'tool_call' && !tHyd.omitted_bytes && tHyd.output.length === 1200).toBe(true);
+    expect(rOld.kind === 'reasoning' && (rOld.omitted_bytes ?? 0) > 0 && rOld.text.length < 260).toBe(true);
+    expect(tTail.kind === 'tool_call' && !tTail.omitted_bytes && tTail.output.length === 1200).toBe(true);
+
+    const resTrim = compactLiveTimeline(items, {
+      allowWindowTrim: true,
+      highWater: 4,
+      keepItems: 3,
+      keepFullTail: 2,
+    });
+    expect(resTrim.trimmed).toBe(true);
+    expect(resTrim.items.length).toBe(3);
+    expect(resTrim.items[0].id).toBe('r-old');
   });
 
   test('preserveHydratedItems keeps hydrated tool/reasoning items across slim reconnects', () => {

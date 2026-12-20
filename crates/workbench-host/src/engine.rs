@@ -1047,6 +1047,7 @@ impl WorkbenchEngine {
         let mut last_flush = Instant::now();
         let mut sessions_changed_dirty = false;
         let mut last_sessions_changed_emit: Option<Instant> = None;
+        let mut sleep_guard = crate::sleep_guard::SleepInhibitor::from_env();
 
         let flush_sessions_changed = |dirty: &mut bool,
                                       last_emit: &mut Option<Instant>,
@@ -1105,7 +1106,8 @@ impl WorkbenchEngine {
                 }
                 PumpEvent::Tick => {
                     self.flush_coalesced_patches(&mut pending_deltas, &mut last_flush);
-                    self.handle_tick();
+                    let any_busy = self.handle_tick();
+                    sleep_guard.set_active(any_busy);
                     flush_sessions_changed(
                         &mut sessions_changed_dirty,
                         &mut last_sessions_changed_emit,
@@ -1607,9 +1609,10 @@ impl WorkbenchEngine {
         }
     }
 
-    fn handle_tick(&self) {
+    fn handle_tick(&self) -> bool {
         let mut to_emit: Vec<ServerEvent> = Vec::new();
         let mut deferred_meta: Vec<(PathBuf, SessionMeta)> = Vec::new();
+        let mut any_busy_worker = false;
         {
             let mut guard = self.lock_inner();
             let now = Instant::now();
@@ -1688,6 +1691,15 @@ impl WorkbenchEngine {
                                 .stop(workbench_core::platform::StopSignal::Terminate);
                             workers_changed = true;
                         }
+                    }
+
+                    if sess.any_worker_busy()
+                        || sess
+                            .workers
+                            .values()
+                            .any(|w| w.handle.alive && !w.active_tools.is_empty())
+                    {
+                        any_busy_worker = true;
                     }
 
                     if workers_changed {
@@ -1778,6 +1790,7 @@ impl WorkbenchEngine {
                 self.spawn_retention_sweep(false);
             }
         }
+        any_busy_worker
     }
 
     pub fn active_session_id(&self) -> String {

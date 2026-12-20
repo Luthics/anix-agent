@@ -65,12 +65,64 @@ interface TimelineProps {
   onInspectCompaction?: () => void;
   onLoadEarlier?: () => void | Promise<void>;
   onHydrateItem?: (itemId: string) => void | Promise<void>;
+  onFollowingBottomChange?: (following: boolean) => void;
   onQuoteText?: (quotedMarkdown: string) => void;
   onForkFromMessage?: (humanIndex: number | null, messageText: string) => void;
   onRewindAndEditMessage?: (humanIndex: number | null, messageText: string) => void;
 }
 
 const PROCESS_TITLE_MINIMUM_MS = 150;
+
+function streamingMarkdownIntervalMs(len: number): number {
+  if (len < 4096) return 0;
+  if (len < 16384) return 100;
+  if (len < 40960) return 220;
+  return 400;
+}
+
+/**
+ * Adaptively throttles live markdown re-parsing for very long streaming assistant replies
+ * (e.g. multi-hour persistent turns) while flushing immediately the moment streaming finishes.
+ */
+function useAdaptiveStreamingText(text: string, streaming: boolean): string {
+  const [rendered, setRendered] = useState(text);
+  const lastRenderedAtRef = useRef<number>(Date.now());
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const interval = streaming ? streamingMarkdownIntervalMs(text.length) : 0;
+    if (!streaming || interval === 0 || text === rendered) {
+      if (text !== rendered) {
+        setRendered(text);
+        lastRenderedAtRef.current = Date.now();
+      }
+      return;
+    }
+    const elapsed = Date.now() - lastRenderedAtRef.current;
+    if (elapsed >= interval) {
+      setRendered(text);
+      lastRenderedAtRef.current = Date.now();
+      return;
+    }
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setRendered(text);
+      lastRenderedAtRef.current = Date.now();
+    }, interval - elapsed);
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [text, streaming, rendered]);
+
+  return streaming ? rendered : text;
+}
 
 function useStableLiveTitle(targetTitle: string, active: boolean): string {
   const [displayed, setDisplayed] = useState(targetTitle);
@@ -393,9 +445,10 @@ const AssistantRow = memo(function AssistantRow({
   inputTokens?: number | null;
   outputTokens?: number | null;
 }) {
+  const displayText = useAdaptiveStreamingText(text, streaming);
   const html = useMemo(
-    () => renderMarkdownHtml(text, streaming, { nodeId, sessionId }),
-    [text, streaming, nodeId, sessionId],
+    () => renderMarkdownHtml(displayText, streaming, { nodeId, sessionId }),
+    [displayText, streaming, nodeId, sessionId],
   );
   const bodyRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1009,6 +1062,7 @@ export function Timeline({
   onInspectCompaction,
   onLoadEarlier,
   onHydrateItem,
+  onFollowingBottomChange,
   onQuoteText,
   onForkFromMessage,
   onRewindAndEditMessage,
@@ -1213,6 +1267,7 @@ export function Timeline({
 
   useLayoutEffect(() => {
     stickBottomRef.current = true;
+    onFollowingBottomChange?.(true);
     programmaticScrollRef.current = true;
     prevScrollTopRef.current = 0;
     prevScrollHeightRef.current = 0;
@@ -1267,18 +1322,24 @@ export function Timeline({
     // Immediately honor any intentional upward scroll even when within 64px of bottom so
     // streaming tokens never fight the user's wheel/trackpad gesture.
     if (scrolledUp) {
-      stickBottomRef.current = false;
+      if (stickBottomRef.current) {
+        stickBottomRef.current = false;
+        onFollowingBottomChange?.(false);
+      }
       setShowJump(dist > 24 && projectedRows.length > 0);
       return;
     }
     const atBottom = dist < 48;
     if (atBottom) {
-      stickBottomRef.current = true;
+      if (!stickBottomRef.current) {
+        stickBottomRef.current = true;
+        onFollowingBottomChange?.(true);
+      }
       setShowJump(false);
     } else if (!stickBottomRef.current) {
       setShowJump(projectedRows.length > 0);
     }
-  }, [projectedRows.length]);
+  }, [projectedRows.length, onFollowingBottomChange]);
 
   const handleMediaLoadCapture = useCallback(
     (e: React.SyntheticEvent<HTMLDivElement>) => {
@@ -1294,12 +1355,13 @@ export function Timeline({
     const el = scrollRef.current;
     if (!el) return;
     stickBottomRef.current = true;
+    onFollowingBottomChange?.(true);
     setShowJump(false);
     if (projectedRows.length > 0) {
       virtualizer.scrollToIndex(projectedRows.length - 1, { align: 'end' });
     }
     pinScrollToBottom();
-  }, [projectedRows.length, virtualizer, pinScrollToBottom]);
+  }, [projectedRows.length, virtualizer, pinScrollToBottom, onFollowingBottomChange]);
 
   const handleContainerClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const rawEl = e.target as HTMLElement | null;

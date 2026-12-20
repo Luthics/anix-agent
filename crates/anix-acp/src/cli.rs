@@ -41,9 +41,9 @@ pub enum AcpCommand {
         /// Optional relevant file paths to hint to the subagent.
         #[arg(long = "context-file")]
         context_files: Vec<String>,
-        /// Timeout in seconds.
-        #[arg(long = "timeout-sec", default_value_t = 300)]
-        timeout_sec: u64,
+        /// Inactivity timeout in seconds (`0` = unlimited; defaults to `0` for `--effort persistent`, otherwise `300`).
+        #[arg(long = "timeout-sec")]
+        timeout_sec: Option<u64>,
         /// Print full JSON snapshot instead of plain text summary.
         #[arg(long = "json")]
         json_out: bool,
@@ -258,7 +258,7 @@ pub fn run(command: AcpCommand) -> ExitCode {
                 effort,
                 context_files,
                 wait_s: None,
-                timeout_s: Some(timeout_sec),
+                timeout_s: timeout_sec,
             };
             match run_once(req, &cwd, None) {
                 Ok(snap) => {

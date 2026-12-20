@@ -6,6 +6,7 @@
 pub mod attach;
 pub mod engine;
 pub mod hitl_bridge;
+mod sleep_guard;
 
 pub use attach::{HostSocket, serve};
 pub use engine::{

@@ -191,6 +191,7 @@ export function App() {
     forkActiveSession,
     loadEarlierHistory,
     hydrateTimelineItem,
+    setTimelineFollowingBottom,
     createNewSession,
     removeSession,
     refreshHost,
@@ -1767,6 +1768,7 @@ export function App() {
                   onInspectCompaction={() => setInspectorTab('tree')}
                   onLoadEarlier={loadEarlierHistory}
                   onHydrateItem={hydrateTimelineItem}
+                  onFollowingBottomChange={setTimelineFollowingBottom}
                   onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
                   onForkFromMessage={(idx, text) => void handleForkFromMessage(idx, text)}
                   onRewindAndEditMessage={(idx, text) =>

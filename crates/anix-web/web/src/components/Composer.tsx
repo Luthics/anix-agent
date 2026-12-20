@@ -1889,8 +1889,15 @@ export function Composer({
                   aria-expanded={openMenu === 'effort'}
                   onClick={() => setOpenMenu((v) => (v === 'effort' ? null : 'effort'))}
                   title="Reasoning effort"
+                  style={
+                    currentEffort.toLowerCase() === 'persistent'
+                      ? { color: '#c084fc' }
+                      : undefined
+                  }
                 >
-                  <span>{currentEffort}</span>
+                  <span>
+                    {currentEffort.toLowerCase() === 'persistent' ? `∞ ${currentEffort}` : currentEffort}
+                  </span>
                   <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'effort' && (
@@ -1901,13 +1908,18 @@ export function Composer({
                           key={lvl}
                           type="button"
                           className={`anix-menu-item${lvl === currentEffort ? ' active' : ''}`}
+                          style={
+                            lvl.toLowerCase() === 'persistent'
+                              ? { color: '#c084fc' }
+                              : undefined
+                          }
                           onClick={() => {
                             const targetModel = currentModelRaw || selectableModels[0] || '';
                             onSetModel(targetModel, lvl);
                             setOpenMenu(null);
                           }}
                         >
-                          <span>{lvl}</span>
+                          <span>{lvl.toLowerCase() === 'persistent' ? `∞ ${lvl}` : lvl}</span>
                           {lvl === currentEffort && <Check size={14} />}
                         </button>
                       ))}

@@ -137,6 +137,17 @@ pub struct ChildSnapshot {
     pub usage: Option<Value>,
 }
 
+fn resolve_child_timeout(timeout_s: Option<u64>, effort: Option<&str>) -> Duration {
+    match timeout_s {
+        Some(0) => Duration::ZERO,
+        Some(secs) => Duration::from_secs(secs.max(15)),
+        None if effort.is_some_and(|e| e.trim().eq_ignore_ascii_case("persistent")) => {
+            Duration::ZERO
+        }
+        None => Duration::from_secs(DEFAULT_CHILD_TIMEOUT_S),
+    }
+}
+
 /// Standalone synchronous execution entry point backing `anix-acp run` (reuses the exact same
 /// child execution & workspace isolation logic as the bridge Supervisor).
 pub fn run_once(
@@ -149,10 +160,7 @@ pub fn run_once(
     let child_id = format!("run-{}-{seq}", &Uuid::new_v4().simple().to_string()[..6]);
     let workspace = WorkspaceMode::parse_str(req.workspace.as_deref().unwrap_or("direct"))?;
     let policy = DelegatedPolicy::parse_opt(req.policy.as_deref())?;
-    let timeout_s = req
-        .timeout_s
-        .unwrap_or(DEFAULT_CHILD_TIMEOUT_S)
-        .clamp(15, 900);
+    let timeout = resolve_child_timeout(req.timeout_s, req.effort.as_deref());
 
     let run_dir = std::env::temp_dir().join("anix-acp-run").join(&child_id);
     fs::create_dir_all(&run_dir)
@@ -200,7 +208,7 @@ pub fn run_once(
         wal_path: wal_path.as_deref(),
         is_follow_up: false,
         approve_ipc,
-        timeout: Duration::from_secs(timeout_s),
+        timeout,
         depth,
         cancel_flag: &cancel_flag,
         child_pid: &child_pid,
@@ -571,7 +579,7 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
         let _ = stdin.write_all(prompt.as_bytes());
     }
 
-    let deadline = Instant::now() + params.timeout;
+    let deadline = (!params.timeout.is_zero()).then(|| Instant::now() + params.timeout);
     loop {
         if params.cancel_flag.load(Ordering::Acquire) {
             let _ = child.kill();
@@ -581,7 +589,7 @@ fn execute_native_anix_child(params: &ChildExecParams<'_>) -> Result<ChildExecOu
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if deadline.is_none_or(|dl| Instant::now() < dl) => {
                 thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
@@ -699,6 +707,31 @@ mod tests {
         assert_eq!(
             DelegatedPolicy::parse_opt(Some("auto")).unwrap(),
             DelegatedPolicy::Auto
+        );
+    }
+
+    #[test]
+    fn resolve_child_timeout_supports_unlimited_and_persistent_effort() {
+        assert_eq!(resolve_child_timeout(Some(0), None), Duration::ZERO);
+        assert_eq!(
+            resolve_child_timeout(None, Some("persistent")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            resolve_child_timeout(None, Some(" PERSISTENT ")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            resolve_child_timeout(Some(3600), Some("persistent")),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            resolve_child_timeout(Some(5), None),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            resolve_child_timeout(None, Some("high")),
+            Duration::from_secs(DEFAULT_CHILD_TIMEOUT_S)
         );
         assert!(DelegatedPolicy::parse_opt(Some("readonly")).is_err());
     }
