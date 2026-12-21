@@ -511,6 +511,34 @@ function LiveTable({
   );
 }
 
+function niceChartMax(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 1;
+  const target = raw * 1.08;
+  const mag = Math.pow(10, Math.floor(Math.log10(target)));
+  const norm = target / mag;
+  const step =
+    norm <= 1.2
+      ? 1.2
+      : norm <= 1.6
+        ? 1.6
+        : norm <= 2
+          ? 2
+          : norm <= 2.4
+            ? 2.4
+            : norm <= 3
+              ? 3
+              : norm <= 4
+                ? 4
+                : norm <= 5
+                  ? 5
+                  : norm <= 6
+                    ? 6
+                    : norm <= 8
+                      ? 8
+                      : 10;
+  return step * mag;
+}
+
 interface ChartSeries {
   name: string;
   data: number[];
@@ -661,7 +689,7 @@ function LiveChart({
   const allVals = series.flatMap((s) => s.data.filter((n) => Number.isFinite(n)));
   const rawMax = allVals.length > 0 ? Math.max(...allVals) : 1;
   const rawMin = allVals.length > 0 ? Math.min(0, ...allVals) : 0;
-  const maxVal = rawMax <= rawMin ? rawMin + 1 : rawMax * 1.1;
+  const maxVal = rawMax <= rawMin ? rawMin + 1 : niceChartMax(rawMax);
   const minVal = rawMin;
   const range = maxVal - minVal || 1;
 
@@ -679,6 +707,37 @@ function LiveChart({
       : count === 1
         ? padL + plotW / 2
         : padL + idx * stepX;
+
+  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || count === 0) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * width;
+    if (svgX < padL - 10 || svgX > width - padR + 10) {
+      if (hoverIdx !== null) setHoverIdx(null);
+      return;
+    }
+    let idx: number;
+    if (type === 'bar') {
+      idx = Math.floor(((svgX - padL) / plotW) * count);
+    } else if (count === 1) {
+      idx = 0;
+    } else {
+      idx = Math.round((svgX - padL) / stepX);
+    }
+    const clamped = Math.max(0, Math.min(count - 1, idx));
+    if (clamped !== hoverIdx) setHoverIdx(clamped);
+  };
+
+  const handleSvgMouseLeave = () => {
+    if (hoverIdx !== null) setHoverIdx(null);
+  };
+
+  const tooltipPosStyle = (idx: number): React.CSSProperties => {
+    const pct = (xForPoint(idx) / width) * 100;
+    if (pct < 26) return { left: '10%' };
+    if (pct > 74) return { right: '2%' };
+    return { left: `${pct.toFixed(1)}%`, transform: 'translateX(-50%)' };
+  };
 
   const maxLabelChars = count > 8 ? 5 : count > 5 ? 9 : 14;
 
@@ -704,6 +763,8 @@ function LiveChart({
           className="anix-lui-chart-svg"
           role="img"
           aria-label={title || 'Chart'}
+          onMouseMove={handleSvgMouseMove}
+          onMouseLeave={handleSvgMouseLeave}
         >
           {/* Horizontal grid lines + Y axis ticks */}
           {gridTicks.map((tick, idx) => (
@@ -755,15 +816,6 @@ function LiveChart({
                       />
                     );
                   })}
-                  <rect
-                    x={padL + i * slotW}
-                    y={padT}
-                    width={slotW}
-                    height={plotH}
-                    fill="transparent"
-                    onMouseEnter={() => setHoverIdx(i)}
-                    onMouseLeave={() => setHoverIdx(null)}
-                  />
                 </g>
               );
             });
@@ -809,7 +861,7 @@ function LiveChart({
                   </g>
                 );
               })}
-              {/* Hover guide line + hit zones */}
+              {/* Hover guide line */}
               {hoverIdx !== null && (
                 <line
                   x1={xForPoint(hoverIdx)}
@@ -819,21 +871,6 @@ function LiveChart({
                   className="anix-lui-chart-guide"
                 />
               )}
-              {safeLabels.map((_lbl, i) => {
-                const slotW = plotW / count;
-                return (
-                  <rect
-                    key={i}
-                    x={padL + i * slotW}
-                    y={padT}
-                    width={slotW}
-                    height={plotH}
-                    fill="transparent"
-                    onMouseEnter={() => setHoverIdx(i)}
-                    onMouseLeave={() => setHoverIdx(null)}
-                  />
-                );
-              })}
             </>
           )}
 
@@ -857,7 +894,7 @@ function LiveChart({
         </svg>
 
         {hoverIdx !== null && (
-          <div className="anix-lui-chart-tooltip">
+          <div className="anix-lui-chart-tooltip" style={tooltipPosStyle(hoverIdx)}>
             <span className="anix-lui-chart-tip-lbl">{safeLabels[hoverIdx]}</span>
             <div className="anix-lui-chart-tip-vals">
               {series.map((s, sIdx) => (
