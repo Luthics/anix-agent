@@ -29,6 +29,7 @@ import {
 } from '../lib/liveUi';
 import { useI18n } from '../lib/i18n';
 import { LiveScene } from './LiveScene';
+import { LiveSvg } from './LiveSvg';
 
 export interface AnixLiveUiProps {
   source: string;
@@ -1067,6 +1068,30 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
                 return renderExpr(bodyExpr, `${pathKey}:f${idx}`, visited, childEnv);
               })}
             </React.Fragment>
+          );
+        }
+
+        case 'svg': {
+          const code = asString(evalVal(pickArg(parsed, ['code', 'src', 'svg', 'content'], 0)));
+          const title = asString(evalVal(pickArg(parsed, ['title', 'label'])));
+          const subtitle = asString(evalVal(pickArg(parsed, ['subtitle', 'description'])));
+          const bg = asString(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
+          const bare = asBool(evalVal(pickArg(parsed, ['bare', 'plain'])), false);
+          const maxWidthRaw = evalVal(pickArg(parsed, ['maxwidth', 'max_width', 'width']));
+          const maxWidth = maxWidthRaw !== undefined ? asNumber(maxWidthRaw, 0) : undefined;
+          return (
+            <LiveSvg
+              key={pathKey}
+              code={code}
+              env={localEnv}
+              title={title}
+              subtitle={subtitle}
+              bg={bg}
+              bare={bare}
+              maxWidth={maxWidth}
+              streaming={isLiveStreaming}
+              onSetVar={setVar}
+            />
           );
         }
 
