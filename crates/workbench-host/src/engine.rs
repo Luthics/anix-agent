@@ -2530,6 +2530,10 @@ impl WorkbenchEngine {
         self.plugins_dir.clone()
     }
 
+    pub fn discover_custom_slash_entries(&self) -> Vec<workbench_core::session::CustomSlashEntry> {
+        self.lock_inner().host.store.discover_custom_slash_entries()
+    }
+
     pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {
         let (home_dir, cwd) = {
             let guard = self.lock_inner();
@@ -4802,6 +4806,14 @@ impl WorkbenchEngine {
                     st.awaiting_compact = true;
                     if st.busy_since.is_none() {
                         st.busy_since = Some(Instant::now());
+                    }
+                    if wid == "main"
+                        && (!sess.meta.injected_contexts.is_empty()
+                            || sess.meta.visual_ui_spec_version > 0)
+                    {
+                        sess.meta.injected_contexts.clear();
+                        sess.meta.visual_ui_spec_version = 0;
+                        sess.persist_meta_if_materialized();
                     }
                     let patch = sess.timeline.push_notice(
                         NoticeSeverity::Info,

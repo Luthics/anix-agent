@@ -410,7 +410,7 @@
         noMatches: 'No features match the current search or filter.',
         status: 'Status', desc: 'Overview', tasks: (d, t) => `Milestones (${d}/${t})`,
         addTask: 'Add milestone task...', depsUp: 'Depends On', depsDown: 'Unlocks',
-        refs: 'Code & Docs', lightUp: 'Light Up', cancel: 'Cancel', save: 'Save', create: 'Create',
+        refs: 'Code & Docs', lightUp: 'Light Up', askAi: 'Ask AI', cancel: 'Cancel', save: 'Save', create: 'Create',
         justNow: 'just now', minsAgo: (n) => `${n}m ago`, hrsAgo: (n) => `${n}h ago`, daysAgo: (n) => `${n}d ago`,
         summary: (tot, lit, wip) => `${tot} features · <span class="num-lit">${lit}</span> lit · <span class="num-wip">${wip}</span> in progress`,
       },
@@ -425,7 +425,7 @@
         noMatches: '没有匹配的节点，请清空搜索或切换筛选条件。',
         status: '状态', desc: '说明', tasks: (d, t) => `里程碑任务 (${d}/${t})`,
         addTask: '新增一条里程碑任务…', depsUp: '前置依赖', depsDown: '解锁后续',
-        refs: '代码与文档引用', lightUp: '一键点亮', cancel: '取消', save: '保存', create: '创建',
+        refs: '代码与文档引用', lightUp: '一键点亮', askAi: '交给 AI', cancel: '取消', save: '保存', create: '创建',
         justNow: '刚刚', minsAgo: (n) => `${n} 分钟前`, hrsAgo: (n) => `${n} 小时前`, daysAgo: (n) => `${n} 天前`,
         summary: (tot, lit, wip) => `${tot} 个功能，已点亮 <span class="num-lit">${lit}</span> 个，<span class="num-wip">${wip}</span> 个推进中`,
       }
@@ -1083,9 +1083,15 @@
           ${node.sessionId ? `<div><button class="btn" id="dr-sess">↗ ${esc(node.sessionId)}</button></div>` : ''}
           <div style="font-size:11.5px;color:var(--text-muted);padding-top:8px;border-top:1px solid var(--hairline)">@${esc(node.originNode)} · ${esc(fmtAge(node.updatedAtMs))}</div>
         </div>
-        ${node.status !== 'done' ? `<div class="drawer-footer"><button class="btn primary" style="width:100%;height:34px" id="dr-light">✦ ${esc(tr('lightUp'))}</button></div>` : ''}
+        <div class="drawer-footer" style="display:flex;gap:8px">
+          <button class="btn" style="flex:1;height:34px" id="dr-ask-ai">@ ${esc(tr('askAi'))}</button>
+          ${node.status !== 'done' ? `<button class="btn primary" style="flex:1;height:34px" id="dr-light">✦ ${esc(tr('lightUp'))}</button>` : ''}
+        </div>
       `;
 
+      document.getElementById('dr-ask-ai').onclick = () => {
+        window.parent.postMessage({ type: 'anix:compose', text: `@tree:${node.projectId}/${node.id} ` }, window.location.origin);
+      };
       document.getElementById('dr-close').onclick = () => { state.selectedNodeId = null; renderDrawer(); applyHighlight(); };
       document.getElementById('dr-edit').onclick = () => openNodeModal(node);
       document.getElementById('dr-del').onclick = async () => {

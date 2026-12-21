@@ -1168,6 +1168,12 @@ export interface StoreSyncResponseDto {
   report: PeerSyncReportDto;
 }
 
+export interface PluginMentionSpecDto {
+  prefix: string;
+  namespace?: string | null;
+  key_prefix?: string | null;
+}
+
 export interface InstalledPluginDto {
   id: string;
   name: string;
@@ -1176,6 +1182,8 @@ export interface InstalledPluginDto {
   icon?: string | null;
   entry?: string | null;
   bin?: string | null;
+  context?: string | null;
+  mention?: PluginMentionSpecDto | null;
   namespaces: string[];
   synced_namespaces: string[];
   has_ui: boolean;
@@ -1186,4 +1194,18 @@ export interface PluginsListResponseDto {
   ok: boolean;
   plugins_dir: string;
   plugins: InstalledPluginDto[];
+}
+
+export interface MentionCandidateDto {
+  id: string;
+  kind: 'plugin' | 'plugin_record' | 'skill';
+  label: string;
+  insert_value: string;
+  description: string;
+  badge?: string;
+}
+
+export interface MentionsListResponseDto {
+  ok: boolean;
+  items: MentionCandidateDto[];
 }

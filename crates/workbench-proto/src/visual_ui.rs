@@ -9,9 +9,6 @@
 /// Current Live UI protocol specification version injected into human root sessions.
 pub const ANIX_UI_SPEC_VERSION: u8 = 3;
 
-const SPEC_OPEN_PREFIX: &str = "<anix-ui-spec";
-const SPEC_CLOSE_TAG: &str = "</anix-ui-spec>";
-
 /// Compact Live UI v3 DSL instructions injected once on the first enabled human turn.
 pub const ANIX_UI_SPEC_PROMPT: &str = r##"<anix-ui-spec v="3">
 You may optionally render native interactive UI blocks inline inside your reply using `:::ui` ... `:::` fences (never raw HTML, CSS `<style>`, or `<script>`).
@@ -69,40 +66,10 @@ pub fn wrap_visual_ui_prompt(
     }
 }
 
-/// Strip any leading `<anix-ui-spec ...>...</anix-ui-spec>` blocks injected by the daemon so
-/// replayed user messages and session titles match the original human prompt verbatim.
+/// Strip any leading `<anix-ui-spec>`, `<anix-ctx>`, or `<anix-ref>` blocks injected by the
+/// daemon so replayed user messages and session titles match the original human prompt verbatim.
 pub fn strip_anix_ui_spec_prefix(input: &str) -> String {
-    let mut rest = input;
-    let mut stripped = false;
-    loop {
-        let trimmed = rest.trim_start();
-        if !trimmed.starts_with(SPEC_OPEN_PREFIX) {
-            break;
-        }
-        let after_prefix = &trimmed[SPEC_OPEN_PREFIX.len()..];
-        let next_ok = after_prefix
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c.is_ascii_whitespace());
-        if !next_ok {
-            break;
-        }
-        let Some(open_end) = trimmed.find('>') else {
-            break;
-        };
-        let after_open = &trimmed[open_end + 1..];
-        let Some(close_pos) = after_open.find(SPEC_CLOSE_TAG) else {
-            break;
-        };
-        rest = &after_open[close_pos + SPEC_CLOSE_TAG.len()..];
-        rest = rest.trim_start_matches(['\r', '\n']);
-        stripped = true;
-    }
-    if stripped {
-        rest.to_owned()
-    } else {
-        input.to_owned()
-    }
+    crate::context_inject::strip_anix_injected_prefixes(input)
 }
 
 #[cfg(test)]

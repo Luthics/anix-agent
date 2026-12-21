@@ -6,5 +6,11 @@
   "icon": "git-branch",
   "entry": "ui/index.html",
   "bin": "bin/tech-tree",
+  "context": "SKILL.md",
+  "mention": {
+    "prefix": "tree",
+    "namespace": "tech_tree",
+    "key_prefix": "node/"
+  },
   "namespaces": ["tech_tree"]
 }

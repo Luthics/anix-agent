@@ -1547,6 +1547,16 @@ export function App() {
             onOpenMobileMenu={() => setMobileSidebarOpen(true)}
             onRefreshPlugins={() => void refreshPlugins()}
             onOpenSession={handleOpenAgentSession}
+            onComposePrompt={(text) => {
+              setActiveLightNodeId(null);
+              handleChangeView('chat');
+              composerInsertSeqRef.current += 1;
+              setComposerExternalInsert({
+                id: composerInsertSeqRef.current,
+                text,
+                mode: 'replace',
+              });
+            }}
             onToast={pushToast}
           />
         </main>

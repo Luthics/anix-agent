@@ -17,13 +17,14 @@ import {
   Network,
   Pencil,
   Plus,
+  Puzzle,
   RefreshCw,
   Shield,
   Terminal,
   Trash2,
   X,
 } from 'lucide-react';
-import { fetchContext, fetchWorkspaceFiles, uploadMedia } from '../api';
+import { fetchContext, fetchMentionCandidates, fetchWorkspaceFiles, uploadMedia } from '../api';
 import { getAcpModelOptions } from '../lib/acpProfiles';
 import { fmtCost, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
 import { PlanChecklist, summarizePlanSteps } from './PlanChecklist';
@@ -56,6 +57,7 @@ import type {
   ContextBreakdownDto,
   GlobalMeshNode,
   HostInfo,
+  MentionCandidateDto,
   PromptDelivery,
   QueuedPromptSnapshot,
   SessionSnapshot,
@@ -212,10 +214,11 @@ export function Composer({
   const [modelSearch, setModelSearch] = useState('');
   const [ctxBreakdown, setCtxBreakdown] = useState<ContextBreakdownDto | null>(null);
 
-  // Floating `/` slash & `@` file mention palette state
+  // Floating `/` slash & `@` mention/file palette state
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [atFiles, setAtFiles] = useState<string[]>([]);
+  const [atMentions, setAtMentions] = useState<MentionCandidateDto[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -627,6 +630,7 @@ export function Composer({
   useEffect(() => {
     if (mentionQuery === undefined) {
       setAtFiles([]);
+      setAtMentions([]);
       return;
     }
     let cancelled = false;
@@ -637,6 +641,13 @@ export function Composer({
         })
         .catch(() => {
           if (!cancelled) setAtFiles([]);
+        });
+      fetchMentionCandidates(mentionQuery)
+        .then((list) => {
+          if (!cancelled) setAtMentions(list);
+        })
+        .catch(() => {
+          if (!cancelled) setAtMentions([]);
         });
     }, 65);
     return () => {
@@ -652,7 +663,16 @@ export function Composer({
     if (paletteDismissed) return { paletteMode: null, paletteCandidates: [] };
 
     if (activeMention) {
-      const items: PaletteCandidate[] = atFiles.map((filePath) => {
+      const mentionItems: PaletteCandidate[] = atMentions.map((m) => ({
+        id: `mention:${m.id}`,
+        label: m.label,
+        description: m.description,
+        badge: m.badge,
+        insertValue: m.insert_value,
+        executeOnEnter: false,
+        kind: 'mention',
+      }));
+      const fileItems: PaletteCandidate[] = atFiles.map((filePath) => {
         const slashIdx = filePath.lastIndexOf('/');
         const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
         const dir = slashIdx >= 0 ? filePath.slice(0, slashIdx) : '';
@@ -665,6 +685,7 @@ export function Composer({
           kind: 'file',
         };
       });
+      const items = [...mentionItems, ...fileItems].slice(0, 28);
       return { paletteMode: items.length > 0 ? 'file' : null, paletteCandidates: items };
     }
 
@@ -682,6 +703,7 @@ export function Composer({
   }, [
     paletteDismissed,
     activeMention,
+    atMentions,
     atFiles,
     text,
     snapshot?.capabilities,
@@ -702,7 +724,7 @@ export function Composer({
   }, [paletteIndex]);
 
   const applyCandidate = (cand: PaletteCandidate, triggeredByEnter: boolean) => {
-    if (cand.kind === 'file' && activeMention) {
+    if ((cand.kind === 'file' || cand.kind === 'mention') && activeMention) {
       const nextText =
         text.slice(0, activeMention.start) + cand.insertValue + text.slice(activeMention.end);
       const nextCursor = activeMention.start + cand.insertValue.length;
@@ -1505,7 +1527,7 @@ export function Composer({
         {paletteMode && paletteCandidates.length > 0 && (
           <div className="anix-trigger-menu" role="listbox" aria-label="Command palette">
             <div className="anix-trigger-header">
-              <span>{paletteMode === 'file' ? 'Workspace files' : 'Commands'}</span>
+              <span>{paletteMode === 'file' ? 'Context & files' : 'Commands'}</span>
               <span>{paletteCandidates.length}</span>
             </div>
             <div ref={paletteListRef} className="anix-trigger-list">
@@ -1524,7 +1546,17 @@ export function Composer({
                       applyCandidate(cand, true);
                     }}
                   >
-                    {cand.kind === 'file' ? (
+                    {cand.kind === 'mention' ? (
+                      <Puzzle
+                        size={13.5}
+                        style={{
+                          flexShrink: 0,
+                          color: selected
+                            ? 'var(--dsw-alias-state-business-primary)'
+                            : 'var(--dsw-alias-label-tertiary)',
+                        }}
+                      />
+                    ) : cand.kind === 'file' ? (
                       <FileText
                         size={14}
                         style={{ flexShrink: 0, color: 'var(--dsw-alias-label-tertiary)' }}

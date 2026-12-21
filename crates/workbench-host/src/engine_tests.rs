@@ -146,6 +146,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         workflow_step_key: None,
         remote_children: Vec::new(),
         visual_ui_spec_version: 0,
+        injected_contexts: std::collections::BTreeMap::new(),
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -1116,4 +1117,197 @@ fn visual_ui_auto_injects_once_for_human_root_sessions_and_skips_subagents() {
     assert!(child_envs.iter().all(|s| !s.contains("<anix-ui-spec")));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn incremental_mention_injects_plugin_and_skill_once_with_per_turn_refs() {
+    use workbench_proto::{PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!("anix-ctx-inj-{}", uuid::Uuid::new_v4()));
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = bin_dir.join("anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 2\n").unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = bin_dir.join("anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Ask),
+    })
+    .expect("start engine");
+
+    // Seed an external POSIX plugin (`demo-tree`) + PeerStore record inside engine's isolated dirs.
+    let plug_dir = engine.plugins_dir().join("demo-tree");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    std::fs::write(
+        plug_dir.join("manifest.json"),
+        r#"{
+          "id": "demo-tree",
+          "name": "Demo Tree",
+          "version": "1.0.0",
+          "context": "SKILL.md",
+          "mention": { "prefix": "dtree", "namespace": "demo_tree", "key_prefix": "node/" },
+          "namespaces": ["demo_tree"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plug_dir.join("SKILL.md"),
+        "Use `anix-agent store put demo_tree` to update nodes.",
+    )
+    .unwrap();
+    let store = workbench_core::peer_store::PeerStore::open(engine.peer_store_dir());
+    store
+        .put_record(
+            "demo_tree",
+            "node/anix/feat-a",
+            "local",
+            serde_json::json!({ "title": "Feature A", "status": "in_progress" }),
+        )
+        .unwrap();
+    store
+        .put_record(
+            "demo_tree",
+            "node/anix/feat-b",
+            "local",
+            serde_json::json!({ "title": "Feature B", "status": "planned" }),
+        )
+        .unwrap();
+
+    let read_envelopes = |inbox: &Path| -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(inbox.join("new")) {
+            for ent in rd.flatten() {
+                if let Ok(raw) = std::fs::read_to_string(ent.path()) {
+                    out.push(raw);
+                }
+            }
+        }
+        out
+    };
+
+    let created = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            ..Default::default()
+        })
+        .expect("create root");
+    let sid = created.session_id;
+
+    // Turn 1: No mention -> 0 plugin context injected!
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Hello plain chat".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .unwrap();
+    let inbox = {
+        let g = engine.lock_inner();
+        g.host.session(&sid).unwrap().main_inbox_dir()
+    };
+    let e1 = read_envelopes(&inbox)
+        .into_iter()
+        .find(|s| s.contains("Hello plain chat"))
+        .unwrap();
+    assert!(!e1.contains("<anix-ctx"));
+    assert!(!e1.contains("<anix-ref"));
+
+    // Turn 2: First `@dtree:anix/feat-a` injects plugin SKILL.md ONCE + attaches feat-a `<anix-ref>`.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Finish @dtree:anix/feat-a please".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .unwrap();
+    let e2 = read_envelopes(&inbox)
+        .into_iter()
+        .find(|s| s.contains("Finish @dtree:anix/feat-a please"))
+        .unwrap();
+    assert!(e2.contains("<anix-ctx id=\"plugin:demo-tree\""));
+    assert!(e2.contains("Use `anix-agent store put demo_tree`"));
+    assert!(e2.contains("<anix-ref id=\"dtree:anix/feat-a\">"));
+    assert!(e2.contains("Feature A"));
+
+    // Queued display text remains spotless (never exposes `<anix-ctx>` or `<anix-ref>`).
+    let snap = engine
+        .get_session_snapshot_no_focus(&sid, Default::default())
+        .unwrap();
+    assert!(
+        snap.workers.iter().any(|w| {
+            w.queued_prompts
+                .iter()
+                .any(|q| q.text == "Finish @dtree:anix/feat-a please")
+        }) || snap.timeline.items.iter().any(|it| matches!(
+            &it.kind,
+            workbench_proto::TimelineItemKind::UserMessage { text, .. }
+                if text == "Finish @dtree:anix/feat-a please"
+        ))
+    );
+
+    // Turn 3: Second `@dtree:anix/feat-b` skips plugin SKILL.md (already injected!) and ONLY attaches feat-b `<anix-ref>`.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Now inspect @dtree:anix/feat-b".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .unwrap();
+    let e3 = read_envelopes(&inbox)
+        .into_iter()
+        .find(|s| s.contains("Now inspect @dtree:anix/feat-b"))
+        .unwrap();
+    assert!(
+        !e3.contains("<anix-ctx id=\"plugin:demo-tree\""),
+        "plugin SKILL.md must not re-inject on subsequent mention"
+    );
+    assert!(e3.contains("<anix-ref id=\"dtree:anix/feat-b\">"));
+    assert!(e3.contains("Feature B"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&plug_dir);
 }

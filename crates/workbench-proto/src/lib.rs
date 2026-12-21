@@ -3,6 +3,7 @@
 //! Shared by `workbench-core`, `anix-agent`, `anix-web`, and future Tauri Desktop clients.
 
 pub mod capabilities;
+pub mod context_inject;
 pub mod local_ipc;
 pub mod paths;
 pub mod protocol;
@@ -50,6 +51,11 @@ pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
     TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,
     ToolCategory, ToolChipTone, ToolParamChip,
+};
+pub use context_inject::{
+    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION,
+    apply_incremental_context, context_content_hash, extract_at_mentions, format_context_ref,
+    prepend_context_blocks, strip_anix_injected_prefixes,
 };
 pub use visual_ui::{
     ANIX_UI_DISABLE_PROMPT, ANIX_UI_SPEC_PROMPT, ANIX_UI_SPEC_VERSION, strip_anix_ui_spec_prefix,

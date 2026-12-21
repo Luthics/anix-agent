@@ -18,6 +18,19 @@ use workbench_proto::{ensure_dir_0700, xdg_data_root};
 
 use crate::peer_store::validate_namespace;
 
+/// Optional `@mention` registration declared in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginMentionSpec {
+    /// Short mention prefix (e.g. `tree` -> matches `@tree` and `@tree:<subkey>`).
+    pub prefix: String,
+    /// Optional PeerStore namespace queried for autocomplete & per-turn `<anix-ref>` attachment.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional key prefix prepended when resolving `@<prefix>:<subkey>` (e.g. `node/`).
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+}
+
 /// Declarative manifest read from `<plugins_dir>/<id>/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -36,6 +49,13 @@ pub struct PluginManifest {
     /// Optional relative path to executable CLI script/binary (e.g. `bin/tech-tree`).
     #[serde(default)]
     pub bin: Option<String>,
+    /// Optional relative path to a Markdown context/skill file (e.g. `SKILL.md`) injected once
+    /// into a session when triggered via `@mention`.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Optional `@mention` prefix & PeerStore lookup spec for Composer completion and auto-injection.
+    #[serde(default)]
+    pub mention: Option<PluginMentionSpec>,
     /// PeerStore namespaces this plugin reads/writes (used for UX hints & sync policy toggles).
     #[serde(default)]
     pub namespaces: Vec<String>,
@@ -146,6 +166,18 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
         .into_iter()
         .filter_map(|ns| validate_namespace(&ns).ok())
         .collect();
+    if let Some(ref mut m) = manifest.mention {
+        let pfx = m.prefix.trim().to_ascii_lowercase();
+        if validate_plugin_id(&pfx).is_ok() {
+            m.prefix = pfx;
+            m.namespace = m
+                .namespace
+                .as_deref()
+                .and_then(|ns| validate_namespace(ns).ok());
+        } else {
+            manifest.mention = None;
+        }
+    }
 
     let has_ui = manifest
         .entry

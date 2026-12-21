@@ -275,6 +275,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/store/peer/records/{ns}", Method::GET, true),
     ("/api/store/peer/merge", Method::POST, false),
     ("/api/plugins", Method::GET, true),
+    ("/api/mentions", Method::GET, true),
     ("/api/sessions", Method::GET, true),
     ("/api/sessions/delegate", Method::POST, false),
     ("/api/sessions/{id}", Method::GET, true),
@@ -1974,11 +1975,22 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
           "name": "Demo Board",
           "version": "1.0.0",
           "entry": "ui/index.html",
+          "context": "SKILL.md",
+          "mention": { "prefix": "board", "namespace": "demo_ns", "key_prefix": "card/" },
           "namespaces": ["demo_ns"]
         }"#,
     )
     .unwrap();
+    fs::write(demo_dir.join("SKILL.md"), "Use `anix-agent store put demo_ns ...`").unwrap();
     fs::write(demo_dir.join("ui/index.html"), "<!doctype html><h1>Plugin OK</h1>").unwrap();
+    workbench_core::peer_store::PeerStore::open(state.engine.peer_store_dir())
+        .put_record(
+            "demo_ns",
+            "card/demo-1",
+            "local",
+            serde_json::json!({ "title": "Ship Plugin Mentions", "status": "in_progress" }),
+        )
+        .unwrap();
 
     let app = build_router(state);
 
@@ -1999,6 +2011,32 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
     assert_eq!(list_json["plugins"].as_array().map(Vec::len), Some(1));
     assert_eq!(list_json["plugins"][0]["id"], "demo-board");
     assert_eq!(list_json["plugins"][0]["has_ui"], true);
+
+    // `/api/mentions?q=board` returns both plugin trigger `@board` and PeerStore record `@board:demo-1`.
+    let mention_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/mentions?q=board")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mention_resp.status(), StatusCode::OK);
+    let mention_json: serde_json::Value = serde_json::from_slice(
+        &mention_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let labels: Vec<&str> = mention_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"@board"), "labels={labels:?}");
+    assert!(labels.contains(&"@board:demo-1"), "labels={labels:?}");
 
     // Serving entrypoint and static asset succeeds with nosniff + frame-ancestors 'self'.
     let ui_resp = app

@@ -1,12 +1,17 @@
 //! Authoritative prompt submission with daemon-stamped [`PromptOrigin`] semantics.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use workbench_core::session::{CustomSlashKind, now_rfc3339};
+use workbench_core::peer_store::PeerStore;
+use workbench_core::plugins::{discover_plugins, resolve_contained_plugin_path};
+use workbench_core::session::{CustomSlashEntry, CustomSlashKind, now_rfc3339};
 use workbench_core::workbench::NoticeSeverity;
 use workbench_proto::{
-    PromptDelivery, PromptOrigin, ServerEvent, TimelineMedia, format_model_prompt,
+    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION, PromptDelivery,
+    PromptOrigin, ServerEvent, TimelineMedia, apply_incremental_context, context_content_hash,
+    extract_at_mentions, format_context_ref, format_model_prompt, prepend_context_blocks,
     strip_frontmatter, wrap_visual_ui_prompt,
 };
 
@@ -239,19 +244,76 @@ impl WorkbenchEngine {
                     .map_err(|e| e.to_string())?;
             }
 
+            let plugins_dir = self.plugins_dir.clone();
+            let store_dir = self.peer_store_dir.clone();
+            let mentions = extract_at_mentions(&payload_text);
+            let custom_entries_for_mentions = if mentions.is_empty() {
+                Vec::new()
+            } else {
+                guard.host.store.discover_custom_slash_entries()
+            };
+
             let sess = guard.host.session_mut(&canonical_id).unwrap();
+            let mut meta_ctx_dirty = false;
+            let mut ctx_blocks: Vec<String> = Vec::new();
+
             if is_human
                 && wid == "main"
                 && !sess.meta.is_automated_subsession()
                 && sess.meta.workflow_run_id.is_none()
             {
-                let (wrapped, next_ver) =
-                    wrap_visual_ui_prompt(&payload_text, visual_ui, sess.meta.visual_ui_spec_version);
+                // 1. Live UI (`core:visual-ui`, on_toggle).
+                let (wrapped, next_ver) = wrap_visual_ui_prompt(
+                    &payload_text,
+                    visual_ui,
+                    sess.meta.visual_ui_spec_version,
+                );
                 payload_text = wrapped;
                 if next_ver != sess.meta.visual_ui_spec_version {
                     sess.meta.visual_ui_spec_version = next_ver;
-                    sess.persist_meta_if_materialized();
+                    if next_ver > 0 {
+                        sess.meta
+                            .injected_contexts
+                            .insert("core:visual-ui".to_owned(), next_ver.to_string());
+                    } else {
+                        sess.meta.injected_contexts.remove("core:visual-ui");
+                    }
+                    meta_ctx_dirty = true;
                 }
+
+                // 2. ACP platform orientation (`core:anix-platform`, on_acp_start).
+                if sess.meta.acp_profile.is_some()
+                    && let Some(block) = apply_incremental_context(
+                        &mut sess.meta.injected_contexts,
+                        ANIX_PLATFORM_CTX_ID,
+                        ANIX_PLATFORM_CTX_VERSION,
+                        ANIX_PLATFORM_CTX_PROMPT,
+                    )
+                {
+                    ctx_blocks.push(block);
+                    meta_ctx_dirty = true;
+                }
+            }
+
+            // 3. On-demand incremental `@mention` injection for POSIX Plugins & Skills
+            //    (0 token cost when unused; works identically for humans and delegated subagents).
+            if !mentions.is_empty() {
+                let (mention_blocks, changed) = resolve_mention_context_blocks(
+                    &mentions,
+                    &plugins_dir,
+                    &store_dir,
+                    &custom_entries_for_mentions,
+                    &mut sess.meta.injected_contexts,
+                );
+                ctx_blocks.extend(mention_blocks);
+                meta_ctx_dirty |= changed;
+            }
+
+            if !ctx_blocks.is_empty() {
+                payload_text = prepend_context_blocks(&ctx_blocks, &payload_text);
+            }
+            if meta_ctx_dirty {
+                sess.persist_meta_if_materialized();
             }
             let framed_payload = format_model_prompt(&origin, &payload_text);
             let payload = if let Some(notice) = sess.pending_rewind_notice.take() {
@@ -383,4 +445,165 @@ impl WorkbenchEngine {
         }
         Ok(())
     }
+}
+
+const MAX_INJECTED_CTX_BYTES: usize = 24 * 1024;
+const MAX_REF_JSON_BYTES: usize = 8 * 1024;
+
+fn read_bounded_context_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = strip_frontmatter(&raw).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_INJECTED_CTX_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_INJECTED_CTX_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!(
+        "{}\n\n[truncated; full document at `{}`]",
+        &trimmed[..end],
+        path.display()
+    ))
+}
+
+fn resolve_mention_context_blocks(
+    mentions: &[String],
+    plugins_dir: &Path,
+    store_dir: &Path,
+    custom_entries: &[CustomSlashEntry],
+    injected: &mut BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut dirty = false;
+    let plugins = discover_plugins(plugins_dir);
+    let store = PeerStore::open(store_dir.to_path_buf());
+
+    for raw_tok in mentions {
+        let lower = raw_tok.to_ascii_lowercase();
+
+        // A. POSIX plugin mention: `@<prefix>` or `@<prefix>:<subkey>`
+        let mut matched_plugin = false;
+        for p in &plugins {
+            let Some(ref m) = p.manifest.mention else {
+                continue;
+            };
+            let prefix = m.prefix.as_str();
+            let subkey = if lower == prefix {
+                Some("")
+            } else if lower.starts_with(&format!("{prefix}:")) {
+                Some(&raw_tok[prefix.len() + 1..])
+            } else {
+                None
+            };
+            let Some(subkey) = subkey else {
+                continue;
+            };
+            matched_plugin = true;
+
+            // 1. Incrementally inject plugin's SKILL.md / context doc ONCE per session.
+            let ctx_body = p
+                .manifest
+                .context
+                .as_deref()
+                .and_then(|rel| resolve_contained_plugin_path(&p.dir, rel).ok())
+                .and_then(|path| read_bounded_context_file(&path))
+                .or_else(|| {
+                    if p.manifest.description.trim().is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "Plugin `{}` ({}): {}",
+                            p.manifest.id, p.manifest.name, p.manifest.description
+                        ))
+                    }
+                });
+            if let Some(body) = ctx_body {
+                let ctx_id = format!("plugin:{}", p.manifest.id);
+                let hash = context_content_hash(&body);
+                if let Some(block) = apply_incremental_context(injected, &ctx_id, &hash, &body) {
+                    blocks.push(block);
+                    dirty = true;
+                }
+            }
+
+            // 2. If `@<prefix>:<subkey>` referenced a specific PeerStore record, attach it for this turn.
+            let clean_sub = subkey.trim();
+            if !clean_sub.is_empty()
+                && let Some(ref ns) = m.namespace
+            {
+                let kp = m.key_prefix.as_deref().unwrap_or("");
+                let direct_key = format!("{kp}{clean_sub}");
+                let found = store
+                    .get_record(ns, &direct_key)
+                    .ok()
+                    .flatten()
+                    .or_else(|| store.get_record(ns, clean_sub).ok().flatten())
+                    .or_else(|| {
+                        // Convenient short-ID fallback: `@tree:live-ui` resolves `node/anix/live-ui`
+                        let suffix = format!("/{clean_sub}");
+                        store
+                            .list_records(ns, false, m.key_prefix.as_deref())
+                            .ok()?
+                            .into_iter()
+                            .find(|r| r.key.ends_with(&suffix))
+                    });
+                if let Some(rec) = found {
+                    let payload = serde_json::json!({
+                        "namespace": rec.ns,
+                        "key": rec.key,
+                        "origin_node": rec.origin_node,
+                        "ts_ms": rec.ts_ms,
+                        "value": rec.value,
+                    });
+                    if let Ok(mut json_str) = serde_json::to_string_pretty(&payload) {
+                        if json_str.len() > MAX_REF_JSON_BYTES {
+                            let mut end = MAX_REF_JSON_BYTES;
+                            while end > 0 && !json_str.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            json_str.truncate(end);
+                            json_str.push_str("\n... [truncated]");
+                        }
+                        blocks.push(format_context_ref(raw_tok, &json_str));
+                    }
+                }
+            }
+            break;
+        }
+        if matched_plugin {
+            continue;
+        }
+
+        // B. Installed Skill mention: `@skill:<name>` or exact `@<skill-name>`
+        let skill_needle = lower.strip_prefix("skill:").unwrap_or(lower.as_str());
+        if skill_needle.is_empty() || skill_needle.contains('/') {
+            continue;
+        }
+        if let Some(entry) = custom_entries.iter().find(|e| {
+            matches!(e.kind, CustomSlashKind::Skill(_))
+                && e.slash_name
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(skill_needle)
+        }) && let CustomSlashKind::Skill(ref skill_md) = entry.kind
+            && let Some(body) = read_bounded_context_file(skill_md)
+        {
+            let canon_name = entry.slash_name.trim_start_matches('/').to_ascii_lowercase();
+            let ctx_id = format!("skill:{canon_name}");
+            let hash = context_content_hash(&body);
+            let full_body = format!(
+                "Skill `{canon_name}` (source: `{}`):\n\n{body}",
+                skill_md.display()
+            );
+            if let Some(block) = apply_incremental_context(injected, &ctx_id, &hash, &full_body) {
+                blocks.push(block);
+                dirty = true;
+            }
+        }
+    }
+
+    (blocks, dirty)
 }

@@ -2644,6 +2644,7 @@ mod tests {
             workflow_step_key: None,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
+            injected_contexts: std::collections::BTreeMap::new(),
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

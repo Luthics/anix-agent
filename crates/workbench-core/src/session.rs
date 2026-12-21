@@ -161,6 +161,10 @@ pub struct SessionMeta {
     /// Live UI (`:::ui`) protocol spec version already injected into this root human session (`0` = none/disabled).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub visual_ui_spec_version: u8,
+    /// Unified map of incrementally injected session contexts (`context_id -> version/hash`),
+    /// covering `core:anix-platform`, `core:visual-ui`, `plugin:<id>`, and `skill:<name>`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub injected_contexts: std::collections::BTreeMap<String, String>,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
@@ -872,6 +876,7 @@ impl SessionStore {
             workflow_step_key: None,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
+            injected_contexts: std::collections::BTreeMap::new(),
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2514,6 +2519,7 @@ mod tests {
             workflow_step_key: None,
             remote_children: Vec::new(),
             visual_ui_spec_version: 0,
+            injected_contexts: std::collections::BTreeMap::new(),
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

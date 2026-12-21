@@ -453,6 +453,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_store_peer_merge).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/api/plugins", get(api_list_plugins))
+        .route("/api/mentions", get(api_list_mentions))
         .route("/plugins/{id}", get(serve_plugin_entry))
         .route("/plugins/{id}/{*asset}", get(serve_plugin_asset))
         .route(

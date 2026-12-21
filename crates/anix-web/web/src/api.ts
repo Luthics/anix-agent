@@ -15,6 +15,8 @@ import type {
   LocaleListResponseDto,
   LocalePackDto,
   LocaleSummaryDto,
+  MentionCandidateDto,
+  MentionsListResponseDto,
   NodeUsageStatsDto,
   PluginsListResponseDto,
   SessionListItem,
@@ -1660,4 +1662,19 @@ export function fetchInstalledPlugins(): Promise<PluginsListResponseDto> {
   });
 }
 
-export type { InstalledPluginDto };
+export function fetchMentionCandidates(
+  query: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<MentionCandidateDto[]> {
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  const qs = params.toString();
+  return requestJson<MentionsListResponseDto>(
+    `${nodePrefix(nodeId)}/api/mentions${qs ? `?${qs}` : ''}`,
+    {
+      timeoutMs: 5_000,
+    },
+  ).then((res) => res.items ?? []);
+}
+
+export type { InstalledPluginDto, MentionCandidateDto };

@@ -10,6 +10,7 @@ interface PluginHostViewProps {
   onOpenMobileMenu: () => void;
   onRefreshPlugins: () => void;
   onOpenSession?: (hostNodeId: string | null, sessionId: string) => void;
+  onComposePrompt?: (text: string) => void;
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
 }
 
@@ -24,6 +25,7 @@ export function PluginHostView({
   onOpenMobileMenu,
   onRefreshPlugins,
   onOpenSession,
+  onComposePrompt,
   onToast,
 }: PluginHostViewProps) {
   const { t, resolvedLocale: locale } = useI18n();
@@ -74,13 +76,15 @@ export function PluginHostView({
       } else if (type === 'anix:open-session' && typeof data.sessionId === 'string') {
         const nodeId = typeof data.nodeId === 'string' ? data.nodeId : null;
         onOpenSession?.(nodeId, data.sessionId);
+      } else if (type === 'anix:compose' && typeof data.text === 'string') {
+        if (data.text.trim()) onComposePrompt?.(data.text);
       } else if (type === 'anix:open-mobile-menu') {
         onOpenMobileMenu();
       }
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
-  }, [onOpenMobileMenu, onOpenSession, onToast, postHostContext]);
+  }, [onComposePrompt, onOpenMobileMenu, onOpenSession, onToast, postHostContext]);
 
   if (!plugin || !plugin.has_ui || !plugin.entry) {
     return (

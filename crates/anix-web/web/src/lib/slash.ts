@@ -145,7 +145,7 @@ export interface PaletteCandidate {
   /** Full text to replace the composer with (for slash) or token insert (for @file) */
   insertValue: string;
   executeOnEnter: boolean;
-  kind: 'slash' | 'arg' | 'file';
+  kind: 'slash' | 'arg' | 'file' | 'mention';
 }
 
 export interface MentionSpan {
