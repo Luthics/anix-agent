@@ -397,9 +397,6 @@
     "workflows.gc_none_toast": "暂无可清理的过期终态运行",
     "workflows.action_failed_toast": "工作流操作失败：{error}",
 
-    "composer.visual_ui_label": "交互视图",
-    "composer.visual_ui_on_title": "交互视图已开启：助手可在回答中直接流式渲染计算器、图表、对比表、清单等原生交互组件",
-    "composer.visual_ui_off_title": "交互视图已关闭：助手仅以纯 Markdown 回复",
     "settings.display_visual_ui": "原生交互视图 (Live UI)",
     "settings.display_visual_ui_desc": "允许助手在合适场景下自动流式渲染原生交互图表、滑块计算器、对比表与清单（:::ui）",
     "live_ui.streaming_badge": "正在构建视图…",

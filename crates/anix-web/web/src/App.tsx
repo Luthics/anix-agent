@@ -1318,8 +1318,6 @@ export function App() {
       }}
       compactMetrics={displayPrefs.compactMetrics}
       sendKeyMode={displayPrefs.sendKeyMode}
-      visualUi={displayPrefs.visualUi}
-      onToggleVisualUi={() => updateDisplayPrefs({ visualUi: !displayPrefs.visualUi })}
       externalInsert={composerExternalInsert}
       onConsumeExternalInsert={() => setComposerExternalInsert(null)}
       sending={sendingPrompt}

@@ -429,9 +429,6 @@ export const EN_MESSAGES = {
   'workflows.action_failed_toast': 'Workflow action failed: {error}',
 
   // Anix Live UI (:::ui native interactive components)
-  'composer.visual_ui_label': 'Visual UI',
-  'composer.visual_ui_on_title': 'Visual UI enabled — assistant may render interactive calculators, charts, tables, and checklists inline',
-  'composer.visual_ui_off_title': 'Visual UI disabled — assistant replies in plain Markdown only',
   'settings.display_visual_ui': 'Interactive Visual UI',
   'settings.display_visual_ui_desc': 'Allow assistants to stream native interactive charts, sliders, tables, and checklists inline (:::ui)',
   'live_ui.streaming_badge': 'Building UI…',

@@ -12667,34 +12667,6 @@ body[data-ds-dark-theme] .anix-usage-bar-row-fill {
   height: 8px;
 }
 
-/* Composer Live UI toggle pill */
-.anix-composer-liveui-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-tertiary);
-  background: transparent;
-  border: 0.5px solid transparent;
-  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
-  white-space: nowrap;
-}
-
-.anix-composer-liveui-btn:hover {
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.anix-composer-liveui-btn.active {
-  color: var(--dsw-alias-state-business-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 11%, transparent);
-  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, transparent);
-}
-
 @media (max-width: 640px) {
   .anix-lui-card {
     padding: 12px 13px;
@@ -12704,8 +12676,5 @@ body[data-ds-dark-theme] .anix-usage-bar-row-fill {
   }
   .anix-lui-chrome-actions {
     opacity: 0.85;
-  }
-  .anix-composer-liveui-btn .anix-composer-liveui-lbl {
-    display: none;
   }
 }
