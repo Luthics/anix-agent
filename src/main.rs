@@ -13,6 +13,8 @@ fn main() -> ExitCode {
         Some(SubCommand::Hive { command }) => return anix_hive::cli::run(*command),
         Some(SubCommand::Wf(args)) => return anix_workflow::cli::run(*args),
         Some(SubCommand::Acp { command }) => return anix_acp::cli::run(*command),
+        Some(SubCommand::Store(args)) => return anix_web::run_store(*args),
+        Some(SubCommand::Plugin(args)) => return anix_web::run_plugin(*args),
         Some(SubCommand::ApproveWrap {
             ipc,
             worker_id,

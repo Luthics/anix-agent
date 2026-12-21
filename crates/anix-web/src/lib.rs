@@ -9,6 +9,8 @@ pub mod proxy;
 pub mod server;
 pub mod service;
 pub(crate) mod service_launcher;
+pub mod store_cli;
+pub use store_cli::{PluginCliArgs, StoreCliArgs, run_plugin, run_store};
 pub use workbench_host::{attach, engine};
 
 use std::io;
@@ -1856,7 +1858,7 @@ fn run_session_fork(
     }
 }
 
-fn local_web_ipc_json(
+pub(crate) fn local_web_ipc_json(
     web_sock: &Path,
     method: &str,
     path: &str,
@@ -2603,6 +2605,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 let sync_stop = Arc::clone(&hive_shutdown_for_sync);
                 tokio::spawn(async move {
                     crate::server::run_cluster_config_autosync_loop(sync_state, sync_stop).await;
+                });
+                let store_state = internal_state.clone();
+                let store_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_peer_store_autosync_loop(store_state, store_stop).await;
                 });
                 let pull_state = internal_state.clone();
                 let pull_stop = Arc::clone(&hive_shutdown_for_sync);

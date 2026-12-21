@@ -1099,3 +1099,91 @@ export interface WorkflowGcResultDto {
   count: number;
   removed: string[];
 }
+
+export interface StoreRecordDto {
+  ns: string;
+  key: string;
+  ts_ms: number;
+  origin_node: string;
+  deleted?: boolean;
+  value: unknown;
+}
+
+export interface NamespaceDigestDto {
+  ns: string;
+  total_count: number;
+  live_count: number;
+  max_ts_ms: number;
+  checksum: string;
+}
+
+export interface NamespaceSummaryDto {
+  ns: string;
+  live_count: number;
+  total_count: number;
+  max_ts_ms: number;
+  checksum: string;
+  sync_enabled: boolean;
+}
+
+export interface StoreNamespacesResponseDto {
+  ok: boolean;
+  node_id: string;
+  hive_active: boolean;
+  online_peers: number;
+  sync_namespaces: string[];
+  namespaces: NamespaceSummaryDto[];
+}
+
+export interface StoreRecordsResponseDto {
+  ok: boolean;
+  ns: string;
+  node_id: string;
+  sync_enabled: boolean;
+  digest: NamespaceDigestDto;
+  records: StoreRecordDto[];
+}
+
+export interface StoreMutateResponseDto {
+  ok: boolean;
+  sync_enabled: boolean;
+  record: StoreRecordDto;
+}
+
+export interface StorePolicyResponseDto {
+  ok: boolean;
+  sync_namespaces: string[];
+}
+
+export interface PeerSyncReportDto {
+  peers_checked: number;
+  namespaces_synced: number;
+  merged_from_peers: number;
+  pushed_to_peers: number;
+  errors: string[];
+}
+
+export interface StoreSyncResponseDto {
+  ok: boolean;
+  report: PeerSyncReportDto;
+}
+
+export interface InstalledPluginDto {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  icon?: string | null;
+  entry?: string | null;
+  bin?: string | null;
+  namespaces: string[];
+  synced_namespaces: string[];
+  has_ui: boolean;
+  has_bin: boolean;
+}
+
+export interface PluginsListResponseDto {
+  ok: boolean;
+  plugins_dir: string;
+  plugins: InstalledPluginDto[];
+}

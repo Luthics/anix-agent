@@ -182,7 +182,9 @@ fn materialize_route(pattern: &str) -> String {
         .replace("{item_id}", "1")
         .replace("{step_id}", "s1#1")
         .replace("{name}", "main")
-        .replace("{slug}", "demo-hook");
+        .replace("{slug}", "demo-hook")
+        .replace("{ns}", "tech_tree")
+        .replace("{*key}", "node/anix/demo");
     if base == "/api/file" {
         format!("{base}?path=README.md")
     } else if base.ends_with("/step-output") {
@@ -263,6 +265,16 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/locales/{code}", Method::GET, true),
     ("/api/locales/{code}", Method::PUT, false),
     ("/api/locales/{code}", Method::DELETE, true),
+    ("/api/store/namespaces", Method::GET, true),
+    ("/api/store/policy", Method::PUT, false),
+    ("/api/store/sync", Method::POST, false),
+    ("/api/store/ns/{ns}", Method::GET, true),
+    ("/api/store/ns/{ns}/{*key}", Method::PUT, false),
+    ("/api/store/ns/{ns}/{*key}", Method::DELETE, true),
+    ("/api/store/peer/digest", Method::GET, true),
+    ("/api/store/peer/records/{ns}", Method::GET, true),
+    ("/api/store/peer/merge", Method::POST, false),
+    ("/api/plugins", Method::GET, true),
     ("/api/sessions", Method::GET, true),
     ("/api/sessions/delegate", Method::POST, false),
     ("/api/sessions/{id}", Method::GET, true),
@@ -1769,4 +1781,274 @@ async fn delegate_no_parent_and_workflow_run_never_infer_local_parent_session() 
         Some("wfr-audit-iso-1")
     );
     assert_eq!(audit2_snap.workflow_step_key.as_deref(), Some("audit#1"));
+}
+
+#[tokio::test]
+async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, true));
+
+    // 1. Default policy starts empty (explicit opt-in per namespace).
+    let ns_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/store/namespaces")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ns_resp.status(), StatusCode::OK);
+    let ns_json: serde_json::Value =
+        serde_json::from_slice(&ns_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ns_json["sync_namespaces"], serde_json::json!([]));
+
+    // 2. Multi-segment `{*key}` PUT + prefix GET roundtrip.
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/ns/tech_tree/node/anix/live-ui")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "value": { "title": "Anix Live UI", "status": "done" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(put_json["record"]["key"], "node/anix/live-ui");
+    assert_eq!(put_json["record"]["value"]["status"], "done");
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/store/ns/tech_tree?prefix=node/anix/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json["records"].as_array().map(Vec::len), Some(1));
+
+    // 3. Policy opt-in toggles sync per namespace without losing local data.
+    let pol_on = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/policy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "ns": "tech_tree", "enabled": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pol_on.status(), StatusCode::OK);
+    let pol_on_json: serde_json::Value =
+        serde_json::from_slice(&pol_on.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pol_on_json["sync_namespaces"], serde_json::json!(["tech_tree"]));
+
+    let pol_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/policy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "ns": "tech_tree", "enabled": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pol_resp.status(), StatusCode::OK);
+    let pol_json: serde_json::Value =
+        serde_json::from_slice(&pol_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pol_json["sync_namespaces"], serde_json::json!([]));
+
+    // 4. DELETE creates tombstone hidden from default listing, visible with include_deleted=1.
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/store/ns/tech_tree/node/anix/live-ui")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let after_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/store/ns/tech_tree")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after_del.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(after_json["records"].as_array().map(Vec::len), Some(0));
+
+    let with_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/store/ns/tech_tree?include_deleted=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let with_del_json: serde_json::Value =
+        serde_json::from_slice(&with_del.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(with_del_json["records"].as_array().map(Vec::len), Some(1));
+    assert_eq!(with_del_json["records"][0]["deleted"], true);
+
+    // 5. Daemon-peer anti-entropy endpoints reject forged caller headers on non-local HTTP.
+    let auth_app = build_router(harness.state(true, false));
+    for (method, uri, body) in [
+        (Method::GET, "/api/store/peer/digest", ""),
+        (Method::GET, "/api/store/peer/records/tech_tree", ""),
+        (
+            Method::POST,
+            "/api/store/peer/merge",
+            r#"{"ns":"tech_tree","records":[]}"#,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-anix-hive-verified-caller", "forged-peer");
+        if !body.is_empty() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = auth_app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "peer endpoint `{uri}` must reject forged header"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
+    let harness = IsolatedHarness::new();
+    let state = harness.state(false, true);
+    let plugins_dir = state.engine.plugins_dir();
+    let demo_dir = plugins_dir.join("demo-board");
+    fs::create_dir_all(demo_dir.join("ui")).unwrap();
+    fs::write(
+        demo_dir.join("manifest.json"),
+        r#"{
+          "id": "demo-board",
+          "name": "Demo Board",
+          "version": "1.0.0",
+          "entry": "ui/index.html",
+          "namespaces": ["demo_ns"]
+        }"#,
+    )
+    .unwrap();
+    fs::write(demo_dir.join("ui/index.html"), "<!doctype html><h1>Plugin OK</h1>").unwrap();
+
+    let app = build_router(state);
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json["plugins"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list_json["plugins"][0]["id"], "demo-board");
+    assert_eq!(list_json["plugins"][0]["has_ui"], true);
+
+    // Serving entrypoint and static asset succeeds with nosniff + frame-ancestors 'self'.
+    let ui_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/demo-board/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ui_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let html = String::from_utf8(ui_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+        .unwrap();
+    assert!(html.contains("Plugin OK"));
+
+    // Traversal outside plugin dir is blocked.
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/demo-board/..%2F..%2Fsecret.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Unauthenticated access to static plugin assets is rejected when auth_required=true.
+    let authed_app = build_router(harness.state(true, false));
+    let unauth = authed_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/plugins/demo-board/ui/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 }

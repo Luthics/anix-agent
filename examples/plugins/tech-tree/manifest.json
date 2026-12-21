@@ -1,0 +1,10 @@
+{
+  "id": "tech-tree",
+  "name": "Tech Tree",
+  "version": "1.0.0",
+  "description": "Local-first DAG feature roadmap backed by Anix PeerStore LWW with opt-in peer-equal Hive sync",
+  "icon": "git-branch",
+  "entry": "ui/index.html",
+  "bin": "bin/tech-tree",
+  "namespaces": ["tech_tree"]
+}

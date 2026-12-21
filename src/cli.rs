@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anix_acp::cli::AcpCommand;
 use anix_hive::cli::HiveCommand;
-use anix_web::{DaemonCliArgs, SessionCliArgs, WebCliArgs};
+use anix_web::{DaemonCliArgs, PluginCliArgs, SessionCliArgs, StoreCliArgs, WebCliArgs};
 use anix_workflow::cli::WfCliArgs;
 use clap::{Parser, Subcommand};
 pub use workbench_proto::ApprovalPolicy;
@@ -121,6 +121,14 @@ pub enum SubCommand {
         #[command(subcommand)]
         command: Box<AcpCommand>,
     },
+
+    /// Peer-equal synced key-value store (`namespaces`, `list`, `get`, `put`, `delete`, `policy`, `sync`).
+    #[command(name = "store")]
+    Store(Box<StoreCliArgs>),
+
+    /// POSIX directory plugins (`ls`, `install`, `remove`, `run`).
+    #[command(name = "plugin")]
+    Plugin(Box<PluginCliArgs>),
 
     /// Update `anix-agent` (and the underlying `anix` runtime) from GitHub Releases.
     #[command(name = "update")]

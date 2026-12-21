@@ -441,6 +441,13 @@ export const EN_MESSAGES = {
   'live_ui.checklist_default': 'Checklist',
   'live_ui.search_placeholder': 'Filter rows…',
   'live_ui.no_matching_rows': 'No matching rows',
+
+  // Thin POSIX Plugin Host
+  'plugins.section_title': 'Plugins',
+  'plugins.open_tip': 'Open plugin {name}',
+  'plugins.reload': 'Reload',
+  'plugins.not_found': 'Plugin "{id}" is not installed on this node',
+  'plugins.not_found_desc': 'Install a POSIX plugin directory under plugins/{id}/ containing manifest.json, then reload.',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

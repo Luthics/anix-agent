@@ -408,6 +408,12 @@
     "live_ui.copied": "已复制",
     "live_ui.checklist_default": "清单",
     "live_ui.search_placeholder": "搜索筛选…",
-    "live_ui.no_matching_rows": "无匹配数据"
+    "live_ui.no_matching_rows": "无匹配数据",
+
+    "plugins.section_title": "插件",
+    "plugins.open_tip": "打开插件 {name}",
+    "plugins.reload": "重新加载",
+    "plugins.not_found": "当前节点未安装插件「{id}」",
+    "plugins.not_found_desc": "请将包含 manifest.json 的 POSIX 插件目录安装到 plugins/{id}/ 后刷新。"
   }
 }

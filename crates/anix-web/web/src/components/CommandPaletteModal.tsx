@@ -15,6 +15,7 @@ import {
   Network,
   PanelLeft,
   Plus,
+  Puzzle,
   RefreshCw,
   Rocket,
   Search,
@@ -42,7 +43,7 @@ import {
 } from '../lib/format';
 import { filterUserCapabilities, isLightNode } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
-import type { GlobalMeshNode } from '../types';
+import type { GlobalMeshNode, InstalledPluginDto } from '../types';
 import type { InspectorTab } from './Header';
 import type { SettingsTab } from './SettingsModal';
 
@@ -51,7 +52,9 @@ export type PaletteScope = 'all' | 'attention' | 'sessions' | 'nodes' | 'actions
 interface CommandPaletteModalProps {
   open: boolean;
   onClose: () => void;
-  activeView: 'chat' | 'hive' | 'workflows' | 'usage';
+  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'usage';
+  installedPlugins?: InstalledPluginDto[];
+  onSelectPlugin?: (pluginId: string) => void;
   activeNodeId: string | null;
   activeSessionId: string | null;
   gateways: GlobalMeshNode[];
@@ -145,6 +148,8 @@ export function CommandPaletteModal({
   open,
   onClose,
   activeView,
+  installedPlugins = [],
+  onSelectPlugin,
   activeNodeId,
   activeSessionId,
   gateways,
@@ -507,6 +512,16 @@ export function CommandPaletteModal({
           onSelect: () =>
             runAndClose(() => onChangeView(activeView === 'workflows' ? 'chat' : 'workflows')),
         },
+        ...installedPlugins
+          .filter((p) => p.has_ui)
+          .map((p) => ({
+            id: `act:plugin:${p.id}`,
+            title: `Plugin: ${p.name}`,
+            subtitle: p.description || `Open POSIX plugin ${p.id}`,
+            icon: <Puzzle size={15} />,
+            searchText: `plugin ${p.id} ${p.name} ${p.description} ${p.namespaces.join(' ')}`,
+            onSelect: () => runAndClose(() => onSelectPlugin?.(p.id)),
+          })),
         {
           id: 'act:usage-analytics',
           title: activeView === 'usage' ? 'Switch to Chat Workbench' : 'Token Usage & Cost Analytics',

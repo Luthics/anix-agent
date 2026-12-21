@@ -12,6 +12,10 @@ export type AppRoute =
       workflowRunId: string | null;
     }
   | {
+      view: 'plugin';
+      pluginId: string;
+    }
+  | {
       view: 'iot';
       lightNodeId: string;
     }
@@ -76,6 +80,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     };
   }
 
+  if (segs[0] === 'p' && segs[1]) {
+    return {
+      view: 'plugin',
+      pluginId: segs[1],
+    };
+  }
+
   if (segs[0] === 'iot' && segs[1]) {
     return {
       view: 'iot',
@@ -124,6 +135,9 @@ export function formatAppRoute(route: AppRoute): string {
     return route.workflowRunId
       ? `/workflows/${encodeURIComponent(route.workflowRunId)}`
       : '/workflows';
+  }
+  if (route.view === 'plugin') {
+    return `/p/${encodeURIComponent(route.pluginId)}`;
   }
   if (route.view === 'iot') {
     return `/iot/${encodeURIComponent(route.lightNodeId)}`;

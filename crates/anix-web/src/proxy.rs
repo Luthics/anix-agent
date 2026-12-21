@@ -344,6 +344,7 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     }
     if req.method() == axum::http::Method::GET
         && !path.starts_with("/api/")
+        && !path.starts_with("/plugins/")
         && !path.starts_with("/auth/")
         && !path.starts_with("/v1/")
         && !path.starts_with("/ws")
@@ -351,7 +352,7 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
     {
         return crate::server::serve_ui_index(state.dev_ui_dir.as_deref(), req.headers());
     }
-    if path.starts_with("/api/")
+    if (path.starts_with("/api/") || path.starts_with("/plugins/"))
         && !is_public_auth_path(path)
         && let Err(resp) = check_proxy_auth(&state, req.headers())
     {

@@ -12,6 +12,7 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { LightNodeWorkspace } from './components/LightNodeWorkspace';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationInboxModal } from './components/NotificationInboxModal';
+import { PluginHostView } from './components/PluginHostView';
 import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
@@ -25,6 +26,7 @@ import {
   deleteSession,
   detachSession,
   fetchHiveNotifications,
+  fetchInstalledPlugins,
   fetchWalTree,
   markSessionRead,
   markSessionUnread,
@@ -55,7 +57,7 @@ import { ACP_PROFILE_ARGS_HINT, isKnownAcpProfile } from './lib/acpProfiles';
 import { hasDeviceTools } from './lib/deviceTools';
 import { isLightNode, isOnlineWorkbenchGateway } from './lib/lightNode';
 import { formatAppRoute, parseAppRoute } from './lib/router';
-import type { GlobalMeshNode } from './types';
+import type { GlobalMeshNode, InstalledPluginDto } from './types';
 
 const STARTERS = [
   'Summarize this repository architecture',
@@ -91,15 +93,21 @@ export function App() {
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'workflows' | 'usage'>(() =>
+  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'plugin' | 'workflows' | 'usage'>(() =>
     initialRoute.view === 'hive'
       ? 'hive'
-      : initialRoute.view === 'workflows'
-        ? 'workflows'
-        : initialRoute.view === 'usage'
-          ? 'usage'
-          : 'chat',
+      : initialRoute.view === 'plugin'
+        ? 'plugin'
+        : initialRoute.view === 'workflows'
+          ? 'workflows'
+          : initialRoute.view === 'usage'
+            ? 'usage'
+            : 'chat',
   );
+  const [activePluginId, setActivePluginId] = useState<string | null>(() =>
+    initialRoute.view === 'plugin' ? initialRoute.pluginId : null,
+  );
+  const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginDto[]>([]);
   const [workflowRunId, setWorkflowRunId] = useState<string | null>(() => {
     if (initialRoute.view === 'workflows') {
       if (initialRoute.workflowRunId) return initialRoute.workflowRunId;
@@ -556,10 +564,14 @@ export function App() {
         ? selectedHiveNodeId
           ? `Hive · ${selectedHiveNodeId}`
           : 'Hive'
-        : activeView === 'workflows'
-          ? workflowRunId
-            ? `Workflow · ${workflowRunId}`
-            : 'Workflows'
+        : activeView === 'plugin'
+          ? activePluginId
+            ? `${installedPlugins.find((p) => p.id === activePluginId)?.name ?? activePluginId}`
+            : 'Plugins'
+          : activeView === 'workflows'
+            ? workflowRunId
+              ? `Workflow · ${workflowRunId}`
+              : 'Workflows'
           : activeView === 'usage'
             ? usageNodeId
               ? `Usage · ${usageNodeId}`
@@ -587,14 +599,35 @@ export function App() {
     unreadNotifications,
     activeView,
     selectedHiveNodeId,
+    activePluginId,
+    installedPlugins,
     workflowRunId,
     usageNodeId,
     activeLightNodeId,
     snapshot?.title,
   ]);
 
+  const refreshPlugins = useCallback(async () => {
+    if (authRequired) return;
+    try {
+      const res = await fetchInstalledPlugins();
+      setInstalledPlugins(res.plugins ?? []);
+    } catch {
+      // Older daemon without /api/plugins: leave plugin list empty cleanly.
+    }
+  }, [authRequired]);
+
+  useEffect(() => {
+    void refreshPlugins();
+  }, [refreshPlugins]);
+
   const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'usage') => {
     setActiveView(view);
+  }, []);
+
+  const handleSelectPlugin = useCallback((pluginId: string) => {
+    setActivePluginId(pluginId);
+    setActiveView('plugin');
   }, []);
 
   // Keep browser URL path synchronized with the current view / node / session / IoT console
@@ -603,17 +636,19 @@ export function App() {
     const targetPath =
       activeView === 'hive'
         ? formatAppRoute({ view: 'hive', selectedHiveNodeId })
-        : activeView === 'workflows'
-          ? formatAppRoute({ view: 'workflows', workflowRunId })
-          : activeView === 'usage'
-            ? formatAppRoute({ view: 'usage', usageNodeId })
-            : activeLightNodeId
-              ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
-              : formatAppRoute({
-                  view: 'chat',
-                  nodeId: activeNodeId,
-                  sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
-                });
+        : activeView === 'plugin' && activePluginId
+          ? formatAppRoute({ view: 'plugin', pluginId: activePluginId })
+          : activeView === 'workflows'
+            ? formatAppRoute({ view: 'workflows', workflowRunId })
+            : activeView === 'usage'
+              ? formatAppRoute({ view: 'usage', usageNodeId })
+              : activeLightNodeId
+                ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
+                : formatAppRoute({
+                    view: 'chat',
+                    nodeId: activeNodeId,
+                    sessionId: switchingSessionId ?? snapshot?.session_id ?? null,
+                  });
 
     const curPath = window.location.pathname;
     const curHash = window.location.hash;
@@ -639,7 +674,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, workflowRunId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedHiveNodeId, activePluginId, workflowRunId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -669,6 +704,11 @@ export function App() {
       if (route.view === 'workflows') {
         setActiveView('workflows');
         setWorkflowRunId(route.workflowRunId);
+        return;
+      }
+      if (route.view === 'plugin') {
+        setActiveView('plugin');
+        setActivePluginId(route.pluginId);
         return;
       }
       if (route.view === 'iot') {
@@ -1378,6 +1418,9 @@ export function App() {
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         activeView={activeView}
         onChangeView={handleChangeView}
+        installedPlugins={installedPlugins}
+        activePluginId={activePluginId}
+        onSelectPlugin={handleSelectPlugin}
         hiveOnlineCount={hiveOnlineCount}
         activeNodeId={activeNodeId}
         localGatewayId={localGatewayId}
@@ -1495,6 +1538,18 @@ export function App() {
             onToast={pushToast}
           />
         </>
+      ) : activeView === 'plugin' && activePluginId ? (
+        <main className="anix-center">
+          <PluginHostView
+            pluginId={activePluginId}
+            plugin={installedPlugins.find((p) => p.id === activePluginId) ?? null}
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            onRefreshPlugins={() => void refreshPlugins()}
+            onOpenSession={handleOpenAgentSession}
+            onToast={pushToast}
+          />
+        </main>
       ) : activeView === 'workflows' ? (
         <main className="anix-center">
           <WorkflowsView
@@ -1907,6 +1962,8 @@ export function App() {
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         activeView={activeView}
+        installedPlugins={installedPlugins}
+        onSelectPlugin={handleSelectPlugin}
         activeNodeId={activeNodeId}
         activeSessionId={snapshot?.session_id ?? null}
         gateways={hiveMesh.gateways}

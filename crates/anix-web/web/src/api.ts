@@ -11,12 +11,19 @@ import type {
   HiveSendResponse,
   HiveStatusResponse,
   HostInfo,
+  InstalledPluginDto,
   LocaleListResponseDto,
   LocalePackDto,
   LocaleSummaryDto,
   NodeUsageStatsDto,
+  PluginsListResponseDto,
   SessionListItem,
   SessionSnapshot,
+  StoreMutateResponseDto,
+  StoreNamespacesResponseDto,
+  StorePolicyResponseDto,
+  StoreRecordsResponseDto,
+  StoreSyncResponseDto,
   TimelineHistoryPage,
   TimelineItem,
   UploadedMediaDto,
@@ -1571,3 +1578,86 @@ export function gcWorkflowRuns(
     timeoutMs: 10_000,
   });
 }
+
+function encodeStoreKeyPath(key: string): string {
+  return key
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+export function fetchStoreNamespaces(): Promise<StoreNamespacesResponseDto> {
+  return requestJson<StoreNamespacesResponseDto>('/api/store/namespaces', {
+    timeoutMs: 8_000,
+  });
+}
+
+export function updateStorePolicy(payload: {
+  sync_namespaces?: string[];
+  ns?: string;
+  enabled?: boolean;
+}): Promise<StorePolicyResponseDto> {
+  return requestJson<StorePolicyResponseDto>('/api/store/policy', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 10_000,
+  });
+}
+
+export function syncStoreNow(ns?: string): Promise<StoreSyncResponseDto> {
+  return requestJson<StoreSyncResponseDto>('/api/store/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(ns ? { ns } : {}),
+    timeoutMs: 20_000,
+  });
+}
+
+export function fetchStoreRecords(
+  ns: string,
+  opts: { prefix?: string; include_deleted?: boolean } = {},
+): Promise<StoreRecordsResponseDto> {
+  const params = new URLSearchParams();
+  if (opts.prefix) params.set('prefix', opts.prefix);
+  if (opts.include_deleted) params.set('include_deleted', '1');
+  const qs = params.toString();
+  return requestJson<StoreRecordsResponseDto>(
+    `/api/store/ns/${encodeURIComponent(ns)}${qs ? `?${qs}` : ''}`,
+    { timeoutMs: 10_000 },
+  );
+}
+
+export function putStoreRecord(
+  ns: string,
+  key: string,
+  value: unknown,
+): Promise<StoreMutateResponseDto> {
+  return requestJson<StoreMutateResponseDto>(
+    `/api/store/ns/${encodeURIComponent(ns)}/${encodeStoreKeyPath(key)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function deleteStoreRecord(ns: string, key: string): Promise<StoreMutateResponseDto> {
+  return requestJson<StoreMutateResponseDto>(
+    `/api/store/ns/${encodeURIComponent(ns)}/${encodeStoreKeyPath(key)}`,
+    {
+      method: 'DELETE',
+      timeoutMs: 10_000,
+    },
+  );
+}
+
+export function fetchInstalledPlugins(): Promise<PluginsListResponseDto> {
+  return requestJson<PluginsListResponseDto>('/api/plugins', {
+    timeoutMs: 8_000,
+  });
+}
+
+export type { InstalledPluginDto };

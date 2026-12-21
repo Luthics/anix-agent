@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Bot,
   Check,
   CheckCheck,
@@ -9,6 +10,7 @@ import {
   Copy,
   Cpu,
   Folder,
+  GitBranch,
   Laptop,
   Layers,
   ListFilter,
@@ -23,6 +25,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Puzzle,
   RotateCcw,
   Search,
   Server,
@@ -60,7 +63,22 @@ import {
   reorderProjects,
   sessionCompositeId,
 } from '../lib/sidebarTree';
-import type { GlobalMeshNode, HostInfo } from '../types';
+import type { GlobalMeshNode, HostInfo, InstalledPluginDto } from '../types';
+
+function renderPluginIcon(icon: string | null | undefined, size: number) {
+  switch ((icon || '').trim().toLowerCase()) {
+    case 'git-branch':
+    case 'tree':
+      return <GitBranch size={size} />;
+    case 'book-open':
+    case 'notes':
+      return <BookOpen size={size} />;
+    case 'layers':
+      return <Layers size={size} />;
+    default:
+      return <Puzzle size={size} />;
+  }
+}
 
 export type SidebarViewMode = 'projects' | 'priority';
 
@@ -72,8 +90,11 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'hive' | 'workflows' | 'usage';
+  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'usage';
   onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'usage') => void;
+  installedPlugins?: InstalledPluginDto[];
+  activePluginId?: string | null;
+  onSelectPlugin?: (pluginId: string) => void;
   hiveOnlineCount: number;
   activeNodeId: string | null;
   localGatewayId: string;
@@ -187,6 +208,9 @@ export function Sidebar({
   onToggleCollapse,
   activeView,
   onChangeView,
+  installedPlugins = [],
+  activePluginId = null,
+  onSelectPlugin,
   hiveOnlineCount,
   activeNodeId,
   localGatewayId,
@@ -1066,6 +1090,23 @@ export function Sidebar({
           <BarChart3 size={17} />
         </button>
 
+        {installedPlugins
+          .filter((p) => p.has_ui)
+          .map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`anix-rail-btn${
+                activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
+              }`}
+              title={t('plugins.open_tip', { name: p.name })}
+              style={{ marginTop: 4 }}
+              onClick={() => onSelectPlugin?.(p.id)}
+            >
+              {renderPluginIcon(p.icon, 16)}
+            </button>
+          ))}
+
         <button
           type="button"
           className="anix-rail-btn"
@@ -1226,6 +1267,30 @@ export function Sidebar({
               <span>{t('nav.usage')}</span>
             </button>
           </div>
+
+          {installedPlugins.some((p) => p.has_ui) && (
+            <div className="anix-sidebar-plugins" aria-label={t('plugins.section_title')}>
+              {installedPlugins
+                .filter((p) => p.has_ui)
+                .map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`anix-sidebar-plugin-chip${
+                      activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
+                    }`}
+                    title={p.description || t('plugins.open_tip', { name: p.name })}
+                    onClick={() => {
+                      onSelectPlugin?.(p.id);
+                      if (isMobile) onCloseMobile();
+                    }}
+                  >
+                    {renderPluginIcon(p.icon, 12.5)}
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+            </div>
+          )}
 
           <button
             type="button"

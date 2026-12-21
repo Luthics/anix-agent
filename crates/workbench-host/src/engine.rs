@@ -368,6 +368,10 @@ pub struct WorkbenchEngine {
     attention: Arc<AttentionTracker>,
     /// External UI locale pack directory (`<config_dir>/locales/*.json`).
     locales_dir: PathBuf,
+    /// Peer-Equal Synced Store directory (`<data_dir>/store`).
+    peer_store_dir: PathBuf,
+    /// Installed POSIX plugins directory (`<data_dir>/plugins`).
+    plugins_dir: PathBuf,
     /// Monotonic generation bumped whenever `HostInfo` changes (model catalog, ACP cache, MRU).
     host_gen: Arc<AtomicU64>,
     /// Monotonic generation bumped on every `ServerEvent::SessionsChanged` for `/api/sessions` ETag.
@@ -544,6 +548,8 @@ impl WorkbenchEngine {
         let media_dir = store.runtime_dir.join("web-media");
         std::fs::create_dir_all(&media_dir)?;
         let attention = Arc::new(AttentionTracker::new(store.data_dir.join("attention")));
+        let peer_store_dir = store.data_dir.join("store");
+        let plugins_dir = store.data_dir.join("plugins");
         let locales_dir = agent_config_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -629,6 +635,8 @@ impl WorkbenchEngine {
             usage_cache: Arc::new((Mutex::new(UsageCacheState::default()), Condvar::new())),
             attention,
             locales_dir,
+            peer_store_dir,
+            plugins_dir,
             host_gen: Arc::new(AtomicU64::new(1)),
             sessions_gen: Arc::new(AtomicU64::new(1)),
             models_refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -2512,6 +2520,14 @@ impl WorkbenchEngine {
 
     pub fn locales_dir(&self) -> PathBuf {
         self.locales_dir.clone()
+    }
+
+    pub fn peer_store_dir(&self) -> PathBuf {
+        self.peer_store_dir.clone()
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.plugins_dir.clone()
     }
 
     pub fn list_external_sessions(&self) -> Vec<ExternalSessionDto> {

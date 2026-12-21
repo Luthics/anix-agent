@@ -438,6 +438,23 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(api_delete_locale)
                 .layer(DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/api/store/namespaces", get(api_store_list_namespaces))
+        .route("/api/store/policy", put(api_store_update_policy))
+        .route("/api/store/sync", post(api_store_sync_now))
+        .route("/api/store/ns/{ns}", get(api_store_list_records))
+        .route(
+            "/api/store/ns/{ns}/{*key}",
+            put(api_store_put_record).delete(api_store_delete_record),
+        )
+        .route("/api/store/peer/digest", get(api_store_peer_digest))
+        .route("/api/store/peer/records/{ns}", get(api_store_peer_records))
+        .route(
+            "/api/store/peer/merge",
+            post(api_store_peer_merge).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/api/plugins", get(api_list_plugins))
+        .route("/plugins/{id}", get(serve_plugin_entry))
+        .route("/plugins/{id}/{*asset}", get(serve_plugin_asset))
         .route(
             "/api/sessions",
             get(api_list_sessions).post(api_create_session),
@@ -596,7 +613,9 @@ mod hive;
 mod light_node;
 mod locales;
 mod node_proxy;
+mod plugins;
 mod sessions;
+mod store;
 #[cfg(test)]
 mod tests;
 mod wakeup;
@@ -612,11 +631,14 @@ use hive::*;
 use light_node::*;
 use locales::*;
 use node_proxy::*;
+use plugins::*;
 use sessions::*;
+use store::*;
 use wakeup::*;
 use workflows::*;
 
 pub use config::run_cluster_config_autosync_loop;
+pub use store::run_peer_store_autosync_loop;
 pub use wakeup::{run_delegated_parent_wakeup_loop, run_remote_subagent_pull_loop};
 pub use workflows::{
     handle_hive_workflow_trigger, install_workflow_hitl_resolver, run_workflow_supervisor_loop,
