@@ -2609,6 +2609,7 @@ for raw in sys.stdin:
             media_ids: vec![],
             local_media: vec![],
             delivery: PromptDelivery::Queue,
+            visual_ui: None,
         })
         .expect("send turn 1");
 
@@ -2676,6 +2677,7 @@ for raw in sys.stdin:
             media_ids: vec![],
             local_media: vec![],
             delivery: PromptDelivery::Queue,
+            visual_ui: None,
         })
         .expect("send turn 2");
     let _snap2 =
@@ -2718,6 +2720,7 @@ for raw in sys.stdin:
             media_ids: vec![],
             local_media: vec![],
             delivery: PromptDelivery::Queue,
+            visual_ui: None,
         })
         .expect("send turn 3 yolo");
     let snap3 = wait_until_idle_with_text(
@@ -2747,6 +2750,7 @@ for raw in sys.stdin:
             media_ids: vec![],
             local_media: vec![],
             delivery: PromptDelivery::Queue,
+            visual_ui: None,
         })
         .expect("send turn 4");
     let snap4 = wait_until_idle_with_text(
@@ -2811,6 +2815,7 @@ for raw in sys.stdin:
             media_ids: vec![],
             local_media: vec![],
             delivery: PromptDelivery::Queue,
+            visual_ui: None,
         })
         .expect("send live wakeup 5");
 

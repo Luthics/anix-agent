@@ -1435,9 +1435,12 @@ pub fn unwrap_maildir_inputs_with_origin(
     }
     if !trimmed.starts_with("<input ") || !trimmed.ends_with("</input>") {
         if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(trimmed) {
-            return vec![(Some(framed_origin), clean)];
+            return vec![(
+                Some(framed_origin),
+                workbench_proto::strip_anix_ui_spec_prefix(&clean),
+            )];
         }
-        return vec![(None, trimmed.to_owned())];
+        return vec![(None, workbench_proto::strip_anix_ui_spec_prefix(trimmed))];
     }
     let mut parts = Vec::new();
     let mut rest = trimmed;
@@ -1456,9 +1459,15 @@ pub fn unwrap_maildir_inputs_with_origin(
         let inner = body_and_tail[..close].trim();
         if !inner.is_empty() {
             if let Some((framed_origin, clean)) = workbench_proto::extract_framed_prompt(inner) {
-                parts.push((attr_origin.or(Some(framed_origin)), clean));
+                parts.push((
+                    attr_origin.or(Some(framed_origin)),
+                    workbench_proto::strip_anix_ui_spec_prefix(&clean),
+                ));
             } else {
-                parts.push((attr_origin, inner.to_owned()));
+                parts.push((
+                    attr_origin,
+                    workbench_proto::strip_anix_ui_spec_prefix(inner),
+                ));
             }
         }
         rest = &body_and_tail[close + "</input>".len()..];

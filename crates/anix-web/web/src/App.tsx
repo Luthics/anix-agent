@@ -911,9 +911,16 @@ export function App() {
     ): Promise<boolean> => {
       if (!snapshot) return false;
       manuallyUnreadKeysRef.current.delete(`${activeNodeId ?? '__local__'}:${snapshot.session_id}`);
-      return sendPrompt(snapshot.session_id, snapshot.focused_worker, text, mediaIds, delivery);
+      return sendPrompt(
+        snapshot.session_id,
+        snapshot.focused_worker,
+        text,
+        mediaIds,
+        delivery,
+        displayPrefs.visualUi,
+      );
     },
-    [activeNodeId, sendPrompt, snapshot],
+    [activeNodeId, displayPrefs.visualUi, sendPrompt, snapshot],
   );
 
   const handleSteerQueued = useCallback(
@@ -1311,6 +1318,8 @@ export function App() {
       }}
       compactMetrics={displayPrefs.compactMetrics}
       sendKeyMode={displayPrefs.sendKeyMode}
+      visualUi={displayPrefs.visualUi}
+      onToggleVisualUi={() => updateDisplayPrefs({ visualUi: !displayPrefs.visualUi })}
       externalInsert={composerExternalInsert}
       onConsumeExternalInsert={() => setComposerExternalInsert(null)}
       sending={sendingPrompt}
@@ -1770,6 +1779,7 @@ export function App() {
                   onHydrateItem={hydrateTimelineItem}
                   onFollowingBottomChange={setTimelineFollowingBottom}
                   onQuoteText={(quoted) => triggerComposerInsert(quoted, 'quote')}
+                  onPrefillReply={(replyText) => triggerComposerInsert(replyText, 'replace')}
                   onForkFromMessage={(idx, text) => void handleForkFromMessage(idx, text)}
                   onRewindAndEditMessage={(idx, text) =>
                     void handleRewindAndEditMessage(idx, text)

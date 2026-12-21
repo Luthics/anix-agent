@@ -408,6 +408,7 @@ export function sendSessionPrompt(
     worker_id?: string | null;
     media_ids?: string[];
     delivery?: 'queue' | 'steer';
+    visual_ui?: boolean;
   },
   nodeId: string | null = activeApiNodeId,
 ): Promise<{ ok: boolean }> {

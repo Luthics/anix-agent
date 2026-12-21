@@ -1291,6 +1291,23 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">{t('settings.display_visual_ui')}</span>
+                    <span className="anix-disp-row-desc">
+                      {t('settings.display_visual_ui_desc')}
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.visualUi}
+                      onChange={(e) => onUpdateDisplayPrefs({ visualUi: e.target.checked })}
+                    />
+                    <span className="anix-toggle-track" />
+                  </label>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
                     <span className="anix-disp-row-label">{t('settings.display_compact_metrics')}</span>
                     <span className="anix-disp-row-desc">
                       {t('settings.display_compact_metrics_desc')}

@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod time;
 pub mod timeline;
 pub mod tool_norm;
+pub mod visual_ui;
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,10 @@ pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
     TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,
     ToolCategory, ToolChipTone, ToolParamChip,
+};
+pub use visual_ui::{
+    ANIX_UI_DISABLE_PROMPT, ANIX_UI_SPEC_PROMPT, ANIX_UI_SPEC_VERSION, strip_anix_ui_spec_prefix,
+    wrap_visual_ui_prompt,
 };
 
 /// Canonical runtime application version across CLI, TUI, WebUI, daemon, and wire handshake.

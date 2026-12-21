@@ -7,7 +7,7 @@ use workbench_core::session::{CustomSlashKind, now_rfc3339};
 use workbench_core::workbench::NoticeSeverity;
 use workbench_proto::{
     PromptDelivery, PromptOrigin, ServerEvent, TimelineMedia, format_model_prompt,
-    strip_frontmatter,
+    strip_frontmatter, wrap_visual_ui_prompt,
 };
 
 use super::{WorkbenchEngine, ensure_main_worker_ready_locked, truncate_line};
@@ -24,6 +24,8 @@ pub struct PromptSubmission {
     pub delivery: PromptDelivery,
     /// Optional explicit `Anix-Message-Id` for Layer 1 WAL crash-dedup and idempotent retries.
     pub message_id: Option<String>,
+    /// Optional client preference for Anix Live UI (`:::ui`) auto-injection on human root sessions.
+    pub visual_ui: Option<bool>,
 }
 
 impl WorkbenchEngine {
@@ -45,6 +47,7 @@ impl WorkbenchEngine {
             local_media,
             delivery,
             message_id: explicit_message_id,
+            visual_ui,
         } = submission;
         let is_human = origin.is_human();
         let canonical_id = self.ensure_session_loaded(&session_id)?;
@@ -237,6 +240,19 @@ impl WorkbenchEngine {
             }
 
             let sess = guard.host.session_mut(&canonical_id).unwrap();
+            if is_human
+                && wid == "main"
+                && !sess.meta.is_automated_subsession()
+                && sess.meta.workflow_run_id.is_none()
+            {
+                let (wrapped, next_ver) =
+                    wrap_visual_ui_prompt(&payload_text, visual_ui, sess.meta.visual_ui_spec_version);
+                payload_text = wrapped;
+                if next_ver != sess.meta.visual_ui_spec_version {
+                    sess.meta.visual_ui_spec_version = next_ver;
+                    sess.persist_meta_if_materialized();
+                }
+            }
             let framed_payload = format_model_prompt(&origin, &payload_text);
             let payload = if let Some(notice) = sess.pending_rewind_notice.take() {
                 format!("{notice}\n\n{framed_payload}")

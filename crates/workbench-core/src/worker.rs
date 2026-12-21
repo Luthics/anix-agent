@@ -1066,6 +1066,7 @@ impl WorkerHandle {
                     media_ids: Vec::new(),
                     local_media: media.to_vec(),
                     delivery,
+                    visual_ui: None,
                 })
                 .map_err(|e| io::Error::other(format!("host daemon send failed: {e}")))?;
             self.busy = true;

@@ -395,6 +395,22 @@
     "workflows.gc_btn": "清理",
     "workflows.gc_done_toast": "已清理 {count} 条历史终态运行记录",
     "workflows.gc_none_toast": "暂无可清理的过期终态运行",
-    "workflows.action_failed_toast": "工作流操作失败：{error}"
+    "workflows.action_failed_toast": "工作流操作失败：{error}",
+
+    "composer.visual_ui_label": "交互视图",
+    "composer.visual_ui_on_title": "交互视图已开启：助手可在回答中直接流式渲染计算器、图表、对比表、清单等原生交互组件",
+    "composer.visual_ui_off_title": "交互视图已关闭：助手仅以纯 Markdown 回复",
+    "settings.display_visual_ui": "原生交互视图 (Live UI)",
+    "settings.display_visual_ui_desc": "允许助手在合适场景下自动流式渲染原生交互图表、滑块计算器、对比表与清单（:::ui）",
+    "live_ui.streaming_badge": "正在构建视图…",
+    "live_ui.reset_btn": "重置",
+    "live_ui.reset_title": "将所有交互控件恢复为初始值",
+    "live_ui.view_source": "源码",
+    "live_ui.view_ui": "视图",
+    "live_ui.copy_source": "复制 DSL 源码",
+    "live_ui.copied": "已复制",
+    "live_ui.checklist_default": "清单",
+    "live_ui.search_placeholder": "搜索筛选…",
+    "live_ui.no_matching_rows": "无匹配数据"
   }
 }

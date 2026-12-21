@@ -48,6 +48,8 @@ export interface DisplayPrefs {
   sendKeyMode: SendKeyMode;
   /** Trigger browser desktop notifications while the tab is hidden (`document.hidden`). */
   desktopNotifications: boolean;
+  /** Enable Anix Live UI (`:::ui` native interactive widgets) auto-injection on human root sessions. */
+  visualUi: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
@@ -70,6 +72,7 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   trackAttention: true,
   sendKeyMode: 'mod_enter',
   desktopNotifications: false,
+  visualUi: true,
 };
 
 export const COMPACT_MODE_PATCH: Partial<DisplayPrefs> = {
@@ -213,6 +216,10 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
         typeof parsed.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications
           : DEFAULT_DISPLAY_PREFS.desktopNotifications,
+      visualUi:
+        typeof parsed.visualUi === 'boolean'
+          ? parsed.visualUi
+          : DEFAULT_DISPLAY_PREFS.visualUi,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;

@@ -936,6 +936,7 @@ export function useWorkbench(
       text: string,
       mediaIds: string[] = [],
       delivery: 'queue' | 'steer' = 'queue',
+      visualUi?: boolean,
     ): Promise<boolean> => {
       if (sendingPromptRef.current) return false;
       sendingPromptRef.current = true;
@@ -953,7 +954,13 @@ export function useWorkbench(
       const attemptHttp = () =>
         sendSessionPrompt(
           sessionId,
-          { text, worker_id: workerId ?? null, media_ids: mediaIds, delivery },
+          {
+            text,
+            worker_id: workerId ?? null,
+            media_ids: mediaIds,
+            delivery,
+            ...(visualUi !== undefined ? { visual_ui: visualUi } : {}),
+          },
           targetNode,
         );
 
@@ -980,6 +987,7 @@ export function useWorkbench(
                 text,
                 media_ids: mediaIds,
                 delivery,
+                ...(visualUi !== undefined ? { visual_ui: visualUi } : {}),
               }),
             );
             return true;

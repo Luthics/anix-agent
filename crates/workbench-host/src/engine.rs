@@ -3870,6 +3870,7 @@ impl WorkbenchEngine {
                 media_ids,
                 local_media,
                 delivery,
+                visual_ui,
             } => {
                 self.submit_prompt(
                     PromptSubmission {
@@ -3880,6 +3881,7 @@ impl WorkbenchEngine {
                         local_media,
                         delivery,
                         message_id: None,
+                        visual_ui,
                     },
                     prompt_origin,
                 )?;

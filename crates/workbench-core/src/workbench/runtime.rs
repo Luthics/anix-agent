@@ -2643,6 +2643,7 @@ mod tests {
             workflow_run_id: None,
             workflow_step_key: None,
             remote_children: Vec::new(),
+            visual_ui_spec_version: 0,
         };
         let mut sess = SessionRuntime::new(
             dir.clone(),

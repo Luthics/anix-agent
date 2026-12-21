@@ -158,12 +158,19 @@ pub struct SessionMeta {
     /// Remote delegated child subagents owned by this parent session (watched via Admin->Worker pull).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChildRef>,
+    /// Live UI (`:::ui`) protocol spec version already injected into this root human session (`0` = none/disabled).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub visual_ui_spec_version: u8,
     pub active_wal: PathBuf,
     pub active_leaf: Option<u64>,
     pub approval_policy: ApprovalPolicy,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
@@ -864,6 +871,7 @@ impl SessionStore {
             workflow_run_id: None,
             workflow_step_key: None,
             remote_children: Vec::new(),
+            visual_ui_spec_version: 0,
             active_wal: session_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy,
@@ -2505,6 +2513,7 @@ mod tests {
             workflow_run_id: None,
             workflow_step_key: None,
             remote_children: Vec::new(),
+            visual_ui_spec_version: 0,
             active_wal: sess_dir.join("main.wal.jsonl"),
             active_leaf: None,
             approval_policy: ApprovalPolicy::Ask,

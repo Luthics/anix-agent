@@ -31,7 +31,9 @@ import type { FoldedRepliesMode, TranscriptMode } from '../hooks/useDisplayPrefs
 import { copyTextToClipboard, handleCopyCodeButtonClick, tableToTsv } from '../lib/clipboard';
 import { fmtBytes, fmtDuration, fmtTokens, folderBaseName, shortModelLabel } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { splitMessageSegments } from '../lib/liveUi';
 import { renderMarkdownHtml, resolveMarkdownImageSrc } from '../lib/markdown';
+import { AnixLiveUi } from './AnixLiveUi';
 import { formatQuotedSelection } from '../lib/messageActions';
 import { hydrateRichContent } from '../lib/richRender';
 import {
@@ -67,6 +69,7 @@ interface TimelineProps {
   onHydrateItem?: (itemId: string) => void | Promise<void>;
   onFollowingBottomChange?: (following: boolean) => void;
   onQuoteText?: (quotedMarkdown: string) => void;
+  onPrefillReply?: (text: string) => void;
   onForkFromMessage?: (humanIndex: number | null, messageText: string) => void;
   onRewindAndEditMessage?: (humanIndex: number | null, messageText: string) => void;
 }
@@ -422,33 +425,20 @@ const ReasoningRow = memo(function ReasoningRow({
   );
 });
 
-const AssistantRow = memo(function AssistantRow({
+const MarkdownSegment = memo(function MarkdownSegment({
   text,
   streaming,
-  isLast,
-  compactMetrics = false,
   nodeId,
   sessionId,
-  model,
-  provider,
-  inputTokens,
-  outputTokens,
 }: {
   text: string;
   streaming: boolean;
-  isLast: boolean;
-  compactMetrics?: boolean;
   nodeId?: string | null;
   sessionId?: string | null;
-  model?: string | null;
-  provider?: string | null;
-  inputTokens?: number | null;
-  outputTokens?: number | null;
 }) {
-  const displayText = useAdaptiveStreamingText(text, streaming);
   const html = useMemo(
-    () => renderMarkdownHtml(displayText, streaming, { nodeId, sessionId }),
-    [displayText, streaming, nodeId, sessionId],
+    () => renderMarkdownHtml(text, streaming, { nodeId, sessionId }),
+    [text, streaming, nodeId, sessionId],
   );
   const bodyRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -463,15 +453,76 @@ const AssistantRow = memo(function AssistantRow({
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     return () => mo.disconnect();
   }, [html, streaming]);
+  return <div ref={bodyRef} dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
+const AssistantRow = memo(function AssistantRow({
+  text,
+  streaming,
+  isLast,
+  compactMetrics = false,
+  nodeId,
+  sessionId,
+  model,
+  provider,
+  inputTokens,
+  outputTokens,
+  onPrefillReply,
+}: {
+  text: string;
+  streaming: boolean;
+  isLast: boolean;
+  compactMetrics?: boolean;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  onPrefillReply?: (text: string) => void;
+}) {
+  const displayText = useAdaptiveStreamingText(text, streaming);
+  const segments = useMemo(() => {
+    if (displayText.indexOf(':::') === -1) return null;
+    const parsed = splitMessageSegments(displayText);
+    return parsed.some((s) => s.kind === 'ui') ? parsed : null;
+  }, [displayText]);
   const modelLabel = model ? shortModelLabel(provider || '', model) : '';
   const hasUsage = (inputTokens ?? 0) > 0 || (outputTokens ?? 0) > 0;
   return (
     <div>
-      <div
-        ref={bodyRef}
-        className="anix-assistant-body"
-        dangerouslySetInnerHTML={{ __html: html }}
-      />
+      {segments ? (
+        <div className="anix-assistant-body">
+          {segments.map((seg, idx) =>
+            seg.kind === 'ui' ? (
+              <AnixLiveUi
+                key={`ui-${seg.blockIndex}`}
+                source={seg.source}
+                streaming={streaming}
+                closed={seg.closed}
+                onPrefillReply={onPrefillReply}
+              />
+            ) : (
+              <MarkdownSegment
+                key={`md-${idx}`}
+                text={seg.text}
+                streaming={streaming}
+                nodeId={nodeId}
+                sessionId={sessionId}
+              />
+            ),
+          )}
+        </div>
+      ) : (
+        <div className="anix-assistant-body">
+          <MarkdownSegment
+            text={displayText}
+            streaming={streaming}
+            nodeId={nodeId}
+            sessionId={sessionId}
+          />
+        </div>
+      )}
       {!streaming && text.trim().length > 0 && (
         <div
           className={`anix-msg-actions${isLast ? ' visible' : ''}`}
@@ -785,6 +836,7 @@ const TimelineRow = memo(function TimelineRow({
   forkingSession,
   onRewindMessage,
   onForkMessage,
+  onPrefillReply,
 }: {
   item: TimelineItem;
   isLast: boolean;
@@ -801,6 +853,7 @@ const TimelineRow = memo(function TimelineRow({
   forkingSession?: boolean;
   onRewindMessage?: (humanIndex: number | null, messageText: string) => void;
   onForkMessage?: (humanIndex: number | null, messageText: string) => void;
+  onPrefillReply?: (text: string) => void;
 }) {
   const { t } = useI18n();
   switch (item.kind) {
@@ -986,6 +1039,7 @@ const TimelineRow = memo(function TimelineRow({
           provider={item.provider}
           inputTokens={item.input_tokens}
           outputTokens={item.output_tokens}
+          onPrefillReply={onPrefillReply}
         />
       );
     case 'tool_call':
@@ -1064,6 +1118,7 @@ export function Timeline({
   onHydrateItem,
   onFollowingBottomChange,
   onQuoteText,
+  onPrefillReply,
   onForkFromMessage,
   onRewindAndEditMessage,
 }: TimelineProps) {
@@ -1619,6 +1674,7 @@ export function Timeline({
                       forkingSession={forkingSession}
                       onRewindMessage={onRewindAndEditMessage}
                       onForkMessage={onForkFromMessage}
+                      onPrefillReply={onPrefillReply}
                     />
                   )}
                 </div>

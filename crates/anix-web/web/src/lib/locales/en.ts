@@ -427,6 +427,23 @@ export const EN_MESSAGES = {
   'workflows.gc_done_toast': 'Pruned {count} old terminal workflow run(s)',
   'workflows.gc_none_toast': 'No expired terminal runs to prune',
   'workflows.action_failed_toast': 'Workflow action failed: {error}',
+
+  // Anix Live UI (:::ui native interactive components)
+  'composer.visual_ui_label': 'Visual UI',
+  'composer.visual_ui_on_title': 'Visual UI enabled — assistant may render interactive calculators, charts, tables, and checklists inline',
+  'composer.visual_ui_off_title': 'Visual UI disabled — assistant replies in plain Markdown only',
+  'settings.display_visual_ui': 'Interactive Visual UI',
+  'settings.display_visual_ui_desc': 'Allow assistants to stream native interactive charts, sliders, tables, and checklists inline (:::ui)',
+  'live_ui.streaming_badge': 'Building UI…',
+  'live_ui.reset_btn': 'Reset',
+  'live_ui.reset_title': 'Reset interactive controls to initial values',
+  'live_ui.view_source': 'DSL',
+  'live_ui.view_ui': 'Preview',
+  'live_ui.copy_source': 'Copy DSL source',
+  'live_ui.copied': 'Copied',
+  'live_ui.checklist_default': 'Checklist',
+  'live_ui.search_placeholder': 'Filter rows…',
+  'live_ui.no_matching_rows': 'No matching rows',
 } as const;
 
 export type MsgKey = keyof typeof EN_MESSAGES;

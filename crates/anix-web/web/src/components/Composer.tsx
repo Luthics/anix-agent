@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Shield,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -76,6 +77,8 @@ interface ComposerProps {
   onOpenNewModal: () => void;
   compactMetrics?: boolean;
   sendKeyMode?: SendKeyMode;
+  visualUi?: boolean;
+  onToggleVisualUi?: () => void;
   externalInsert?: { id: number; text: string; mode: 'quote' | 'replace' } | null;
   onConsumeExternalInsert?: () => void;
   sending?: boolean;
@@ -175,6 +178,8 @@ export function Composer({
   onOpenNewModal,
   compactMetrics = false,
   sendKeyMode = 'mod_enter',
+  visualUi = true,
+  onToggleVisualUi,
   externalInsert = null,
   onConsumeExternalInsert,
   sending = false,
@@ -1882,6 +1887,18 @@ export function Composer({
                 </div>
               );
             })()}
+            {onToggleVisualUi && (
+              <button
+                type="button"
+                className={`anix-composer-liveui-btn${visualUi ? ' active' : ''}`}
+                aria-pressed={visualUi}
+                onClick={onToggleVisualUi}
+                title={visualUi ? t('composer.visual_ui_on_title') : t('composer.visual_ui_off_title')}
+              >
+                <Sparkles size={13} />
+                <span className="anix-composer-liveui-lbl">{t('composer.visual_ui_label')}</span>
+              </button>
+            )}
           </div>
 
           <div className="anix-toolbar-right">

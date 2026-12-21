@@ -205,6 +205,9 @@ pub(super) struct SendSessionMessageRequest {
     /// Optional workflow step key driving this prompt.
     #[serde(default)]
     workflow_step_key: Option<String>,
+    /// Optional client preference for Anix Live UI (`:::ui`) auto-injection on human root sessions.
+    #[serde(default)]
+    visual_ui: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -912,6 +915,7 @@ pub(super) async fn api_send_session_message(
         local_media: Vec::new(),
         delivery: requested_delivery,
         message_id: caller_message_id.clone(),
+        visual_ui: req.visual_ui,
     };
     let origin_for_submit = prompt_origin.clone();
     match tokio::task::spawn_blocking(move || engine.submit_prompt(submission, origin_for_submit))
@@ -1791,6 +1795,7 @@ pub(super) async fn api_delegate_session(
                 local_media: Vec::new(),
                 delivery: workbench_proto::PromptDelivery::Queue,
                 message_id: delegate_mid,
+                visual_ui: None,
             },
             delegate_origin,
         )

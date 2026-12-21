@@ -2068,6 +2068,7 @@ fn clean_prompt_title(raw: &str) -> Option<String> {
         Some((_, inner)) => inner,
         None => unwrapped,
     };
+    let body = workbench_proto::strip_anix_ui_spec_prefix(&body);
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;

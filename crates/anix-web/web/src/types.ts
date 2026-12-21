@@ -537,6 +537,7 @@ export type ClientCommand =
       text: string;
       media_ids?: string[];
       delivery?: PromptDelivery;
+      visual_ui?: boolean;
     }
   | { type: 'steer_queued'; session_id: string; worker_id?: string; message_id?: string }
   | { type: 'cancel_queued'; session_id: string; worker_id?: string; message_id: string }

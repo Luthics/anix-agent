@@ -145,6 +145,7 @@ fn persisted_hydration_preserves_auto_policy_and_cold_acp_prefs() {
         workflow_run_id: None,
         workflow_step_key: None,
         remote_children: Vec::new(),
+        visual_ui_spec_version: 0,
         active_wal: dir.join("main.wal.jsonl"),
         active_leaf: None,
         approval_policy: ApprovalPolicy::Auto,
@@ -264,6 +265,7 @@ fn non_human_prompt_and_status_probe_preserve_focus_unread_title_and_maildir_ori
                 local_media: Vec::new(),
                 delivery: workbench_proto::PromptDelivery::Queue,
                 message_id: None,
+                visual_ui: None,
             },
             agent_origin.clone(),
         )
@@ -553,6 +555,7 @@ fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch()
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Steer,
                 message_id: None,
+                visual_ui: None,
             },
             PromptOrigin::Human,
         )
@@ -678,6 +681,7 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Queue,
                 message_id: None,
+                visual_ui: None,
             },
             PromptOrigin::Agent {
                 node_id: Some("peer-1".into()),
@@ -706,6 +710,7 @@ fn session_composer_draft_syncs_and_only_clears_on_human_send() {
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Queue,
                 message_id: None,
+                visual_ui: None,
             },
             PromptOrigin::Human,
         )
@@ -841,6 +846,7 @@ fn idempotent_message_dedup_handles_conflict_attach_replay_and_workflow_origin()
                 local_media: Vec::new(),
                 delivery: PromptDelivery::Queue,
                 message_id: Some("fix#1".into()),
+                visual_ui: None,
             },
             PromptOrigin::Workflow {
                 run_id: "wfr-demo1".into(),
@@ -911,6 +917,203 @@ fn idempotent_message_dedup_handles_conflict_attach_replay_and_workflow_origin()
         }
         other => panic!("expected Replay, got {other:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn visual_ui_auto_injects_once_for_human_root_sessions_and_skips_subagents() {
+    use workbench_proto::{ANIX_UI_SPEC_VERSION, PromptDelivery, PromptOrigin};
+
+    let tmp = std::env::temp_dir().join(format!("ax-vis-ui-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    #[cfg(unix)]
+    let fake_anix = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-anix");
+        std::fs::write(&p, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_anix = {
+        let p = tmp.join("fake-anix.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        p
+    };
+
+    let engine = WorkbenchEngine::start(EngineConfig {
+        cwd: tmp.clone(),
+        anix_bin: Some(fake_anix),
+        acp_bin: None,
+        config_file: None,
+        base_shell: None,
+        sandbox: None,
+        mode: Some(ApprovalPolicy::Plan),
+    })
+    .expect("start engine");
+
+    let root = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            ..Default::default()
+        })
+        .expect("create root session");
+    let root_sid = root.session_id.clone();
+
+    // 1. First human turn with visual_ui=Some(true) injects spec v1 into Maildir payload,
+    //    keeps visible timeline bubble spotless, and persists visual_ui_spec_version=1.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: root_sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Build a mortgage calculator".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(true),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("turn 1");
+
+    let (inbox_dir, ver1, bubble_text) = {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&root_sid).unwrap();
+        let last_text = sess
+            .timeline
+            .items()
+            .iter()
+            .rev()
+            .find_map(|it| match &it.kind {
+                workbench_proto::TimelineItemKind::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (
+            sess.main_inbox_dir(),
+            sess.meta.visual_ui_spec_version,
+            last_text,
+        )
+    };
+    assert_eq!(ver1, ANIX_UI_SPEC_VERSION);
+    assert_eq!(bubble_text, "Build a mortgage calculator");
+
+    let read_envelopes = |dir: &std::path::Path| -> Vec<String> {
+        let mut out = Vec::new();
+        for sub in ["new", "cur"] {
+            if let Ok(rd) = std::fs::read_dir(dir.join(sub)) {
+                let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if let Ok(s) = std::fs::read_to_string(&p) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let env1 = read_envelopes(&inbox_dir);
+    assert_eq!(env1.len(), 1);
+    assert!(env1[0].contains("<anix-ui-spec v=\"1\">"));
+    assert!(env1[0].contains("Build a mortgage calculator"));
+
+    // 2. Second human turn with visual_ui=Some(true) does NOT re-inject spec.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: root_sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Add 15-year comparison".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(true),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("turn 2");
+
+    let env2 = read_envelopes(&inbox_dir);
+    assert_eq!(env2.len(), 2);
+    let second = env2
+        .iter()
+        .find(|s| s.contains("Add 15-year comparison"))
+        .expect("second envelope");
+    assert!(!second.contains("<anix-ui-spec"));
+
+    // 3. Disabling Visual UI sends one-line v="0" override and resets version to 0.
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: root_sid.clone(),
+                worker_id: Some("main".into()),
+                text: "Plain text only now".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(false),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("turn 3");
+
+    let ver3 = {
+        let guard = engine.lock_inner();
+        guard
+            .host
+            .session(&root_sid)
+            .unwrap()
+            .meta
+            .visual_ui_spec_version
+    };
+    assert_eq!(ver3, 0);
+    let env3 = read_envelopes(&inbox_dir);
+    let third = env3
+        .iter()
+        .find(|s| s.contains("Plain text only now"))
+        .expect("third envelope");
+    assert!(third.contains("<anix-ui-spec v=\"0\">"));
+
+    // 4. Delegated subagent sessions NEVER receive visual UI spec even if requested.
+    let child = engine
+        .create_session(CreateSessionRequest {
+            cwd: Some(tmp.display().to_string()),
+            parent_session_id: Some(root_sid.clone()),
+            delegated_by: Some("mcp:anix".into()),
+            background: true,
+            ..Default::default()
+        })
+        .expect("create subagent session");
+    engine
+        .submit_prompt(
+            PromptSubmission {
+                session_id: child.session_id.clone(),
+                worker_id: Some("main".into()),
+                text: "Run cargo test".into(),
+                media_ids: Vec::new(),
+                local_media: Vec::new(),
+                delivery: PromptDelivery::Queue,
+                message_id: None,
+                visual_ui: Some(true),
+            },
+            PromptOrigin::Human,
+        )
+        .expect("child prompt");
+    let (child_inbox, child_ver) = {
+        let guard = engine.lock_inner();
+        let sess = guard.host.session(&child.session_id).unwrap();
+        (sess.main_inbox_dir(), sess.meta.visual_ui_spec_version)
+    };
+    assert_eq!(child_ver, 0);
+    let child_envs = read_envelopes(&child_inbox);
+    assert!(child_envs.iter().all(|s| !s.contains("<anix-ui-spec")));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

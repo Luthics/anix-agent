@@ -1889,7 +1889,10 @@ fn normalize_replay_user_text(s: &str) -> String {
         Some((_, clean)) => clean,
         None => s.to_owned(),
     };
-    raw.replace("\r\n", "\n").trim().to_owned()
+    workbench_proto::strip_anix_ui_spec_prefix(&raw)
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned()
 }
 
 fn match_trailing_user_anchor(local: &[&str], replay: &[&str]) -> Option<usize> {
@@ -1937,8 +1940,8 @@ fn build_replay_item_kind(
     match role {
         "user" => {
             let (origin, clean_text) = match workbench_proto::extract_framed_prompt(text) {
-                Some((orig, clean)) => (Some(orig), clean),
-                None => (None, text.to_owned()),
+                Some((orig, clean)) => (Some(orig), workbench_proto::strip_anix_ui_spec_prefix(&clean)),
+                None => (None, workbench_proto::strip_anix_ui_spec_prefix(text)),
             };
             (
                 "msg",

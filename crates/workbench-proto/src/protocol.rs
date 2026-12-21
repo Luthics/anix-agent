@@ -1129,6 +1129,9 @@ pub enum ClientCommand {
         local_media: Vec<(String, PathBuf)>,
         #[serde(default)]
         delivery: PromptDelivery,
+        /// Optional client preference for Anix Live UI (`:::ui`) auto-injection on human root sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visual_ui: Option<bool>,
     },
     /// Promote queued inbox message(s) on a busy worker to immediate native steering (`Steer` / `Alt+M`).
     /// When `message_id` is `Some`, steers only that specific queued message; when `None`, steers all queued messages in FIFO order.

@@ -582,7 +582,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     if !replayed_msgs.is_empty() {
         let msgs_json: Vec<Value> = replayed_msgs
             .into_iter()
-            .map(|(role, text)| json!({ "role": role, "text": text }))
+            .map(|(role, text)| {
+                let clean = if role == "user" {
+                    workbench_proto::strip_anix_ui_spec_prefix(&text)
+                } else {
+                    text
+                };
+                json!({ "role": role, "text": clean })
+            })
             .collect();
         trace.emit("session_replay", json!({ "messages": msgs_json }));
     }
