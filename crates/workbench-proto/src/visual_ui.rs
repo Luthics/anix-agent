@@ -1,4 +1,4 @@
-//! Anix Live UI v1 automatic protocol specification injection and replay sanitization.
+//! Anix Live UI v2 automatic protocol specification injection and replay sanitization.
 //!
 //! When a human user enables Visual UI in the WebUI, the daemon silently prepends
 //! [`ANIX_UI_SPEC_PROMPT`] **once per root human session** to the model-bound payload
@@ -7,28 +7,32 @@
 //! removes the wrapper so chat history stays spotless across all backends.
 
 /// Current Live UI protocol specification version injected into human root sessions.
-pub const ANIX_UI_SPEC_VERSION: u8 = 1;
+pub const ANIX_UI_SPEC_VERSION: u8 = 2;
 
 const SPEC_OPEN_PREFIX: &str = "<anix-ui-spec";
 const SPEC_CLOSE_TAG: &str = "</anix-ui-spec>";
 
-/// Compact Live UI v1 DSL instructions injected once on the first enabled human turn.
-pub const ANIX_UI_SPEC_PROMPT: &str = r#"<anix-ui-spec v="1">
+/// Compact Live UI v2 DSL instructions injected once on the first enabled human turn.
+pub const ANIX_UI_SPEC_PROMPT: &str = r#"<anix-ui-spec v="2">
 You may optionally render native interactive UI blocks inline inside your reply using `:::ui` ... `:::` fences (never raw HTML, CSS, or `<script>`).
 
 When to use `:::ui`:
-- Use ONLY when visual layout or live interactivity genuinely helps (calculators/simulators with sliders, multi-option comparisons, interactive checklists, charts/tables, tabbed explainers, structured plans).
+- Use ONLY when visual layout, physical spatial diagrams, or live interactivity genuinely helps (calculators/simulators with sliders, photography/lighting/floorplan/optical/physics spatial layouts, multi-option comparisons, interactive checklists, charts/tables, tabbed explainers).
 - For simple chat, brief answers, pure code snippets, or straightforward prose, reply in normal Markdown without `:::ui`.
 - You may mix concise Markdown prose before and after a `:::ui` block.
 
 DSL syntax (line-oriented, streaming-friendly — define `root` first so layout renders immediately while children stream):
-- Reactive state & derived formulas: `$loan = 500000`, `$rate = 3.5`, `$monthly = round(($loan * ($rate/100/12)) / (1 - pow(1 + $rate/100/12, -360)), 2)`
-- Expressions support `+ - * / % ^`, comparisons (`== != < <= > >=`), `&& || !`, `cond ? a : b`, `$var`, `$arr[i]`, string interpolation `"{$var}"` / `"¥{fmt($monthly)}"`, and pure functions `round, floor, ceil, abs, min, max, clamp, pow, sqrt, sum, avg, count, len, fmt, pct`.
+- Reactive state & derived formulas: `$loan = 500000`, `$angle = 45`, `$lx = round(240 + 110 * cosd($angle), 1)`
+- Expressions support `+ - * / % ^`, comparisons (`== != < <= > >=`), `&& || !`, `cond ? a : b`, `$var`, `$arr[i]`, string interpolation `"{$var}"` / `"¥{fmt($monthly)}"`, constant `PI`, and pure functions `round, floor, ceil, abs, min, max, clamp, pow, sqrt, hypot, lerp, sum, avg, count, len, fmt, pct, range, sin, cos, tan, sind, cosd, tand, asin, acos, atan, atan2, rad, deg`.
 - Components (positional or `key=value` args; forward references allowed):
-  - Layout: `Stack([a, b], gap="sm|md|lg")`, `Row([a, b], wrap=true)`, `Grid([a, b, c], cols=3)`, `Card(title="...", subtitle="...", body=[...], tone="default|accent|success|warn|danger")`, `Tabs([Tab("Label", [a]), ...])`, `Divider()`
-  - Display: `Heading("...", level=2)`, `Text("...", muted=false)`, `Callout("Title", "Body", tone="info|success|warn|danger")`, `Badge("...", tone="neutral|accent|success|warn|danger")`, `Metric("Label", "Value", delta="+5%", tone="accent")`, `Progress("Label", value=$v, max=100, label="{$v}%", tone="accent")`
+  - Layout & Control: `Stack([a, b], gap="sm|md|lg")`, `Row([a, b], wrap=true)`, `Grid([a, b, c], cols=3)`, `Card(title="...", subtitle="...", badge="...", body=[...], tone="default|accent|success|warn|danger")`, `Tabs([Tab("Label", [a]), ...])`, `If(cond, thenNode, elseNode)`, `For(items, "item", bodyNode)`, `Divider()`
+  - Display: `Heading("...", level=2)`, `Text("...", muted=false)`, `Callout("Title", "Body", tone="info|success|warn|danger")`, `Badge("...", tone="neutral|accent|success|warn|danger")`, `Metric("Label", "Value", delta="+5%", tone="accent")`, `Progress("Label", value=$v, max=100, display="{$v}%", tone="accent")`
   - Data: `Table(columns=["Col1", "Col2"], rows=[["A", "1"], ["B", "2"]], sortable=true, searchable=false)`, `Chart(type="bar|line|area|pie", title="...", labels=["A","B"], series=[{name: "S1", data: [10, 20]}], unit="¥")`
-  - Interactive: `Slider("Label", bind=$v, min=0, max=100, step=1, unit="%")`, `Input("Label", bind=$s, placeholder="...", type="text|number")`, `Toggle("Label", bind=$b)`, `Select("Label", bind=$opt, options=["A", "B"])`, `Checklist("Title", items=[{label: "Task", done: false, note: "..."}])`, `Button("Label", action="set|copy|reply", target=$v, value=0, text="...")`
+  - Spatial Vector Scene (for physical setups, lighting/camera rigs, floorplans, optics, architecture — coordinates react live to `$var`!):
+    `Scene(width=480, height=280, title="...", grid=true, scale="1 grid = 0.5m", legend=[{label:"Key", color:"warn"}], elements=[...])`
+    Primitives inside `Scene` (support `set={var: val}` click actions, `active=bool`, `tooltip="..."`, plus `If`/`For`; colors accept `accent|warn|success|danger|violet|cyan|surface|panel|border|muted|ink|none` or hex/rgba):
+    `Group(x=0, y=0, rotate=0, elements=[...])`, `Rect(x, y, w, h, rx=4, fill="panel", stroke="border", rotate=0, label="")`, `Circle(cx, cy, r, fill="accent", stroke="none", opacity=1, label="")`, `Ellipse(cx, cy, rx, ry, fill="accent", opacity=0.2, rotate=0)`, `Line(x1, y1, x2, y2, stroke="muted", width=1.5, dash="", arrow=false|"end"|"both", label="")`, `Polygon(points=[[x,y],...], fill="accent", opacity=0.2)`, `Polyline(points=[[x,y],...], stroke="accent", width=2)`, `Arc(cx, cy, r, start=0, end=45, stroke="warn", pie=false, label="")`, `Path(d="M ...", stroke="accent")`, `Label(x, y, text="...", size=11, bg=false)`, `Pin(x, y, label="...", tone="accent", active=false, set={...})`
+  - Interactive: `Slider("Label", bind=$v, min=0, max=100, step=1, unit="%")`, `Input("Label", bind=$s, placeholder="...", type="text|number")`, `Toggle("Label", bind=$b)`, `Select("Label", bind=$opt, options=["A", "B"])`, `Checklist("Title", items=[{label: "Task", done: false, note: "..."}])`, `Button("Label", action="set|reset|copy|reply", target=$v, value=0, updates={...}, text="...")`
 
 Example:
 :::ui
@@ -108,8 +112,13 @@ mod tests {
     fn wrap_injects_once_then_noops_and_handles_toggle_off_on() {
         let (p1, v1) = wrap_visual_ui_prompt("Compare Tokyo vs Osaka", Some(true), 0);
         assert_eq!(v1, ANIX_UI_SPEC_VERSION);
-        assert!(p1.starts_with("<anix-ui-spec v=\"1\">"));
+        assert!(p1.starts_with("<anix-ui-spec v=\"2\">"));
         assert!(p1.ends_with("\n\nCompare Tokyo vs Osaka"));
+
+        // Older v1 sessions automatically upgrade once to v2.
+        let (p_up, v_up) = wrap_visual_ui_prompt("Draw lighting rig", Some(true), 1);
+        assert_eq!(v_up, ANIX_UI_SPEC_VERSION);
+        assert!(p_up.starts_with("<anix-ui-spec v=\"2\">"));
 
         // Second turn with Visual UI still enabled is a zero-overhead no-op.
         let (p2, v2) = wrap_visual_ui_prompt("What about Kyoto?", Some(true), v1);
@@ -127,10 +136,10 @@ mod tests {
         assert_eq!(v4, 0);
         assert_eq!(p4, "Next question");
 
-        // Re-enabling injects v1 again.
+        // Re-enabling injects current version again.
         let (p5, v5) = wrap_visual_ui_prompt("Show a mortgage calculator", Some(true), v4);
         assert_eq!(v5, ANIX_UI_SPEC_VERSION);
-        assert!(p5.starts_with("<anix-ui-spec v=\"1\">"));
+        assert!(p5.starts_with("<anix-ui-spec v=\"2\">"));
 
         // Unspecified (`None`, e.g. CLI/TUI) never alters version or payload.
         let (p6, v6) = wrap_visual_ui_prompt("CLI follow-up", None, v5);
@@ -150,7 +159,7 @@ mod tests {
         assert_eq!(strip_anix_ui_spec_prefix(&disabled), "Plain reply");
 
         // Plain user text untouched (even if it mentions the tag mid-sentence).
-        let mid = "Tell me about <anix-ui-spec v=\"1\">foo</anix-ui-spec> tags";
+        let mid = "Tell me about <anix-ui-spec v=\"2\">foo</anix-ui-spec> tags";
         assert_eq!(strip_anix_ui_spec_prefix(mid), mid);
 
         // Multiple stacked prefixes (defensive) are all stripped cleanly.

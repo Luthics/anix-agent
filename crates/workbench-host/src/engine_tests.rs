@@ -1019,7 +1019,7 @@ fn visual_ui_auto_injects_once_for_human_root_sessions_and_skips_subagents() {
     };
     let env1 = read_envelopes(&inbox_dir);
     assert_eq!(env1.len(), 1);
-    assert!(env1[0].contains("<anix-ui-spec v=\"1\">"));
+    assert!(env1[0].contains(&format!("<anix-ui-spec v=\"{ANIX_UI_SPEC_VERSION}\">")));
     assert!(env1[0].contains("Build a mortgage calculator"));
 
     // 2. Second human turn with visual_ui=Some(true) does NOT re-inject spec.

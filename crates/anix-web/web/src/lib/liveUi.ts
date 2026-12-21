@@ -939,6 +939,72 @@ function callPureFunc(name: string, args: unknown[]): unknown {
       const sep = args.length > 1 ? String(args[1] ?? '') : ', ';
       return arr.map((v) => String(v ?? '')).join(sep);
     }
+    // Trigonometry & geometry helpers for parametric Scene diagrams
+    case 'pi':
+      return Math.PI;
+    case 'rad':
+      return (toNum(args[0]) * Math.PI) / 180;
+    case 'deg':
+      return (toNum(args[0]) * 180) / Math.PI;
+    case 'sin':
+      return Math.sin(toNum(args[0]));
+    case 'cos':
+      return Math.cos(toNum(args[0]));
+    case 'tan': {
+      const res = Math.tan(toNum(args[0]));
+      return Number.isFinite(res) ? Math.max(-1e6, Math.min(1e6, res)) : 0;
+    }
+    case 'sind':
+      return Math.sin((toNum(args[0]) * Math.PI) / 180);
+    case 'cosd':
+      return Math.cos((toNum(args[0]) * Math.PI) / 180);
+    case 'tand': {
+      const res = Math.tan((toNum(args[0]) * Math.PI) / 180);
+      return Number.isFinite(res) ? Math.max(-1e6, Math.min(1e6, res)) : 0;
+    }
+    case 'asin':
+      return Math.asin(Math.max(-1, Math.min(1, toNum(args[0]))));
+    case 'acos':
+      return Math.acos(Math.max(-1, Math.min(1, toNum(args[0]))));
+    case 'atan':
+      return Math.atan(toNum(args[0]));
+    case 'atan2':
+      return Math.atan2(toNum(args[0]), toNum(args[1]));
+    case 'hypot':
+      return Math.hypot(toNum(args[0]), toNum(args[1]));
+    case 'lerp': {
+      const a = toNum(args[0]);
+      const b = toNum(args[1]);
+      const t = toNum(args[2]);
+      return a + (b - a) * t;
+    }
+    case 'sign':
+      return Math.sign(toNum(args[0]));
+    case 'range': {
+      const MAX_ITEMS = 120;
+      let start = 0;
+      let end = 0;
+      let step = 1;
+      if (args.length === 1) {
+        end = Math.trunc(toNum(args[0]));
+      } else if (args.length >= 2) {
+        start = toNum(args[0]);
+        end = toNum(args[1]);
+        if (args.length >= 3) step = toNum(args[2]);
+      }
+      if (step === 0) return [];
+      const out: number[] = [];
+      if (step > 0) {
+        for (let v = start; v < end && out.length < MAX_ITEMS; v += step) {
+          out.push(Number(v.toFixed(8)));
+        }
+      } else {
+        for (let v = start; v > end && out.length < MAX_ITEMS; v += step) {
+          out.push(Number(v.toFixed(8)));
+        }
+      }
+      return out;
+    }
     default:
       return undefined;
   }
@@ -1036,6 +1102,8 @@ export function evalExpr(expr: LiveUiExpr, env: LiveUiEnv, depth = 0): unknown {
     case 'var':
       return Object.prototype.hasOwnProperty.call(env, expr.name) ? env[expr.name] : undefined;
     case 'ref':
+      if (expr.id === 'PI') return Math.PI;
+      if (expr.id === 'E') return Math.E;
       // Unresolved identifier in scalar expression context: return undefined (component renderer resolves refs via doc.nodes).
       return undefined;
     case 'array':
@@ -1200,4 +1268,64 @@ export function extractBoundVarName(expr: LiveUiExpr | undefined): string | null
     return expr.id;
   }
   return null;
+}
+
+const SAFE_SVG_PATH_RE = /^[0-9eE.+\-,\sMmLlHhVvCcSsQqTtAaZz]+$/;
+const SAFE_CSS_COLOR_RE =
+  /^(#[0-9a-fA-F]{3,8}|rgba?\(\s*[0-9.%\s,/]+\)|hsla?\(\s*[0-9.%\s,/degturnrad]+\))$/;
+
+/** Validate an SVG `path` `d` string contains only vector geometry commands & numbers. */
+export function isSafeSvgPath(d: string): boolean {
+  const trimmed = d.trim();
+  return trimmed.length > 0 && trimmed.length <= 4096 && SAFE_SVG_PATH_RE.test(trimmed);
+}
+
+/** Validate a literal CSS color string (hex/rgb/rgba/hsl/hsla) without `url()` or injections. */
+export function isSafeCssColor(color: string): boolean {
+  const trimmed = color.trim();
+  return trimmed.length > 0 && trimmed.length <= 64 && SAFE_CSS_COLOR_RE.test(trimmed);
+}
+
+export interface ParsedCallArgs {
+  positional: LiveUiExpr[];
+  named: Map<string, LiveUiExpr>;
+}
+
+export function splitCallArgs(args: LiveUiArg[]): ParsedCallArgs {
+  const positional: LiveUiExpr[] = [];
+  const named = new Map<string, LiveUiExpr>();
+  for (const a of args) {
+    if (a.key) {
+      named.set(a.key.toLowerCase(), a.value);
+    } else {
+      positional.push(a.value);
+    }
+  }
+  if (positional.length === 1 && positional[0].kind === 'object' && named.size === 0) {
+    for (const entry of positional[0].entries) {
+      named.set(entry.key.toLowerCase(), entry.value);
+    }
+  }
+  return { positional, named };
+}
+
+export function pickArg(
+  parsed: ParsedCallArgs,
+  keys: string[],
+  posIndex?: number,
+): LiveUiExpr | undefined {
+  for (const k of keys) {
+    const found = parsed.named.get(k.toLowerCase());
+    if (found) return found;
+  }
+  if (posIndex !== undefined && posIndex < parsed.positional.length) {
+    return parsed.positional[posIndex];
+  }
+  return undefined;
+}
+
+export function extractChildExprs(expr: LiveUiExpr | undefined): LiveUiExpr[] {
+  if (!expr) return [];
+  if (expr.kind === 'array') return expr.items;
+  return [expr];
 }

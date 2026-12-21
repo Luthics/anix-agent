@@ -12681,6 +12681,123 @@ body[data-ds-dark-theme] .anix-usage-bar-row-fill {
   height: 8px;
 }
 
+/* Parametric Spatial Vector Scene (Scene / Diagram) */
+.anix-lui-scene {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  min-width: 0;
+}
+
+.anix-lui-scene-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.anix-lui-scene-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.anix-lui-scene-sub {
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.anix-lui-scene-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: var(--dsw-radius-sm);
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  overflow: hidden;
+}
+
+.anix-lui-scene-wrap.is-blueprint {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-alias-bg-layer-1));
+}
+
+.anix-lui-scene-wrap.is-dark {
+  background: #14171f;
+}
+
+.anix-lui-scene-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+}
+
+.anix-lui-scene-grid-line {
+  stroke: var(--dsw-alias-border-l1);
+  stroke-width: 0.75;
+}
+
+.anix-lui-scene-text {
+  font-size: 11px;
+  font-family: var(--dsw-font-family);
+  pointer-events: none;
+}
+
+.anix-lui-scene-pill-text {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--dsw-font-family);
+  pointer-events: none;
+}
+
+.anix-lui-scene-sub-text {
+  font-size: 10px;
+  fill: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.anix-lui-scene-scale {
+  font-size: 10px;
+  fill: var(--dsw-alias-label-caption);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.anix-lui-scene-clickable {
+  cursor: pointer;
+  transition: opacity 120ms ease, filter 120ms ease;
+}
+
+.anix-lui-scene-clickable:hover {
+  filter: brightness(1.12);
+}
+
+.anix-lui-scene-tooltip {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  pointer-events: none;
+  max-width: min(260px, calc(100% - 16px));
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--dsw-specific-menu);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  box-shadow: var(--dsw-shadow-lv2);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--dsw-alias-label-primary);
+}
+
 @media (max-width: 640px) {
   .anix-lui-card {
     padding: 12px 13px;

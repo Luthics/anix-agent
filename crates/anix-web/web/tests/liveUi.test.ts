@@ -4,6 +4,8 @@ import {
   evaluateDocumentVars,
   extractBoundVarName,
   interpolateString,
+  isSafeCssColor,
+  isSafeSvgPath,
   parseExpression,
   parseLiveUi,
   splitMessageSegments,
@@ -162,5 +164,25 @@ describe('safe evaluator & string interpolation', () => {
     expect(evalExpr(parseExpression('$obj["prototype"]'), env)).toBeUndefined();
     expect(extractBoundVarName(parseExpression('$__proto__'))).toBeNull();
     expect(extractBoundVarName(parseExpression('$loan'))).toBe('loan');
+  });
+
+  test('trigonometry, geometry, range(), and SVG/CSS safety validators', () => {
+    const env = { degVal: 60 };
+    expect(evalExpr(parseExpression('round(sind($degVal), 4)'), env)).toBe(0.866);
+    expect(evalExpr(parseExpression('round(cosd($degVal), 4)'), env)).toBe(0.5);
+    expect(evalExpr(parseExpression('round(sin(rad(30)), 4)'), env)).toBe(0.5);
+    expect(evalExpr(parseExpression('round(deg(PI / 2), 2)'), env)).toBe(90);
+    expect(evalExpr(parseExpression('hypot(3, 4)'), env)).toBe(5);
+    expect(evalExpr(parseExpression('lerp(10, 20, 0.25)'), env)).toBe(12.5);
+    expect(evalExpr(parseExpression('range(4)'), env)).toEqual([0, 1, 2, 3]);
+    expect(evalExpr(parseExpression('range(0, 10, 3)'), env)).toEqual([0, 3, 6, 9]);
+    // Range capped safely at 120 items
+    expect((evalExpr(parseExpression('range(9999)'), env) as number[]).length).toBe(120);
+
+    expect(isSafeSvgPath('M 10 20 L 80 40 Q 100 60 120 20 Z')).toBe(true);
+    expect(isSafeSvgPath('M 0 0; alert(1)')).toBe(false);
+    expect(isSafeCssColor('#f59e0b')).toBe(true);
+    expect(isSafeCssColor('rgba(59, 130, 246, 0.25)')).toBe(true);
+    expect(isSafeCssColor('url(javascript:alert(1))')).toBe(false);
   });
 });

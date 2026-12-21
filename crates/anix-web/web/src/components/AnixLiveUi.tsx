@@ -19,13 +19,16 @@ import {
   evalExpr,
   evaluateDocumentVars,
   extractBoundVarName,
+  extractChildExprs,
   parseLiveUi,
-  type LiveUiArg,
+  pickArg,
+  splitCallArgs,
   type LiveUiDocument,
   type LiveUiEnv,
   type LiveUiExpr,
 } from '../lib/liveUi';
 import { useI18n } from '../lib/i18n';
+import { LiveScene } from './LiveScene';
 
 export interface AnixLiveUiProps {
   source: string;
@@ -155,45 +158,6 @@ function renderInlineText(text: string): React.ReactNode {
   return parts;
 }
 
-interface ParsedCallArgs {
-  positional: LiveUiExpr[];
-  named: Map<string, LiveUiExpr>;
-}
-
-function splitCallArgs(args: LiveUiArg[]): ParsedCallArgs {
-  const positional: LiveUiExpr[] = [];
-  const named = new Map<string, LiveUiExpr>();
-  for (const a of args) {
-    if (a.key) {
-      named.set(a.key.toLowerCase(), a.value);
-    } else {
-      positional.push(a.value);
-    }
-  }
-  // Support single-object props shorthand: Component({ title: "...", body: [...] })
-  if (positional.length === 1 && positional[0].kind === 'object' && named.size === 0) {
-    for (const entry of positional[0].entries) {
-      named.set(entry.key.toLowerCase(), entry.value);
-    }
-  }
-  return { positional, named };
-}
-
-function pickArg(
-  parsed: ParsedCallArgs,
-  keys: string[],
-  posIndex?: number,
-): LiveUiExpr | undefined {
-  for (const k of keys) {
-    const found = parsed.named.get(k.toLowerCase());
-    if (found) return found;
-  }
-  if (posIndex !== undefined && posIndex < parsed.positional.length) {
-    return parsed.positional[posIndex];
-  }
-  return undefined;
-}
-
 function isNodeExpr(expr: LiveUiExpr | undefined, doc: LiveUiDocument): boolean {
   if (!expr) return false;
   if (expr.kind === 'call') return true;
@@ -202,12 +166,6 @@ function isNodeExpr(expr: LiveUiExpr | undefined, doc: LiveUiDocument): boolean 
     return expr.items.some((it) => isNodeExpr(it, doc));
   }
   return false;
-}
-
-function extractChildExprs(expr: LiveUiExpr | undefined): LiveUiExpr[] {
-  if (!expr) return [];
-  if (expr.kind === 'array') return expr.items;
-  return [expr];
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,13 +984,16 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
     window.setTimeout(() => setCopiedSrc(false), 1400);
   }, [source]);
 
-  const evalVal = useCallback(
-    (expr: LiveUiExpr | undefined): unknown => (expr ? evalExpr(expr, env) : undefined),
-    [env],
-  );
-
   const renderExpr = useCallback(
-    (expr: LiveUiExpr, pathKey: string, visited: Set<string>): React.ReactNode => {
+    (
+      expr: LiveUiExpr,
+      pathKey: string,
+      visited: Set<string>,
+      localEnv: LiveUiEnv,
+    ): React.ReactNode => {
+      const evalVal = (e: LiveUiExpr | undefined): unknown =>
+        e ? evalExpr(e, localEnv) : undefined;
+
       if (expr.kind === 'ref') {
         if (visited.has(expr.id)) return null;
         const target = doc.nodes.get(expr.id);
@@ -1043,14 +1004,14 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
         const nextVisited = new Set(visited);
         nextVisited.add(expr.id);
-        return renderExpr(target, `${pathKey}:${expr.id}`, nextVisited);
+        return renderExpr(target, `${pathKey}:${expr.id}`, nextVisited, localEnv);
       }
 
       if (expr.kind === 'array') {
         return (
           <React.Fragment key={pathKey}>
             {expr.items.map((item, idx) =>
-              renderExpr(item, `${pathKey}[${idx}]`, visited),
+              renderExpr(item, `${pathKey}[${idx}]`, visited, localEnv),
             )}
           </React.Fragment>
         );
@@ -1071,10 +1032,88 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
 
       const renderChildList = (listExpr: LiveUiExpr | undefined, subPrefix: string) =>
         extractChildExprs(listExpr).map((ch, idx) =>
-          renderExpr(ch, `${pathKey}.${subPrefix}.${idx}`, visited),
+          renderExpr(ch, `${pathKey}.${subPrefix}.${idx}`, visited, localEnv),
         );
 
       switch (comp) {
+        case 'if': {
+          const cond = evalVal(pickArg(parsed, ['cond', 'when', 'test'], 0));
+          const branch = cond
+            ? pickArg(parsed, ['then', 'body'], 1)
+            : pickArg(parsed, ['else', 'fallback'], 2);
+          if (!branch) return null;
+          return renderExpr(branch, `${pathKey}:if`, visited, localEnv);
+        }
+
+        case 'for':
+        case 'repeat': {
+          const rawItems = evalVal(pickArg(parsed, ['items', 'in', 'list'], 0));
+          const items = Array.isArray(rawItems) ? rawItems.slice(0, 120) : [];
+          const asRaw = pickArg(parsed, ['as', 'var'], 1);
+          const asName =
+            extractBoundVarName(asRaw) || asString(evalVal(asRaw), 'item').replace(/^\$/, '') || 'item';
+          const idxRaw = pickArg(parsed, ['index']);
+          const idxName =
+            extractBoundVarName(idxRaw) || asString(evalVal(idxRaw), 'i').replace(/^\$/, '') || 'i';
+          const bodyExpr = pickArg(parsed, ['body', 'do', 'render', 'element'], 2);
+          if (!bodyExpr || items.length === 0) return null;
+          return (
+            <React.Fragment key={pathKey}>
+              {items.map((itemVal, idx) => {
+                const childEnv: LiveUiEnv = Object.assign(Object.create(null), localEnv);
+                childEnv[asName] = itemVal;
+                if (idxName !== asName) childEnv[idxName] = idx;
+                childEnv._index = idx;
+                return renderExpr(bodyExpr, `${pathKey}:f${idx}`, visited, childEnv);
+              })}
+            </React.Fragment>
+          );
+        }
+
+        case 'scene':
+        case 'diagram':
+        case 'graphic': {
+          const width = asNumber(evalVal(pickArg(parsed, ['width', 'w'])), 480);
+          const height = asNumber(evalVal(pickArg(parsed, ['height', 'h'])), 280);
+          const title = asString(evalVal(pickArg(parsed, ['title', 'label'])));
+          const subtitle = asString(evalVal(pickArg(parsed, ['subtitle', 'description'])));
+          const scaleLabel = asString(evalVal(pickArg(parsed, ['scale', 'scalelabel'])));
+          const showGrid = asBool(evalVal(pickArg(parsed, ['grid'])), true);
+          const gridStep = asNumber(evalVal(pickArg(parsed, ['gridstep', 'grid_step', 'step'])), 40);
+          const bg = asString(evalVal(pickArg(parsed, ['bg', 'background'])), 'default').toLowerCase();
+          const rawLegend = evalVal(pickArg(parsed, ['legend']));
+          const legend: Array<{ label: string; color: string }> = [];
+          if (Array.isArray(rawLegend)) {
+            for (const entry of rawLegend) {
+              if (entry && typeof entry === 'object') {
+                const rec = entry as Record<string, unknown>;
+                legend.push({
+                  label: asString(rec.label ?? rec.name),
+                  color: asString(rec.color ?? rec.tone, 'accent'),
+                });
+              }
+            }
+          }
+          const elementsExpr = pickArg(parsed, ['elements', 'children', 'body', 'items'], 0);
+          return (
+            <LiveScene
+              key={pathKey}
+              doc={doc}
+              env={localEnv}
+              width={width}
+              height={height}
+              title={title}
+              subtitle={subtitle}
+              scaleLabel={scaleLabel}
+              showGrid={showGrid}
+              gridStep={gridStep}
+              bg={bg}
+              legend={legend}
+              elementsExpr={elementsExpr}
+              onSetVar={setVar}
+            />
+          );
+        }
         case 'stack':
         case 'column':
         case 'vstack': {
@@ -1192,7 +1231,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
               tabs={items}
               defaultIndex={defaultIdx}
               pathKey={pathKey}
-              renderNode={(ch, k) => renderExpr(ch, k, visited)}
+              renderNode={(ch, k) => renderExpr(ch, k, visited, localEnv)}
             />
           );
         }
@@ -1728,7 +1767,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
         }
       }
     },
-    [doc, env, evalVal, isLiveStreaming, onPrefillReply, resetAll, setVar],
+    [doc, env, isLiveStreaming, onPrefillReply, resetAll, setVar],
   );
 
   const hasRenderableTree = doc.rootIds.length > 0;
@@ -1785,7 +1824,7 @@ export const AnixLiveUi: React.FC<AnixLiveUiProps> = React.memo(function AnixLiv
           {doc.rootIds.map((rid) => {
             const node = doc.nodes.get(rid);
             if (!node) return null;
-            return renderExpr(node, `root:${rid}`, new Set([rid]));
+            return renderExpr(node, `root:${rid}`, new Set([rid]), env);
           })}
           {isLiveStreaming && doc.incompleteTail && (
             <div className="anix-lui-skeleton is-compact" />
