@@ -803,10 +803,13 @@ export function SettingsModal({
       }}
     >
       <div
-        className="anix-modal-card"
+        className="anix-modal"
         style={{
           width: 'min(860px, 94vw)',
+          maxWidth: '94vw',
           maxHeight: '88vh',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          border: '1px solid var(--dsw-alias-border-l2)',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
