@@ -1708,7 +1708,7 @@ fn apply_session_config(
     changed
 }
 
-/// Inject Antigravity's synthetic process-level `bypassPermissions` ("Turbo (No review)") choice
+/// Inject Antigravity's synthetic process-level `bypassPermissions` ("Turbo") choice
 /// into `mode_options` (without polluting server-side `available_modes`), and lock `active_mode`
 /// to `bypassPermissions` whenever this bridge is attached to an `--dangerously-skip-permissions`
 /// server process.

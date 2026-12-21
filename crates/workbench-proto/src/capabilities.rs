@@ -139,7 +139,7 @@ pub fn acp_mode_requires_pool_switch(
 pub fn agy_bypass_mode_option() -> ModeOptionInfo {
     ModeOptionInfo {
         id: AGY_BYPASS_MODE_ID.to_owned(),
-        label: "Turbo (No review)".to_owned(),
+        label: "Turbo".to_owned(),
         description: Some(
             "Auto-approve all tools without review or sandbox (--dangerously-skip-permissions)."
                 .to_owned(),

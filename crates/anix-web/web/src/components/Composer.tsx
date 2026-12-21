@@ -1774,9 +1774,13 @@ export function Composer({
               const activeModeId = modeSpec?.current ?? null;
               const activeModeOpt =
                 (activeModeId ? backendModes.find((m) => m.id === activeModeId) : null) ?? null;
-              const triggerLabel = activeModeOpt?.label ?? POLICY_LABELS[snapshot.policy];
+              const formatModeLabel = (label: string) =>
+                /^Turbo\s*\([^)]*\)$/i.test(label.trim()) ? 'Turbo' : label;
+              const triggerLabel = activeModeOpt
+                ? formatModeLabel(activeModeOpt.label)
+                : POLICY_LABELS[snapshot.policy];
               const triggerTitle = activeModeOpt?.description
-                ? `${activeModeOpt.label}: ${activeModeOpt.description}`
+                ? `${formatModeLabel(activeModeOpt.label)}: ${activeModeOpt.description}`
                 : 'Permission mode';
               return (
                 <div className="anix-popover-anchor">
@@ -1787,9 +1791,9 @@ export function Composer({
                     onClick={() => setOpenMenu((v) => (v === 'policy' ? null : 'policy'))}
                     title={triggerTitle}
                   >
-                    <Shield size={13} />
-                    <span>{triggerLabel}</span>
-                    <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                    <Shield size={13} style={{ flexShrink: 0 }} />
+                    <span className="anix-ghost-trigger-label">{triggerLabel}</span>
+                    <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--dsw-alias-label-caption)' }} />
                   </button>
                   {openMenu === 'policy' && (
                     <div
@@ -1831,7 +1835,7 @@ export function Composer({
                                         textAlign: 'left',
                                       }}
                                     >
-                                      <span>{opt.label}</span>
+                                      <span>{formatModeLabel(opt.label)}</span>
                                       {opt.description && (
                                         <span
                                           style={{
@@ -1895,10 +1899,10 @@ export function Composer({
                       : undefined
                   }
                 >
-                  <span>
+                  <span className="anix-ghost-trigger-label">
                     {currentEffort.toLowerCase() === 'persistent' ? `∞ ${currentEffort}` : currentEffort}
                   </span>
-                  <ChevronDown size={12} style={{ color: 'var(--dsw-alias-label-caption)' }} />
+                  <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--dsw-alias-label-caption)' }} />
                 </button>
                 {openMenu === 'effort' && (
                   <div className="anix-menu-surface" style={{ minWidth: 140 }}>
