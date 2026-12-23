@@ -759,10 +759,17 @@ export function Sidebar({
                 <button
                   type="button"
                   className="anix-row-action-btn danger"
-                  title="Delete session"
+                  title={t('sidebar.delete_session')}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (window.confirm(`Delete session "${cleanTitle}" on ${entry.nodeId}?`)) {
+                    if (
+                      window.confirm(
+                        t('sidebar.confirm_delete_session', {
+                          title: cleanTitle,
+                          node: entry.nodeId,
+                        }),
+                      )
+                    ) {
                       onDeleteClusterSession(entry.hostNodeId, s.id);
                     }
                   }}
@@ -984,7 +991,17 @@ export function Sidebar({
                 title={t('sidebar.delete_session')}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDeleteClusterSession(entry.hostNodeId, s.id);
+                  if (
+                    window.confirm(
+                      t('sidebar.confirm_delete_session', {
+                        title: cleanTitle,
+                        node: entry.nodeId,
+                      }),
+                    )
+                  ) {
+                    if (stickyAttentionKey === compositeId) setStickyAttentionKey(null);
+                    onDeleteClusterSession(entry.hostNodeId, s.id);
+                  }
                 }}
               >
                 <Trash2 size={12.5} />

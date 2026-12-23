@@ -89,6 +89,7 @@ export const EN_MESSAGES = {
   'sidebar.unpin_session': 'Unpin session',
   'sidebar.detach_session': 'Detach from parent',
   'sidebar.delete_session': 'Delete session',
+  'sidebar.confirm_delete_session': 'Delete session "{title}" on {node}?',
 
   // Header
   'header.rename_tip': 'Click to rename session',

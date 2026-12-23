@@ -82,6 +82,7 @@
     "sidebar.unpin_session": "取消置顶",
     "sidebar.detach_session": "断开父子监听",
     "sidebar.delete_session": "删除会话",
+    "sidebar.confirm_delete_session": "确定要删除节点 {node} 上的会话“{title}”吗？",
 
     "header.rename_tip": "点击重命名会话",
     "header.mark_unread_tip": "将会话标为未读",
