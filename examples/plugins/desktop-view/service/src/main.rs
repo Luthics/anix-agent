@@ -1,4 +1,4 @@
-//! Standalone POSIX Plugin Service for `desktop-view` (v0.3.0).
+//! Standalone POSIX Plugin Service for `desktop-view` (v0.0.1).
 //!
 //! Architecture:
 //! - Binds `127.0.0.1:0` (or `ANIX_PLUGIN_HOST:ANIX_PLUGIN_PORT`), emits `{"port": N}` on stdout

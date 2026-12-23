@@ -2,7 +2,7 @@
 
 [package]
 name = "anix-desktop-view"
-version = "0.3.0"
+version = "0.0.1"
 edition = "2024"
 description = "Standalone POSIX plugin service for WebRTC 1-hop UDP & hardware-accelerated H.264 desktop & single-window streaming and 60Hz pointer/keyboard control over Anix Hive"
 license = "Apache-2.0"

@@ -1,7 +1,7 @@
 {
   "id": "desktop-view",
   "name": "Remote Desktop",
-  "version": "0.3.0",
+  "version": "0.0.1",
   "description": "Ultra-low-latency WebRTC 1-hop UDP & hardware H.264 remote desktop & single-window streaming with real-time cursor sync and 60Hz pointer/keyboard control over Anix Hive.",
   "icon": "monitor",
   "entry": "ui/index.html",

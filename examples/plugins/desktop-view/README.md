@@ -1,8 +1,8 @@
-# `desktop-view` — Anix POSIX Remote Desktop Plugin (v0.3.0)
+# `desktop-view` — Anix POSIX Remote Desktop Plugin (v0.0.1)
 
 An orthogonal, zero-core-bloat POSIX plugin for ultra-low-latency 1-hop WebRTC UDP & hardware H.264 remote desktop and single-window ("Ghost Surface") streaming with real-time cursor sync and 60Hz pointer/keyboard control over Anix Hive.
 
-## Architecture (v0.3.0)
+## Architecture (v0.0.1)
 
 - **1-Hop Direct WebRTC UDP Transport (`str0m 0.26` pure Rust)** signaled over the existing authenticated `/ws` channel:
   - Full ICE with per-interface ephemeral UDP sockets (`if-addrs`), excluding Clash/mihomo fake-IP `198.18.0.0/15` and link-local addresses while prioritizing Tailscale (`100.64.0.0/10`) and RFC1918 LAN.

@@ -1,4 +1,4 @@
-//! Windows capture backend (v0.3.0):
+//! Windows capture backend (v0.0.1):
 //! - 100% GPU Zero-Copy pipeline: DXGI `IDXGIOutputDuplication` -> `ID3D11VideoProcessor`
 //!   (hardware BGRA->NV12 + crop/scale on GPU) -> `MFCreateDXGISurfaceBuffer` -> D3D11-aware
 //!   Media Foundation Hardware H.264 MFT (`mf_h264_d3d11`, ~2–5ms/frame at 60fps on RTX).
