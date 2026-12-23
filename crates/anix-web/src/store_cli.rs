@@ -593,9 +593,23 @@ pub fn run_store(args: StoreCliArgs) -> ExitCode {
     }
 }
 
+/// Strip the Windows verbatim extended-length path prefix (`\\?\C:\...` -> `C:\...`)
+/// produced by `fs::canonicalize()` before passing script paths to interpreters such as
+/// `node.exe` (Node.js `fs.realpathSync` fails with `EISDIR: lstat 'C:'` on `\\?\` paths).
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 /// Build a `std::process::Command` for a plugin executable, transparently honoring `#!` shebangs
 /// on Windows so portable POSIX scripts run identically across macOS, Linux, and Windows.
 pub fn build_plugin_command(bin_path: &Path, args: &[String]) -> Command {
+    let exec_path = strip_windows_verbatim_prefix(bin_path);
     #[cfg(windows)]
     {
         if let Some((interp, extra)) = parse_shebang_interpreter(bin_path) {
@@ -603,12 +617,12 @@ pub fn build_plugin_command(bin_path: &Path, args: &[String]) -> Command {
             for a in extra {
                 cmd.arg(a);
             }
-            cmd.arg(bin_path);
+            cmd.arg(&exec_path);
             cmd.args(args);
             return cmd;
         }
     }
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = Command::new(&exec_path);
     cmd.args(args);
     cmd
 }
@@ -1008,5 +1022,18 @@ mod tests {
         assert_eq!(sh_extra, vec!["-e".to_owned()]);
 
         let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\bin\board")),
+            PathBuf::from(r"C:\Users\demo\bin\board")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\board")),
+            PathBuf::from(r"\\?\UNC\server\share\board")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/usr/local/bin/board")),
+            PathBuf::from("/usr/local/bin/board")
+        );
     }
 }
