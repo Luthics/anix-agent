@@ -20,8 +20,8 @@ use workbench_core::peer_store::{
     PeerStore, StoreRecord, validate_namespace, validate_record_key,
 };
 use workbench_core::plugins::{
-    default_plugins_dir, discover_plugins, install_plugin_dir, load_plugin, remove_plugin,
-    resolve_contained_plugin_path,
+    PluginAccessLevel, PluginPermissionStore, default_plugins_dir, discover_plugins,
+    install_plugin_dir, load_plugin, remove_plugin, resolve_contained_plugin_exe,
 };
 
 use crate::local_web_ipc_json;
@@ -144,6 +144,25 @@ pub enum PluginAction {
         /// Arguments forwarded verbatim to the plugin executable.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Show declared permission scopes and currently granted scopes on this host for a plugin.
+    Perms {
+        /// Installed plugin ID.
+        id: String,
+    },
+    /// Grant a declared permission scope for a plugin locally on this host (e.g. `control`).
+    Grant {
+        /// Installed plugin ID.
+        id: String,
+        /// Permission scope declared in the plugin's manifest.json.
+        scope: String,
+    },
+    /// Revoke a permission scope for a plugin locally on this host.
+    Revoke {
+        /// Installed plugin ID.
+        id: String,
+        /// Permission scope to revoke.
+        scope: String,
     },
 }
 
@@ -643,13 +662,31 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
     match args.action {
         PluginAction::Ls => {
             let plugins = discover_plugins(&plugins_dir);
+            let perm_store = PluginPermissionStore::open_default().ok();
             if as_json {
+                let enriched: Vec<Value> = plugins
+                    .iter()
+                    .map(|p| {
+                        let granted = perm_store
+                            .as_ref()
+                            .map(|s| s.effective_scopes(&p.manifest))
+                            .unwrap_or_default();
+                        json!({
+                            "manifest": p.manifest,
+                            "dir": p.dir,
+                            "has_ui": p.has_ui,
+                            "has_bin": p.has_bin,
+                            "has_service": p.has_service,
+                            "granted_scopes": granted,
+                        })
+                    })
+                    .collect();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
                         "plugins_dir": plugins_dir.display().to_string(),
-                        "plugins": plugins,
+                        "plugins": enriched,
                     }))
                     .unwrap_or_default()
                 );
@@ -661,11 +698,31 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             for p in plugins {
-                let caps = match (p.has_ui, p.has_bin) {
-                    (true, true) => "ui+cli",
-                    (true, false) => "ui",
-                    (false, true) => "cli",
-                    (false, false) => "manifest",
+                let mut cap_parts = Vec::new();
+                if p.has_ui {
+                    cap_parts.push("ui");
+                }
+                if p.has_bin {
+                    cap_parts.push("cli");
+                }
+                if p.has_service {
+                    cap_parts.push("svc");
+                }
+                let caps = if cap_parts.is_empty() {
+                    "manifest".to_owned()
+                } else {
+                    cap_parts.join("+")
+                };
+                let granted = perm_store
+                    .as_ref()
+                    .map(|s| s.effective_scopes(&p.manifest))
+                    .unwrap_or_default();
+                let perms_str = if p.manifest.permissions.is_empty() {
+                    "-".to_owned()
+                } else if granted.is_empty() {
+                    "none".to_owned()
+                } else {
+                    granted.join(",")
                 };
                 let ns = if p.manifest.namespaces.is_empty() {
                     "-".to_owned()
@@ -673,8 +730,8 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                     p.manifest.namespaces.join(",")
                 };
                 println!(
-                    "  {:<18} v{:<8} [{:<8}] ns={:<16} {}",
-                    p.manifest.id, p.manifest.version, caps, ns, p.manifest.name
+                    "  {:<18} v{:<8} [{:<10}] perms={:<14} ns={:<14} {}",
+                    p.manifest.id, p.manifest.version, caps, perms_str, ns, p.manifest.name
                 );
             }
             ExitCode::SUCCESS
@@ -740,7 +797,7 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            let bin_path = match resolve_contained_plugin_path(&plugin.dir, bin_rel) {
+            let bin_path = match resolve_contained_plugin_exe(&plugin.dir, bin_rel) {
                 Ok(p) => p,
                 Err(err) => {
                     eprintln!("anix-agent plugin run: {err}");
@@ -778,6 +835,146 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                         "anix-agent plugin run: failed to execute `{}`: {err}",
                         bin_path.display()
                     );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PluginAction::Perms { id } => {
+            let plugin = match load_plugin(&plugins_dir, &id) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("anix-agent plugin perms: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let perm_store = match PluginPermissionStore::open_default() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("anix-agent plugin perms: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let granted = perm_store.effective_scopes(&plugin.manifest);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "plugin_id": plugin.manifest.id,
+                        "permissions": plugin.manifest.permissions,
+                        "granted_scopes": granted,
+                        "store_path": perm_store.path().display().to_string(),
+                    }))
+                    .unwrap_or_default()
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "◈ Plugin permissions for `{}` ({})",
+                plugin.manifest.id,
+                perm_store.path().display()
+            );
+            if plugin.manifest.permissions.is_empty() {
+                println!("  (plugin declares no permission scopes)");
+                return ExitCode::SUCCESS;
+            }
+            for p in &plugin.manifest.permissions {
+                let state = if granted.iter().any(|g| g == &p.scope) {
+                    "GRANTED"
+                } else {
+                    "denied "
+                };
+                let access = match p.access {
+                    PluginAccessLevel::Read => "read ",
+                    PluginAccessLevel::Write => "write",
+                };
+                println!(
+                    "  [{state}] {:<12} ({access})  {} — {}",
+                    p.scope, p.label, p.description
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        PluginAction::Grant { id, scope } => {
+            let plugin = match load_plugin(&plugins_dir, &id) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("anix-agent plugin grant: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let perm_store = match PluginPermissionStore::open_default() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("anix-agent plugin grant: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match perm_store.grant_scope(&plugin.manifest, &scope) {
+                Ok(granted) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "plugin_id": plugin.manifest.id,
+                                "granted_scopes": granted,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "◈ granted `{scope}` for plugin `{}` -> active scopes: [{}]",
+                            plugin.manifest.id,
+                            granted.join(", ")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent plugin grant: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PluginAction::Revoke { id, scope } => {
+            let plugin = match load_plugin(&plugins_dir, &id) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("anix-agent plugin revoke: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let perm_store = match PluginPermissionStore::open_default() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("anix-agent plugin revoke: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match perm_store.revoke_scope(&plugin.manifest, &scope) {
+                Ok(granted) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "plugin_id": plugin.manifest.id,
+                                "granted_scopes": granted,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "◈ revoked `{scope}` for plugin `{}` -> active scopes: [{}]",
+                            plugin.manifest.id,
+                            granted.join(", ")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("anix-agent plugin revoke: {err}");
                     ExitCode::FAILURE
                 }
             }

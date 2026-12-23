@@ -2530,6 +2530,16 @@ impl WorkbenchEngine {
         self.plugins_dir.clone()
     }
 
+    pub fn plugin_permissions_path(&self) -> PathBuf {
+        self.locales_dir
+            .parent()
+            .map(|p| p.join("plugin-permissions.json"))
+            .unwrap_or_else(|| {
+                workbench_core::plugins::default_plugin_permissions_path()
+                    .unwrap_or_else(|_| PathBuf::from("plugin-permissions.json"))
+            })
+    }
+
     pub fn discover_custom_slash_entries(&self) -> Vec<workbench_core::session::CustomSlashEntry> {
         self.lock_inner().host.store.discover_custom_slash_entries()
     }

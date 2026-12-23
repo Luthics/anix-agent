@@ -5,3 +5,5 @@
 .DS_Store
 /dist/
 node_modules/
+examples/plugins/*/service/target/
+examples/plugins/desktop-view/bin/

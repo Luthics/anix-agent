@@ -1174,6 +1174,13 @@ export interface PluginMentionSpecDto {
   key_prefix?: string | null;
 }
 
+export interface PluginPermissionSpecDto {
+  scope: string;
+  label: string;
+  description: string;
+  access: 'read' | 'write';
+}
+
 export interface InstalledPluginDto {
   id: string;
   name: string;
@@ -1186,8 +1193,12 @@ export interface InstalledPluginDto {
   mention?: PluginMentionSpecDto | null;
   namespaces: string[];
   synced_namespaces: string[];
+  permissions?: PluginPermissionSpecDto[];
+  granted_scopes?: string[];
   has_ui: boolean;
   has_bin: boolean;
+  has_service?: boolean;
+  local_can_edit_permissions?: boolean;
 }
 
 export interface PluginsListResponseDto {

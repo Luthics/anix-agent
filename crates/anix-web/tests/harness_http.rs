@@ -115,6 +115,7 @@ impl IsolatedHarness {
             active_waiters: Arc::new(StdMutex::new(HashMap::new())),
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
             peer_guard: Arc::new(StdMutex::new(anix_web::server::PeerMessageGuard::default())),
+            plugin_services: Arc::new(anix_web::server::PluginServiceManager::new()),
         }
     }
 }
@@ -275,6 +276,10 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/store/peer/records/{ns}", Method::GET, true),
     ("/api/store/peer/merge", Method::POST, false),
     ("/api/plugins", Method::GET, true),
+    ("/api/plugins/{id}/permissions", Method::GET, true),
+    ("/api/plugins/{id}/permissions", Method::PUT, false),
+    ("/api/plugins/{id}/service", Method::GET, true),
+    ("/api/plugins/{id}/service/{*path}", Method::GET, true),
     ("/api/mentions", Method::GET, true),
     ("/api/sessions", Method::GET, true),
     ("/api/sessions/delegate", Method::POST, false),

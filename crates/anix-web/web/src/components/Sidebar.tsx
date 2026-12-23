@@ -75,6 +75,10 @@ function renderPluginIcon(icon: string | null | undefined, size: number) {
       return <BookOpen size={size} />;
     case 'layers':
       return <Layers size={size} />;
+    case 'monitor':
+    case 'desktop':
+    case 'screen':
+      return <Monitor size={size} />;
     default:
       return <Puzzle size={size} />;
   }

@@ -1,0 +1,28 @@
+{
+  "id": "desktop-view",
+  "name": "Remote Desktop",
+  "version": "0.1.0",
+  "description": "View and optionally interact with any Hive node's desktop directly in your browser (per-host read/write permission controls).",
+  "icon": "monitor",
+  "entry": "ui/index.html",
+  "permissions": [
+    {
+      "scope": "view",
+      "label": "View Only",
+      "description": "Capture and stream live display frames and inspect display list (read-only).",
+      "access": "read"
+    },
+    {
+      "scope": "control",
+      "label": "View & Click",
+      "description": "Move pointer, click, drag, scroll, and send keyboard input to this desktop.",
+      "access": "write"
+    }
+  ],
+  "service": {
+    "bin": "bin/anix-desktop-view",
+    "args": [],
+    "default_scopes": ["view"],
+    "idle_timeout_secs": 300
+  }
+}

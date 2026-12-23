@@ -10,13 +10,65 @@
 //!     inheriting `stdin`/`stdout`/`stderr` with `ANIX_AGENT_BIN`, `ANIX_PLUGIN_DIR`, etc.
 //! - **Code never auto-syncs across Hive**: Hive syncs only opted-in `PeerStore` data namespaces.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use workbench_proto::{ensure_dir_0700, xdg_data_root};
+use workbench_proto::{
+    ensure_dir_0700, resolve_exe_candidate, write_file_atomic_0600, xdg_config_root, xdg_data_root,
+};
 
 use crate::peer_store::validate_namespace;
+
+/// Access classification of a plugin-declared permission scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginAccessLevel {
+    Read,
+    Write,
+}
+
+fn default_read_access() -> PluginAccessLevel {
+    PluginAccessLevel::Read
+}
+
+fn default_service_idle_secs() -> u64 {
+    300
+}
+
+/// Declarative permission scope advertised by a plugin in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermissionSpec {
+    /// Machine-readable scope identifier (e.g. `view`, `control`, `observe`, `act`).
+    pub scope: String,
+    /// Human-readable label shown in host permission controls.
+    #[serde(default)]
+    pub label: String,
+    /// Short explanation of what granting this scope permits.
+    #[serde(default)]
+    pub description: String,
+    /// Coarse access class (`read` vs `write`) enforced at the host proxy & Hive ACL boundary.
+    #[serde(default = "default_read_access")]
+    pub access: PluginAccessLevel,
+}
+
+/// Optional on-demand local HTTP service managed and reverse-proxied by `anix-web`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginServiceSpec {
+    /// Relative path to executable binary inside the plugin directory (e.g. `bin/anix-desktop-view`).
+    pub bin: String,
+    /// Optional fixed CLI arguments passed when spawning the service.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Scopes enabled by default on a fresh host before explicit owner opt-in.
+    /// Security invariant: `Write` scopes are NEVER auto-granted via `default_scopes`.
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
+    /// Idle timeout in seconds before `anix-web` reaps the service subprocess (0 disables auto-reap).
+    #[serde(default = "default_service_idle_secs")]
+    pub idle_timeout_secs: u64,
+}
 
 /// Optional `@mention` registration declared in `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +111,12 @@ pub struct PluginManifest {
     /// PeerStore namespaces this plugin reads/writes (used for UX hints & sync policy toggles).
     #[serde(default)]
     pub namespaces: Vec<String>,
+    /// Optional permission scopes declared by this plugin (e.g. `view` [read], `control` [write]).
+    #[serde(default)]
+    pub permissions: Vec<PluginPermissionSpec>,
+    /// Optional on-demand local HTTP service proxied under `/api/plugins/<id>/service/*`.
+    #[serde(default)]
+    pub service: Option<PluginServiceSpec>,
 }
 
 fn default_version() -> String {
@@ -72,6 +130,26 @@ pub struct InstalledPlugin {
     pub dir: PathBuf,
     pub has_ui: bool,
     pub has_bin: bool,
+    pub has_service: bool,
+}
+
+/// Validate a plugin permission scope identifier (`[a-z0-9][a-z0-9._-]{0,31}`).
+pub fn validate_plugin_scope(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 32 {
+        return Err("plugin permission scope must be 1..=32 characters".to_owned());
+    }
+    let bytes = clean.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(format!("invalid plugin scope `{raw}`"));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid plugin scope `{raw}`"));
+    }
+    Ok(clean)
 }
 
 /// Validate a plugin ID (`[a-z0-9][a-z0-9._-]{0,63}`, no `..`).
@@ -127,6 +205,210 @@ pub fn default_plugins_dir() -> Result<PathBuf, String> {
     Ok(data.join("anix-agent").join("plugins"))
 }
 
+/// Default per-host plugin permission store `${XDG_CONFIG_HOME}/anix-agent/plugin-permissions.json`.
+pub fn default_plugin_permissions_path() -> Result<PathBuf, String> {
+    let cfg = xdg_config_root().ok_or_else(|| "cannot resolve XDG config directory".to_owned())?;
+    Ok(cfg.join("anix-agent").join("plugin-permissions.json"))
+}
+
+/// Resolve an executable path safely contained inside `plugin_dir` (honoring Windows `PATHEXT`
+/// such as `.exe`/`.cmd` when the manifest omits an extension).
+pub fn resolve_contained_plugin_exe(plugin_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let clean_rel = validate_plugin_rel_path(rel)?;
+    let canon_root = fs::canonicalize(plugin_dir)
+        .map_err(|e| format!("canonicalize plugin dir `{}`: {e}", plugin_dir.display()))?;
+    let raw_target = canon_root.join(&clean_rel);
+    let candidate = resolve_exe_candidate(&raw_target).unwrap_or(raw_target);
+    let canon_target = fs::canonicalize(&candidate)
+        .map_err(|e| format!("missing plugin executable `{}`: {e}", clean_rel.display()))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "plugin executable `{}` escapes plugin root",
+            clean_rel.display()
+        ));
+    }
+    if !canon_target.is_file() {
+        return Err(format!(
+            "plugin executable `{}` is not a regular file",
+            clean_rel.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PluginPermissionFile {
+    #[serde(default)]
+    plugins: BTreeMap<String, PluginPermissionGrant>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PluginPermissionGrant {
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// Host-local permission grants for installed plugins (`plugin-permissions.json`).
+///
+/// Security invariant:
+/// - Only the local owner of a machine mutates this file (never remotely over Hive).
+/// - Unconfigured plugins inherit ONLY `PluginAccessLevel::Read` scopes from `service.default_scopes`;
+///   `PluginAccessLevel::Write` scopes (such as desktop click/keyboard control) ALWAYS require
+///   explicit local host opt-in.
+#[derive(Debug, Clone)]
+pub struct PluginPermissionStore {
+    path: PathBuf,
+}
+
+impl PluginPermissionStore {
+    pub fn open(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn open_default() -> Result<Self, String> {
+        Ok(Self::open(default_plugin_permissions_path()?))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn load_file(&self) -> PluginPermissionFile {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return PluginPermissionFile::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save_file(&self, file: &PluginPermissionFile) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(file)
+            .map_err(|e| format!("serialize plugin permissions: {e}"))?;
+        write_file_atomic_0600(&self.path, &bytes)
+            .map_err(|e| format!("write `{}`: {e}", self.path.display()))
+    }
+
+    /// Resolve effective locally-granted scopes for `manifest` in declaration order.
+    pub fn effective_scopes(&self, manifest: &PluginManifest) -> Vec<String> {
+        if manifest.permissions.is_empty() {
+            return Vec::new();
+        }
+        let file = self.load_file();
+        if let Some(grant) = file.plugins.get(&manifest.id) {
+            let allowed: BTreeSet<String> = grant
+                .scopes
+                .iter()
+                .filter_map(|s| validate_plugin_scope(s).ok())
+                .collect();
+            return manifest
+                .permissions
+                .iter()
+                .filter(|p| allowed.contains(&p.scope))
+                .map(|p| p.scope.clone())
+                .collect();
+        }
+        // Fresh unconfigured host: honor ONLY read-only scopes listed in `service.default_scopes`.
+        let defaults: BTreeSet<String> = manifest
+            .service
+            .as_ref()
+            .map(|s| {
+                s.default_scopes
+                    .iter()
+                    .filter_map(|sc| validate_plugin_scope(sc).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        manifest
+            .permissions
+            .iter()
+            .filter(|p| p.access == PluginAccessLevel::Read && defaults.contains(&p.scope))
+            .map(|p| p.scope.clone())
+            .collect()
+    }
+
+    /// Return `true` when this host has granted at least one scope matching `access`.
+    pub fn allows_access(&self, manifest: &PluginManifest, access: PluginAccessLevel) -> bool {
+        if manifest.permissions.is_empty() {
+            return matches!(access, PluginAccessLevel::Read);
+        }
+        let granted: BTreeSet<String> = self.effective_scopes(manifest).into_iter().collect();
+        manifest
+            .permissions
+            .iter()
+            .any(|p| p.access == access && granted.contains(&p.scope))
+    }
+
+    /// Replace the local host's granted scopes for `manifest` (validates every scope is declared).
+    pub fn set_scopes(
+        &self,
+        manifest: &PluginManifest,
+        requested: &[String],
+    ) -> Result<Vec<String>, String> {
+        let declared: BTreeSet<&str> = manifest
+            .permissions
+            .iter()
+            .map(|p| p.scope.as_str())
+            .collect();
+        let mut clean = BTreeSet::new();
+        for raw in requested {
+            let sc = validate_plugin_scope(raw)?;
+            if !declared.contains(sc.as_str()) {
+                return Err(format!(
+                    "plugin `{}` does not declare permission scope `{sc}`",
+                    manifest.id
+                ));
+            }
+            clean.insert(sc);
+        }
+        let ordered: Vec<String> = manifest
+            .permissions
+            .iter()
+            .filter(|p| clean.contains(&p.scope))
+            .map(|p| p.scope.clone())
+            .collect();
+        let mut file = self.load_file();
+        file.plugins.insert(
+            manifest.id.clone(),
+            PluginPermissionGrant {
+                scopes: ordered.clone(),
+            },
+        );
+        self.save_file(&file)?;
+        Ok(ordered)
+    }
+
+    /// Grant a single declared scope on this host.
+    pub fn grant_scope(&self, manifest: &PluginManifest, scope: &str) -> Result<Vec<String>, String> {
+        let sc = validate_plugin_scope(scope)?;
+        let mut current = self.effective_scopes(manifest);
+        if !current.contains(&sc) {
+            current.push(sc);
+        }
+        self.set_scopes(manifest, &current)
+    }
+
+    /// Revoke a single declared scope on this host.
+    pub fn revoke_scope(
+        &self,
+        manifest: &PluginManifest,
+        scope: &str,
+    ) -> Result<Vec<String>, String> {
+        let sc = validate_plugin_scope(scope)?;
+        let declared = manifest.permissions.iter().any(|p| p.scope == sc);
+        if !declared {
+            return Err(format!(
+                "plugin `{}` does not declare permission scope `{sc}`",
+                manifest.id
+            ));
+        }
+        let next: Vec<String> = self
+            .effective_scopes(manifest)
+            .into_iter()
+            .filter(|s| s != &sc)
+            .collect();
+        self.set_scopes(manifest, &next)
+    }
+}
+
 /// Resolve an asset or executable path safely contained inside `plugin_dir`.
 pub fn resolve_contained_plugin_path(plugin_dir: &Path, rel: &str) -> Result<PathBuf, String> {
     let clean_rel = validate_plugin_rel_path(rel)?;
@@ -179,6 +461,35 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
         }
     }
 
+    let mut seen_scopes = BTreeSet::new();
+    manifest.permissions = manifest
+        .permissions
+        .into_iter()
+        .filter_map(|mut p| {
+            let sc = validate_plugin_scope(&p.scope).ok()?;
+            if !seen_scopes.insert(sc.clone()) {
+                return None;
+            }
+            p.scope = sc;
+            p.label = p.label.trim().to_owned();
+            if p.label.is_empty() {
+                p.label = p.scope.clone();
+            }
+            p.description = p.description.trim().to_owned();
+            Some(p)
+        })
+        .collect();
+    if let Some(ref mut svc) = manifest.service {
+        svc.default_scopes = svc
+            .default_scopes
+            .iter()
+            .filter_map(|s| validate_plugin_scope(s).ok())
+            .collect();
+        if svc.idle_timeout_secs > 86_400 {
+            svc.idle_timeout_secs = 86_400;
+        }
+    }
+
     let has_ui = manifest
         .entry
         .as_deref()
@@ -186,13 +497,18 @@ fn load_plugin_from_dir(dir: &Path) -> Result<InstalledPlugin, String> {
     let has_bin = manifest
         .bin
         .as_deref()
-        .is_some_and(|b| resolve_contained_plugin_path(dir, b).is_ok());
+        .is_some_and(|b| resolve_contained_plugin_exe(dir, b).is_ok());
+    let has_service = manifest
+        .service
+        .as_ref()
+        .is_some_and(|s| resolve_contained_plugin_exe(dir, &s.bin).is_ok());
 
     Ok(InstalledPlugin {
         manifest,
         dir: dir.to_path_buf(),
         has_ui,
         has_bin,
+        has_service,
     })
 }
 
@@ -353,6 +669,67 @@ mod tests {
 
         assert!(remove_plugin(&plugins_dir, "demo-board").unwrap());
         assert!(discover_plugins(&plugins_dir).is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn permission_store_never_auto_grants_write_and_enforces_explicit_grant_revoke() {
+        let root = std::env::temp_dir().join(format!(
+            "anix-plugin-perms-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let src = root.join("desktop-view");
+        let plugins_dir = root.join("plugins");
+        let perms_path = root.join("plugin-permissions.json");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(
+            src.join("manifest.json"),
+            r#"{
+              "id": "desktop-view",
+              "name": "Remote Desktop",
+              "permissions": [
+                { "scope": "view", "label": "View Only", "access": "read" },
+                { "scope": "control", "label": "View & Click", "access": "write" }
+              ],
+              "service": {
+                "bin": "bin/svc",
+                "default_scopes": ["view", "control"]
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(src.join("bin/svc"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(src.join("bin/svc"), fs::Permissions::from_mode(0o755));
+        }
+
+        let installed = install_plugin_dir(&src, &plugins_dir, None).unwrap();
+        assert!(installed.has_service);
+
+        let store = PluginPermissionStore::open(perms_path);
+        // Even though the manifest put "control" in `default_scopes`, write access MUST stay off.
+        assert_eq!(store.effective_scopes(&installed.manifest), vec!["view"]);
+        assert!(store.allows_access(&installed.manifest, PluginAccessLevel::Read));
+        assert!(!store.allows_access(&installed.manifest, PluginAccessLevel::Write));
+
+        // Explicit local grant unlocks write scope; unknown scope is rejected.
+        assert!(store.grant_scope(&installed.manifest, "nonexistent").is_err());
+        let after_grant = store.grant_scope(&installed.manifest, "control").unwrap();
+        assert_eq!(after_grant, vec!["view", "control"]);
+        assert!(store.allows_access(&installed.manifest, PluginAccessLevel::Write));
+
+        // Explicit local revoke immediately locks back to read-only.
+        let after_revoke = store.revoke_scope(&installed.manifest, "control").unwrap();
+        assert_eq!(after_revoke, vec!["view"]);
+        assert!(!store.allows_access(&installed.manifest, PluginAccessLevel::Write));
+
+        // Explicit empty grant disables even default read scope.
+        let after_clear = store.set_scopes(&installed.manifest, &[]).unwrap();
+        assert!(after_clear.is_empty());
+        assert!(!store.allows_access(&installed.manifest, PluginAccessLevel::Read));
 
         let _ = fs::remove_dir_all(root);
     }

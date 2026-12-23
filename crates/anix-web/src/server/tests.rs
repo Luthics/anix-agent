@@ -832,6 +832,7 @@ mod light_node_tests {
             active_waiters: Arc::new(StdMutex::new(HashMap::new())),
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
             peer_guard: Arc::new(StdMutex::new(PeerMessageGuard::default())),
+            plugin_services: Arc::new(PluginServiceManager::new()),
         };
 
         // 1. Direct local IPC (`host.web.sock`, MCP/CLI) without `x-anix-ingress: human` -> Agent.

@@ -2586,6 +2586,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 peer_guard: Arc::new(std::sync::Mutex::new(
                     crate::server::PeerMessageGuard::default(),
                 )),
+                plugin_services: Arc::new(crate::server::PluginServiceManager::new()),
             };
             {
                 let wakeup_state = internal_state.clone();
@@ -2598,6 +2599,11 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                 let wf_stop = Arc::clone(&hive_shutdown_for_sync);
                 tokio::spawn(async move {
                     crate::server::run_workflow_supervisor_loop(wf_state, wf_stop).await;
+                });
+                let ps_mgr = Arc::clone(&internal_state.plugin_services);
+                let ps_stop = Arc::clone(&hive_shutdown_for_sync);
+                tokio::spawn(async move {
+                    crate::server::run_plugin_service_reaper_loop(ps_mgr, ps_stop).await;
                 });
             }
             if internal_state.hive.is_some() {

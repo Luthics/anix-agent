@@ -60,6 +60,8 @@ pub enum Action {
     /// Read/write node base configuration (`/api/config/*`: providers, agent prefs, hive.toml).
     /// **HARD LOCKED TO `LocalAdmin` OR `RemoteNode { role: NodeRole::Admin }` ONLY.**
     ConfigAdmin,
+    /// Plugin local service invocation (`plugin:<id>:read` or `plugin:<id>:write`).
+    PluginService { plugin_id: String, scope: String },
 }
 
 impl Action {
@@ -75,13 +77,19 @@ impl Action {
             Self::WorkbenchWrite => "workbench:write".into(),
             Self::HitlResolve => "hitl:resolve".into(),
             Self::ConfigAdmin => "config:admin".into(),
+            Self::PluginService { plugin_id, scope } => format!(
+                "plugin:{}:{}",
+                plugin_id.to_ascii_lowercase(),
+                scope.to_ascii_lowercase()
+            ),
         }
     }
 
     /// Classify a Workbench HTTP request (`method`, `path`) into the required [`Action`].
     pub fn for_workbench_http(method: &str, raw_path: &str) -> Self {
         let clean = raw_path.trim_start_matches('/');
-        // Hard-lock internal, Cluster CA, and session-management endpoints to LocalAdmin!
+        // Hard-lock internal, Cluster CA, session-management, and local host plugin-permission
+        // mutation endpoints to LocalAdmin!
         if clean.starts_with("api/internal/")
             || clean == "api/internal"
             || clean.starts_with("api/hive/register")
@@ -98,6 +106,29 @@ impl Action {
             || clean.starts_with("api/workflows/triggers/")
         {
             return Self::InternalAdmin;
+        }
+        if let Some(after_plugins) = clean.strip_prefix("api/plugins/") {
+            let mut segs = after_plugins.split('/');
+            if let (Some(plugin_id), Some(sub)) = (segs.next(), segs.next())
+                && !plugin_id.is_empty()
+            {
+                if sub == "permissions" && !method.eq_ignore_ascii_case("GET") {
+                    return Self::InternalAdmin;
+                }
+                if sub == "service" {
+                    let scope = if method.eq_ignore_ascii_case("GET")
+                        || method.eq_ignore_ascii_case("HEAD")
+                    {
+                        "read"
+                    } else {
+                        "write"
+                    };
+                    return Self::PluginService {
+                        plugin_id: plugin_id.to_ascii_lowercase(),
+                        scope: scope.to_owned(),
+                    };
+                }
+            }
         }
         if clean == "api/config"
             || clean.starts_with("api/config/")
@@ -296,6 +327,7 @@ fn role_baseline_allows(caller: &VerifiedCaller, action: &Action) -> bool {
                 | Action::WorkbenchWrite
                 | Action::HitlResolve
                 | Action::ConfigAdmin
+                | Action::PluginService { .. }
         ),
         NodeRole::Worker => match action {
             Action::MeshGossip | Action::MeshTopology => true,
@@ -307,6 +339,7 @@ fn role_baseline_allows(caller: &VerifiedCaller, action: &Action) -> bool {
         },
         NodeRole::Readonly => match action {
             Action::MeshGossip | Action::MeshTopology | Action::WorkbenchRead => true,
+            Action::PluginService { scope, .. } => scope.eq_ignore_ascii_case("read"),
             Action::Capability(cap) => {
                 let lower = cap.to_ascii_lowercase();
                 lower == "ping" || lower.starts_with("ping.")
@@ -721,6 +754,34 @@ mod tests {
                 .allowed
         );
         assert!(wildcard_acl.check(&admin, &Action::ConfigAdmin).allowed);
+
+        // Plugin service actions: GET -> read, POST -> write, permissions mutation -> InternalAdmin!
+        let plugin_read = Action::for_workbench_http("GET", "api/plugins/desktop-view/service/frame");
+        let plugin_write =
+            Action::for_workbench_http("POST", "api/plugins/desktop-view/service/input");
+        let plugin_perms_put =
+            Action::for_workbench_http("PUT", "api/plugins/desktop-view/permissions");
+        assert_eq!(plugin_read.canonical_name(), "plugin:desktop-view:read");
+        assert_eq!(plugin_write.canonical_name(), "plugin:desktop-view:write");
+        assert_eq!(plugin_perms_put, Action::InternalAdmin);
+
+        let readonly = remote("ro-1", NodeRole::Readonly, &[]);
+        let baseline = AclEngine::new(vec![]);
+        assert!(baseline.check(&readonly, &plugin_read).allowed);
+        assert!(!baseline.check(&readonly, &plugin_write).allowed);
+        assert!(baseline.check(&admin, &plugin_read).allowed);
+        assert!(baseline.check(&admin, &plugin_write).allowed);
+        assert!(!wildcard_acl.check(&admin, &plugin_perms_put).allowed);
+
+        // Explicit deny on plugin write blocks even a remote admin while preserving read-only view.
+        let view_only_acl = AclEngine::new(vec![AclRule {
+            src: vec!["*".into()],
+            dst: vec![],
+            allow: vec![],
+            deny: vec!["plugin:desktop-view:write".into()],
+        }]);
+        assert!(view_only_acl.check(&admin, &plugin_read).allowed);
+        assert!(!view_only_acl.check(&admin, &plugin_write).allowed);
     }
 
     #[test]

@@ -85,6 +85,8 @@ pub struct AppState {
     /// Bounded in-memory guard for peer-to-peer agent `send` messages: deduplicates repeated
     /// replies to the same `in_reply_to` request ID and enforces per-session-pair loop/flood limits.
     pub peer_guard: Arc<StdMutex<PeerMessageGuard>>,
+    /// Generic lazy lifecycle manager for plugin local HTTP services (`/api/plugins/{id}/service/*`).
+    pub plugin_services: Arc<PluginServiceManager>,
 }
 
 /// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
@@ -453,6 +455,18 @@ pub fn build_router(state: AppState) -> Router {
             post(api_store_peer_merge).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/api/plugins", get(api_list_plugins))
+        .route(
+            "/api/plugins/{id}/permissions",
+            get(api_get_plugin_permissions).put(api_put_plugin_permissions),
+        )
+        .route(
+            "/api/plugins/{id}/service",
+            any(api_plugin_service_proxy_root),
+        )
+        .route(
+            "/api/plugins/{id}/service/{*path}",
+            any(api_plugin_service_proxy),
+        )
         .route("/api/mentions", get(api_list_mentions))
         .route("/plugins/{id}", get(serve_plugin_entry))
         .route("/plugins/{id}/{*asset}", get(serve_plugin_asset))
@@ -614,6 +628,7 @@ mod hive;
 mod light_node;
 mod locales;
 mod node_proxy;
+mod plugin_service;
 mod plugins;
 mod sessions;
 mod store;
@@ -632,6 +647,8 @@ use hive::*;
 use light_node::*;
 use locales::*;
 use node_proxy::*;
+pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
+use plugin_service::*;
 use plugins::*;
 use sessions::*;
 use store::*;
