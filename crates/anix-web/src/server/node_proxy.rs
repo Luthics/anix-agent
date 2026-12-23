@@ -214,12 +214,16 @@ pub(super) fn build_proxy_upstream_request(
         .uri(upstream_uri.clone());
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in src_headers {
+            let lower = name.as_str().to_ascii_lowercase();
             if !is_hop_by_hop_hdr(name)
                 && name != header::HOST
                 && name != header::AUTHORIZATION
-                && name.as_str() != "x-hive-token"
-                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
-                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
+                && lower != "x-hive-token"
+                && lower != "x-anix-verified-caller"
+                && lower != "x-anix-ingress"
+                && lower != "x-anix-acl-plugin-access"
+                && !lower.starts_with("x-anix-plugin-")
+                && lower != "x-anix-caller"
             {
                 hdrs.append(name.clone(), val.clone());
             }
@@ -519,12 +523,16 @@ pub(super) async fn relay_http_fallback(
         .headers
         .iter()
         .filter(|(name, _)| {
+            let lower = name.as_str().to_ascii_lowercase();
             !is_hop_by_hop_hdr(name)
                 && *name != header::HOST
                 && *name != header::AUTHORIZATION
-                && name.as_str() != "x-hive-token"
-                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
-                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
+                && lower != "x-hive-token"
+                && lower != "x-anix-verified-caller"
+                && lower != "x-anix-ingress"
+                && lower != "x-anix-acl-plugin-access"
+                && !lower.starts_with("x-anix-plugin-")
+                && lower != "x-anix-caller"
         })
         .filter_map(|(k, v)| {
             v.to_str()
@@ -821,5 +829,248 @@ pub(super) async fn pump_remote_ws<S>(
     tokio::select! {
         _ = c2u => {}
         _ = u2c => {}
+    }
+}
+
+fn map_remote_plugin_ws_err(
+    node_id: &str,
+    err: tokio_tungstenite::tungstenite::Error,
+) -> Response {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let body = resp.into_body().unwrap_or_default();
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, ct);
+            }
+            builder
+                .body(Body::from(body))
+                .unwrap_or_else(|_| status.into_response())
+        }
+        other => (
+            StatusCode::BAD_GATEWAY,
+            format!("remote node `{node_id}` plugin websocket handshake failed: {other}"),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn ws_node_plugin_service_proxy_root(
+    State(state): State<AppState>,
+    Path((node_id, plugin_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws_node_plugin_service_proxy_inner(state, node_id, plugin_id, String::new(), headers, uri, ws)
+        .await
+}
+
+pub(super) async fn ws_node_plugin_service_proxy(
+    State(state): State<AppState>,
+    Path((node_id, plugin_id, subpath)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws_node_plugin_service_proxy_inner(state, node_id, plugin_id, subpath, headers, uri, ws).await
+}
+
+async fn ws_node_plugin_service_proxy_inner(
+    state: AppState,
+    node_id: String,
+    plugin_id: String,
+    subpath: String,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    if let Err(resp) = check_auth(&state, &headers, query_token_str(uri.query())) {
+        return resp;
+    }
+    let clean_plugin_id = match workbench_core::plugins::validate_plugin_id(&plugin_id) {
+        Ok(id) => id,
+        Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+    };
+    let Some(ref hive) = state.hive else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Hive Mesh is not enabled on this host",
+        )
+            .into_response();
+    };
+    let shared = Arc::clone(&hive.mesh_shared);
+    let target_node = node_id.clone();
+    let direct_addr = tokio::task::spawn_blocking(move || {
+        anix_hive::resolve_node_http_addr(&shared, &target_node)
+    })
+    .await
+    .ok()
+    .flatten();
+    let has_relay = hive
+        .mesh_shared
+        .relay_client()
+        .is_some_and(|r| r.has_peer(&node_id));
+
+    let Some(addr) = direct_addr else {
+        if has_relay {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "remote node `{node_id}` is reachable only via Relay; use HTTP fallback for plugin service"
+                ),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            format!("remote node `{node_id}` not found in Hive mesh"),
+        )
+            .into_response();
+    };
+
+    let forward_query = uri
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.starts_with("token="))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .filter(|q| !q.is_empty());
+
+    let clean_sub = subpath.trim_start_matches('/');
+    let base_path = if clean_sub.is_empty() {
+        format!("/v1/workbench/ws/plugins/{clean_plugin_id}/service")
+    } else {
+        format!("/v1/workbench/ws/plugins/{clean_plugin_id}/service/{clean_sub}")
+    };
+    let ws_url = match forward_query.as_deref() {
+        Some(q) => format!("ws://{addr}{base_path}?{q}"),
+        None => format!("ws://{addr}{base_path}"),
+    };
+    let mut req = match ws_url.into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid remote plugin websocket uri: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let human_ingress = is_trusted_human_ingress(&state, &headers);
+    if human_ingress {
+        req.headers_mut().insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
+    }
+
+    let pq_cfg = hive.mesh_shared.pq_config();
+    let hive_token = hive.mesh_shared.token();
+    if pq_cfg.is_none()
+        && let Some(ref tok) = hive_token
+    {
+        if let Ok(hv) = HeaderValue::from_str(tok) {
+            req.headers_mut()
+                .insert(HeaderName::from_static("x-hive-token"), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+            req.headers_mut().insert(header::AUTHORIZATION, hv);
+        }
+    }
+
+    let connect_timeout = if has_relay {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(6)
+    };
+
+    let tcp = match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
+        .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("cannot connect to node `{node_id}` ({addr}): {err}"),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("timed out connecting to node `{node_id}` ({addr})"),
+            )
+                .into_response();
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(ref cfg) = pq_cfg {
+        let pq_stream = match tokio::time::timeout(
+            Duration::from_secs(8),
+            connect_pq_async(tcp, cfg),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                )
+                    .into_response();
+            }
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::client_async(req, pq_stream),
+        )
+        .await
+        {
+            Ok(Ok((upstream_ws, _))) => {
+                ws.on_upgrade(move |client_ws| pump_remote_ws(client_ws, upstream_ws, false))
+            }
+            Ok(Err(err)) => map_remote_plugin_ws_err(&node_id, err),
+            Err(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("remote node `{node_id}` plugin websocket handshake timed out"),
+            )
+                .into_response(),
+        }
+    } else {
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::client_async(req, tcp),
+        )
+        .await
+        {
+            Ok(Ok((upstream_ws, _))) => {
+                ws.on_upgrade(move |client_ws| pump_remote_ws(client_ws, upstream_ws, false))
+            }
+            Ok(Err(err)) => map_remote_plugin_ws_err(&node_id, err),
+            Err(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("remote node `{node_id}` plugin websocket handshake timed out"),
+            )
+                .into_response(),
+        }
     }
 }

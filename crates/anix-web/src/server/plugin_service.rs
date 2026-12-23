@@ -17,19 +17,148 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody as _};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::watch;
 use workbench_core::plugins::{InstalledPlugin, resolve_contained_plugin_exe};
 
 use super::is_hop_by_hop_hdr;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PLUGIN_REQ_BODY_BYTES: usize = 8 * 1024 * 1024;
+const PLUGIN_HTTP_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const PLUGIN_HTTP_POOL_MAX_PER_PORT: usize = 4;
+
+type PluginHttpSender = hyper::client::conn::http1::SendRequest<Body>;
+
+struct PluginHttpPool {
+    idle: Mutex<HashMap<u16, Vec<(Instant, PluginHttpSender)>>>,
+}
+
+impl PluginHttpPool {
+    fn new() -> Self {
+        Self {
+            idle: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn checkout(&self, port: u16) -> Option<PluginHttpSender> {
+        let now = Instant::now();
+        loop {
+            let candidate = {
+                let mut map = self.idle.lock().ok()?;
+                let list = map.get_mut(&port)?;
+                list.retain(|(ts, s)| {
+                    now.saturating_duration_since(*ts) < PLUGIN_HTTP_POOL_IDLE_TTL && !s.is_closed()
+                });
+                let popped = list.pop().map(|(_, s)| s);
+                if list.is_empty() {
+                    map.remove(&port);
+                }
+                popped
+            };
+            let mut sender = candidate?;
+            if sender.ready().await.is_ok() && !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+    }
+
+    fn checkin(&self, port: u16, sender: PluginHttpSender) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(mut map) = self.idle.lock() {
+            let now = Instant::now();
+            let list = map.entry(port).or_default();
+            list.retain(|(ts, s)| {
+                now.saturating_duration_since(*ts) < PLUGIN_HTTP_POOL_IDLE_TTL && !s.is_closed()
+            });
+            if list.len() < PLUGIN_HTTP_POOL_MAX_PER_PORT {
+                list.push((now, sender));
+            }
+        }
+    }
+
+    fn evict(&self, port: u16) {
+        if let Ok(mut map) = self.idle.lock() {
+            map.remove(&port);
+        }
+    }
+}
+
+fn plugin_http_pool() -> &'static Arc<PluginHttpPool> {
+    static POOL: OnceLock<Arc<PluginHttpPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(PluginHttpPool::new()))
+}
+
+struct PooledPluginBody {
+    inner: hyper::body::Incoming,
+    pool: Arc<PluginHttpPool>,
+    port: u16,
+    sender: Option<PluginHttpSender>,
+    eof: bool,
+}
+
+impl PooledPluginBody {
+    fn maybe_return(&mut self) {
+        if self.eof
+            && let Some(sender) = self.sender.take()
+        {
+            self.pool.checkin(self.port, sender);
+        }
+    }
+}
+
+impl Drop for PooledPluginBody {
+    fn drop(&mut self) {
+        self.maybe_return();
+    }
+}
+
+impl hyper::body::Body for PooledPluginBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let res = Pin::new(&mut self.inner).poll_frame(cx);
+        match &res {
+            Poll::Ready(None) => {
+                self.eof = true;
+                self.maybe_return();
+            }
+            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
+                self.eof = true;
+                self.maybe_return();
+            }
+            Poll::Ready(Some(Err(_))) => {
+                self.sender = None;
+            }
+            _ => {}
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 #[derive(Debug)]
 struct RunningPluginService {
@@ -39,6 +168,7 @@ struct RunningPluginService {
     bin_path: PathBuf,
     idle_timeout: Duration,
     last_active: Instant,
+    active_ws: usize,
 }
 
 impl RunningPluginService {
@@ -47,6 +177,7 @@ impl RunningPluginService {
     }
 
     fn terminate(&mut self) {
+        plugin_http_pool().evict(self.port);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -58,10 +189,29 @@ impl Drop for RunningPluginService {
     }
 }
 
-/// Manages lazily spawned plugin loopback HTTP services for one `anix-web` / `daemon` instance.
+/// RAII guard keeping a plugin service alive while a WebSocket tunnel is active.
+#[derive(Debug)]
+pub(super) struct PluginWsGuard {
+    manager: Arc<PluginServiceManager>,
+    plugin_id: String,
+}
+
+impl Drop for PluginWsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.manager.running.lock()
+            && let Some(svc) = map.get_mut(&self.plugin_id)
+        {
+            svc.active_ws = svc.active_ws.saturating_sub(1);
+            svc.last_active = Instant::now();
+        }
+    }
+}
+
+/// Manages lazily spawned plugin loopback HTTP/WS services for one `anix-web` / `daemon` instance.
 #[derive(Debug, Default)]
 pub struct PluginServiceManager {
     running: Mutex<HashMap<String, RunningPluginService>>,
+    perm_watchers: Mutex<HashMap<String, watch::Sender<u64>>>,
 }
 
 impl PluginServiceManager {
@@ -69,8 +219,45 @@ impl PluginServiceManager {
         Self::default()
     }
 
+    /// Subscribe to host permission changes for `plugin_id` so open WS tunnels drop immediately
+    /// when permissions are changed or revoked.
+    pub(super) fn subscribe_permissions(&self, plugin_id: &str) -> watch::Receiver<u64> {
+        let mut map = self
+            .perm_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tx = map
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| watch::channel(0u64).0);
+        tx.subscribe()
+    }
+
+    /// Notify active plugin WebSocket tunnels that host permissions changed for `plugin_id`.
+    pub fn notify_permissions_changed(&self, plugin_id: &str) {
+        if let Ok(map) = self.perm_watchers.lock()
+            && let Some(tx) = map.get(plugin_id)
+        {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Track an active WebSocket connection so the idle reaper does not kill a running service.
+    pub(super) fn acquire_ws_guard(self: &Arc<Self>, plugin_id: &str) -> PluginWsGuard {
+        if let Ok(mut map) = self.running.lock()
+            && let Some(svc) = map.get_mut(plugin_id)
+        {
+            svc.active_ws = svc.active_ws.saturating_add(1);
+            svc.last_active = Instant::now();
+        }
+        PluginWsGuard {
+            manager: Arc::clone(self),
+            plugin_id: plugin_id.to_owned(),
+        }
+    }
+
     /// Stop a single running plugin service (e.g. when permissions are fully revoked).
     pub fn stop_plugin(&self, plugin_id: &str) {
+        self.notify_permissions_changed(plugin_id);
         if let Ok(mut map) = self.running.lock()
             && let Some(mut svc) = map.remove(plugin_id)
         {
@@ -89,6 +276,9 @@ impl PluginServiceManager {
             .filter_map(|(id, svc)| {
                 if !svc.is_alive() {
                     return Some(id.clone());
+                }
+                if svc.active_ws > 0 {
+                    return None;
                 }
                 if !svc.idle_timeout.is_zero()
                     && now.saturating_duration_since(svc.last_active) >= svc.idle_timeout
@@ -285,6 +475,7 @@ fn spawn_plugin_service_process(
         bin_path: bin_path.to_path_buf(),
         idle_timeout,
         last_active: Instant::now(),
+        active_ws: 0,
     })
 }
 
@@ -295,7 +486,89 @@ pub(super) struct PluginProxyTarget<'a> {
     pub caller_id: &'a str,
 }
 
-/// Forward an authenticated HTTP request to a running local plugin service over loopback HTTP/1.1.
+async fn connect_plugin_http_sender(port: u16) -> Result<PluginHttpSender, Response> {
+    let addr = format!("127.0.0.1:{port}");
+    let tcp = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("plugin service loopback connect failed: {e}"),
+            )
+                .into_response());
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed out connecting to plugin service",
+            )
+                .into_response());
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let io = hyper_util::rt::TokioIo::new(tcp);
+    match hyper::client::conn::http1::handshake(io).await {
+        Ok((sender, conn)) => {
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(sender)
+        }
+        Err(e) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("plugin service HTTP handshake failed: {e}"),
+        )
+            .into_response()),
+    }
+}
+
+fn build_plugin_http_request(
+    target: &PluginProxyTarget<'_>,
+    method: hyper::Method,
+    upstream_uri: Uri,
+    src_headers: &HeaderMap,
+    body_bytes: Bytes,
+) -> Option<hyper::Request<Body>> {
+    let addr = format!("127.0.0.1:{}", target.port);
+    let mut req_builder = hyper::Request::builder().method(method).uri(upstream_uri);
+    if let Some(hdrs) = req_builder.headers_mut() {
+        for (name, val) in src_headers {
+            let lower = name.as_str().to_ascii_lowercase();
+            if is_hop_by_hop_hdr(name)
+                || name == header::HOST
+                || name == header::AUTHORIZATION
+                || name == header::COOKIE
+                || lower == "x-hive-token"
+                || lower.starts_with("x-anix-")
+            {
+                continue;
+            }
+            hdrs.append(name.clone(), val.clone());
+        }
+        if let Ok(hv) = HeaderValue::from_str(&addr) {
+            hdrs.insert(header::HOST, hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(target.secret_token) {
+            hdrs.insert(HeaderName::from_static("x-anix-plugin-token"), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&target.granted_scopes.join(",")) {
+            hdrs.insert(HeaderName::from_static("x-anix-plugin-scopes"), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(target.caller_id) {
+            hdrs.insert(HeaderName::from_static("x-anix-caller"), hv);
+        }
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    }
+    req_builder.body(Body::from(body_bytes)).ok()
+}
+
+/// Forward an authenticated HTTP request to a running local plugin service over pooled loopback
+/// HTTP/1.1 keep-alive connections.
 pub(super) async fn proxy_http_to_plugin_service(
     target: PluginProxyTarget<'_>,
     method: hyper::Method,
@@ -304,12 +577,6 @@ pub(super) async fn proxy_http_to_plugin_service(
     src_headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let PluginProxyTarget {
-        port,
-        secret_token,
-        granted_scopes,
-        caller_id,
-    } = target;
     let body_bytes = match axum::body::to_bytes(body, MAX_PLUGIN_REQ_BODY_BYTES).await {
         Ok(b) => b,
         Err(err) => {
@@ -330,7 +597,150 @@ pub(super) async fn proxy_http_to_plugin_service(
         return (StatusCode::BAD_REQUEST, "invalid plugin service path").into_response();
     };
 
-    let addr = format!("127.0.0.1:{port}");
+    let pool = plugin_http_pool();
+    let is_idempotent = method == hyper::Method::GET || method == hyper::Method::HEAD;
+    let pooled = pool.checkout(target.port).await;
+    let used_pooled = pooled.is_some();
+    let mut sender = match pooled {
+        Some(s) => s,
+        None => match connect_plugin_http_sender(target.port).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        },
+    };
+
+    let Some(out_req) = build_plugin_http_request(
+        &target,
+        method.clone(),
+        upstream_uri.clone(),
+        src_headers,
+        body_bytes.clone(),
+    ) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed building plugin service request",
+        )
+            .into_response();
+    };
+
+    let first_res =
+        tokio::time::timeout(Duration::from_secs(20), sender.send_request(out_req)).await;
+    let (active_sender, resp_res) = match first_res {
+        Ok(Ok(resp)) => (sender, Ok(resp)),
+        Ok(Err(_)) if used_pooled && is_idempotent => {
+            let mut fresh = match connect_plugin_http_sender(target.port).await {
+                Ok(s) => s,
+                Err(resp) => return resp,
+            };
+            let Some(retry_req) = build_plugin_http_request(
+                &target,
+                method,
+                upstream_uri,
+                src_headers,
+                body_bytes,
+            ) else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed building plugin service request",
+                )
+                    .into_response();
+            };
+            let retry_res =
+                tokio::time::timeout(Duration::from_secs(20), fresh.send_request(retry_req)).await;
+            match retry_res {
+                Ok(r) => (fresh, r),
+                Err(_) => {
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "plugin service request timed out",
+                    )
+                        .into_response();
+                }
+            }
+        }
+        Ok(Err(e)) => (sender, Err(e)),
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "plugin service request timed out",
+            )
+                .into_response();
+        }
+    };
+
+    match resp_res {
+        Ok(resp) => {
+            let (mut resp_parts, resp_body) = resp.into_parts();
+            let server_wants_close = resp_parts
+                .headers
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+            resp_parts
+                .headers
+                .retain(|name, _| !is_hop_by_hop_hdr(name));
+            if server_wants_close || active_sender.is_closed() {
+                return Response::from_parts(resp_parts, Body::new(resp_body));
+            }
+            if resp_body.is_end_stream() {
+                pool.checkin(target.port, active_sender);
+                return Response::from_parts(resp_parts, Body::new(resp_body));
+            }
+            let wrapped = PooledPluginBody {
+                inner: resp_body,
+                pool: Arc::clone(pool),
+                port: target.port,
+                sender: Some(active_sender),
+                eof: false,
+            };
+            Response::from_parts(resp_parts, Body::new(wrapped))
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("plugin service request failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+/// Establish an authenticated WebSocket connection to a running local plugin service over loopback.
+pub(super) async fn connect_ws_to_plugin_service(
+    target: PluginProxyTarget<'_>,
+    subpath: &str,
+    query: Option<&str>,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, Response> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let clean_sub = subpath.trim_start_matches('/');
+    let upstream_pq = match query {
+        Some(q) if !q.is_empty() => format!("/{clean_sub}?{q}"),
+        _ => format!("/{clean_sub}"),
+    };
+    let addr = format!("127.0.0.1:{}", target.port);
+    let ws_url = format!("ws://{addr}{upstream_pq}");
+    let mut ws_req = ws_url.into_client_request().map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid plugin service websocket uri: {err}"),
+        )
+            .into_response()
+    })?;
+    if let Ok(hv) = HeaderValue::from_str(target.secret_token) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-plugin-token"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&target.granted_scopes.join(",")) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-plugin-scopes"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(target.caller_id) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-caller"), hv);
+    }
+
     let tcp = match tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::TcpStream::connect(&addr),
@@ -339,92 +749,112 @@ pub(super) async fn proxy_http_to_plugin_service(
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            return (
+            return Err((
                 StatusCode::BAD_GATEWAY,
                 format!("plugin service loopback connect failed: {e}"),
             )
-                .into_response();
+                .into_response());
         }
         Err(_) => {
-            return (
+            return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 "timed out connecting to plugin service",
             )
-                .into_response();
+                .into_response());
         }
     };
     let _ = tcp.set_nodelay(true);
-    let io = hyper_util::rt::TokioIo::new(tcp);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("plugin service HTTP handshake failed: {e}"),
-            )
-                .into_response();
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
 
-    let mut req_builder = hyper::Request::builder().method(method).uri(upstream_uri);
-    if let Some(hdrs) = req_builder.headers_mut() {
-        for (name, val) in src_headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if is_hop_by_hop_hdr(name)
-                || name == header::HOST
-                || name == header::AUTHORIZATION
-                || name == header::COOKIE
-                || lower == "x-hive-token"
-                || lower.starts_with("x-anix-")
-            {
-                continue;
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio_tungstenite::client_async(ws_req, tcp),
+    )
+    .await
+    {
+        Ok(Ok((ws_stream, _))) => Ok(ws_stream),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let body = resp.into_body().unwrap_or_default();
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, ct);
             }
-            hdrs.append(name.clone(), val.clone());
+            Err(builder
+                .body(Body::from(body))
+                .unwrap_or_else(|_| status.into_response()))
         }
-        if let Ok(hv) = HeaderValue::from_str(&addr) {
-            hdrs.insert(header::HOST, hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(secret_token) {
-            hdrs.insert(HeaderName::from_static("x-anix-plugin-token"), hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(&granted_scopes.join(",")) {
-            hdrs.insert(HeaderName::from_static("x-anix-plugin-scopes"), hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(caller_id) {
-            hdrs.insert(HeaderName::from_static("x-anix-caller"), hv);
-        }
-        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    }
-
-    let Ok(out_req) = req_builder.body(Body::from(body_bytes)) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed building plugin service request",
+        Ok(Err(e)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("plugin service websocket handshake failed: {e}"),
         )
-            .into_response();
+            .into_response()),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "plugin service websocket handshake timed out",
+        )
+            .into_response()),
+    }
+}
+
+/// Bidirectionally pump frames between an authenticated client WS and the local plugin service WS.
+/// Closes immediately if host permissions change (`perm_rx`).
+pub(super) async fn pump_plugin_ws(
+    client_ws: WebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    mut perm_rx: watch::Receiver<u64>,
+    _ws_guard: PluginWsGuard,
+) {
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+
+    let c2u = async {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            let mapped = match msg {
+                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
+                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
+                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = up_tx.send(TungMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if up_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
     };
 
-    match tokio::time::timeout(Duration::from_secs(20), sender.send_request(out_req)).await {
-        Ok(Ok(resp)) => {
-            let (mut resp_parts, resp_body) = resp.into_parts();
-            resp_parts
-                .headers
-                .retain(|name, _| !is_hop_by_hop_hdr(name));
-            Response::from_parts(resp_parts, Body::new(resp_body))
+    let u2c = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let mapped = match msg {
+                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
+                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungMsg::Close(_) => {
+                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                    break;
+                }
+                TungMsg::Frame(_) => continue,
+            };
+            if client_tx.send(mapped).await.is_err() {
+                break;
+            }
         }
-        Ok(Err(e)) => (
-            StatusCode::BAD_GATEWAY,
-            format!("plugin service request failed: {e}"),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            "plugin service request timed out",
-        )
-            .into_response(),
+    };
+
+    tokio::select! {
+        _ = c2u => {}
+        _ = u2c => {}
+        _ = perm_rx.changed() => {}
     }
 }
 
@@ -536,7 +966,167 @@ srv.serve_forever()
         assert_eq!(val["scopes"], "view");
         assert_eq!(val["caller"], "node:mac-1");
 
+        // Second HTTP request succeeds cleanly (reusing pool or seamlessly retrying closed conn).
+        let resp2 = proxy_http_to_plugin_service(
+            PluginProxyTarget {
+                port,
+                secret_token: &token,
+                granted_scopes: &["view".to_owned(), "control".to_owned()],
+                caller_id: "local",
+            },
+            hyper::Method::GET,
+            "info",
+            None,
+            &HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+
         mgr.stop_plugin("echo-svc");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn plugin_service_ws_forwards_binary_text_scopes_and_closes_on_permission_change() {
+        use axum::Router;
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::routing::get;
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+        // 1. Mock loopback plugin WS service verifying token + echoing scopes/caller + binary frames.
+        let expected_tok = "ephemeral-ws-secret";
+        let mock_app = Router::new().route(
+            "/ws",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                let tok = headers
+                    .get("x-anix-plugin-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if tok != expected_tok {
+                    return (StatusCode::UNAUTHORIZED, "bad plugin token").into_response();
+                }
+                let scopes = headers
+                    .get("x-anix-plugin-scopes")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let caller = headers
+                    .get("x-anix-caller")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                ws.on_upgrade(move |mut sock| async move {
+                    let hello = serde_json::json!({
+                        "scopes": scopes,
+                        "caller": caller,
+                    })
+                    .to_string();
+                    let _ = sock.send(AxumWsMsg::Text(hello.into())).await;
+                    while let Some(Ok(msg)) = sock.next().await {
+                        match msg {
+                            AxumWsMsg::Binary(b) => {
+                                let _ = sock.send(AxumWsMsg::Binary(b)).await;
+                            }
+                            AxumWsMsg::Text(t) => {
+                                let _ = sock.send(AxumWsMsg::Text(t)).await;
+                            }
+                            AxumWsMsg::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                })
+            }),
+        );
+        let mock_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // 2. Bad token is rejected before upgrade with HTTP 401.
+        let bad_res = connect_ws_to_plugin_service(
+            PluginProxyTarget {
+                port: mock_port,
+                secret_token: "wrong-token",
+                granted_scopes: &["view".to_owned()],
+                caller_id: "remote-ro",
+            },
+            "ws",
+            None,
+        )
+        .await;
+        let bad_resp = bad_res.expect_err("bad token must fail before upgrade");
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Frontend WS server pumping through `pump_plugin_ws` with permission watcher.
+        let mgr = Arc::new(PluginServiceManager::new());
+        let mgr_route = Arc::clone(&mgr);
+        let front_app = Router::new().route(
+            "/ws/plugins/demo/service/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let mgr = Arc::clone(&mgr_route);
+                async move {
+                    let perm_rx = mgr.subscribe_permissions("demo");
+                    let guard = mgr.acquire_ws_guard("demo");
+                    let up = connect_ws_to_plugin_service(
+                        PluginProxyTarget {
+                            port: mock_port,
+                            secret_token: expected_tok,
+                            granted_scopes: &["view".to_owned()],
+                            caller_id: "ipad-ro",
+                        },
+                        "ws",
+                        None,
+                    )
+                    .await
+                    .expect("upstream ws connect");
+                    ws.on_upgrade(move |client_ws| pump_plugin_ws(client_ws, up, perm_rx, guard))
+                }
+            }),
+        );
+        let front_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let front_addr = front_listener.local_addr().unwrap();
+        let front_task = tokio::spawn(async move {
+            let _ = axum::serve(front_listener, front_app).await;
+        });
+
+        let (mut client_ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws/plugins/demo/service/ws"))
+                .await
+                .expect("connect front ws");
+
+        // Hello JSON verifies scopes & caller headers reached the plugin service.
+        let first = client_ws.next().await.unwrap().unwrap();
+        let TungMsg::Text(hello_txt) = first else {
+            panic!("expected text hello, got {first:?}");
+        };
+        let hello: serde_json::Value = serde_json::from_str(&hello_txt).unwrap();
+        assert_eq!(hello["scopes"], "view");
+        assert_eq!(hello["caller"], "ipad-ro");
+
+        // Binary frame round-trips untouched (zero base64/gzip mangling).
+        let payload = vec![0x41, 0x4e, 0x58, 0x56, 1, 2, 3, 255];
+        client_ws
+            .send(TungMsg::Binary(payload.clone().into()))
+            .await
+            .unwrap();
+        let echoed = client_ws.next().await.unwrap().unwrap();
+        assert_eq!(echoed, TungMsg::Binary(payload.into()));
+
+        // Permission change immediately disconnects the active WS tunnel.
+        mgr.notify_permissions_changed("demo");
+        let closed = tokio::time::timeout(Duration::from_secs(2), client_ws.next()).await;
+        match closed {
+            Ok(None) | Ok(Some(Ok(TungMsg::Close(_)))) | Ok(Some(Err(_))) => {}
+            other => panic!("expected WS close after permission change, got {other:?}"),
+        }
+
+        front_task.abort();
+        mock_task.abort();
     }
 }

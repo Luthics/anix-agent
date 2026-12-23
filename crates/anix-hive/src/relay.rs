@@ -2273,12 +2273,15 @@ async fn handle_incoming_tunnel_http(
             ))
         })
         .collect();
+    let acl_plugin_access =
+        crate::mesh_http::acl_plugin_access_for_action(&state, &caller, &action);
     let upstream_resp = match crate::mesh_http::forward_to_local_workbench(
         &web_sock,
         http_method,
         &path_and_query,
         src_headers,
         &caller,
+        acl_plugin_access,
         axum::body::Body::from(body_bytes),
     )
     .await

@@ -800,6 +800,14 @@ pub fn build_mesh_router(state: Arc<MeshSharedState>) -> Router {
         .route("/v1/envelope", post(handle_envelope))
         .route("/v1/reply", post(handle_reply))
         .route("/v1/workbench/ws", get(handle_workbench_ws))
+        .route(
+            "/v1/workbench/ws/plugins/{id}/service",
+            get(handle_workbench_plugin_ws_root),
+        )
+        .route(
+            "/v1/workbench/ws/plugins/{id}/service/{*path}",
+            get(handle_workbench_plugin_ws),
+        )
         .route("/v1/workbench/{*rest}", any(handle_workbench_http))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
@@ -1604,6 +1612,52 @@ pub(crate) fn append_internal_token_query(path_and_query: &str, token: Option<&s
     workbench_proto::replace_query_param(path_and_query, "token", token)
 }
 
+/// Compute the trusted `X-Anix-Acl-Plugin-Access` header value (`"read"`, `"write"`, `"read,write"`,
+/// or `""`) for a verified caller targeting a plugin service action.
+pub(crate) fn acl_plugin_access_for_action(
+    state: &MeshSharedState,
+    caller: &VerifiedCaller,
+    action: &Action,
+) -> Option<&'static str> {
+    let Action::PluginService { plugin_id, .. } = action else {
+        return None;
+    };
+    let (read_act, write_act) = Action::for_workbench_plugin_ws(plugin_id);
+    let target = state.local_node_target();
+    let acl = state.acl_engine();
+    let can_read = acl
+        .check_for_target(caller, target.as_ref(), &read_act)
+        .allowed;
+    let can_write = acl
+        .check_for_target(caller, target.as_ref(), &write_act)
+        .allowed;
+    Some(match (can_read, can_write) {
+        (true, true) => "read,write",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => "",
+    })
+}
+
+fn validate_plugin_route_id(raw: &str) -> Result<String, Response> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 64
+        || clean.contains("..")
+        || clean.starts_with('.')
+        || clean.ends_with('.')
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid plugin id `{raw}`"),
+        ));
+    }
+    Ok(clean)
+}
+
 /// Forward an already-authorized HTTP request to this node's local `anix-agent daemon` internal
 /// workbench socket, stripping hop-by-hop/auth headers, stamping `x-anix-verified-caller`, and
 /// preserving `x-anix-ingress: human` strictly for authenticated cluster `Admin` callers.
@@ -1613,6 +1667,7 @@ pub(crate) async fn forward_to_local_workbench(
     path_and_query: &str,
     src_headers: Vec<(HeaderName, HeaderValue)>,
     verified_caller: &VerifiedCaller,
+    acl_plugin_access: Option<&str>,
     body: Body,
 ) -> Result<hyper::Response<hyper::body::Incoming>, (StatusCode, String)> {
     let (stream, upstream_token) = connect_local_workbench(web_sock).await.map_err(|err| {
@@ -1656,7 +1711,8 @@ pub(crate) async fn forward_to_local_workbench(
     let mut out_req = hyper::Request::builder().method(method).uri(upstream_uri);
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in src_headers {
-            if name.as_str().eq_ignore_ascii_case("x-anix-ingress") {
+            let lower = name.as_str().to_ascii_lowercase();
+            if lower == "x-anix-ingress" {
                 if caller_is_admin
                     && val
                         .to_str()
@@ -1670,14 +1726,22 @@ pub(crate) async fn forward_to_local_workbench(
             if !is_hop_by_hop_header(&name)
                 && name != header::HOST
                 && name != header::AUTHORIZATION
-                && name.as_str() != "x-hive-token"
-                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
+                && lower != "x-hive-token"
+                && lower != "x-anix-verified-caller"
+                && lower != "x-anix-acl-plugin-access"
+                && !lower.starts_with("x-anix-plugin-")
+                && lower != "x-anix-caller"
             {
                 hdrs.append(name, val);
             }
         }
         if let Ok(val) = HeaderValue::from_str(verified_caller.display_id()) {
             hdrs.insert(HeaderName::from_static("x-anix-verified-caller"), val);
+        }
+        if let Some(access) = acl_plugin_access
+            && let Ok(val) = HeaderValue::from_str(access)
+        {
+            hdrs.insert(HeaderName::from_static("x-anix-acl-plugin-access"), val);
         }
         if forwarded_human_ingress {
             hdrs.insert(
@@ -1716,7 +1780,7 @@ async fn handle_workbench_http(
     let transport_ext = req.extensions().get::<MeshTransportKind>().copied();
     let clean_rest = rest.trim_start_matches('/');
     let required_action = Action::for_workbench_http(req.method().as_str(), clean_rest);
-    if let Err(resp) = authenticate_and_authorize(
+    let verified_caller = match authenticate_and_authorize(
         caller_ext.as_ref(),
         transport_ext,
         req.headers(),
@@ -1724,8 +1788,9 @@ async fn handle_workbench_http(
         &state,
         &required_action,
     ) {
-        return resp;
-    }
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let Some(web_sock) = state.workbench_web_sock() else {
         return (
             StatusCode::NOT_FOUND,
@@ -1734,7 +1799,7 @@ async fn handle_workbench_http(
         )
             .into_response();
     };
-    let verified_caller = caller_ext.unwrap_or(VerifiedCaller::LocalAdmin);
+    let acl_plugin_access = acl_plugin_access_for_action(&state, &verified_caller, &required_action);
     let (parts, body) = req.into_parts();
     let raw_rest = parts
         .uri
@@ -1757,6 +1822,7 @@ async fn handle_workbench_http(
         &path_and_query,
         src_headers,
         &verified_caller,
+        acl_plugin_access,
         body,
     )
     .await
@@ -1950,6 +2016,242 @@ async fn bridge_workbench_ws(
         _ = u2c => {}
     }
     writer_task.abort();
+}
+
+async fn handle_workbench_plugin_ws_root(
+    State(state): State<Arc<MeshSharedState>>,
+    AxumPath(id): AxumPath<String>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    handle_workbench_plugin_ws_inner(state, id, String::new(), caller, transport, headers, uri, ws)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_workbench_plugin_ws(
+    State(state): State<Arc<MeshSharedState>>,
+    AxumPath((id, subpath)): AxumPath<(String, String)>,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    handle_workbench_plugin_ws_inner(state, id, subpath, caller, transport, headers, uri, ws).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_workbench_plugin_ws_inner(
+    state: Arc<MeshSharedState>,
+    id: String,
+    subpath: String,
+    caller: Option<Extension<VerifiedCaller>>,
+    transport: Option<Extension<MeshTransportKind>>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let plugin_id = match validate_plugin_route_id(&id) {
+        Ok(clean) => clean,
+        Err(resp) => return resp,
+    };
+    let (read_action, write_action) = Action::for_workbench_plugin_ws(&plugin_id);
+    let verified_caller = match authenticate_and_authorize(
+        caller.as_ref().map(|e| &e.0),
+        transport.map(|e| e.0),
+        &headers,
+        uri.query(),
+        &state,
+        &read_action,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(web_sock) = state.workbench_web_sock() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":false,"error":"workbench bridge not enabled on this node"}"#,
+        )
+            .into_response();
+    };
+
+    let target = state.local_node_target();
+    let write_allowed = state
+        .acl_engine()
+        .check_for_target(&verified_caller, target.as_ref(), &write_action)
+        .allowed;
+    let acl_plugin_access = if write_allowed { "read,write" } else { "read" };
+
+    let (upstream_stream, upstream_token) = match connect_local_workbench(&web_sock).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local workbench socket unavailable: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let clean_sub = subpath.trim_start_matches('/');
+    let base_path = if clean_sub.is_empty() {
+        format!("/ws/plugins/{plugin_id}/service")
+    } else {
+        format!("/ws/plugins/{plugin_id}/service/{clean_sub}")
+    };
+    let raw_pq = match uri.query() {
+        Some(q) if !q.is_empty() => format!("{base_path}?{q}"),
+        _ => base_path,
+    };
+    let authed_pq = append_internal_token_query(&raw_pq, upstream_token.as_deref());
+    let target_uri = format!("ws://localhost{authed_pq}");
+
+    let mut ws_req = match target_uri.into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid plugin websocket path: {err}"),
+            )
+                .into_response();
+        }
+    };
+    if let Ok(val) = HeaderValue::from_str(verified_caller.display_id()) {
+        ws_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-anix-verified-caller"), val);
+    }
+    ws_req.headers_mut().insert(
+        HeaderName::from_static("x-anix-acl-plugin-access"),
+        HeaderValue::from_static(acl_plugin_access),
+    );
+    let human_ingress = matches!(
+        verified_caller,
+        VerifiedCaller::LocalAdmin
+            | VerifiedCaller::RemoteNode {
+                role: hive_auth::NodeRole::Admin,
+                ..
+            }
+    ) && headers
+        .get("x-anix-ingress")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("human"));
+    if human_ingress {
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
+    }
+
+    let upstream_ws = match tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::client_async(ws_req, upstream_stream),
+    )
+    .await
+    {
+        Ok(Ok((ws_stream, _))) => ws_stream,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let body = resp.into_body().unwrap_or_default();
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, ct);
+            }
+            return builder
+                .body(Body::from(body))
+                .unwrap_or_else(|_| status.into_response());
+        }
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("local plugin websocket handshake failed: {err}"),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "local plugin websocket handshake timed out",
+            )
+                .into_response();
+        }
+    };
+
+    ws.on_upgrade(move |client_ws| {
+        bridge_workbench_plugin_ws(client_ws, upstream_ws, verified_caller, state)
+    })
+}
+
+async fn bridge_workbench_plugin_ws(
+    client_ws: WebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<WorkbenchUpstream>,
+    caller: VerifiedCaller,
+    state: Arc<MeshSharedState>,
+) {
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let mut pq_epoch_rx = state.subscribe_pq_epoch();
+
+    let c2u = async {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            if state.caller_revoked(&caller) {
+                let _ = up_tx.send(TungMsg::Close(None)).await;
+                break;
+            }
+            let mapped = match msg {
+                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
+                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
+                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = up_tx.send(TungMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if up_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let u2c = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let mapped = match msg {
+                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
+                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungMsg::Close(_) => {
+                    let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                    break;
+                }
+                TungMsg::Frame(_) => continue,
+            };
+            if client_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = c2u => {}
+        _ = u2c => {}
+        _ = pq_epoch_rx.changed() => {}
+    }
 }
 
 /// Running standalone Axum Mesh HTTP server bound to a TCP socket.

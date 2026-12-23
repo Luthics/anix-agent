@@ -42,6 +42,78 @@ fn caller_label_from_headers(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
+/// Resolve the effective plugin scopes by intersecting host-local `PluginPermissionStore` grants
+/// with the trusted Hive ACL ceiling (`X-Anix-Acl-Plugin-Access`) for remote Hive callers.
+///
+/// Security invariant (fail-closed):
+/// - Local callers receive the host's `PluginPermissionStore` grants.
+/// - Remote Hive callers (`x-anix-verified-caller` present) are strictly bounded by BOTH the host
+///   permission store AND the `x-anix-acl-plugin-access` header stamped by `anix-hive` over
+///   trusted `local_ipc`. If `local_ipc == false` or the header omits `write`, write scopes are
+///   NEVER granted to the remote caller.
+fn resolve_effective_plugin_scopes(
+    manifest: &workbench_core::plugins::PluginManifest,
+    perm_store: &PluginPermissionStore,
+    headers: &HeaderMap,
+    local_ipc: bool,
+) -> (Vec<String>, bool, bool) {
+    let host_scopes = perm_store.effective_scopes(manifest);
+    if !is_remote_hive_caller(headers) {
+        let allows_read = perm_store.allows_access(manifest, PluginAccessLevel::Read);
+        let allows_write = perm_store.allows_access(manifest, PluginAccessLevel::Write);
+        return (host_scopes, allows_read, allows_write);
+    }
+
+    let (acl_read, acl_write) = if local_ipc {
+        let raw = headers
+            .get("x-anix-acl-plugin-access")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let mut r = false;
+        let mut w = false;
+        for tok in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            match tok.as_str() {
+                "read" => r = true,
+                "write" => w = true,
+                _ => {}
+            }
+        }
+        (r, w)
+    } else {
+        (false, false)
+    };
+
+    if manifest.permissions.is_empty() {
+        return (Vec::new(), acl_read, false);
+    }
+
+    let host_set: HashSet<&str> = host_scopes.iter().map(String::as_str).collect();
+    let effective: Vec<String> = manifest
+        .permissions
+        .iter()
+        .filter(|p| {
+            host_set.contains(p.scope.as_str())
+                && match p.access {
+                    PluginAccessLevel::Read => acl_read,
+                    PluginAccessLevel::Write => acl_write,
+                }
+        })
+        .map(|p| p.scope.clone())
+        .collect();
+    let eff_set: HashSet<&str> = effective.iter().map(String::as_str).collect();
+    let allows_read = acl_read
+        && manifest
+            .permissions
+            .iter()
+            .any(|p| p.access == PluginAccessLevel::Read && eff_set.contains(p.scope.as_str()));
+    let allows_write = acl_write
+        && manifest
+            .permissions
+            .iter()
+            .any(|p| p.access == PluginAccessLevel::Write && eff_set.contains(p.scope.as_str()));
+    (effective, allows_read, allows_write)
+}
+
 pub(super) async fn api_list_plugins(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -171,6 +243,7 @@ pub(super) async fn api_put_plugin_permissions(
         let plugin = load_plugin(&plugins_dir, &id)?;
         let perm_store = PluginPermissionStore::open(perms_path);
         let granted = perm_store.set_scopes(&plugin.manifest, &requested)?;
+        mgr.notify_permissions_changed(&plugin.manifest.id);
         if granted.is_empty() {
             mgr.stop_plugin(&plugin.manifest.id);
         }
@@ -221,6 +294,8 @@ async fn plugin_service_proxy_inner(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let caller_id = caller_label_from_headers(req.headers());
+    let req_headers_clone = req.headers().clone();
+    let local_ipc = state.local_ipc;
     let plugins_dir = state.engine.plugins_dir();
     let perms_path = state.engine.plugin_permissions_path();
     let mgr = Arc::clone(&state.plugin_services);
@@ -237,8 +312,17 @@ async fn plugin_service_proxy_inner(
             ));
         }
         let perm_store = PluginPermissionStore::open(perms_path);
-        let granted_scopes = perm_store.effective_scopes(&plugin.manifest);
-        if !perm_store.allows_access(&plugin.manifest, required_access) {
+        let (granted_scopes, allows_read, allows_write) = resolve_effective_plugin_scopes(
+            &plugin.manifest,
+            &perm_store,
+            &req_headers_clone,
+            local_ipc,
+        );
+        let permitted = match required_access {
+            PluginAccessLevel::Read => allows_read,
+            PluginAccessLevel::Write => allows_write,
+        };
+        if !permitted {
             let access_name = match required_access {
                 PluginAccessLevel::Read => "read",
                 PluginAccessLevel::Write => "write",
@@ -246,7 +330,7 @@ async fn plugin_service_proxy_inner(
             return Err((
                 StatusCode::FORBIDDEN,
                 format!(
-                    "host denied `{access_name}` access for plugin `{}` (granted scopes: [{}])",
+                    "host denied `{access_name}` access for plugin `{}` (effective scopes: [{}])",
                     plugin.manifest.id,
                     granted_scopes.join(", ")
                 ),
@@ -258,7 +342,7 @@ async fn plugin_service_proxy_inner(
             return Err((
                 StatusCode::FORBIDDEN,
                 format!(
-                    "host has not granted scope `{need}` for plugin `{}` (granted: [{}])",
+                    "host has not granted scope `{need}` for plugin `{}` (effective: [{}])",
                     plugin.manifest.id,
                     granted_scopes.join(", ")
                 ),
@@ -318,6 +402,114 @@ pub(super) async fn api_plugin_service_proxy(
     req: Request,
 ) -> Response {
     plugin_service_proxy_inner(state, id, subpath, req).await
+}
+
+async fn ws_plugin_service_proxy_inner(
+    state: AppState,
+    id: String,
+    subpath: String,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let query_opt = uri.query().map(str::to_owned);
+    if let Err(resp) = check_auth(&state, &headers, query_token_str(query_opt.as_deref())) {
+        return resp;
+    }
+
+    let caller_id = caller_label_from_headers(&headers);
+    let local_ipc = state.local_ipc;
+    let plugins_dir = state.engine.plugins_dir();
+    let perms_path = state.engine.plugin_permissions_path();
+    let mgr = Arc::clone(&state.plugin_services);
+
+    let prep = tokio::task::spawn_blocking(move || {
+        let plugin = load_plugin(&plugins_dir, &id).map_err(|e| (StatusCode::NOT_FOUND, e))?;
+        if !plugin.has_service {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!(
+                    "plugin `{}` does not have a runnable local service",
+                    plugin.manifest.id
+                ),
+            ));
+        }
+        let perm_store = PluginPermissionStore::open(perms_path);
+        let (granted_scopes, allows_read, _allows_write) =
+            resolve_effective_plugin_scopes(&plugin.manifest, &perm_store, &headers, local_ipc);
+        if !allows_read {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "host denied `read` access for plugin `{}` (effective scopes: [{}])",
+                    plugin.manifest.id,
+                    granted_scopes.join(", ")
+                ),
+            ));
+        }
+        let (port, token) = mgr
+            .ensure_running(&plugin)
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        Ok::<_, (StatusCode, String)>((plugin.manifest.id, port, token, granted_scopes))
+    })
+    .await;
+
+    let (plugin_id, port, secret_token, granted_scopes) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err((status, msg))) => return json_err(status, msg),
+        Err(err) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let clean_query = query_opt
+        .as_deref()
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.starts_with("token="))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .filter(|q| !q.is_empty());
+
+    let perm_rx = state.plugin_services.subscribe_permissions(&plugin_id);
+    let ws_guard = state.plugin_services.acquire_ws_guard(&plugin_id);
+
+    let upstream_ws = match connect_ws_to_plugin_service(
+        PluginProxyTarget {
+            port,
+            secret_token: &secret_token,
+            granted_scopes: &granted_scopes,
+            caller_id: &caller_id,
+        },
+        &subpath,
+        clean_query.as_deref(),
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(resp) => return resp,
+    };
+
+    ws.on_upgrade(move |client_ws| pump_plugin_ws(client_ws, upstream_ws, perm_rx, ws_guard))
+}
+
+pub(super) async fn ws_plugin_service_proxy_root(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws_plugin_service_proxy_inner(state, id, String::new(), headers, uri, ws).await
+}
+
+pub(super) async fn ws_plugin_service_proxy(
+    State(state): State<AppState>,
+    Path((id, subpath)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws_plugin_service_proxy_inner(state, id, subpath, headers, uri, ws).await
 }
 
 async fn serve_plugin_asset_inner(

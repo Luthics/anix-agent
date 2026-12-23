@@ -2095,3 +2095,215 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_service_ws_and_http_enforce_host_ceiling_acl_cap_and_auth() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = IsolatedHarness::new();
+    let state = harness.state(false, true);
+
+    // Install a plugin with read (`view`) and write (`control`) permissions + a runnable service.
+    let plugin_dir = state.engine.plugins_dir().join("scope-probe");
+    fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        r#"{
+          "id": "scope-probe",
+          "name": "Scope Probe",
+          "permissions": [
+            { "scope": "view", "label": "View", "access": "read" },
+            { "scope": "control", "label": "Control", "access": "write" }
+          ],
+          "service": {
+            "bin": "bin/svc.py",
+            "default_scopes": ["view"],
+            "idle_timeout_secs": 60
+          }
+        }"#,
+    )
+    .unwrap();
+    let script = r#"#!/usr/bin/env python3
+import http.server, json, os
+TOKEN = os.environ["ANIX_PLUGIN_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.headers.get("X-Anix-Plugin-Token") != TOKEN:
+            self.send_response(401); self.end_headers(); return
+        payload = json.dumps({
+            "scopes": self.headers.get("X-Anix-Plugin-Scopes", ""),
+            "caller": self.headers.get("X-Anix-Caller", ""),
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+    def do_POST(self):
+        if self.headers.get("X-Anix-Plugin-Token") != TOKEN:
+            self.send_response(401); self.end_headers(); return
+        n = int(self.headers.get("Content-Length", "0"))
+        if n: self.rfile.read(n)
+        payload = json.dumps({"ok": True, "scopes": self.headers.get("X-Anix-Plugin-Scopes", "")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(json.dumps({"port": srv.server_address[1]}), flush=True)
+srv.serve_forever()
+"#;
+    let bin = plugin_dir.join("bin/svc.py");
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let app = build_router(state.clone());
+
+    // 1. Grant BOTH `view` and `control` locally on the host.
+    let grant_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/plugins/scope-probe/permissions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"scopes":["view","control"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant_resp.status(), StatusCode::OK);
+
+    // 2. Remote caller CANNOT mutate permissions (even over local_ipc with verified-caller header).
+    let remote_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/plugins/scope-probe/permissions")
+                .header("x-anix-verified-caller", "mac-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"scopes":["view","control"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_put.status(), StatusCode::FORBIDDEN);
+
+    // 3. Remote caller with read-only ACL (`x-anix-acl-plugin-access: read`) gets scopes capped
+    //    to `view` ONLY even though host granted `["view", "control"]`, and POST is 403!
+    let ro_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/plugins/scope-probe/service/info")
+                .header("x-anix-verified-caller", "ipad-ro")
+                .header("x-anix-acl-plugin-access", "read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_get.status(), StatusCode::OK);
+    let ro_body: serde_json::Value =
+        serde_json::from_slice(&ro_get.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ro_body["scopes"], "view");
+    assert_eq!(ro_body["caller"], "ipad-ro");
+
+    let ro_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/scope-probe/service/input")
+                .header("x-anix-verified-caller", "ipad-ro")
+                .header("x-anix-acl-plugin-access", "read")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_post.status(), StatusCode::FORBIDDEN);
+
+    // 4. Spoofed `x-anix-verified-caller` + `x-anix-acl-plugin-access: read,write` on external
+    //    TCP router (`local_ipc = false`) MUST fail closed with 403!
+    let external_app = build_router(harness.state(false, false));
+    let spoof_get = external_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/plugins/scope-probe/service/info")
+                .header("x-anix-verified-caller", "forged-admin")
+                .header("x-anix-acl-plugin-access", "read,write")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_get.status(), StatusCode::FORBIDDEN);
+
+    // 5. Unauthenticated WS upgrade to plugin service routes returns 401 when auth_required=true.
+    let authed_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let authed_addr = authed_listener.local_addr().unwrap();
+    let authed_app = build_router(harness.state(true, false));
+    let authed_task = tokio::spawn(async move {
+        let _ = axum::serve(authed_listener, authed_app).await;
+    });
+    for path in [
+        "/ws/plugins/scope-probe/service/ws",
+        "/ws/nodes/peer-1/plugins/scope-probe/service/ws",
+    ] {
+        let err = tokio_tungstenite::connect_async(format!("ws://{authed_addr}{path}"))
+            .await
+            .expect_err("unauthenticated plugin WS must be rejected");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+            }
+            other => panic!("expected HTTP 401 for {path}, got {other:?}"),
+        }
+    }
+    authed_task.abort();
+
+    // 6. Revoking all host scopes causes WS upgrade to fail with 403 Forbidden BEFORE upgrading.
+    let revoke_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/plugins/scope-probe/permissions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"scopes":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    let local_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let local_task = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, app).await;
+    });
+    let revoked_err =
+        tokio_tungstenite::connect_async(format!("ws://{local_addr}/ws/plugins/scope-probe/service/ws"))
+            .await
+            .expect_err("revoked host view scope must reject plugin WS");
+    match revoked_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403 for revoked plugin WS, got {other:?}"),
+    }
+    local_task.abort();
+
+    state.plugin_services.stop_plugin("scope-probe");
+}

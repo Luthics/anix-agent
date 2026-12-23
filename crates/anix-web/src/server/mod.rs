@@ -377,6 +377,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/nodes/{node_id}/{*rest}", any(api_node_http_proxy))
         .route("/ws/nodes/{node_id}", get(ws_node_proxy_handler))
+        .route(
+            "/ws/nodes/{node_id}/plugins/{id}/service",
+            get(ws_node_plugin_service_proxy_root),
+        )
+        .route(
+            "/ws/nodes/{node_id}/plugins/{id}/service/{*path}",
+            get(ws_node_plugin_service_proxy),
+        )
         .route("/api/config/node", get(api_config_get_node))
         .route("/api/config/anix", put(api_config_update_anix))
         .route("/api/config/providers", put(api_config_update_providers))
@@ -466,6 +474,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/plugins/{id}/service/{*path}",
             any(api_plugin_service_proxy),
+        )
+        .route(
+            "/ws/plugins/{id}/service",
+            get(ws_plugin_service_proxy_root),
+        )
+        .route(
+            "/ws/plugins/{id}/service/{*path}",
+            get(ws_plugin_service_proxy),
         )
         .route("/api/mentions", get(api_list_mentions))
         .route("/plugins/{id}", get(serve_plugin_entry))

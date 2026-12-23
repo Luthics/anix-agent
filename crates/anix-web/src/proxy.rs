@@ -184,6 +184,16 @@ pub fn build_proxy_router(state: ProxyState) -> Router {
         .route("/api/auth/status", get(proxy_auth_status))
         .route("/ws", get(ws_proxy_handler))
         .route("/ws/nodes/{node_id}", get(ws_proxy_handler))
+        .route("/ws/plugins/{id}/service", get(ws_proxy_handler))
+        .route("/ws/plugins/{id}/service/{*path}", get(ws_proxy_handler))
+        .route(
+            "/ws/nodes/{node_id}/plugins/{id}/service",
+            get(ws_proxy_handler),
+        )
+        .route(
+            "/ws/nodes/{node_id}/plugins/{id}/service/{*path}",
+            get(ws_proxy_handler),
+        )
         .fallback(http_proxy_handler)
         .with_state(state)
         .layer(axum::middleware::from_fn(
@@ -234,6 +244,8 @@ async fn ws_proxy_handler(
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
     if let Err(resp) = check_proxy_auth(&state, &headers) {
         return resp;
     }
@@ -248,15 +260,75 @@ async fn ws_proxy_handler(
                 .into_response();
         }
     };
-    let client_gz = uri
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair == "gz=1" || pair == "gz=true"));
+    let is_plugin_ws =
+        uri.path().starts_with("/ws/plugins/") || uri.path().contains("/plugins/");
+    let client_gz = !is_plugin_ws
+        && uri
+            .query()
+            .is_some_and(|q| q.split('&').any(|pair| pair == "gz=1" || pair == "gz=true"));
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/ws".to_owned());
     let authed_pq = append_upstream_token_query(&path_and_query, upstream_token.as_deref());
     let target_uri = format!("ws://localhost{authed_pq}");
+
+    if is_plugin_ws {
+        let mut ws_req = match target_uri.into_client_request() {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid plugin websocket uri: {err}"),
+                )
+                    .into_response();
+            }
+        };
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("x-anix-ingress"),
+            HeaderValue::from_static("human"),
+        );
+        let upstream_ws = match tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            tokio_tungstenite::client_async(ws_req, upstream_stream),
+        )
+        .await
+        {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                let status = resp.status();
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body = resp.into_body().unwrap_or_default();
+                let mut builder = Response::builder().status(status);
+                if let Some(ct) = content_type {
+                    builder = builder.header(header::CONTENT_TYPE, ct);
+                }
+                return builder
+                    .body(Body::from(body))
+                    .unwrap_or_else(|_| status.into_response());
+            }
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("plugin websocket handshake failed: {err}"),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "plugin websocket handshake timed out",
+                )
+                    .into_response();
+            }
+        };
+        return ws.on_upgrade(move |client_ws| pump_upstream_websocket(client_ws, upstream_ws, false));
+    }
+
     ws.on_upgrade(move |client_ws| {
         bridge_websocket(client_ws, upstream_stream, target_uri, client_gz)
     })
@@ -282,7 +354,14 @@ async fn bridge_websocket(
     else {
         return;
     };
+    pump_upstream_websocket(client_ws, upstream_ws, client_gz).await;
+}
 
+async fn pump_upstream_websocket(
+    client_ws: WebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<UpstreamStream>,
+    client_gz: bool,
+) {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
 
@@ -402,11 +481,15 @@ async fn http_proxy_handler(State(state): State<ProxyState>, req: Request) -> Re
 
     if let Some(hdrs) = out_req.headers_mut() {
         for (name, val) in &parts.headers {
+            let lower = name.as_str().to_ascii_lowercase();
             if !is_hop_by_hop(name)
                 && name != header::HOST
                 && name != header::AUTHORIZATION
-                && !name.as_str().eq_ignore_ascii_case("x-anix-verified-caller")
-                && !name.as_str().eq_ignore_ascii_case("x-anix-ingress")
+                && lower != "x-anix-verified-caller"
+                && lower != "x-anix-ingress"
+                && lower != "x-anix-acl-plugin-access"
+                && !lower.starts_with("x-anix-plugin-")
+                && lower != "x-anix-caller"
             {
                 hdrs.append(name.clone(), val.clone());
             }

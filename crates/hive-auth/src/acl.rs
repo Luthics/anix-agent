@@ -146,6 +146,24 @@ impl Action {
         }
     }
 
+    /// Classify a Workbench Plugin Service WebSocket connection into `(read_action, write_action)`.
+    ///
+    /// Connecting requires `read_action`; write-scoped actions inside the plugin WS tunnel are
+    /// gated by whether the caller is ALSO permitted `write_action`.
+    pub fn for_workbench_plugin_ws(plugin_id: &str) -> (Self, Self) {
+        let clean = plugin_id.trim().to_ascii_lowercase();
+        (
+            Self::PluginService {
+                plugin_id: clean.clone(),
+                scope: "read".to_owned(),
+            },
+            Self::PluginService {
+                plugin_id: clean,
+                scope: "write".to_owned(),
+            },
+        )
+    }
+
     /// Classify a Workbench WebSocket client command JSON `type` field into the required [`Action`].
     pub fn for_workbench_ws_command(cmd_type: &str) -> Self {
         match cmd_type {
@@ -782,6 +800,15 @@ mod tests {
         }]);
         assert!(view_only_acl.check(&admin, &plugin_read).allowed);
         assert!(!view_only_acl.check(&admin, &plugin_write).allowed);
+
+        // Plugin WebSocket helper returns matching (read, write) capability pair.
+        let (ws_read, ws_write) = Action::for_workbench_plugin_ws("Desktop-View");
+        assert_eq!(ws_read, plugin_read);
+        assert_eq!(ws_write, plugin_write);
+        assert!(baseline.check(&readonly, &ws_read).allowed);
+        assert!(!baseline.check(&readonly, &ws_write).allowed);
+        assert!(view_only_acl.check(&admin, &ws_read).allowed);
+        assert!(!view_only_acl.check(&admin, &ws_write).allowed);
     }
 
     #[test]
