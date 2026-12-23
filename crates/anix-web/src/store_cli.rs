@@ -211,6 +211,13 @@ fn percent_encode_segment(seg: &str) -> String {
     out
 }
 
+fn wf_name_query_suffix() -> String {
+    match std::env::var(anix_workflow::ENV_WF_NAME) {
+        Ok(v) if !v.trim().is_empty() => format!("?wf_name={}", percent_encode_segment(v.trim())),
+        _ => String::new(),
+    }
+}
+
 fn put_record_auto(
     web_sock: &Path,
     ns: &str,
@@ -220,9 +227,10 @@ fn put_record_auto(
     let clean_ns = validate_namespace(ns)?;
     let clean_key = validate_record_key(key)?;
     let path = format!(
-        "/api/store/ns/{}/{}",
+        "/api/store/ns/{}/{}{}",
         percent_encode_segment(&clean_ns),
-        encode_uri_path_segments(&clean_key)
+        encode_uri_path_segments(&clean_key),
+        wf_name_query_suffix()
     );
     let body = json!({ "value": value }).to_string();
     if let Ok((status, resp)) = local_web_ipc_json(web_sock, "PUT", &path, Some(&body)) {
@@ -255,9 +263,10 @@ fn delete_record_auto(
     let clean_ns = validate_namespace(ns)?;
     let clean_key = validate_record_key(key)?;
     let path = format!(
-        "/api/store/ns/{}/{}",
+        "/api/store/ns/{}/{}{}",
         percent_encode_segment(&clean_ns),
-        encode_uri_path_segments(&clean_key)
+        encode_uri_path_segments(&clean_key),
+        wf_name_query_suffix()
     );
     if let Ok((status, resp)) = local_web_ipc_json(web_sock, "DELETE", &path, None) {
         if status == 200 {

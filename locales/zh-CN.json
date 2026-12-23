@@ -390,6 +390,8 @@
     "workflows.trigger_webhook_label": "Webhook 路径标识（可选）",
     "workflows.trigger_rotate_secret": "保存时轮换 Webhook 密钥",
     "workflows.trigger_hive_allow_label": "Hive 白名单（逗号分隔：node:id, tag:sensor）",
+    "workflows.trigger_store_ns_label": "PeerStore 命名空间触发（可选）",
+    "workflows.trigger_store_prefix_label": "键前缀过滤（可选）",
     "workflows.trigger_max_policy_label": "Agent 最大权限上限",
     "workflows.trigger_remote_readonly": "触发器仅允许在本机以管理员身份修改（LocalAdmin）。",
     "workflows.trigger_secret_title": "Webhook 密钥（仅展示一次，请立即复制）",

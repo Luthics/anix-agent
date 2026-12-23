@@ -75,6 +75,10 @@ interface TriggerFormState {
   hasExistingWebhook: boolean;
   rotateSecret: boolean;
   hiveAllow: string;
+  storeNamespace: string;
+  storeKeyPrefix: string;
+  storeIncludeDeletes: boolean;
+  storeAllowSelf: boolean;
   maxPolicy: '' | 'plan' | 'ask' | 'auto';
 }
 
@@ -365,6 +369,10 @@ export function WorkflowsView({
       hasExistingWebhook: false,
       rotateSecret: false,
       hiveAllow: '',
+      storeNamespace: '',
+      storeKeyPrefix: '',
+      storeIncludeDeletes: false,
+      storeAllowSelf: false,
       maxPolicy: 'ask',
     });
   };
@@ -381,6 +389,10 @@ export function WorkflowsView({
       hasExistingWebhook: Boolean(tr.webhook),
       rotateSecret: false,
       hiveAllow: tr.hive?.allow?.join(', ') ?? '',
+      storeNamespace: tr.store?.namespace ?? '',
+      storeKeyPrefix: tr.store?.key_prefix ?? '',
+      storeIncludeDeletes: Boolean(tr.store?.include_deletes),
+      storeAllowSelf: Boolean(tr.store?.allow_self_trigger),
       maxPolicy: (tr.max_policy as TriggerFormState['maxPolicy']) ?? '',
     });
   };
@@ -407,6 +419,10 @@ export function WorkflowsView({
         clear_webhook: !slug,
         rotate_webhook_secret: Boolean(slug && triggerForm.rotateSecret),
         hive_allow: hiveAllow,
+        store_namespace: triggerForm.storeNamespace.trim() || null,
+        store_key_prefix: triggerForm.storeKeyPrefix.trim() || null,
+        store_include_deletes: triggerForm.storeIncludeDeletes,
+        store_allow_self: triggerForm.storeAllowSelf,
         max_policy: triggerForm.maxPolicy || null,
       });
       onToast(t('workflows.trigger_updated_toast', { name: res.name }), 'success');
@@ -828,6 +844,31 @@ export function WorkflowsView({
                   />
                 </label>
 
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <label className="anix-wf-input-field">
+                    <span>{t('workflows.trigger_store_ns_label')}</span>
+                    <input
+                      type="text"
+                      value={triggerForm.storeNamespace}
+                      placeholder="board"
+                      onChange={(e) =>
+                        setTriggerForm((f) => (f ? { ...f, storeNamespace: e.target.value } : f))
+                      }
+                    />
+                  </label>
+                  <label className="anix-wf-input-field">
+                    <span>{t('workflows.trigger_store_prefix_label')}</span>
+                    <input
+                      type="text"
+                      value={triggerForm.storeKeyPrefix}
+                      placeholder="msg/tasks/"
+                      onChange={(e) =>
+                        setTriggerForm((f) => (f ? { ...f, storeKeyPrefix: e.target.value } : f))
+                      }
+                    />
+                  </label>
+                </div>
+
                 <div className="anix-wf-editor-actions">
                   <button
                     type="button"
@@ -881,6 +922,12 @@ export function WorkflowsView({
                         {tr.hive && (
                           <span className="anix-wf-chip">
                             hive:{tr.hive.allow.join(',') || 'deny'}
+                          </span>
+                        )}
+                        {tr.store && (
+                          <span className="anix-wf-chip">
+                            store:{tr.store.namespace}
+                            {tr.store.key_prefix ? `:${tr.store.key_prefix}*` : ''}
                           </span>
                         )}
                       </div>

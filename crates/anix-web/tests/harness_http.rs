@@ -1187,9 +1187,10 @@ async fn locales_api_roundtrip_and_rejects_invalid_codes() {
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
+static WF_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
 #[tokio::test]
 async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
-    static WF_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _guard = WF_ENV_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
@@ -1220,6 +1221,7 @@ async fn workflow_webhook_hive_confused_deputy_and_assurance_guards() {
                 allow: vec!["node:esp32-door".to_owned()],
                 max_policy: Some("plan".to_owned()),
             }),
+            store: None,
             default_inputs: Default::default(),
             max_policy: Some("ask".to_owned()),
         },
@@ -2460,4 +2462,155 @@ async fn cluster_events_sse_and_events_ws_push_live_sessions_and_plugin_reloads(
 
     let _ = events_ws.close(None).await;
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn store_workflow_trigger_filters_self_loops_and_fires_on_matching_records() {
+    let _guard = WF_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let harness = IsolatedHarness::new();
+    let wf_home = harness.root.join("wf-home-store");
+    let wf_cfg = harness.root.join("workflows-store.toml");
+    let script_path = harness.root.join("board-worker.sh");
+    fs::write(&script_path, "#!/bin/sh\necho triggered\n").unwrap();
+
+    let prev_wf_home = std::env::var_os("ANIX_WF_HOME");
+    let prev_wf_cfg = std::env::var_os("ANIX_WF_CONFIG");
+    unsafe {
+        std::env::set_var("ANIX_WF_HOME", &wf_home);
+        std::env::set_var("ANIX_WF_CONFIG", &wf_cfg);
+    }
+
+    let app = build_router(harness.state(false, true));
+
+    // 1. Register a PeerStore trigger via `PUT /api/workflows/triggers/board-watcher`.
+    let upsert = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/workflows/triggers/board-watcher")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": script_path.display().to_string(),
+                        "cwd": harness.root.display().to_string(),
+                        "enabled": true,
+                        "concurrency": "queue",
+                        "store_namespace": "board",
+                        "store_key_prefix": "msg/tasks/",
+                        "store_include_deletes": false,
+                        "store_allow_self": false,
+                        "max_policy": "ask",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upsert.status(), StatusCode::OK);
+    let upsert_json: serde_json::Value =
+        serde_json::from_slice(&upsert.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(upsert_json["trigger"]["store"]["namespace"], "board");
+    assert_eq!(upsert_json["trigger"]["store"]["key_prefix"], "msg/tasks/");
+
+    let run_store = anix_workflow::store::RunStore::open_default();
+
+    // 2. Non-matching prefix must NOT trigger any run.
+    let put_other = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/ns/board/msg/other/note-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"value":{"text":"ignore me"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_other.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(run_store.list_runs().is_empty());
+
+    // 3. Self-write carrying `?wf_name=board-watcher` must NOT re-trigger (self-loop guard).
+    let put_self = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/ns/board/msg/tasks/self-1?wf_name=board-watcher")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"value":{"text":"my own status update"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_self.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        run_store.list_runs().is_empty(),
+        "self-write from same workflow must not trigger a feedback loop"
+    );
+
+    // 4. Deleting a matching key must NOT trigger when `store_include_deletes == false`.
+    let del_match = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/store/ns/board/msg/tasks/self-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_match.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        run_store.list_runs().is_empty(),
+        "tombstone delete must not fire when include_deletes=false"
+    );
+
+    // 5. External write to matching prefix fires the workflow and delivers JSON payload in inputs.json!
+    let put_task = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/store/ns/board/msg/tasks/gpu-job-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"value":{"text":"compile kernel on gpu1"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_task.status(), StatusCode::OK);
+
+    let mut runs = Vec::new();
+    for _ in 0..30 {
+        runs = run_store.list_runs();
+        if !runs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(runs.len(), 1, "expected exactly 1 store-triggered run");
+    assert_eq!(runs[0].name, "board-watcher");
+    assert_eq!(runs[0].trigger_kind, "store");
+    let inputs_raw = fs::read_to_string(run_store.inputs_file_path(&runs[0].run_id)).unwrap();
+    let inputs_val: serde_json::Value = serde_json::from_str(&inputs_raw).unwrap();
+    assert_eq!(inputs_val["trigger"], "store");
+    assert_eq!(inputs_val["source"], "local_put");
+    assert_eq!(inputs_val["namespace"], "board");
+    assert_eq!(inputs_val["key"], "msg/tasks/gpu-job-1");
+    assert_eq!(inputs_val["value"]["text"], "compile kernel on gpu1");
+
+    unsafe {
+        restore_env("ANIX_WF_HOME", prev_wf_home);
+        restore_env("ANIX_WF_CONFIG", prev_wf_cfg);
+    }
 }

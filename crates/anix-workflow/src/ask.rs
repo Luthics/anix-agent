@@ -444,8 +444,9 @@ pub fn answer_waiting_ask(
     answer_waiting_ask_checked(store, raw_run_id, raw_value, caller)
 }
 
-/// Signal the runner to cleanly halt the workflow as `Completed` (default) or `Failed` (`--fail`).
-pub fn run_stop(fail: bool, reason: Option<String>) -> ExitCode {
+/// Signal the runner to cleanly halt the workflow as `Completed` (default), `Failed` (`--fail`),
+/// or silently discard an ephemeral no-op run (`--discard`).
+pub fn run_stop(fail: bool, discard: bool, reason: Option<String>) -> ExitCode {
     let run_id = match std::env::var(ENV_WF_RUN_ID) {
         Ok(v) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => {
@@ -454,7 +455,13 @@ pub fn run_stop(fail: bool, reason: Option<String>) -> ExitCode {
         }
     };
     let store = RunStore::open_default();
-    let kind = if fail { "stop_fail" } else { "stop_ok" };
+    let kind = if discard {
+        "stop_discard"
+    } else if fail {
+        "stop_fail"
+    } else {
+        "stop_ok"
+    };
     let _ = store.write_control_signal(
         &run_id,
         &ControlSignal {
@@ -468,7 +475,7 @@ pub fn run_stop(fail: bool, reason: Option<String>) -> ExitCode {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    if fail {
+    if fail && !discard {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

@@ -57,6 +57,24 @@ pub(super) struct StorePolicyUpdateRequest {
     enabled: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct StoreWriteQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    wf_name: Option<String>,
+}
+
+fn source_workflow_from_req(headers: &HeaderMap, q_wf_name: Option<&str>) -> Option<String> {
+    headers
+        .get("x-anix-wf-name")
+        .and_then(|v| v.to_str().ok())
+        .or(q_wf_name)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct StorePutRecordRequest {
     value: serde_json::Value,
@@ -193,13 +211,24 @@ pub(super) async fn sync_peer_store_with_peers(
                         {
                             let ns_c = ns.clone();
                             let sd = state.engine.peer_store_dir();
-                            if let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || {
-                                PeerStore::open(sd).merge_records(&ns_c, &remote_records)
-                            })
-                            .await
+                            if let Ok(Ok((outcome, applied_records))) =
+                                tokio::task::spawn_blocking(move || {
+                                    PeerStore::open(sd)
+                                        .merge_records_returning_applied(&ns_c, &remote_records)
+                                })
+                                .await
                             {
                                 report.merged_from_peers += outcome.applied;
                                 merged_checksum = outcome.checksum;
+                                if !applied_records.is_empty() {
+                                    tokio::task::spawn_blocking(move || {
+                                        super::workflows::trigger_store_workflows_for_records(
+                                            &applied_records,
+                                            "peer_sync",
+                                            None,
+                                        );
+                                    });
+                                }
                             }
                         }
                     }
@@ -390,12 +419,13 @@ pub(super) async fn api_store_put_record(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<StoreWriteQuery>,
     Json(req): Json<StorePutRecordRequest>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let source_wf = source_workflow_from_req(&headers, q.wf_name.as_deref());
     let origin = local_peer_node_id(&state);
     let store = open_peer_store(&state);
     let res = tokio::task::spawn_blocking(move || {
@@ -415,6 +445,14 @@ pub(super) async fn api_store_put_record(
                     broadcast_store_records(st, ns_c, vec![rec_c]).await;
                 });
             }
+            let trig_rec = rec.clone();
+            tokio::task::spawn_blocking(move || {
+                super::workflows::trigger_store_workflows_for_records(
+                    &[trig_rec],
+                    "local_put",
+                    source_wf.as_deref(),
+                );
+            });
             Json(serde_json::json!({
                 "ok": true,
                 "sync_enabled": sync_enabled,
@@ -431,11 +469,12 @@ pub(super) async fn api_store_delete_record(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<StoreWriteQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let source_wf = source_workflow_from_req(&headers, q.wf_name.as_deref());
     let origin = local_peer_node_id(&state);
     let store = open_peer_store(&state);
     let res = tokio::task::spawn_blocking(move || {
@@ -455,6 +494,14 @@ pub(super) async fn api_store_delete_record(
                     broadcast_store_records(st, ns_c, vec![rec_c]).await;
                 });
             }
+            let trig_rec = rec.clone();
+            tokio::task::spawn_blocking(move || {
+                super::workflows::trigger_store_workflows_for_records(
+                    &[trig_rec],
+                    "local_delete",
+                    source_wf.as_deref(),
+                );
+            });
             Json(serde_json::json!({
                 "ok": true,
                 "sync_enabled": sync_enabled,
@@ -538,13 +585,16 @@ pub(super) async fn api_store_peer_merge(
         let clean_ns = validate_namespace(&req.ns)?;
         if !store.load_policy().is_synced(&clean_ns) {
             let dig = store.digest_for(&clean_ns)?;
-            return Ok::<_, String>(MergeOutcome {
-                ns: clean_ns,
-                applied: 0,
-                skipped: req.records.len(),
-                total_count: dig.total_count,
-                checksum: dig.checksum,
-            });
+            return Ok::<_, String>((
+                MergeOutcome {
+                    ns: clean_ns,
+                    applied: 0,
+                    skipped: req.records.len(),
+                    total_count: dig.total_count,
+                    checksum: dig.checksum,
+                },
+                Vec::new(),
+            ));
         }
         // Validate every key before merging.
         let valid: Vec<StoreRecord> = req
@@ -552,11 +602,22 @@ pub(super) async fn api_store_peer_merge(
             .into_iter()
             .filter(|r| validate_record_key(&r.key).is_ok())
             .collect();
-        store.merge_records(&clean_ns, &valid)
+        store.merge_records_returning_applied(&clean_ns, &valid)
     })
     .await
     {
-        Ok(Ok(outcome)) => Json(outcome).into_response(),
+        Ok(Ok((outcome, applied_records))) => {
+            if !applied_records.is_empty() {
+                tokio::task::spawn_blocking(move || {
+                    super::workflows::trigger_store_workflows_for_records(
+                        &applied_records,
+                        "peer_merge",
+                        None,
+                    );
+                });
+            }
+            Json(outcome).into_response()
+        }
         Ok(Err(err)) => json_err(StatusCode::BAD_REQUEST, err),
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }

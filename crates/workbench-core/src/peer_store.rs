@@ -442,9 +442,20 @@ impl PeerStore {
         ns: &str,
         incoming: &[StoreRecord],
     ) -> Result<MergeOutcome, String> {
+        self.merge_records_returning_applied(ns, incoming)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Merge incoming peer records using deterministic LWW ordering and also return the exact
+    /// subset of normalized records that won LWW and updated local state.
+    pub fn merge_records_returning_applied(
+        &self,
+        ns: &str,
+        incoming: &[StoreRecord],
+    ) -> Result<(MergeOutcome, Vec<StoreRecord>), String> {
         let clean_ns = validate_namespace(ns)?;
         let mut file = self.load_ns_file(&clean_ns);
-        let mut applied = 0usize;
+        let mut applied_records = Vec::new();
         let mut skipped = 0usize;
 
         for rec in incoming {
@@ -464,25 +475,29 @@ impl PeerStore {
                 let mut normalized = rec.clone();
                 normalized.ns = clean_ns.clone();
                 normalized.key = clean_key.clone();
-                file.records.insert(clean_key, normalized);
-                applied += 1;
+                file.records.insert(clean_key, normalized.clone());
+                applied_records.push(normalized);
             } else {
                 skipped += 1;
             }
         }
 
+        let applied = applied_records.len();
         if applied > 0 {
             file.version = 1;
             self.save_ns_file(&clean_ns, &file)?;
         }
         let digest = Self::build_digest(&clean_ns, &file.records);
-        Ok(MergeOutcome {
-            ns: clean_ns,
-            applied,
-            skipped,
-            total_count: digest.total_count,
-            checksum: digest.checksum,
-        })
+        Ok((
+            MergeOutcome {
+                ns: clean_ns,
+                applied,
+                skipped,
+                total_count: digest.total_count,
+                checksum: digest.checksum,
+            },
+            applied_records,
+        ))
     }
 }
 

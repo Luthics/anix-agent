@@ -11,9 +11,10 @@ use std::time::Duration;
 use anix_hive::{NotificationRecord, NotifyPayload, WorkflowTriggerRequest};
 use anix_workflow::ask::{AnswerCallerKind, answer_waiting_ask_checked};
 use anix_workflow::config::{
-    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, WebhookTriggerSpec,
-    WorkflowTriggerEntry, default_workflows_config_path, generate_webhook_secret,
-    load_workflows_config, matches_hive_allowlist, save_workflows_config, validate_webhook_slug,
+    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, MissedTriggerPolicy, StoreTriggerSpec,
+    WebhookTriggerSpec, WorkflowTriggerEntry, default_workflows_config_path,
+    generate_webhook_secret, load_workflows_config, matches_hive_allowlist, save_workflows_config,
+    validate_store_key_prefix, validate_store_namespace, validate_webhook_slug,
     verify_webhook_auth,
 };
 use anix_workflow::proc_tree::{is_pid_alive, kill_pid_tree};
@@ -1297,6 +1298,106 @@ pub(super) async fn api_toggle_workflow_trigger(
     .into_response()
 }
 
+/// Fire any enabled `store` triggers configured in `~/.config/anix/workflows.toml` whose
+/// `(namespace, key_prefix, include_deletes)` filter matches one or more newly persisted
+/// `PeerStore` records.
+///
+/// Loop & storm guards:
+/// - Skips triggers belonging to `source_workflow` unless `allow_self_trigger == true`.
+/// - Uses a deterministic versioned dedup key (`ns + key + updated_at_ms + origin + deleted`)
+///   so repeated anti-entropy syncs of the same LWW record never re-fire.
+/// - Respects each trigger's `ConcurrencyPolicy` (`skip` / `queue` / `replace`) and `max_policy`.
+pub(super) fn trigger_store_workflows_for_records(
+    records: &[workbench_core::peer_store::StoreRecord],
+    source: &str,
+    source_workflow: Option<&str>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let cfg_path = default_workflows_config_path();
+    let Ok(cfg) = load_workflows_config(&cfg_path) else {
+        return;
+    };
+    let has_any = cfg
+        .workflows
+        .values()
+        .any(|e| e.enabled && e.store.is_some());
+    if !has_any {
+        return;
+    }
+
+    let run_store = RunStore::open_default();
+    for (wf_name, entry) in &cfg.workflows {
+        if !entry.enabled {
+            continue;
+        }
+        let Some(ref store_spec) = entry.store else {
+            continue;
+        };
+        if !store_spec.allow_self_trigger
+            && source_workflow.is_some_and(|src| src.eq_ignore_ascii_case(wf_name))
+        {
+            continue;
+        }
+        let mut matched: Vec<&workbench_core::peer_store::StoreRecord> = records
+            .iter()
+            .filter(|r| store_spec.matches(&r.ns, &r.key, r.deleted))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by(|a, b| {
+            a.ts_ms
+                .cmp(&b.ts_ms)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.origin_node.cmp(&b.origin_node))
+        });
+
+        let mut dedup_sig = format!("store:{wf_name}");
+        for r in &matched {
+            dedup_sig.push('|');
+            dedup_sig.push_str(&r.ns);
+            dedup_sig.push(':');
+            dedup_sig.push_str(&r.key);
+            dedup_sig.push('@');
+            dedup_sig.push_str(&r.ts_ms.to_string());
+            dedup_sig.push('#');
+            dedup_sig.push_str(&r.origin_node);
+            if r.deleted {
+                dedup_sig.push_str("!del");
+            }
+        }
+        let dedup_key = format!("store:{wf_name}:{}", anix_workflow::sha256_hex(dedup_sig.as_bytes()));
+        let primary = matched[matched.len() - 1];
+
+        let payload = serde_json::json!({
+            "trigger": "store",
+            "workflow": wf_name,
+            "source": source,
+            "namespace": primary.ns,
+            "key": primary.key,
+            "origin_node": primary.origin_node,
+            "ts_ms": primary.ts_ms,
+            "deleted": primary.deleted,
+            "value": primary.value,
+            "records": matched,
+        });
+        let raw_bytes = serde_json::to_vec_pretty(&payload).ok();
+        let _ = trigger_workflow_run(
+            &run_store,
+            wf_name,
+            entry,
+            "store",
+            BTreeMap::new(),
+            raw_bytes,
+            Some(primary.origin_node.clone()),
+            Some(&dedup_key),
+            entry.max_policy.clone(),
+        );
+    }
+}
+
 fn format_trigger_redacted(name: &str, e: &WorkflowTriggerEntry) -> serde_json::Value {
     serde_json::json!({
         "name": name,
@@ -1312,6 +1413,7 @@ fn format_trigger_redacted(name: &str, e: &WorkflowTriggerEntry) -> serde_json::
             "configured": true,
         })),
         "hive": e.hive,
+        "store": e.store,
         "max_policy": e.max_policy,
     })
 }
@@ -1339,6 +1441,14 @@ pub(super) struct UpsertWorkflowTriggerRequest {
     clear_webhook: bool,
     #[serde(default)]
     hive_allow: Vec<String>,
+    #[serde(default)]
+    store_namespace: Option<String>,
+    #[serde(default)]
+    store_key_prefix: Option<String>,
+    #[serde(default)]
+    store_include_deletes: bool,
+    #[serde(default)]
+    store_allow_self: bool,
     #[serde(default)]
     max_policy: Option<String>,
 }
@@ -1504,6 +1614,34 @@ pub(super) async fn api_put_workflow_trigger(
         None
     };
 
+    let store_trigger = match req
+        .store_namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_ns) => {
+            let namespace = match validate_store_namespace(raw_ns) {
+                Ok(n) => n,
+                Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+            };
+            let key_prefix = match req.store_key_prefix.as_deref() {
+                Some(raw_pfx) => match validate_store_key_prefix(raw_pfx) {
+                    Ok(p) => p,
+                    Err(err) => return json_err(StatusCode::BAD_REQUEST, err),
+                },
+                None => None,
+            };
+            Some(StoreTriggerSpec {
+                namespace,
+                key_prefix,
+                include_deletes: req.store_include_deletes,
+                allow_self_trigger: req.store_allow_self,
+            })
+        }
+        None => None,
+    };
+
     let cwd = req
         .cwd
         .as_deref()
@@ -1522,6 +1660,7 @@ pub(super) async fn api_put_workflow_trigger(
         missed_trigger,
         webhook,
         hive,
+        store: store_trigger,
         default_inputs: existing
             .as_ref()
             .map(|e| e.default_inputs.clone())

@@ -82,6 +82,104 @@ pub struct HiveTriggerSpec {
     pub max_policy: Option<String>,
 }
 
+/// Event-driven trigger firing whenever matching records change in PeerStore
+/// (local writes, Hive peer pushes, or anti-entropy sync merges).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreTriggerSpec {
+    /// PeerStore namespace to observe (e.g. `board`, `tech_tree`, `memory`).
+    pub namespace: String,
+    /// Optional record key prefix filter (e.g. `msg/gpu/`). Matches all keys when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
+    /// Whether LWW tombstone deletions also trigger this workflow (default `false`).
+    #[serde(default)]
+    pub include_deletes: bool,
+    /// Whether writes originating from this same workflow (`ANIX_WF_NAME`) may re-trigger it
+    /// (default `false` to prevent self-trigger feedback loops).
+    #[serde(default)]
+    pub allow_self_trigger: bool,
+}
+
+impl StoreTriggerSpec {
+    /// Return true when a PeerStore mutation `(ns, key, deleted)` satisfies this trigger filter.
+    pub fn matches(&self, ns: &str, key: &str, deleted: bool) -> bool {
+        if deleted && !self.include_deletes {
+            return false;
+        }
+        if self.namespace != ns {
+            return false;
+        }
+        if let Some(ref pfx) = self.key_prefix
+            && !pfx.is_empty()
+            && !key.starts_with(pfx.as_str())
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Validate a PeerStore namespace identifier (`[a-z0-9][a-z0-9._-]{0,63}`).
+pub fn validate_store_namespace(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err("store trigger namespace must be 1..=64 characters".to_owned());
+    }
+    if clean.contains("..") || clean.starts_with('.') || clean.ends_with('.') {
+        return Err(format!("invalid store trigger namespace `{raw}`"));
+    }
+    let bytes = clean.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid store trigger namespace `{raw}` (expected [a-z0-9][a-z0-9._-]*)"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Validate an optional PeerStore key prefix filter (rejects `..`, control chars, backslashes).
+pub fn validate_store_key_prefix(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 240
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("invalid store trigger key_prefix `{raw}`"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Parse CLI shorthand `<namespace>` or `<namespace>:<key_prefix>` into a [`StoreTriggerSpec`].
+pub fn parse_store_trigger_arg(
+    raw: &str,
+    include_deletes: bool,
+    allow_self_trigger: bool,
+) -> Result<StoreTriggerSpec, String> {
+    let (raw_ns, raw_pfx) = match raw.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (raw, None),
+    };
+    let namespace = validate_store_namespace(raw_ns)?;
+    let key_prefix = match raw_pfx {
+        Some(p) => validate_store_key_prefix(p)?,
+        None => None,
+    };
+    Ok(StoreTriggerSpec {
+        namespace,
+        key_prefix,
+        include_deletes,
+        allow_self_trigger,
+    })
+}
+
 /// Centralized trigger registration for one workflow inside `~/.config/anix/workflows.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowTriggerEntry {
@@ -101,6 +199,8 @@ pub struct WorkflowTriggerEntry {
     pub webhook: Option<WebhookTriggerSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hive: Option<HiveTriggerSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreTriggerSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_inputs: BTreeMap<String, String>,
     /// Optional max policy cap for automated (cron/webhook) runs as well.
@@ -560,5 +660,47 @@ mod tests {
         assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
         assert_eq!(parse_duration_secs("1d").unwrap(), 86_400);
         assert!(parse_duration_secs("0s").is_err());
+    }
+
+    #[test]
+    fn store_trigger_spec_parses_matches_and_roundtrips_toml() {
+        let s1 = parse_store_trigger_arg("board:msg/gpu/", false, false).unwrap();
+        assert_eq!(s1.namespace, "board");
+        assert_eq!(s1.key_prefix.as_deref(), Some("msg/gpu/"));
+        assert!(!s1.include_deletes);
+        assert!(!s1.allow_self_trigger);
+        assert!(s1.matches("board", "msg/gpu/task-1", false));
+        assert!(!s1.matches("board", "msg/gpu/task-1", true));
+        assert!(!s1.matches("board", "msg/other/task-1", false));
+        assert!(!s1.matches("tech_tree", "msg/gpu/task-1", false));
+
+        let s2 = parse_store_trigger_arg("board", true, true).unwrap();
+        assert_eq!(s2.key_prefix, None);
+        assert!(s2.matches("board", "anything", true));
+        assert!(s2.allow_self_trigger);
+
+        assert!(parse_store_trigger_arg("../escape", false, false).is_err());
+        assert!(parse_store_trigger_arg("board:../escape", false, false).is_err());
+
+        let mut cfg = WorkflowsConfig::default();
+        cfg.workflows.insert(
+            "gpu-watcher".into(),
+            WorkflowTriggerEntry {
+                path: PathBuf::from("/tmp/watch.sh"),
+                cwd: Some(PathBuf::from("/tmp")),
+                enabled: true,
+                schedule: None,
+                concurrency: ConcurrencyPolicy::Queue,
+                missed_trigger: MissedTriggerPolicy::Skip,
+                webhook: None,
+                hive: None,
+                store: Some(s1.clone()),
+                default_inputs: BTreeMap::new(),
+                max_policy: Some("ask".into()),
+            },
+        );
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let back: WorkflowsConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(back.workflows["gpu-watcher"].store.as_ref(), Some(&s1));
     }
 }

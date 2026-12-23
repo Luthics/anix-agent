@@ -949,6 +949,12 @@ export interface WorkflowTriggerDto {
     allow: string[];
     max_policy?: string | null;
   } | null;
+  store?: {
+    namespace: string;
+    key_prefix?: string | null;
+    include_deletes?: boolean;
+    allow_self_trigger?: boolean;
+  } | null;
   max_policy?: string | null;
 }
 
@@ -1090,6 +1096,10 @@ export interface UpsertWorkflowTriggerRequestDto {
   rotate_webhook_secret?: boolean;
   clear_webhook?: boolean;
   hive_allow?: string[];
+  store_namespace?: string | null;
+  store_key_prefix?: string | null;
+  store_include_deletes?: boolean;
+  store_allow_self?: boolean;
   max_policy?: 'plan' | 'ask' | 'auto' | null;
 }
 

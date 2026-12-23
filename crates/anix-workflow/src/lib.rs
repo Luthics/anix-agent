@@ -32,6 +32,7 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// Reserved Layer 3 environment variable namespace (stripped by Layer 1 `anix-core` when
 /// spawning child shells, and guarded against nested `wf step`/`wf ask` calls).
 pub const ENV_WF_RUN_ID: &str = "ANIX_WF_RUN_ID";
+pub const ENV_WF_NAME: &str = "ANIX_WF_NAME";
 pub const ENV_WF_ATTEMPT_ID: &str = "ANIX_WF_ATTEMPT_ID";
 pub const ENV_WF_STEP_KEY: &str = "ANIX_WF_STEP_KEY";
 pub const ENV_WF_DIR: &str = "ANIX_WF_DIR";

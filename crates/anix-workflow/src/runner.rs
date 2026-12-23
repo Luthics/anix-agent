@@ -104,6 +104,7 @@ pub fn run_new_workflow(opts: RunOptions) -> ExitCode {
             max_policy: inherited_max_policy,
             caller_node: None,
             raw_input_payload: None,
+            dedup_key: None,
             queued: false,
         },
     ) {
@@ -505,6 +506,7 @@ pub fn trigger_workflow_run(
             max_policy,
             caller_node,
             raw_input_payload,
+            dedup_key: dedup_scope_key.map(str::to_owned),
             queued: create_queued,
         },
     )?;
@@ -623,6 +625,7 @@ fn execute_run_attempt(
     cmd.args(&args)
         .current_dir(&meta.cwd)
         .env(ENV_WF_RUN_ID, &meta.run_id)
+        .env(crate::ENV_WF_NAME, &meta.name)
         .env(ENV_WF_ATTEMPT_ID, &attempt_id)
         .env(ENV_WF_DIR, store.artifacts_dir(&meta.run_id))
         .env(ENV_WF_INPUT_FILE, store.inputs_file_path(&meta.run_id))
@@ -794,6 +797,27 @@ fn execute_run_attempt(
                 let _ = store.save_meta(&final_meta);
                 ExitCode::FAILURE
             }
+            "stop_discard" => {
+                let run_id = final_meta.run_id.clone();
+                let wf_name = final_meta.name.clone();
+                let reason = sig.reason.clone();
+                let _ = store.discard_run(&run_id, final_meta.dedup_key.as_deref());
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "run_id": run_id,
+                            "name": wf_name,
+                            "status": "discarded",
+                            "discarded": true,
+                            "exit_code": 0,
+                            "stop_reason": reason,
+                        })
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
             _ => ExitCode::FAILURE,
         }
     } else if raw_exit == 0 {
@@ -847,4 +871,68 @@ fn execute_run_attempt(
         );
     }
     exit_code
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::spec::WorkflowScope;
+    use crate::store::CreateRunOptions;
+
+    #[test]
+    fn stop_discard_signal_deletes_run_dir_and_keeps_dedup_tombstone() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-wf-runner-discard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("noop-check.sh");
+        // Simulate `anix-agent wf stop --discard` by writing the control signal directly using
+        // `$ANIX_WF_DIR` (which sits at `<run_dir>/artifacts`) and verifying `$ANIX_WF_NAME` is set.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+[ "$ANIX_WF_NAME" = "noop-poller" ]
+sig_dir="$(dirname "$ANIX_WF_DIR")/control"
+printf '{"kind":"stop_discard","reason":"nothing to do"}' > "$sig_dir/signal.json"
+sleep 5
+"#,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let store = RunStore::from_root(tmp.join("runs"));
+        let dk = "cron:noop-poller:123456";
+        let meta = store
+            .create_run_with_options(
+                "noop-poller",
+                &script,
+                &tmp,
+                WorkflowScope::User,
+                "cron",
+                BTreeMap::new(),
+                crate::spec::WorkflowMetadata::default(),
+                CreateRunOptions {
+                    dedup_key: Some(dk.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.bind_run_by_key(dk, &meta.run_id).unwrap();
+
+        let code = execute_run_attempt(&store, meta.clone(), false, false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!store.run_dir(&meta.run_id).exists());
+        assert!(store.list_runs().is_empty());
+        assert_eq!(
+            store.lookup_run_by_key(dk).as_deref(),
+            Some(meta.run_id.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

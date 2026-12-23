@@ -9,9 +9,10 @@ use clap::{Args, Subcommand};
 
 use crate::ask::{AskOptions, answer_waiting_ask, run_ask, run_stop};
 use crate::config::{
-    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, WebhookTriggerSpec, WorkflowTriggerEntry,
-    default_workflows_config_path, ensure_local_human_admin_cli, generate_webhook_secret,
-    load_workflows_config, save_workflows_config, validate_webhook_slug,
+    ConcurrencyPolicy, CronExpr, HiveTriggerSpec, StoreTriggerSpec, WebhookTriggerSpec,
+    WorkflowTriggerEntry, default_workflows_config_path, ensure_local_human_admin_cli,
+    generate_webhook_secret, load_workflows_config, parse_store_trigger_arg,
+    save_workflows_config, validate_webhook_slug,
 };
 use crate::runner::{
     ResumeOptions, RunOptions, cancel_workflow, resume_workflow, run_internal_attempt,
@@ -204,7 +205,7 @@ pub enum WfCommand {
         #[arg(long = "suspend")]
         suspend: bool,
     },
-    /// [LocalAdmin only] Enable/configure cron, webhook, or Hive triggers in `~/.config/anix/workflows.toml`.
+    /// [LocalAdmin only] Enable/configure cron, webhook, Hive, or PeerStore triggers in `~/.config/anix/workflows.toml`.
     Enable {
         /// Workflow name or script path to register.
         target: String,
@@ -223,6 +224,15 @@ pub enum WfCommand {
         /// Allow remote Hive callers (`node:<id>`, `tag:<tag>`, `role:<role>`, repeatable).
         #[arg(long = "hive-allow")]
         hive_allow: Vec<String>,
+        /// Trigger automatically when matching PeerStore records change (`<ns>` or `<ns>:<key_prefix>`).
+        #[arg(long = "on-store", value_name = "NS[:PREFIX]")]
+        on_store: Option<String>,
+        /// Also fire `--on-store` on LWW record tombstones/deletions (default false).
+        #[arg(long = "store-include-deletes")]
+        store_include_deletes: bool,
+        /// Allow writes made by this same workflow (`ANIX_WF_NAME`) to re-trigger `--on-store` (default false).
+        #[arg(long = "store-allow-self")]
+        store_allow_self: bool,
         /// Maximum agent approval policy permitted when triggered (`plan` | `ask` | `auto`).
         #[arg(long = "max-policy")]
         max_policy: Option<String>,
@@ -253,11 +263,14 @@ pub enum WfCommand {
         #[arg(long = "json")]
         json: bool,
     },
-    /// [Inside workflow script] Halt the workflow cleanly as completed or failed (`--fail`).
+    /// [Inside workflow script] Halt the workflow cleanly as completed, failed (`--fail`), or silently discarded (`--discard`).
     Stop {
         /// Mark the workflow run as `failed` instead of `completed`.
-        #[arg(long = "fail")]
+        #[arg(long = "fail", conflicts_with = "discard")]
         fail: bool,
+        /// Silently discard this no-op run directory (zero history noise, keeps dedup tombstone).
+        #[arg(long = "discard", conflicts_with = "fail")]
+        discard: bool,
         /// Optional human-readable reason.
         reason: Vec<String>,
     },
@@ -387,6 +400,9 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             webhook,
             webhook_secret,
             hive_allow,
+            on_store,
+            store_include_deletes,
+            store_allow_self,
             max_policy,
             concurrency,
             cwd,
@@ -398,6 +414,9 @@ pub fn run(args: WfCliArgs) -> ExitCode {
             webhook,
             webhook_secret,
             hive_allow,
+            on_store,
+            store_include_deletes,
+            store_allow_self,
             max_policy,
             &concurrency,
             cwd,
@@ -405,9 +424,13 @@ pub fn run(args: WfCliArgs) -> ExitCode {
         ),
         WfCommand::Disable { name, remove, json } => run_disable(&name, remove, json),
         WfCommand::Triggers { json } => run_triggers(json),
-        WfCommand::Stop { fail, reason } => {
+        WfCommand::Stop {
+            fail,
+            discard,
+            reason,
+        } => {
             let text = reason.join(" ");
-            run_stop(fail, (!text.trim().is_empty()).then_some(text))
+            run_stop(fail, discard, (!text.trim().is_empty()).then_some(text))
         }
         WfCommand::RunInternal { run_id, from_drift } => run_internal_attempt(&run_id, from_drift),
     }
@@ -801,6 +824,9 @@ fn run_enable(
     webhook: Option<String>,
     webhook_secret: Option<String>,
     hive_allow: Vec<String>,
+    on_store: Option<String>,
+    store_include_deletes: bool,
+    store_allow_self: bool,
     max_policy: Option<String>,
     concurrency_raw: &str,
     cwd_override: Option<PathBuf>,
@@ -883,6 +909,18 @@ fn run_enable(
         existing.as_ref().and_then(|e| e.hive.clone())
     };
 
+    let store_spec: Option<StoreTriggerSpec> = match on_store {
+        Some(ref raw) => match parse_store_trigger_arg(raw, store_include_deletes, store_allow_self)
+        {
+            Ok(spec) => Some(spec),
+            Err(err) => {
+                eprintln!("anix-agent wf enable: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => existing.as_ref().and_then(|e| e.store.clone()),
+    };
+
     let canonical_script = fs::canonicalize(&discovered.path).unwrap_or(discovered.path);
     let entry = WorkflowTriggerEntry {
         path: canonical_script,
@@ -898,6 +936,7 @@ fn run_enable(
             .unwrap_or_default(),
         webhook: webhook_spec.clone(),
         hive: hive_spec,
+        store: store_spec,
         default_inputs: existing
             .as_ref()
             .map(|e| e.default_inputs.clone())
@@ -940,6 +979,18 @@ fn run_enable(
                 "  hive trigger:   cap://wf.<node> allow=[{}] max_policy={}",
                 hv.allow.join(", "),
                 hv.max_policy.as_deref().unwrap_or("ask")
+            );
+        }
+        if let Some(ref st) = entry.store {
+            let filter = match st.key_prefix.as_deref() {
+                Some(p) => format!("{}:{p}*", st.namespace),
+                None => st.namespace.clone(),
+            };
+            println!(
+                "  store trigger:  {filter} (concurrency={}, include_deletes={}, allow_self={})",
+                entry.concurrency.as_str(),
+                st.include_deletes,
+                st.allow_self_trigger
             );
         }
     }
@@ -1021,6 +1072,7 @@ fn run_triggers(as_json: bool) -> ExitCode {
                     "missed_trigger": e.missed_trigger,
                     "webhook_slug": e.webhook.as_ref().map(|w| &w.slug),
                     "hive": e.hive,
+                    "store": e.store,
                     "max_policy": e.max_policy,
                 })
             })
@@ -1057,6 +1109,12 @@ fn run_triggers(as_json: bool) -> ExitCode {
         }
         if let Some(ref hv) = e.hive {
             modes.push(format!("hive=[{}]", hv.allow.join(",")));
+        }
+        if let Some(ref st) = e.store {
+            match st.key_prefix.as_deref() {
+                Some(p) => modes.push(format!("store={}:{p}*", st.namespace)),
+                None => modes.push(format!("store={}", st.namespace)),
+            }
         }
         println!(
             "  {:<22} [{:<8}]  {}  {}",

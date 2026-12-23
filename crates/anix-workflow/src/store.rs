@@ -178,18 +178,21 @@ pub struct RunMeta {
     pub linked_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_notified_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
     #[serde(default)]
     pub queued: bool,
 }
 
 /// Optional extra parameters when creating a workflow run (parent session, policy cap,
-/// remote Hive caller, raw webhook/Hive JSON payload, or queued concurrency slot).
+/// remote Hive caller, raw webhook/Hive/store JSON payload, dedup key, or queued concurrency slot).
 #[derive(Debug, Clone, Default)]
 pub struct CreateRunOptions {
     pub parent_session_id: Option<String>,
     pub max_policy: Option<String>,
     pub caller_node: Option<String>,
     pub raw_input_payload: Option<Vec<u8>>,
+    pub dedup_key: Option<String>,
     pub queued: bool,
 }
 
@@ -321,7 +324,7 @@ pub struct CommittedWait {
 /// the script process tree without relying on shell exit codes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlSignal {
-    /// `"suspend_ask"` | `"ask_unavailable"` | `"drift_detected"` | `"stop_ok"` | `"stop_fail"`
+    /// `"suspend_ask"` | `"ask_unavailable"` | `"drift_detected"` | `"stop_ok"` | `"stop_fail"` | `"stop_discard"`
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
@@ -420,18 +423,32 @@ impl RunStore {
 
     /// Look up a previously created run ID bound to a persistent dedup scope key
     /// (`runs/by-key/<sha256>.json`). Returns `None` if no binding exists or the run was GC'd.
+    ///
+    /// Discarded runs (`wf stop --discard`) leave a lightweight 24h tombstone in `by-key/` so
+    /// the exact same cron minute or PeerStore record version never re-fires redundantly.
     pub fn lookup_run_by_key(&self, dedup_scope_key: &str) -> Option<String> {
+        const DISCARD_TOMBSTONE_TTL_SECS: i64 = 86_400;
         let digest = crate::sha256_hex(dedup_scope_key.as_bytes());
         let path = self.by_key_dir().join(format!("{digest}.json"));
         let raw = fs::read_to_string(&path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
         let run_id = val.get("run_id")?.as_str()?.to_owned();
         if self.meta_path(&run_id).is_file() {
-            Some(run_id)
-        } else {
-            let _ = fs::remove_file(&path);
-            None
+            return Some(run_id);
         }
+        if val.get("discarded").and_then(|v| v.as_bool()) == Some(true) {
+            let discarded_at = val
+                .get("discarded_at_unix")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if workbench_proto::now_unix_secs().saturating_sub(discarded_at)
+                < DISCARD_TOMBSTONE_TTL_SECS
+            {
+                return Some(run_id);
+            }
+        }
+        let _ = fs::remove_file(&path);
+        None
     }
 
     /// Persist a durable deduplication mapping from `dedup_scope_key` to `run_id`.
@@ -444,11 +461,43 @@ impl RunStore {
         let payload = serde_json::json!({
             "run_id": run_id,
             "created_at": workbench_proto::now_rfc3339(),
+            "discarded": false,
         });
         let bytes = serde_json::to_vec(&payload)
             .map_err(|e| format!("failed encoding by-key mapping: {e}"))?;
         workbench_proto::write_file_atomic_0600(&path, &bytes)
             .map_err(|e| format!("failed writing by-key mapping: {e}"))
+    }
+
+    /// Permanently discard an ephemeral no-op run (`wf stop --discard`), removing its run
+    /// directory while preserving a 24h `by-key` dedup tombstone when `dedup_key` is set.
+    pub fn discard_run(&self, run_id: &str, dedup_key: Option<&str>) -> Result<(), String> {
+        if let Some(dk) = dedup_key
+            && !dk.trim().is_empty()
+        {
+            let dir = self.by_key_dir();
+            ensure_dir_0700(&dir)
+                .map_err(|e| format!("failed creating by-key dir `{}`: {e}", dir.display()))?;
+            let digest = crate::sha256_hex(dk.as_bytes());
+            let path = dir.join(format!("{digest}.json"));
+            let payload = serde_json::json!({
+                "run_id": run_id,
+                "discarded": true,
+                "discarded_at_unix": workbench_proto::now_unix_secs(),
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = workbench_proto::write_file_atomic_0600(&path, &bytes);
+            }
+        }
+        let rdir = self.run_dir(run_id);
+        match fs::remove_dir_all(&rdir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "failed removing discarded run dir `{}`: {e}",
+                rdir.display()
+            )),
+        }
     }
 
     /// Create a fresh run directory, snapshot the workflow script, persist `inputs.json`,
@@ -569,6 +618,7 @@ impl RunStore {
             waiting_session: None,
             linked_sessions: Vec::new(),
             parent_notified_status: None,
+            dedup_key: opts.dedup_key,
             queued: opts.queued,
         };
         self.save_meta(&meta)?;
@@ -1037,7 +1087,8 @@ impl RunStore {
             for id in &to_remove {
                 let _ = fs::remove_dir_all(self.run_dir(id));
             }
-            // Prune stale persistent dedup keys pointing to removed runs.
+            // Prune stale persistent dedup keys pointing to removed runs (preserving fresh 24h
+            // discarded-run tombstones so cron/store triggers never replay immediately).
             if let Ok(rd) = fs::read_dir(self.by_key_dir()) {
                 for entry in rd.flatten() {
                     let path = entry.path();
@@ -1046,7 +1097,16 @@ impl RunStore {
                         && let Some(rid) = val.get("run_id").and_then(|v| v.as_str())
                         && !self.meta_path(rid).is_file()
                     {
-                        let _ = fs::remove_file(&path);
+                        let keep_discard_tombstone =
+                            val.get("discarded").and_then(|v| v.as_bool()) == Some(true)
+                                && now_secs.saturating_sub(
+                                    val.get("discarded_at_unix")
+                                        .and_then(|v| v.as_i64())
+                                        .unwrap_or(0),
+                                ) < 86_400;
+                        if !keep_discard_tombstone {
+                            let _ = fs::remove_file(&path);
+                        }
                     }
                 }
             }
@@ -1137,6 +1197,53 @@ mod tests {
         )
         .unwrap();
         assert!(store.read_journal(&meta.run_id).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discard_run_removes_dir_and_preserves_dedup_tombstone() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-wf-discard-{}",
+            Uuid::new_v4().simple()
+        ));
+        let script = tmp.join("poll.sh");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(&script, "#!/bin/sh\necho poll\n").unwrap();
+
+        let store = RunStore::from_root(tmp.join("runs"));
+        let dk = "cron:board-poll:29999999";
+        let meta = store
+            .create_run_with_options(
+                "board-poll",
+                &script,
+                &tmp,
+                WorkflowScope::User,
+                "cron",
+                BTreeMap::new(),
+                WorkflowMetadata::default(),
+                CreateRunOptions {
+                    dedup_key: Some(dk.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.bind_run_by_key(dk, &meta.run_id).unwrap();
+        assert_eq!(store.list_runs().len(), 1);
+        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
+
+        store
+            .discard_run(&meta.run_id, meta.dedup_key.as_deref())
+            .unwrap();
+
+        // Run directory is completely gone (zero noise in list_runs).
+        assert!(!store.run_dir(&meta.run_id).exists());
+        assert!(store.list_runs().is_empty());
+
+        // Dedup tombstone still prevents re-firing for the same dedup key (and survives GC within 24h).
+        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
+        let _ = store.gc_runs(0, 0, false);
+        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

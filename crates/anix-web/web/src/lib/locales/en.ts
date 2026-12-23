@@ -422,6 +422,8 @@ export const EN_MESSAGES = {
   'workflows.trigger_webhook_label': 'Webhook Slug (optional)',
   'workflows.trigger_rotate_secret': 'Rotate webhook secret on save',
   'workflows.trigger_hive_allow_label': 'Hive Allowlist (comma-separated: node:id, tag:sensor)',
+  'workflows.trigger_store_ns_label': 'PeerStore Namespace Trigger (optional)',
+  'workflows.trigger_store_prefix_label': 'Key Prefix Filter (optional)',
   'workflows.trigger_max_policy_label': 'Max Agent Policy',
   'workflows.trigger_remote_readonly': 'Triggers can only be edited on the local host (LocalAdmin).',
   'workflows.trigger_secret_title': 'Webhook Secret (shown once — copy now)',
