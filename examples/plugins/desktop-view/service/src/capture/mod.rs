@@ -73,6 +73,7 @@ pub struct EncodedFrame {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Frame(EncodedFrame),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Cursor(CursorEvent),
     Error(String),
 }
@@ -103,6 +104,7 @@ impl FrameSink {
         let _ = self.tx.send(StreamEvent::Frame(frame));
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn push_cursor(&self, cursor: CursorEvent) {
         let _ = self.tx.send(StreamEvent::Cursor(cursor));
     }
