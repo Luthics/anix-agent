@@ -159,6 +159,7 @@ export function splitMessageSegments(text: string): MessageSegment[] {
 interface SplitStatementsResult {
   statements: string[];
   incompleteTail: boolean;
+  tailSource: string;
 }
 
 function splitStatements(source: string): SplitStatementsResult {
@@ -238,10 +239,172 @@ function splitStatements(source: string): SplitStatementsResult {
   const unbalanced =
     quote !== null || depthParen > 0 || depthBracket > 0 || depthBrace > 0;
   if (unbalanced) {
-    return { statements, incompleteTail: true };
+    return { statements, incompleteTail: true, tailSource: current.trim() };
   }
   pushCurrent();
-  return { statements, incompleteTail: false };
+  return { statements, incompleteTail: false, tailSource: '' };
+}
+
+interface OpenDelimFrame {
+  ch: '(' | '[' | '{';
+  close: ')' | ']' | '}';
+  isSvgCall: boolean;
+  hasSvgArg: boolean;
+  lastCommaPos: number;
+}
+
+/**
+ * Recover a syntactically complete partial statement from an unbalanced streaming tail when
+ * it contains an in-progress `Svg(...)` call (top-level `id = Svg(\`...`, standalone `Svg(\`...`,
+ * or nested inside a layout container like `root = Card(body=[Svg(\`...`).
+ *
+ * This lets `LiveSvg` / `parseSafeSvg` render SVG elements progressively as tokens stream instead
+ * of holding the entire canvas behind a skeleton until the closing backtick and `)`.
+ */
+function tryRecoverStreamingSvgTail(tailSource: string): string | null {
+  const trimmed = tailSource.trim();
+  if (!trimmed || !/\bsvg\s*\(/i.test(trimmed)) return null;
+
+  const openDelims: OpenDelimFrame[] = [];
+  let quote: '"' | "'" | '`' | null = null;
+  let quoteStart = -1;
+  let escaped = false;
+  let inLineComment = false;
+  let identBuf = '';
+  let lastIdent = '';
+
+  let lastCompletedSvgEnd = -1;
+  let lastCompletedSvgClosers = '';
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    const next = i + 1 < trimmed.length ? trimmed[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+
+    if (quote !== null) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        const content = trimmed.slice(quoteStart + 1, i);
+        const top = openDelims[openDelims.length - 1];
+        if (top && top.isSvgCall && /<svg\b/i.test(content)) {
+          top.hasSvgArg = true;
+        }
+        quote = null;
+        quoteStart = -1;
+      }
+      continue;
+    }
+
+    if (ch === '#' || (ch === '/' && next === '/')) {
+      inLineComment = true;
+      if (ch === '/') i++;
+      identBuf = '';
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      identBuf += ch;
+      continue;
+    }
+
+    if (identBuf.length > 0) {
+      lastIdent = identBuf;
+      identBuf = '';
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      quoteStart = i;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '(' || ch === '[' || ch === '{') {
+      const close: ')' | ']' | '}' = ch === '(' ? ')' : ch === '[' ? ']' : '}';
+      const isSvgCall = ch === '(' && lastIdent.toLowerCase() === 'svg';
+      openDelims.push({
+        ch,
+        close,
+        isSvgCall,
+        hasSvgArg: false,
+        lastCommaPos: -1,
+      });
+      lastIdent = '';
+      continue;
+    }
+
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const top = openDelims[openDelims.length - 1];
+      if (top && top.close === ch) {
+        openDelims.pop();
+        if (top.isSvgCall && top.hasSvgArg) {
+          lastCompletedSvgEnd = i + 1;
+          lastCompletedSvgClosers = openDelims
+            .slice()
+            .reverse()
+            .map((f) => f.close)
+            .join('');
+        }
+      }
+      lastIdent = '';
+      continue;
+    }
+
+    if (ch === ',') {
+      const top = openDelims[openDelims.length - 1];
+      if (top && top.isSvgCall) {
+        top.lastCommaPos = i;
+      }
+      lastIdent = '';
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      lastIdent = '';
+    }
+  }
+
+  const closersFrom = (frames: OpenDelimFrame[]) =>
+    frames
+      .slice()
+      .reverse()
+      .map((f) => f.close)
+      .join('');
+
+  // Case 1: Actively streaming inside the SVG string argument of an open `Svg(...)` call.
+  const topFrame = openDelims[openDelims.length - 1];
+  if (quote !== null && topFrame && topFrame.isSvgCall) {
+    const partialStr = trimmed.slice(quoteStart + 1);
+    if (/<svg\b/i.test(partialStr)) {
+      const safePrefix = escaped ? trimmed.slice(0, -1) : trimmed;
+      return safePrefix + quote + closersFrom(openDelims);
+    }
+  }
+
+  // Case 2a: The `<svg>` string already closed inside an open `Svg(...)` call and trailing
+  // options (e.g. `, bg="dots", maxWidth=460`) are still streaming — avoid flashing to skeleton.
+  for (let k = openDelims.length - 1; k >= 0; k--) {
+    const frame = openDelims[k];
+    if (frame.isSvgCall && frame.hasSvgArg) {
+      const cut = frame.lastCommaPos >= 0 ? trimmed.slice(0, frame.lastCommaPos) : trimmed;
+      return cut + closersFrom(openDelims.slice(0, k + 1));
+    }
+  }
+
+  // Case 2b: A nested `Svg(...)` completed inside a larger wrapper statement (e.g. `Card(body=[...`)
+  // while subsequent sibling elements are still streaming.
+  if (lastCompletedSvgEnd > 0) {
+    return trimmed.slice(0, lastCompletedSvgEnd) + lastCompletedSvgClosers;
+  }
+
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -741,11 +904,18 @@ export function parseLiveUi(source: string, isStreaming = false): LiveUiDocument
 
   const split = splitStatements(source);
   let incompleteTail = split.incompleteTail;
+  const statements = split.statements.slice();
+  if (isStreaming && split.incompleteTail && split.tailSource) {
+    const recoveredSvg = tryRecoverStreamingSvgTail(split.tailSource);
+    if (recoveredSvg) {
+      statements.push(recoveredSvg);
+    }
+  }
   let syntheticIdx = 0;
 
-  for (let i = 0; i < split.statements.length; i++) {
-    const stmt = split.statements[i];
-    const isLast = i === split.statements.length - 1;
+  for (let i = 0; i < statements.length; i++) {
+    const stmt = statements[i];
+    const isLast = i === statements.length - 1;
     try {
       const tokens = tokenize(stmt);
       // Assignment: `$var = expr` or `id = expr`

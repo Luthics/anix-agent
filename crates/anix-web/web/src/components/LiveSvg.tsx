@@ -19,6 +19,29 @@ export interface LiveSvgProps {
   onSetVar: (name: string, val: unknown) => void;
 }
 
+const NON_VISUAL_SVG_TAGS = new Set([
+  'defs',
+  'title',
+  'desc',
+  'symbol',
+  'clipPath',
+  'mask',
+  'pattern',
+  'marker',
+  'filter',
+  'linearGradient',
+  'radialGradient',
+]);
+
+function hasVisibleSvgGraphics(root: SafeSvgElement): boolean {
+  for (const child of root.children) {
+    if (child.kind === 'element' && !NON_VISUAL_SVG_TAGS.has(child.tag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const LiveSvg: React.FC<LiveSvgProps> = function LiveSvg({
   code,
   env,
@@ -103,9 +126,15 @@ export const LiveSvg: React.FC<LiveSvgProps> = function LiveSvg({
   const wrapStyle: React.CSSProperties | undefined =
     maxWidth && maxWidth > 0 ? { maxWidth: `${Math.round(maxWidth)}px`, margin: '0 auto' } : undefined;
 
+  const showDefsShimmer = streaming && !hasVisibleSvgGraphics(rootSvg as SafeSvgElement);
+
   const content = (
-    <div className={`anix-lui-svg-wrap${bgClass}${bare ? ' is-bare' : ''}`} style={wrapStyle}>
+    <div
+      className={`anix-lui-svg-wrap${bgClass}${bare ? ' is-bare' : ''}${streaming ? ' is-streaming' : ''}`}
+      style={wrapStyle}
+    >
       {renderNode(rootSvg as SafeSvgElement, 'r')}
+      {showDefsShimmer && <div className="anix-lui-svg-streaming-shimmer" aria-hidden="true" />}
       {hoverTip && <div className="anix-lui-scene-tooltip">{hoverTip}</div>}
     </div>
   );

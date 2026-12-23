@@ -12856,6 +12856,24 @@ body[data-ds-dark-theme] .anix-usage-bar-row-fill {
   user-select: none;
 }
 
+.anix-lui-svg-wrap.is-streaming {
+  transition: border-color 0.2s ease;
+}
+
+.anix-lui-svg-streaming-shimmer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.045) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: anix-lui-shimmer 1.4s ease-in-out infinite;
+}
+
 @media (max-width: 640px) {
   .anix-lui-card {
     padding: 12px 13px;

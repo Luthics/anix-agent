@@ -10,6 +10,7 @@ import {
   parseLiveUi,
   splitMessageSegments,
 } from '../src/lib/liveUi';
+import { parseSafeSvg } from '../src/lib/safeSvg';
 
 describe('splitMessageSegments', () => {
   test('fast-path returns plain markdown unchanged', () => {
@@ -184,5 +185,92 @@ describe('safe evaluator & string interpolation', () => {
     expect(isSafeCssColor('#f59e0b')).toBe(true);
     expect(isSafeCssColor('rgba(59, 130, 246, 0.25)')).toBe(true);
     expect(isSafeCssColor('url(javascript:alert(1))')).toBe(false);
+  });
+});
+
+describe('streaming SVG progressive recovery', () => {
+  test('recovers unclosed top-level Svg(...) while streaming and parses completed elements progressively', () => {
+    const partial = [
+      '$active = true',
+      'root = Row([art, detail])',
+      'art = Svg(`<svg viewBox="0 0 400 320">',
+      '  <rect x="10" y="10" width="120" height="60" fill="{$active ? \'#f59e0b\' : \'#334155\'}"/>',
+      '  <circle cx="80" cy="140" r="24" fill="#38bdf8"/>',
+      '  <path d="M 10 20 L 5',
+    ].join('\n');
+
+    const doc = parseLiveUi(partial, true);
+    expect(doc.incompleteTail).toBe(true);
+    expect(doc.errors).toEqual([]);
+    expect(doc.rootIds).toEqual(['root']);
+    expect(doc.nodes.has('art')).toBe(true);
+
+    const artNode = doc.nodes.get('art')!;
+    expect(artNode.kind).toBe('call');
+    if (artNode.kind !== 'call') return;
+
+    const env = evaluateDocumentVars(doc, {});
+    const svgCode = String(evalExpr(artNode.args[0].value, env));
+    const parsedSvg = parseSafeSvg(svgCode, 'svg_stream_test');
+    expect(parsedSvg).not.toBeNull();
+    expect(parsedSvg!.attrs.viewBox).toBe('0 0 400 320');
+    // Both completed shapes render immediately while the truncated `<path ...` is dropped safely.
+    expect(parsedSvg!.children).toHaveLength(2);
+    expect(parsedSvg!.children[0]).toMatchObject({
+      kind: 'element',
+      tag: 'rect',
+      attrs: { fill: '#f59e0b' },
+    });
+    expect(parsedSvg!.children[1]).toMatchObject({
+      kind: 'element',
+      tag: 'circle',
+      attrs: { fill: '#38bdf8' },
+    });
+  });
+
+  test('avoids skeleton flash while trailing kwargs stream after the closing SVG backtick', () => {
+    const partial = [
+      'root = Svg(`<svg viewBox="0 0 200 100"><rect x="0" y="0" width="200" height="100"/></svg>`, bg="dots", maxWi',
+    ].join('\n');
+
+    const doc = parseLiveUi(partial, true);
+    expect(doc.incompleteTail).toBe(true);
+    expect(doc.errors).toEqual([]);
+    const rootNode = doc.nodes.get('root')!;
+    expect(rootNode.kind).toBe('call');
+    if (rootNode.kind !== 'call') return;
+    expect(rootNode.args).toHaveLength(2);
+    expect(rootNode.args[1].key).toBe('bg');
+    expect(evalExpr(rootNode.args[1].value, {})).toBe('dots');
+  });
+
+  test('supports leading kwargs, standalone Svg(...), and nested Card(body=[Svg(...)]) mid-stream', () => {
+    // 1. Leading kwargs before code=`...`
+    const withLeading = 'art = Svg(bg="dots", maxWidth=420, code=`<svg viewBox="0 0 100 100"><rect width="50" height="50"/>';
+    const doc1 = parseLiveUi(withLeading, true);
+    expect(doc1.nodes.has('art')).toBe(true);
+    const n1 = doc1.nodes.get('art')!;
+    expect(n1.kind === 'call' && n1.args.some((a) => a.key === 'bg')).toBe(true);
+
+    // 2. Standalone Svg(...)
+    const standalone = 'Svg(`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/>';
+    const doc2 = parseLiveUi(standalone, true);
+    expect(doc2.rootIds).toHaveLength(1);
+    expect(doc2.nodes.get(doc2.rootIds[0])?.kind).toBe('call');
+
+    // 3. Nested inside Card(body=[Svg(...)]) while SVG is open AND while sibling streams
+    const nestedOpen = 'root = Card(title="718", body=[Svg(`<svg viewBox="0 0 100 100"><rect width="20" height="20"/>';
+    const doc3 = parseLiveUi(nestedOpen, true);
+    expect(doc3.nodes.has('root')).toBe(true);
+
+    const nestedSibling =
+      'root = Card(title="718", body=[Svg(`<svg viewBox="0 0 100 100"><rect width="20" height="20"/></svg>`), Text("Half';
+    const doc4 = parseLiveUi(nestedSibling, true);
+    expect(doc4.nodes.has('root')).toBe(true);
+
+    // 4. Non-streaming mode still does NOT auto-recover unclosed Svg(
+    const docClosed = parseLiveUi(standalone, false);
+    expect(docClosed.incompleteTail).toBe(true);
+    expect(docClosed.rootIds).toEqual([]);
   });
 });
