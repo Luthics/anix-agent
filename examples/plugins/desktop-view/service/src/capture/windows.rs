@@ -26,6 +26,10 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -339,6 +343,7 @@ struct MfH264Encoder {
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
     is_async: bool,
+    need_input_credits: usize,
     provides_samples: bool,
     out_buf_size: u32,
     width: u32,
@@ -546,6 +551,7 @@ impl MfH264Encoder {
             codec_api,
             event_gen,
             is_async,
+            need_input_credits: 0,
             provides_samples,
             out_buf_size,
             width,
@@ -594,23 +600,39 @@ impl MfH264Encoder {
                 .event_gen
                 .clone()
                 .ok_or_else(|| "missing async MFT event generator".to_owned())?;
-            // Wait for METransformNeedInput while draining any queued METransformHaveOutput.
-            for _ in 0..8 {
-                let ev = unsafe { eg.GetEvent(windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
+            // Wait until we hold an METransformNeedInput credit, draining any outputs along the way.
+            let mut input_sent = false;
+            if self.need_input_credits > 0 {
+                self.need_input_credits -= 1;
+                unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                    .map_err(|e| format!("ProcessInput(async-cached): {e}"))?;
+                input_sent = true;
+            } else {
+                for _ in 0..16 {
+                    let ev = unsafe {
+                        eg.GetEvent(
+                            windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
+                        )
+                    }
                     .map_err(|e| format!("GetEvent(in): {e}"))?;
-                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                if ev_type == METransformNeedInput.0 as u32 {
-                    unsafe { self.transform.ProcessInput(0, &sample, 0) }
-                        .map_err(|e| format!("ProcessInput(async): {e}"))?;
-                    break;
-                } else if ev_type == METransformHaveOutput.0 as u32 {
-                    if let Some(pkt) = self.pull_one_output()? {
-                        packets.push(pkt);
+                    let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                    if ev_type == METransformNeedInput.0 as u32 {
+                        unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                            .map_err(|e| format!("ProcessInput(async): {e}"))?;
+                        input_sent = true;
+                        break;
+                    } else if ev_type == METransformHaveOutput.0 as u32 {
+                        if let Some(pkt) = self.pull_one_output()? {
+                            packets.push(pkt);
+                        }
                     }
                 }
             }
-            // Pull immediate output frame(s) produced by low-latency encoder.
-            for _ in 0..4 {
+            if !input_sent {
+                return Err("async MFT never signaled METransformNeedInput".to_owned());
+            }
+            // Drain any immediately ready outputs while NEVER discarding METransformNeedInput credits!
+            for _ in 0..8 {
                 match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                     Ok(ev) => {
                         let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
@@ -619,22 +641,34 @@ impl MfH264Encoder {
                                 packets.push(pkt);
                             }
                         } else if ev_type == METransformNeedInput.0 as u32 {
-                            break;
+                            self.need_input_credits += 1;
                         }
                     }
-                    Err(_) => {
-                        if packets.is_empty() {
-                            // Blocking wait once for low-latency HW MFT to finish encoding this frame.
-                            if let Ok(ev) = unsafe {
-                                eg.GetEvent(windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
-                            } && unsafe { ev.GetType() }.unwrap_or(0)
-                                == METransformHaveOutput.0 as u32
-                                && let Some(pkt) = self.pull_one_output()?
-                            {
-                                packets.push(pkt);
+                    Err(_) => break,
+                }
+            }
+            // If encoder hasn't emitted yet, wait for either output OR a request for another input
+            // (so 1-2 frame warmup HW MFTs never deadlock waiting for output #0).
+            if packets.is_empty() {
+                for _ in 0..4 {
+                    match unsafe {
+                        eg.GetEvent(
+                            windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
+                        )
+                    } {
+                        Ok(ev) => {
+                            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                            if ev_type == METransformHaveOutput.0 as u32 {
+                                if let Some(pkt) = self.pull_one_output()? {
+                                    packets.push(pkt);
+                                }
+                                break;
+                            } else if ev_type == METransformNeedInput.0 as u32 {
+                                self.need_input_credits += 1;
+                                break;
                             }
                         }
-                        break;
+                        Err(_) => break,
                     }
                 }
             }
@@ -1107,11 +1141,237 @@ fn compute_crop_box(
     ))
 }
 
+/// Capture an immediate top-down BGRA snapshot via GDI BitBlt so a brand-new viewer gets real
+/// pixels in <10ms even when the Windows desktop is completely static (before DXGI observes its
+/// first DWM present).
+fn capture_gdi_bgra(bounds: TargetBounds) -> Result<(Vec<u8>, usize), String> {
+    let w = bounds.width.max(1);
+    let h = bounds.height.max(1);
+    let stride = (w as usize) * 4;
+    let total_bytes = stride * (h as usize);
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err("GetDC(NULL) failed".to_owned());
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC failed".to_owned());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(hbmp) = dib else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateDIBSection failed".to_owned());
+        };
+        if hbmp.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateDIBSection returned null bits".to_owned());
+        }
+
+        let old = SelectObject(mem_dc, hbmp.into());
+        let blit_res = BitBlt(
+            mem_dc,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            Some(screen_dc),
+            bounds.x,
+            bounds.y,
+            SRCCOPY,
+        );
+        let out = if blit_res.is_ok() {
+            let slice = std::slice::from_raw_parts(bits as *const u8, total_bytes);
+            Ok((slice.to_vec(), stride))
+        } else {
+            Err("BitBlt failed".to_owned())
+        };
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        out
+    }
+}
+
+struct WinEncodeState {
+    codec: CodecChoice,
+    h264_enc: Option<MfH264Encoder>,
+    nv12_buf: Vec<u8>,
+    last_nv12: Option<(Vec<u8>, u32, u32, TargetBounds)>,
+    emitted_any: bool,
+    start_ts: Instant,
+}
+
+impl WinEncodeState {
+    fn emit_cached_keyframe(&mut self, sink: &FrameSink) {
+        if self.codec != CodecChoice::H264 {
+            return;
+        }
+        let (Some(enc), Some((cached_nv12, cw, ch, cbounds))) =
+            (self.h264_enc.as_mut(), self.last_nv12.as_ref())
+        else {
+            return;
+        };
+        let enc_t0 = Instant::now();
+        let ts_us = self.start_ts.elapsed().as_micros() as u64;
+        if let Ok(pkts) = enc.encode_nv12(cached_nv12, ts_us, true) {
+            let enc_us = enc_t0.elapsed().as_micros() as u64;
+            for (au, is_key) in pkts {
+                let avc_codec = if is_key {
+                    parse_avc_codec_string(&au)
+                } else {
+                    None
+                };
+                sink.push_frame(EncodedFrame {
+                    codec: CodecChoice::H264,
+                    encoder: enc.encoder_name,
+                    avc_codec,
+                    is_keyframe: is_key,
+                    width: *cw as u16,
+                    height: *ch as u16,
+                    timestamp_us: ts_us,
+                    encode_us: enc_us,
+                    data: Bytes::from(au),
+                    target_bounds: *cbounds,
+                });
+            }
+        }
+    }
+
+    fn push_bgra(
+        &mut self,
+        src_slice: &[u8],
+        src_stride: usize,
+        cropped_bounds: TargetBounds,
+        config: &CaptureConfig,
+        want_key: bool,
+        sink: &FrameSink,
+    ) {
+        let enc_t0 = Instant::now();
+        let crop_w = cropped_bounds.width;
+        let crop_h = cropped_bounds.height;
+        let (out_w, out_h) = compute_even_dimensions(crop_w, crop_h, config.max_w);
+
+        if self.codec == CodecChoice::H264 {
+            let need_init = self
+                .h264_enc
+                .as_ref()
+                .is_none_or(|e| e.width != out_w || e.height != out_h);
+            if need_init {
+                match MfH264Encoder::try_create(out_w, out_h, config.fps, config.bitrate_kbps) {
+                    Ok(enc) => {
+                        self.h264_enc = Some(enc);
+                    }
+                    Err(_) => {
+                        self.codec = CodecChoice::Jpeg;
+                        self.h264_enc = None;
+                    }
+                }
+            }
+        }
+
+        if self.codec == CodecChoice::H264
+            && let Some(enc) = self.h264_enc.as_mut()
+        {
+            bgra_to_nv12_scaled(
+                src_slice,
+                src_stride,
+                crop_w,
+                crop_h,
+                out_w,
+                out_h,
+                &mut self.nv12_buf,
+            );
+            self.last_nv12 = Some((self.nv12_buf.clone(), out_w, out_h, cropped_bounds));
+
+            // Hardware MFTs can buffer 1-2 warmup frames on startup before emitting IDR #0; pump
+            // up to 4 frames on initial emit so the viewer gets a real keyframe immediately.
+            let max_attempts = if !self.emitted_any { 4 } else { 1 };
+            for attempt in 0..max_attempts {
+                let ts_us = self.start_ts.elapsed().as_micros() as u64 + (attempt as u64 * 16_666);
+                match enc.encode_nv12(&self.nv12_buf, ts_us, want_key || !self.emitted_any) {
+                    Ok(pkts) => {
+                        if !pkts.is_empty() {
+                            let enc_us = enc_t0.elapsed().as_micros() as u64;
+                            for (au, is_key) in pkts {
+                                self.emitted_any = true;
+                                let avc_codec = if is_key {
+                                    parse_avc_codec_string(&au)
+                                } else {
+                                    None
+                                };
+                                sink.push_frame(EncodedFrame {
+                                    codec: CodecChoice::H264,
+                                    encoder: enc.encoder_name,
+                                    avc_codec,
+                                    is_keyframe: is_key,
+                                    width: out_w as u16,
+                                    height: out_h as u16,
+                                    timestamp_us: ts_us,
+                                    encode_us: enc_us,
+                                    data: Bytes::from(au),
+                                    target_bounds: cropped_bounds,
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        self.codec = CodecChoice::Jpeg;
+                        self.h264_enc = None;
+                        break;
+                    }
+                }
+            }
+            if self.codec == CodecChoice::H264 {
+                return;
+            }
+        }
+
+        if let Ok(jpeg) = bgra_to_jpeg_scaled(src_slice, src_stride, crop_w, crop_h, out_w, out_h) {
+            let ts_us = self.start_ts.elapsed().as_micros() as u64;
+            self.emitted_any = true;
+            sink.push_frame(EncodedFrame {
+                codec: CodecChoice::Jpeg,
+                encoder: "dxgi_jpeg",
+                avc_codec: None,
+                is_keyframe: true,
+                width: out_w as u16,
+                height: out_h as u16,
+                timestamp_us: ts_us,
+                encode_us: enc_t0.elapsed().as_micros() as u64,
+                data: Bytes::from(jpeg),
+                target_bounds: cropped_bounds,
+            });
+        }
+    }
+}
+
 fn run_win_capture_loop(
     config: CaptureConfig,
     entry: WinDisplayEntry,
     mut target_bounds: TargetBounds,
-    mut codec: CodecChoice,
+    codec: CodecChoice,
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     sink: FrameSink,
@@ -1132,13 +1392,25 @@ fn run_win_capture_loop(
         }
     };
 
-    let mut h264_enc: Option<MfH264Encoder> = None;
-    let mut nv12_buf: Vec<u8> = Vec::new();
-    let mut last_nv12: Option<(Vec<u8>, u32, u32, TargetBounds)> = None;
-    let mut emitted_any = false;
-    let start_ts = Instant::now();
+    let mut enc_state = WinEncodeState {
+        codec,
+        h264_enc: None,
+        nv12_buf: Vec::new(),
+        last_nv12: None,
+        emitted_any: false,
+        start_ts: Instant::now(),
+    };
     let frame_period = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
     let acquire_timeout_ms = (frame_period.as_millis() as u32).clamp(8, 50);
+
+    // Emit an immediate real initial frame via GDI BitBlt so viewers never stall on a static
+    // Windows desktop before DXGI observes its first DWM present.
+    if let Ok((_, init_bounds)) = compute_crop_box(dupl.output_bounds, target_bounds)
+        && let Ok((bgra, stride)) = capture_gdi_bgra(init_bounds)
+    {
+        enc_state.push_bgra(&bgra, stride, init_bounds, &config, true, &sink);
+        force_keyframe.store(false, Ordering::Release);
+    }
 
     while !stop.load(Ordering::Acquire) {
         let loop_t0 = Instant::now();
@@ -1168,36 +1440,8 @@ fn run_win_capture_loop(
         match acq {
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 // Near-zero idle CPU/GPU: only re-encode cached frame if a keyframe was forced.
-                if force_keyframe.load(Ordering::Acquire)
-                    && codec == CodecChoice::H264
-                    && let (Some(enc), Some((cached_nv12, cw, ch, cbounds))) =
-                        (h264_enc.as_mut(), last_nv12.as_ref())
-                {
-                    force_keyframe.store(false, Ordering::Release);
-                    let enc_t0 = Instant::now();
-                    let ts_us = start_ts.elapsed().as_micros() as u64;
-                    if let Ok(pkts) = enc.encode_nv12(cached_nv12, ts_us, true) {
-                        let enc_us = enc_t0.elapsed().as_micros() as u64;
-                        for (au, is_key) in pkts {
-                            let avc_codec = if is_key {
-                                parse_avc_codec_string(&au)
-                            } else {
-                                None
-                            };
-                            sink.push_frame(EncodedFrame {
-                                codec: CodecChoice::H264,
-                                encoder: enc.encoder_name,
-                                avc_codec,
-                                is_keyframe: is_key,
-                                width: *cw as u16,
-                                height: *ch as u16,
-                                timestamp_us: ts_us,
-                                encode_us: enc_us,
-                                data: Bytes::from(au),
-                                target_bounds: *cbounds,
-                            });
-                        }
-                    }
+                if force_keyframe.swap(false, Ordering::AcqRel) {
+                    enc_state.emit_cached_keyframe(&sink);
                 }
                 continue;
             }
@@ -1225,8 +1469,15 @@ fn run_win_capture_loop(
         let _release = FrameReleaseGuard(dupl.dupl.clone());
         let want_key = force_keyframe.swap(false, Ordering::AcqRel);
 
-        // Skip redundant encode when desktop had zero dirty pixels and we already sent a frame.
-        if emitted_any
+        // Skip pointer-only / unpresented DXGI frames (LastPresentTime == 0 carries an
+        // uninitialized black desktop surface on initial acquire!).
+        if frame_info.LastPresentTime == 0 {
+            if want_key {
+                enc_state.emit_cached_keyframe(&sink);
+            }
+            continue;
+        }
+        if enc_state.emitted_any
             && !want_key
             && frame_info.AccumulatedFrames == 0
             && frame_info.TotalMetadataBufferSize == 0
@@ -1282,96 +1533,21 @@ fn run_win_capture_loop(
             continue;
         }
 
-        let enc_t0 = Instant::now();
-        let (out_w, out_h) = compute_even_dimensions(crop_w, crop_h, config.max_w);
         let src_stride = mapped.RowPitch as usize;
         let src_slice = unsafe {
             std::slice::from_raw_parts(mapped.pData as *const u8, src_stride * crop_h as usize)
         };
+        let frame_copy = src_slice.to_vec();
+        unsafe { dupl.context.Unmap(&staging_res, 0) };
 
-        if codec == CodecChoice::H264 {
-            let need_init = h264_enc
-                .as_ref()
-                .is_none_or(|e| e.width != out_w || e.height != out_h);
-            if need_init {
-                match MfH264Encoder::try_create(out_w, out_h, config.fps, config.bitrate_kbps) {
-                    Ok(enc) => {
-                        h264_enc = Some(enc);
-                    }
-                    Err(_) => {
-                        // Graceful automatic fallback to single-pass JPEG when no H.264 MFT works.
-                        codec = CodecChoice::Jpeg;
-                        h264_enc = None;
-                    }
-                }
-            }
-        }
-
-        let ts_us = start_ts.elapsed().as_micros() as u64;
-        if codec == CodecChoice::H264
-            && let Some(enc) = h264_enc.as_mut()
-        {
-            bgra_to_nv12_scaled(
-                src_slice,
-                src_stride,
-                crop_w,
-                crop_h,
-                out_w,
-                out_h,
-                &mut nv12_buf,
-            );
-            unsafe { dupl.context.Unmap(&staging_res, 0) };
-
-            last_nv12 = Some((nv12_buf.clone(), out_w, out_h, cropped_bounds));
-            match enc.encode_nv12(&nv12_buf, ts_us, want_key || !emitted_any) {
-                Ok(pkts) => {
-                    let enc_us = enc_t0.elapsed().as_micros() as u64;
-                    for (au, is_key) in pkts {
-                        emitted_any = true;
-                        let avc_codec = if is_key {
-                            parse_avc_codec_string(&au)
-                        } else {
-                            None
-                        };
-                        sink.push_frame(EncodedFrame {
-                            codec: CodecChoice::H264,
-                            encoder: enc.encoder_name,
-                            avc_codec,
-                            is_keyframe: is_key,
-                            width: out_w as u16,
-                            height: out_h as u16,
-                            timestamp_us: ts_us,
-                            encode_us: enc_us,
-                            data: Bytes::from(au),
-                            target_bounds: cropped_bounds,
-                        });
-                    }
-                }
-                Err(_) => {
-                    // Fallback to JPEG if encoder errors mid-stream.
-                    codec = CodecChoice::Jpeg;
-                    h264_enc = None;
-                }
-            }
-        } else {
-            let jpeg_res = bgra_to_jpeg_scaled(src_slice, src_stride, crop_w, crop_h, out_w, out_h);
-            unsafe { dupl.context.Unmap(&staging_res, 0) };
-            if let Ok(jpeg) = jpeg_res {
-                emitted_any = true;
-                sink.push_frame(EncodedFrame {
-                    codec: CodecChoice::Jpeg,
-                    encoder: "dxgi_jpeg",
-                    avc_codec: None,
-                    is_keyframe: true,
-                    width: out_w as u16,
-                    height: out_h as u16,
-                    timestamp_us: ts_us,
-                    encode_us: enc_t0.elapsed().as_micros() as u64,
-                    data: Bytes::from(jpeg),
-                    target_bounds: cropped_bounds,
-                });
-            }
-        }
+        enc_state.push_bgra(
+            &frame_copy,
+            src_stride,
+            cropped_bounds,
+            &config,
+            want_key,
+            &sink,
+        );
 
         let elapsed = loop_t0.elapsed();
         if elapsed < frame_period {
