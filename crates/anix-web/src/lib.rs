@@ -2587,6 +2587,7 @@ pub fn run_daemon(args: DaemonCliArgs) -> ExitCode {
                     crate::server::PeerMessageGuard::default(),
                 )),
                 plugin_services: Arc::new(crate::server::PluginServiceManager::new()),
+                cluster_events: Arc::new(crate::server::ClusterEventHub::new()),
             };
             {
                 let wakeup_state = internal_state.clone();

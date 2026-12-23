@@ -25,7 +25,7 @@ pub(super) struct PutPluginPermissionsBody {
     scopes: Vec<String>,
 }
 
-fn is_remote_hive_caller(headers: &HeaderMap) -> bool {
+pub(super) fn is_remote_hive_caller(headers: &HeaderMap) -> bool {
     headers
         .get("x-anix-verified-caller")
         .and_then(|v| v.to_str().ok())
@@ -175,6 +175,41 @@ pub(super) async fn api_list_plugins(
         .into_response(),
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+/// `POST /api/plugins/{id}/reload` — **LOCAL IPC ONLY** (`host.web.sock`).
+///
+/// Stops any running service subprocess for plugin `{id}` (or all services when `id == "_all"`)
+/// so upgrades can cleanly replace binaries (especially on Windows where running `.exe` files are
+/// locked) and broadcasts `plugins_changed` over `/api/cluster/events` so open WebUIs refresh their
+/// sidebar without a manual page reload.
+pub(super) async fn api_reload_plugin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if !state.local_ipc || is_remote_hive_caller(&headers) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "plugin reload is restricted to local IPC (host.web.sock)",
+        );
+    }
+    if id == "_all" {
+        state.plugin_services.stop_all();
+    } else {
+        state.plugin_services.stop_plugin(&id);
+    }
+    let rev = state.cluster_events.notify_plugins_changed();
+    Json(serde_json::json!({
+        "ok": true,
+        "plugin_id": id,
+        "plugins_rev": rev,
+    }))
+    .into_response()
 }
 
 /// `GET /api/plugins/{id}/permissions` — inspect declared permission scopes & currently granted

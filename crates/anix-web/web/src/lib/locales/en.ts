@@ -95,6 +95,8 @@ export const EN_MESSAGES = {
   'header.rename_tip': 'Click to rename session',
   'header.mark_unread_tip': 'Mark session as unread',
   'header.already_unread_tip': 'Session is marked unread',
+  'header.watch_notify_on_tip': 'Completion alert ON — click to turn off browser notification for this conversation',
+  'header.watch_notify_off_tip': 'Notify me in browser when this conversation finishes',
   'header.fork_session_tip': 'Fork into a new session',
   'header.connecting': 'Connecting…',
   'header.reconnecting': 'Reconnecting…',
@@ -327,13 +329,18 @@ export const EN_MESSAGES = {
   'settings.display_send_key': 'Send shortcut',
   'settings.display_send_key_mod_desc': '⌘/Ctrl+Enter sends message; Enter inserts a newline',
   'settings.display_send_key_enter_desc': 'Enter sends message; Shift+Enter inserts a newline',
-  'settings.display_desktop_notify': 'Background desktop notifications',
+  'settings.display_desktop_notify': 'Desktop completion notifications',
   'settings.display_desktop_notify_desc':
-    'Show OS notifications for approvals, questions, and completed replies while this tab is hidden',
+    'Show native OS notifications for approvals, questions, and completed replies across all Hive nodes when the tab is hidden or unfocused',
+  'settings.display_desktop_notify_sound': 'Notification sound',
+  'settings.display_desktop_notify_sound_desc':
+    'Play a soft chime alongside browser desktop notifications',
+  'settings.display_desktop_notify_test': 'Test',
+  'settings.display_desktop_notify_test_sent': 'Test notification sent',
   'settings.display_desktop_notify_blocked':
     'Browser blocked desktop notifications — enable them in site settings',
   'settings.display_desktop_notify_unsupported':
-    'This browser does not support desktop notifications',
+    'This browser does not support desktop notifications (requires localhost or HTTPS)',
 
   // External Language Pack Manager
   'locale.section_title': 'Language & External Packs',

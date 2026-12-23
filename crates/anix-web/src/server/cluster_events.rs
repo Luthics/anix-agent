@@ -1,0 +1,1070 @@
+//! Ref-counted Cluster Event Aggregator (`GET /api/cluster/events` SSE).
+//!
+//! Aggregates real-time workbench state across the local host and all online Hive workbench peers
+//! into a single persistent SSE stream to the browser:
+//! - `cluster_init`: initial snapshot (`local_node_id`, `sessions_by_node`, `notifications`,
+//!   `unread_notifications`, `plugins_rev`) delivered immediately on connect.
+//! - `node_sessions`: per-node `SessionListItem[]` updates pushed via lightweight
+//!   `/v1/workbench/ws?mode=events` streams (reusing direct APQT/1 + Blind-E2E Relay + ACL)
+//!   with automatic ETag-aware HTTP fallback for older peers that do not yet understand `mode=events`.
+//! - `node_offline`: emitted when an online remote gateway disappears from the Hive topology.
+//! - `notifications`: pushed immediately when `NotificationStore` (`cap://notify`) changes.
+//! - `plugins_changed`: pushed immediately when local plugins are installed, removed, or reloaded.
+//!
+//! Zero-idle-burn guarantee:
+//! - When zero browsers are subscribed (`subscribers == 0`), NO upstream remote event streams are
+//!   held open. Opening 1..N browser tabs shares a single ref-counted hub; closing the last tab
+//!   tears down all upstream watchers after a short grace window (`10s`) to absorb page reloads.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use futures_util::{SinkExt, StreamExt, stream};
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+use workbench_proto::SessionListItem;
+
+use super::*;
+
+const MAX_REMOTE_WATCHERS: usize = 32;
+const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(10);
+const LOCAL_SESSIONS_DEBOUNCE: Duration = Duration::from_millis(200);
+const REMOTE_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+const LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const LEGACY_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+pub struct ClusterEventHub {
+    broadcast_tx: broadcast::Sender<String>,
+    subscribers: AtomicUsize,
+    supervisor_running: AtomicBool,
+    wake_supervisor: Notify,
+    plugins_rev: AtomicU64,
+    idle_grace: Duration,
+    /// `node_id` -> `(canonical_sessions_json, sessions)`
+    cached_sessions: RwLock<HashMap<String, (String, Vec<SessionListItem>)>>,
+}
+
+impl Default for ClusterEventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClusterEventHub {
+    pub fn new() -> Self {
+        Self::with_idle_grace(DEFAULT_IDLE_GRACE)
+    }
+
+    pub fn with_idle_grace(idle_grace: Duration) -> Self {
+        let (broadcast_tx, _) = broadcast::channel(128);
+        Self {
+            broadcast_tx,
+            subscribers: AtomicUsize::new(0),
+            supervisor_running: AtomicBool::new(false),
+            wake_supervisor: Notify::new(),
+            plugins_rev: AtomicU64::new(0),
+            idle_grace,
+            cached_sessions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Number of active browser SSE clients attached to this hub.
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.load(Ordering::Acquire)
+    }
+
+    /// Whether the background supervisor is currently active.
+    pub fn is_supervisor_running(&self) -> bool {
+        self.supervisor_running.load(Ordering::Acquire)
+    }
+
+    pub fn plugins_rev(&self) -> u64 {
+        self.plugins_rev.load(Ordering::Acquire)
+    }
+
+    /// Bump the local plugin revision and broadcast `plugins_changed` to all connected WebUIs.
+    pub fn notify_plugins_changed(&self) -> u64 {
+        let rev = self.plugins_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.subscribers.load(Ordering::Acquire) > 0 {
+            let payload = serde_json::json!({
+                "type": "plugins_changed",
+                "rev": rev,
+            })
+            .to_string();
+            let _ = self.broadcast_tx.send(payload);
+        }
+        rev
+    }
+
+    /// Update cached session list for `node_id` and broadcast `node_sessions` if it changed.
+    fn update_node_sessions(&self, node_id: &str, sessions: Vec<SessionListItem>) {
+        let Ok(sessions_json) = serde_json::to_string(&sessions) else {
+            return;
+        };
+        let changed = {
+            let mut guard = self
+                .cached_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let same = guard
+                .get(node_id)
+                .is_some_and(|(prev_json, _)| prev_json == &sessions_json);
+            if same {
+                false
+            } else {
+                guard.insert(node_id.to_owned(), (sessions_json, sessions.clone()));
+                true
+            }
+        };
+        if changed && self.subscribers.load(Ordering::Acquire) > 0 {
+            let payload = serde_json::json!({
+                "type": "node_sessions",
+                "node_id": node_id,
+                "sessions": sessions,
+            })
+            .to_string();
+            let _ = self.broadcast_tx.send(payload);
+        }
+    }
+
+    /// Remove an offline remote node from the cache and emit `node_offline`.
+    fn remove_node_sessions(&self, node_id: &str) {
+        let removed = {
+            let mut guard = self
+                .cached_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(node_id).is_some()
+        };
+        if removed && self.subscribers.load(Ordering::Acquire) > 0 {
+            let payload = serde_json::json!({
+                "type": "node_offline",
+                "node_id": node_id,
+            })
+            .to_string();
+            let _ = self.broadcast_tx.send(payload);
+        }
+    }
+
+    fn broadcast_notifications(
+        &self,
+        notifications: Vec<anix_hive::notifications::NotificationRecord>,
+        unread_count: usize,
+    ) {
+        if self.subscribers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let payload = serde_json::json!({
+            "type": "notifications",
+            "notifications": notifications,
+            "unread_count": unread_count,
+        })
+        .to_string();
+        let _ = self.broadcast_tx.send(payload);
+    }
+
+    fn clear_remote_cache(&self, local_node_id: &str) {
+        let mut guard = self
+            .cached_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|k, _| k == local_node_id);
+    }
+
+    fn local_node_id(state: &AppState) -> String {
+        state
+            .hive
+            .as_ref()
+            .map(|h| h.mesh_shared.node_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_owned())
+    }
+
+    /// Build a complete `cluster_init` JSON snapshot (hydrating fresh local sessions & notifications).
+    fn build_init_payload(&self, state: &AppState) -> String {
+        let local_id = Self::local_node_id(state);
+        let local_sessions = state.engine.list_sessions_filtered(false);
+        if let Ok(local_json) = serde_json::to_string(&local_sessions) {
+            let mut guard = self
+                .cached_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(local_id.clone(), (local_json, local_sessions));
+        }
+
+        let sessions_by_node: HashMap<String, Vec<SessionListItem>> = {
+            let guard = self
+                .cached_sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(k, (_, v))| (k.clone(), v.clone()))
+                .collect()
+        };
+
+        let (notifications, unread_notifications) = if let Some(ref hive) = state.hive {
+            let store = hive.mesh_shared.notifications();
+            let list = store.list(false);
+            let unread = list.iter().filter(|r| !r.read).count();
+            (list, unread)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        serde_json::json!({
+            "type": "cluster_init",
+            "local_node_id": local_id,
+            "sessions_by_node": sessions_by_node,
+            "notifications": notifications,
+            "unread_notifications": unread_notifications,
+            "plugins_rev": self.plugins_rev(),
+        })
+        .to_string()
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+        state: &AppState,
+    ) -> (broadcast::Receiver<String>, ClusterSseGuard) {
+        let rx = self.broadcast_tx.subscribe();
+        self.subscribers.fetch_add(1, Ordering::AcqRel);
+        self.ensure_supervisor_running(state.clone());
+        self.wake_supervisor.notify_one();
+        let guard = ClusterSseGuard {
+            hub: Arc::clone(self),
+        };
+        (rx, guard)
+    }
+
+    fn ensure_supervisor_running(self: &Arc<Self>, state: AppState) {
+        if self
+            .supervisor_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            run_cluster_event_supervisor(hub, state).await;
+        });
+    }
+}
+
+struct ClusterSseGuard {
+    hub: Arc<ClusterEventHub>,
+}
+
+impl Drop for ClusterSseGuard {
+    fn drop(&mut self) {
+        let prev = self.hub.subscribers.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.hub.wake_supervisor.notify_one();
+        }
+    }
+}
+
+fn is_remote_workbench_peer(peer: &anix_hive::TopologyPeerView, local_node_id: &str) -> bool {
+    if !peer.enabled || peer.is_relay || peer.id == local_node_id {
+        return false;
+    }
+    if peer.scheme == "maildir" {
+        return false;
+    }
+    let has_desktop_cap = peer
+        .capabilities
+        .iter()
+        .any(|c| c == "spawn.agent" || c.starts_with("spawn.") || c.starts_with("exec."));
+    if has_desktop_cap {
+        return true;
+    }
+    let os = peer
+        .labels
+        .get("os")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        os.as_str(),
+        "espidf" | "freertos" | "zephyr" | "embassy" | "wasm" | "mcu" | "iot" | "rtos"
+    ) {
+        return false;
+    }
+    let runtime = peer
+        .labels
+        .get("runtime")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if runtime.contains("esp32")
+        || runtime.contains("iot")
+        || runtime.contains("mcu")
+        || runtime.contains("light")
+    {
+        return false;
+    }
+    let kind = peer
+        .labels
+        .get("node_kind")
+        .or_else(|| peer.labels.get("kind"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(kind.as_str(), "iot" | "light" | "edge" | "device") {
+        return false;
+    }
+    if peer
+        .capabilities
+        .iter()
+        .any(|c| c == &format!("describe.{}", peer.id) || c == &format!("tool.{}", peer.id))
+    {
+        return false;
+    }
+    true
+}
+
+fn discover_online_remote_workbench_peers(hive: &HiveWebState) -> Vec<String> {
+    let topo = hive.mesh_shared.topology_snapshot();
+    let local_id = &topo.node_id;
+    let mut ids: Vec<String> = topo
+        .peers
+        .iter()
+        .filter(|p| is_remote_workbench_peer(p, local_id))
+        .map(|p| p.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(MAX_REMOTE_WATCHERS);
+    ids
+}
+
+async fn run_cluster_event_supervisor(hub: Arc<ClusterEventHub>, state: AppState) {
+    loop {
+        let local_id = ClusterEventHub::local_node_id(&state);
+
+        // 1. Local engine session watcher (real-time, 200ms debounced).
+        let local_engine_task = {
+            let hub_c = Arc::clone(&hub);
+            let engine_c = state.engine.clone();
+            let local_id_c = local_id.clone();
+            tokio::spawn(async move {
+                run_local_sessions_watcher(hub_c, engine_c, local_id_c).await;
+            })
+        };
+
+        // 2. Local Hive NotificationStore watcher (instant push on push/ack/delete).
+        let notify_task: Option<JoinHandle<()>> = state.hive.as_ref().map(|hive| {
+            let hub_c = Arc::clone(&hub);
+            let store = hive.mesh_shared.notifications();
+            tokio::spawn(async move {
+                let mut rx = store.subscribe_changes();
+                while rx.changed().await.is_ok() {
+                    let store_c = Arc::clone(&store);
+                    if let Ok((list, unread)) = tokio::task::spawn_blocking(move || {
+                        let list = store_c.list(false);
+                        let unread = list.iter().filter(|r| !r.read).count();
+                        (list, unread)
+                    })
+                    .await
+                    {
+                        hub_c.broadcast_notifications(list, unread);
+                    }
+                }
+            })
+        });
+
+        // 3. Remote Hive workbench peer watchers (reconciled live via mesh topology).
+        let mut remote_tasks: HashMap<String, (Arc<AtomicBool>, JoinHandle<()>)> = HashMap::new();
+        let mut mesh_rx = state.hive.as_ref().map(|h| h.mesh_shared.sse_tx.subscribe());
+        let mut reconcile_tick = tokio::time::interval(REMOTE_RECONCILE_INTERVAL);
+        reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let reconcile_remote_peers =
+            |remote_tasks: &mut HashMap<String, (Arc<AtomicBool>, JoinHandle<()>)>| {
+                let Some(ref hive) = state.hive else {
+                    return;
+                };
+                let wanted: HashSet<String> = discover_online_remote_workbench_peers(hive)
+                    .into_iter()
+                    .collect();
+
+                // Stop watchers for peers that went offline or disappeared.
+                let stale: Vec<String> = remote_tasks
+                    .keys()
+                    .filter(|id| !wanted.contains(*id))
+                    .cloned()
+                    .collect();
+                for id in stale {
+                    if let Some((stop_flag, handle)) = remote_tasks.remove(&id) {
+                        stop_flag.store(true, Ordering::Release);
+                        handle.abort();
+                    }
+                    hub.remove_node_sessions(&id);
+                }
+
+                // Spawn watchers for newly online peers.
+                for peer_id in wanted {
+                    if remote_tasks.contains_key(&peer_id) {
+                        continue;
+                    }
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    let hub_c = Arc::clone(&hub);
+                    let hive_c = hive.clone();
+                    let peer_c = peer_id.clone();
+                    let stop_c = Arc::clone(&stop_flag);
+                    let handle = tokio::spawn(async move {
+                        run_remote_peer_session_watcher(hub_c, hive_c, peer_c, stop_c).await;
+                    });
+                    remote_tasks.insert(peer_id, (stop_flag, handle));
+                }
+            };
+
+        reconcile_remote_peers(&mut remote_tasks);
+
+        // Stay active while at least one browser subscriber is connected.
+        let mut idle_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if hub.subscribers.load(Ordering::Acquire) == 0 {
+                let deadline =
+                    *idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + hub.idle_grace);
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => {
+                        if hub.subscribers.load(Ordering::Acquire) > 0 {
+                            idle_deadline = None;
+                        }
+                    }
+                    _ = &mut sleep => {
+                        if hub.subscribers.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        idle_deadline = None;
+                    }
+                }
+                continue;
+            }
+            idle_deadline = None;
+
+            if let Some(ref mut mrx) = mesh_rx {
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => {}
+                    _ = reconcile_tick.tick() => {
+                        reconcile_remote_peers(&mut remote_tasks);
+                    }
+                    mesh_res = mrx.recv() => {
+                        match mesh_res {
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                while mrx.try_recv().is_ok() {}
+                                reconcile_remote_peers(&mut remote_tasks);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                mesh_rx = None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = hub.wake_supervisor.notified() => {}
+                    _ = reconcile_tick.tick() => {}
+                }
+            }
+        }
+
+        // Teardown all upstream watchers -> true zero idle burn!
+        local_engine_task.abort();
+        if let Some(h) = notify_task {
+            h.abort();
+        }
+        for (_, (stop_flag, handle)) in remote_tasks.drain() {
+            stop_flag.store(true, Ordering::Release);
+            handle.abort();
+        }
+        hub.clear_remote_cache(&local_id);
+
+        hub.supervisor_running.store(false, Ordering::Release);
+        // Race guard: if a new browser connected right as we exited, re-acquire and continue.
+        if hub.subscribers.load(Ordering::Acquire) > 0
+            && hub
+                .supervisor_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+}
+
+async fn run_local_sessions_watcher(
+    hub: Arc<ClusterEventHub>,
+    engine: WorkbenchEngine,
+    local_node_id: String,
+) {
+    let mut rx = engine.subscribe_events();
+    // Hydrate initial local session snapshot.
+    let eng_init = engine.clone();
+    if let Ok(list) = tokio::task::spawn_blocking(move || eng_init.list_sessions_filtered(false)).await
+    {
+        hub.update_node_sessions(&local_node_id, list);
+    }
+
+    loop {
+        let dirty = match rx.recv().await {
+            Ok((_, ev)) => matches!(
+                ev,
+                ServerEvent::SessionsChanged
+                    | ServerEvent::WorkersUpdated { .. }
+                    | ServerEvent::ApprovalRequested { .. }
+                    | ServerEvent::ApprovalResolved { .. }
+                    | ServerEvent::ElicitationRequested { .. }
+                    | ServerEvent::ElicitationResolved { .. }
+            ),
+            Err(broadcast::error::RecvError::Lagged(_)) => true,
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if !dirty {
+            continue;
+        }
+        tokio::time::sleep(LOCAL_SESSIONS_DEBOUNCE).await;
+        while rx.try_recv().is_ok() {}
+
+        let eng_c = engine.clone();
+        if let Ok(list) = tokio::task::spawn_blocking(move || eng_c.list_sessions_filtered(false)).await
+        {
+            hub.update_node_sessions(&local_node_id, list);
+        }
+    }
+}
+
+enum RemoteWsOutcome {
+    /// Peer ran an older binary that ignored `?mode=events` and sent a full `snapshot`.
+    LegacyPeer,
+    /// Peer explicitly rejected us with HTTP 401/403 (ACL denied).
+    AuthDenied,
+    /// Transient transport/network disconnect.
+    Disconnected,
+}
+
+fn parse_events_ws_text(text: &str) -> Result<Option<Vec<SessionListItem>>, RemoteWsOutcome> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Ok(None);
+    };
+    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "sessions_snapshot" => {
+            if let Some(arr) = val.get("sessions")
+                && let Ok(list) = serde_json::from_value::<Vec<SessionListItem>>(arr.clone())
+            {
+                return Ok(Some(list));
+            }
+            Ok(None)
+        }
+        // Older daemon ignored `?mode=events` and immediately sent a full session snapshot.
+        "snapshot" => Err(RemoteWsOutcome::LegacyPeer),
+        _ => Ok(None),
+    }
+}
+
+async fn pump_remote_events_ws<S>(
+    hub: &ClusterEventHub,
+    peer_id: &str,
+    stop: &AtomicBool,
+    mut upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+) -> RemoteWsOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+    while !stop.load(Ordering::Relaxed) {
+        match tokio::time::timeout(Duration::from_secs(60), upstream_ws.next()).await {
+            Ok(Some(Ok(TungMsg::Text(txt)))) => match parse_events_ws_text(txt.as_str()) {
+                Ok(Some(list)) => hub.update_node_sessions(peer_id, list),
+                Ok(None) => {}
+                Err(outcome) => {
+                    let _ = upstream_ws.send(TungMsg::Close(None)).await;
+                    return outcome;
+                }
+            },
+            Ok(Some(Ok(TungMsg::Ping(p)))) => {
+                if upstream_ws.send(TungMsg::Pong(p)).await.is_err() {
+                    return RemoteWsOutcome::Disconnected;
+                }
+            }
+            Ok(Some(Ok(TungMsg::Pong(_)))) => {}
+            Ok(Some(Ok(TungMsg::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                return RemoteWsOutcome::Disconnected;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => {
+                // Idle check: send a ping to detect half-open TCP links promptly.
+                if upstream_ws.send(TungMsg::Ping(Bytes::new())).await.is_err() {
+                    return RemoteWsOutcome::Disconnected;
+                }
+            }
+        }
+    }
+    let _ = upstream_ws.send(TungMsg::Close(None)).await;
+    RemoteWsOutcome::Disconnected
+}
+
+async fn connect_and_watch_remote_events_ws(
+    hub: &ClusterEventHub,
+    hive: &HiveWebState,
+    peer_id: &str,
+    stop: &AtomicBool,
+) -> RemoteWsOutcome {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let shared = Arc::clone(&hive.mesh_shared);
+    let target = peer_id.to_owned();
+    let direct_addr = tokio::task::spawn_blocking(move || {
+        anix_hive::resolve_node_http_addr(&shared, &target)
+    })
+    .await
+    .ok()
+    .flatten();
+    let relay_fallback = hive
+        .mesh_shared
+        .relay_client()
+        .filter(|r| r.has_peer(peer_id));
+    let hive_token = hive.mesh_shared.token();
+    let pq_cfg = hive.mesh_shared.pq_config();
+
+    if let Some(addr) = direct_addr {
+        let ws_url = format!("ws://{addr}/v1/workbench/ws?mode=events");
+        if let Ok(mut req) = ws_url.into_client_request() {
+            req.headers_mut().insert(
+                HeaderName::from_static("x-anix-ingress"),
+                HeaderValue::from_static("human"),
+            );
+            if pq_cfg.is_none()
+                && let Some(ref tok) = hive_token
+            {
+                if let Ok(hv) = HeaderValue::from_str(tok) {
+                    req.headers_mut()
+                        .insert(HeaderName::from_static("x-hive-token"), hv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    req.headers_mut().insert(header::AUTHORIZATION, hv);
+                }
+            }
+            let connect_timeout = if relay_fallback.is_some() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(6)
+            };
+            if let Some(ref cfg) = pq_cfg {
+                if let Ok(Ok(tcp)) =
+                    tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
+                        .await
+                {
+                    let _ = tcp.set_nodelay(true);
+                    if let Ok(Ok(pq_stream)) =
+                        tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, cfg))
+                            .await
+                    {
+                        match tokio_tungstenite::client_async(req, pq_stream).await {
+                            Ok((ws, _)) => {
+                                return pump_remote_events_ws(hub, peer_id, stop, ws).await;
+                            }
+                            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                                if matches!(
+                                    resp.status(),
+                                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                                ) =>
+                            {
+                                return RemoteWsOutcome::AuthDenied;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            } else {
+                match tokio_tungstenite::connect_async(req).await {
+                    Ok((ws, _)) => {
+                        return pump_remote_events_ws(hub, peer_id, stop, ws).await;
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                        if matches!(
+                            resp.status(),
+                            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                        ) =>
+                    {
+                        return RemoteWsOutcome::AuthDenied;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(relay) = relay_fallback {
+        match relay
+            .open_ws_tunnel(peer_id, "mode=events".to_owned(), Duration::from_secs(12))
+            .await
+        {
+            Ok(mut tunnel) => {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(text) = tunnel.recv_text().await else {
+                        break;
+                    };
+                    match parse_events_ws_text(&text) {
+                        Ok(Some(list)) => hub.update_node_sessions(peer_id, list),
+                        Ok(None) => {}
+                        Err(outcome) => {
+                            tunnel.close();
+                            return outcome;
+                        }
+                    }
+                }
+                tunnel.close();
+            }
+            Err(err) if err.to_ascii_lowercase().contains("acl denied") => {
+                return RemoteWsOutcome::AuthDenied;
+            }
+            Err(_) => {}
+        }
+    }
+
+    RemoteWsOutcome::Disconnected
+}
+
+async fn fetch_remote_sessions_legacy_http(
+    hive: &HiveWebState,
+    peer_id: &str,
+    etag: &mut Option<String>,
+) -> Result<Option<Vec<SessionListItem>>, StatusCode> {
+    let shared = Arc::clone(&hive.mesh_shared);
+    let target = peer_id.to_owned();
+    let direct_addr = tokio::task::spawn_blocking(move || {
+        anix_hive::resolve_node_http_addr(&shared, &target)
+    })
+    .await
+    .ok()
+    .flatten();
+    let relay_fallback = hive
+        .mesh_shared
+        .relay_client()
+        .filter(|r| r.has_peer(peer_id));
+    let hive_token = hive.mesh_shared.token();
+    let pq_cfg = hive.mesh_shared.pq_config();
+
+    if let Some(ref addr) = direct_addr {
+        let connect_timeout = if relay_fallback.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(6)
+        };
+        if let Ok(mut sender) =
+            connect_direct_http_sender(peer_id, addr, connect_timeout, pq_cfg.clone()).await
+        {
+            let mut src_hdrs = HeaderMap::new();
+            if let Some(ref tag) = *etag
+                && let Ok(hv) = HeaderValue::from_str(tag)
+            {
+                src_hdrs.insert(header::IF_NONE_MATCH, hv);
+            }
+            let uri: Uri = "/v1/workbench/api/sessions"
+                .parse()
+                .expect("static valid URI");
+            if let Some(req) = build_proxy_upstream_request(
+                &hyper::Method::GET,
+                &uri,
+                &src_hdrs,
+                addr,
+                hive_token.as_deref(),
+                true,
+                Body::empty(),
+            ) && let Ok(resp) = sender.send_request(req).await
+            {
+                let status = resp.status();
+                if status == StatusCode::NOT_MODIFIED {
+                    return Ok(None);
+                }
+                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                    return Err(status);
+                }
+                if status.is_success() {
+                    if let Some(new_etag) = resp
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        *etag = Some(new_etag.to_owned());
+                    }
+                    if let Ok(collected) = axum::body::to_bytes(Body::new(resp.into_body()), 8 * 1024 * 1024).await
+                        && let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&collected)
+                    {
+                        return Ok(Some(list));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(relay) = relay_fallback {
+        let mut hdrs = vec![("x-anix-ingress".to_owned(), "human".to_owned())];
+        if let Some(ref tag) = *etag {
+            hdrs.push(("if-none-match".to_owned(), tag.clone()));
+        }
+        if let Ok(resp) = relay
+            .tunnel_http(
+                peer_id,
+                "GET".to_owned(),
+                "/api/sessions".to_owned(),
+                hdrs,
+                Vec::new(),
+                Duration::from_secs(12),
+            )
+            .await
+        {
+            let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(None);
+            }
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(status);
+            }
+            if status.is_success() {
+                for (k, v) in resp.headers {
+                    if k.eq_ignore_ascii_case("etag") {
+                        *etag = Some(v);
+                        break;
+                    }
+                }
+                if let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&resp.body) {
+                    return Ok(Some(list));
+                }
+            }
+        }
+    }
+
+    Err(StatusCode::BAD_GATEWAY)
+}
+
+async fn run_remote_peer_session_watcher(
+    hub: Arc<ClusterEventHub>,
+    hive: HiveWebState,
+    peer_id: String,
+    stop: Arc<AtomicBool>,
+) {
+    let mut backoff_secs = 2u64;
+    let mut legacy_until: Option<Instant> = None;
+    let mut legacy_etag: Option<String> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(until) = legacy_until {
+            if Instant::now() < until {
+                match fetch_remote_sessions_legacy_http(&hive, &peer_id, &mut legacy_etag).await {
+                    Ok(Some(list)) => {
+                        hub.update_node_sessions(&peer_id, list);
+                    }
+                    Ok(None) => {}
+                    Err(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(LEGACY_POLL_INTERVAL).await;
+                continue;
+            }
+            legacy_until = None;
+        }
+
+        let started = Instant::now();
+        match connect_and_watch_remote_events_ws(&hub, &hive, &peer_id, &stop).await {
+            RemoteWsOutcome::LegacyPeer => {
+                legacy_until = Some(Instant::now() + LEGACY_REPROBE_INTERVAL);
+                legacy_etag = None;
+                continue;
+            }
+            RemoteWsOutcome::AuthDenied => {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            RemoteWsOutcome::Disconnected => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(15) {
+                    backoff_secs = 2;
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(15);
+            }
+        }
+    }
+}
+
+/// `GET /api/cluster/events` — unified, ref-counted SSE stream of real-time cluster sessions,
+/// Hive notifications, and local plugin lifecycle events.
+pub(super) async fn api_cluster_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if is_remote_hive_caller(&headers) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "cluster event stream is restricted to the local workbench UI",
+        );
+    }
+
+    let hub = Arc::clone(&state.cluster_events);
+    let (rx, guard) = hub.subscribe(&state);
+
+    let init_state = state.clone();
+    let init_hub = Arc::clone(&hub);
+    let initial_json = tokio::task::spawn_blocking(move || init_hub.build_init_payload(&init_state))
+        .await
+        .unwrap_or_else(|_| r#"{"type":"cluster_init","sessions_by_node":{},"notifications":[],"unread_notifications":0,"plugins_rev":0}"#.to_owned());
+
+    struct StreamState {
+        initial: Option<String>,
+        rx: broadcast::Receiver<String>,
+        hub: Arc<ClusterEventHub>,
+        app_state: AppState,
+        _guard: ClusterSseGuard,
+    }
+
+    let s = StreamState {
+        initial: Some(initial_json),
+        rx,
+        hub,
+        app_state: state,
+        _guard: guard,
+    };
+
+    let sse_stream = stream::unfold(s, |mut st| async move {
+        if let Some(first) = st.initial.take() {
+            return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(first)), st));
+        }
+        loop {
+            match st.rx.recv().await {
+                Ok(data) => {
+                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(data)), st));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Re-hydrate cleanly with a fresh `cluster_init` snapshot after lag.
+                    let hub_c = Arc::clone(&st.hub);
+                    let state_c = st.app_state.clone();
+                    if let Ok(fresh) =
+                        tokio::task::spawn_blocking(move || hub_c.build_init_payload(&state_c))
+                            .await
+                    {
+                        return Some((
+                            Ok::<SseEvent, Infallible>(SseEvent::default().data(fresh)),
+                            st,
+                        ));
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Sse::new(sse_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_peer(
+        id: &str,
+        scheme: &str,
+        caps: &[&str],
+        labels: &[(&str, &str)],
+        is_relay: bool,
+        enabled: bool,
+    ) -> anix_hive::TopologyPeerView {
+        anix_hive::TopologyPeerView {
+            id: id.to_owned(),
+            endpoint: format!("{scheme}://127.0.0.1:19001"),
+            scheme: scheme.to_owned(),
+            capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+            taints: Vec::new(),
+            is_relay,
+            dynamic: false,
+            enabled,
+            cost_tier: 1,
+            max_concurrency: 4,
+            inflight: 0,
+            ewma_latency_ms: 10.0,
+            successes: 1,
+            failures: 0,
+            pheromones: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn remote_workbench_peer_filter_handles_direct_relay_maildir_and_iot() {
+        let local_id = "mac-local";
+        assert!(is_remote_workbench_peer(
+            &sample_peer("win-1", "http", &["spawn.agent", "exec.win-1"], &[], false, true),
+            local_id
+        ));
+        assert!(is_remote_workbench_peer(
+            &sample_peer("nat-peer", "relay", &["spawn.agent"], &[], false, true),
+            local_id
+        ));
+        // Local self, maildir workers, pure relays, disabled peers, and IoT/light nodes are excluded.
+        assert!(!is_remote_workbench_peer(
+            &sample_peer(local_id, "http", &["spawn.agent"], &[], false, true),
+            local_id
+        ));
+        assert!(!is_remote_workbench_peer(
+            &sample_peer("worker-1", "maildir", &["spawn.agent"], &[], false, true),
+            local_id
+        ));
+        assert!(!is_remote_workbench_peer(
+            &sample_peer("relay-hub", "https", &[], &[], true, true),
+            local_id
+        ));
+        assert!(!is_remote_workbench_peer(
+            &sample_peer("offline-1", "http", &["spawn.agent"], &[], false, false),
+            local_id
+        ));
+        assert!(!is_remote_workbench_peer(
+            &sample_peer(
+                "esp32-lamp",
+                "http",
+                &["describe.esp32-lamp", "tool.esp32-lamp"],
+                &[("os", "espidf")],
+                false,
+                true
+            ),
+            local_id
+        ));
+    }
+
+    #[test]
+    fn events_ws_parser_distinguishes_sessions_snapshot_and_legacy_snapshot() {
+        let ok = parse_events_ws_text(r#"{"type":"sessions_snapshot","gen":3,"sessions":[]}"#);
+        assert!(matches!(ok, Ok(Some(ref v)) if v.is_empty()));
+
+        let legacy = parse_events_ws_text(r#"{"type":"snapshot","snapshot":{"session_id":"s-1"}}"#);
+        assert!(matches!(legacy, Err(RemoteWsOutcome::LegacyPeer)));
+
+        let ignored = parse_events_ws_text(r#"{"type":"host_changed"}"#);
+        assert!(matches!(ignored, Ok(None)));
+    }
+}

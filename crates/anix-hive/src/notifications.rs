@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hive_auth::{VerifiedCaller, sha256};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const MAX_NOTIFICATIONS: usize = 200;
@@ -158,6 +159,7 @@ struct Inner {
 pub struct NotificationStore {
     path: Option<PathBuf>,
     inner: RwLock<Inner>,
+    rev_tx: watch::Sender<u64>,
 }
 
 impl NotificationStore {
@@ -173,10 +175,21 @@ impl NotificationStore {
                 records = disk.notifications;
             }
         }
+        let (rev_tx, _rev_rx) = watch::channel(0u64);
         Self {
             path,
             inner: RwLock::new(Inner { records, digest }),
+            rev_tx,
         }
+    }
+
+    /// Subscribe to live mutation revisions (`push` / `ack` / `delete`) of this inbox.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    fn bump_rev(&self) {
+        self.rev_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -224,6 +237,7 @@ impl NotificationStore {
             }
             self.persist_locked(&mut guard);
         }
+        self.bump_rev();
         record
     }
 
@@ -259,6 +273,8 @@ impl NotificationStore {
         }
         if count > 0 {
             self.persist_locked(&mut guard);
+            drop(guard);
+            self.bump_rev();
         }
         count
     }
@@ -278,6 +294,8 @@ impl NotificationStore {
         let removed = before.saturating_sub(guard.records.len());
         if removed > 0 {
             self.persist_locked(&mut guard);
+            drop(guard);
+            self.bump_rev();
         }
         removed
     }

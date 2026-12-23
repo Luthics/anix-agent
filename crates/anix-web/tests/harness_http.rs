@@ -116,6 +116,7 @@ impl IsolatedHarness {
             delivered_wakeup_keys: Arc::new(StdMutex::new(HashMap::new())),
             peer_guard: Arc::new(StdMutex::new(anix_web::server::PeerMessageGuard::default())),
             plugin_services: Arc::new(anix_web::server::PluginServiceManager::new()),
+            cluster_events: Arc::new(anix_web::server::ClusterEventHub::new()),
         }
     }
 }
@@ -219,6 +220,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/hive/status", Method::GET, true),
     ("/api/hive/mesh", Method::GET, true),
     ("/api/hive/stream", Method::GET, true),
+    ("/api/cluster/events", Method::GET, true),
     ("/api/hive/invite", Method::GET, true),
     ("/api/hive/certs", Method::GET, true),
     ("/api/hive/revoke", Method::POST, false),
@@ -276,6 +278,7 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/store/peer/records/{ns}", Method::GET, true),
     ("/api/store/peer/merge", Method::POST, false),
     ("/api/plugins", Method::GET, true),
+    ("/api/plugins/{id}/reload", Method::POST, true),
     ("/api/plugins/{id}/permissions", Method::GET, true),
     ("/api/plugins/{id}/permissions", Method::PUT, false),
     ("/api/plugins/{id}/service", Method::GET, true),
@@ -2306,4 +2309,155 @@ srv.serve_forever()
     local_task.abort();
 
     state.plugin_services.stop_plugin("scope-probe");
+}
+
+#[tokio::test]
+async fn cluster_events_sse_and_events_ws_push_live_sessions_and_plugin_reloads() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+    let harness = IsolatedHarness::new();
+    let mut state = harness.state(false, true);
+    state.cluster_events = Arc::new(anix_web::server::ClusterEventHub::with_idle_grace(
+        Duration::from_millis(120),
+    ));
+    let hub = Arc::clone(&state.cluster_events);
+    let app = build_router(state.clone());
+
+    // 1. Remote Hive callers are rejected from `/api/cluster/events` and `/api/plugins/{id}/reload`.
+    let remote_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/cluster/events")
+                .header("x-anix-verified-caller", "peer-remote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_sse.status(), StatusCode::FORBIDDEN);
+
+    let remote_reload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/board/reload")
+                .header("x-anix-verified-caller", "peer-remote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_reload.status(), StatusCode::FORBIDDEN);
+
+    // 2. Non-local-IPC listener rejects `/api/plugins/{id}/reload` even when authenticated.
+    let non_ipc_app = build_router(harness.state(false, false));
+    let non_ipc_reload = non_ipc_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/board/reload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_ipc_reload.status(), StatusCode::FORBIDDEN);
+
+    // 3. Spin up real loopback server to test `/ws?mode=events` and `/api/cluster/events` SSE live.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_app = app.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, srv_app).await;
+    });
+
+    // 3a. `/ws?mode=events` immediately returns `sessions_snapshot` (never heavy `snapshot`).
+    let (mut events_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?mode=events"))
+            .await
+            .expect("connect /ws?mode=events");
+    let first_ws = tokio::time::timeout(Duration::from_secs(3), events_ws.next())
+        .await
+        .expect("initial events_ws frame")
+        .unwrap()
+        .unwrap();
+    let TungMsg::Text(first_txt) = first_ws else {
+        panic!("expected text frame on /ws?mode=events, got {first_ws:?}");
+    };
+    let first_val: serde_json::Value = serde_json::from_str(&first_txt).unwrap();
+    assert_eq!(first_val["type"], "sessions_snapshot");
+    assert!(first_val["sessions"].is_array());
+
+    // 3b. Open `/api/cluster/events` SSE stream and verify `cluster_init` + live `plugins_changed`.
+    assert_eq!(hub.subscriber_count(), 0);
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/cluster/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(hub.subscriber_count(), 1);
+
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+    let init_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .expect("cluster_init SSE chunk")
+        .unwrap()
+        .unwrap();
+    let init_str = String::from_utf8_lossy(&init_chunk);
+    assert!(
+        init_str.contains("\"type\":\"cluster_init\""),
+        "expected cluster_init frame, got: {init_str}"
+    );
+
+    // Trigger local IPC plugin reload -> SSE receives `plugins_changed` with rev=1!
+    let reload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/plugins/board/reload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_resp.status(), StatusCode::OK);
+
+    let mut got_plugin_ev = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(500), sse_stream.next()).await
+        {
+            let s = String::from_utf8_lossy(&chunk);
+            if s.contains("\"type\":\"plugins_changed\"") && s.contains("\"rev\":1") {
+                got_plugin_ev = true;
+                break;
+            }
+        }
+    }
+    assert!(got_plugin_ev, "expected plugins_changed SSE event on reload");
+
+    // 4. Dropping the SSE stream drops subscriber_count to 0 and tears down the supervisor (zero idle burn).
+    drop(sse_stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hub.subscriber_count(), 0);
+    assert!(!hub.is_supervisor_running());
+
+    let _ = events_ws.close(None).await;
+    srv_task.abort();
 }

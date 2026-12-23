@@ -104,6 +104,8 @@ impl Action {
             || clean.starts_with("api/auth/sessions")
             || clean == "api/workflows/triggers"
             || clean.starts_with("api/workflows/triggers/")
+            || clean == "api/cluster"
+            || clean.starts_with("api/cluster/")
         {
             return Self::InternalAdmin;
         }
@@ -113,6 +115,9 @@ impl Action {
                 && !plugin_id.is_empty()
             {
                 if sub == "permissions" && !method.eq_ignore_ascii_case("GET") {
+                    return Self::InternalAdmin;
+                }
+                if sub == "reload" {
                     return Self::InternalAdmin;
                 }
                 if sub == "service" {
@@ -779,9 +784,14 @@ mod tests {
             Action::for_workbench_http("POST", "api/plugins/desktop-view/service/input");
         let plugin_perms_put =
             Action::for_workbench_http("PUT", "api/plugins/desktop-view/permissions");
+        let plugin_reload_post =
+            Action::for_workbench_http("POST", "api/plugins/desktop-view/reload");
+        let cluster_events_get = Action::for_workbench_http("GET", "api/cluster/events");
         assert_eq!(plugin_read.canonical_name(), "plugin:desktop-view:read");
         assert_eq!(plugin_write.canonical_name(), "plugin:desktop-view:write");
         assert_eq!(plugin_perms_put, Action::InternalAdmin);
+        assert_eq!(plugin_reload_post, Action::InternalAdmin);
+        assert_eq!(cluster_events_get, Action::InternalAdmin);
 
         let readonly = remote("ro-1", NodeRole::Readonly, &[]);
         let baseline = AclEngine::new(vec![]);

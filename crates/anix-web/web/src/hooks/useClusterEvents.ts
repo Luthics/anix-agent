@@ -1,0 +1,191 @@
+import { useEffect, useRef, useState } from 'react';
+import { buildClusterEventsUrl, type NotificationRecordDto } from '../api';
+import type { SessionListItem } from '../types';
+
+export type ClusterEventsStatus = 'connecting' | 'live' | 'reconnecting' | 'unsupported';
+
+interface ClusterInitEvent {
+  type: 'cluster_init';
+  local_node_id?: string;
+  sessions_by_node?: Record<string, SessionListItem[]>;
+  notifications?: NotificationRecordDto[];
+  unread_notifications?: number;
+  plugins_rev?: number;
+}
+
+interface NodeSessionsEvent {
+  type: 'node_sessions';
+  node_id: string;
+  sessions: SessionListItem[];
+}
+
+interface NodeOfflineEvent {
+  type: 'node_offline';
+  node_id: string;
+}
+
+interface NotificationsEvent {
+  type: 'notifications';
+  notifications: NotificationRecordDto[];
+  unread_count: number;
+}
+
+interface PluginsChangedEvent {
+  type: 'plugins_changed';
+  rev: number;
+}
+
+type ClusterEventFrame =
+  | ClusterInitEvent
+  | NodeSessionsEvent
+  | NodeOfflineEvent
+  | NotificationsEvent
+  | PluginsChangedEvent;
+
+/**
+ * Persistent SSE subscription to local `GET /api/cluster/events`.
+ *
+ * Delivers real-time cross-node session summaries (direct + Relay), Hive notifications,
+ * and local plugin install/remove reload signals — staying live even when the browser tab
+ * is backgrounded so desktop notifications fire promptly for all nodes without 10s polling.
+ */
+export function useClusterEvents(enabled = true) {
+  const [status, setStatus] = useState<ClusterEventsStatus>('connecting');
+  const [localNodeId, setLocalNodeId] = useState<string | null>(null);
+  const [sessionsByNode, setSessionsByNode] = useState<Record<string, SessionListItem[]>>({});
+  const [notifications, setNotifications] = useState<NotificationRecordDto[] | null>(null);
+  const [unreadNotifications, setUnreadNotifications] = useState<number>(0);
+  const [pluginsRev, setPluginsRev] = useState<number>(0);
+  const hasEverOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (!enabled || typeof EventSource === 'undefined') {
+      return;
+    }
+
+    let closed = false;
+    let es: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closed) return;
+      setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+      const url = buildClusterEventsUrl();
+      es = new EventSource(url);
+
+      es.onopen = () => {
+        if (closed) return;
+        hasEverOpenedRef.current = true;
+        attempt = 0;
+        setStatus('live');
+      };
+
+      es.onmessage = (ev) => {
+        if (closed) return;
+        let parsed: ClusterEventFrame;
+        try {
+          parsed = JSON.parse(ev.data as string) as ClusterEventFrame;
+        } catch {
+          return;
+        }
+        switch (parsed.type) {
+          case 'cluster_init': {
+            if (parsed.local_node_id) {
+              setLocalNodeId(parsed.local_node_id);
+            }
+            if (parsed.sessions_by_node && typeof parsed.sessions_by_node === 'object') {
+              setSessionsByNode(parsed.sessions_by_node);
+            }
+            if (Array.isArray(parsed.notifications)) {
+              setNotifications(parsed.notifications);
+              setUnreadNotifications(
+                typeof parsed.unread_notifications === 'number'
+                  ? parsed.unread_notifications
+                  : parsed.notifications.filter((n) => !n.read).length,
+              );
+            }
+            if (typeof parsed.plugins_rev === 'number') {
+              setPluginsRev(parsed.plugins_rev);
+            }
+            setStatus('live');
+            break;
+          }
+          case 'node_sessions': {
+            if (parsed.node_id && Array.isArray(parsed.sessions)) {
+              setSessionsByNode((prev) => ({
+                ...prev,
+                [parsed.node_id]: parsed.sessions,
+              }));
+            }
+            break;
+          }
+          case 'node_offline': {
+            if (parsed.node_id) {
+              setSessionsByNode((prev) => {
+                if (!(parsed.node_id in prev)) return prev;
+                const next = { ...prev };
+                delete next[parsed.node_id];
+                return next;
+              });
+            }
+            break;
+          }
+          case 'notifications': {
+            if (Array.isArray(parsed.notifications)) {
+              setNotifications(parsed.notifications);
+              setUnreadNotifications(
+                typeof parsed.unread_count === 'number'
+                  ? parsed.unread_count
+                  : parsed.notifications.filter((n) => !n.read).length,
+              );
+            }
+            break;
+          }
+          case 'plugins_changed': {
+            if (typeof parsed.rev === 'number') {
+              setPluginsRev(parsed.rev);
+            }
+            break;
+          }
+        }
+      };
+
+      es.onerror = () => {
+        if (es) {
+          es.close();
+          es = null;
+        }
+        if (closed) return;
+        attempt += 1;
+        // Older daemon without `/api/cluster/events`: after 3 consecutive boot failures before
+        // ever opening, mark unsupported so legacy polling fallback stays active seamlessly.
+        if (!hasEverOpenedRef.current && attempt >= 3) {
+          setStatus('unsupported');
+          return;
+        }
+        setStatus('reconnecting');
+        const delay = Math.min(10_000, 1200 * Math.pow(1.5, Math.min(attempt, 6)));
+        retryTimer = window.setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      es?.close();
+    };
+  }, [enabled]);
+
+  return {
+    status,
+    streamLive: status === 'live',
+    streamUnsupported: status === 'unsupported',
+    localNodeId,
+    sessionsByNode,
+    notifications,
+    unreadNotifications,
+    pluginsRev,
+  };
+}

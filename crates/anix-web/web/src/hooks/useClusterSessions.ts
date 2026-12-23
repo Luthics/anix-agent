@@ -251,6 +251,8 @@ export function useClusterSessions(
   activeNodeId: string | null,
   localNodeIdFallback: string | null,
   hiveActiveWindow: HiveActiveWindow = '24h',
+  streamSessionsByNode?: Record<string, SessionListItem[]>,
+  streamLive = false,
 ) {
   const [remoteByNode, setRemoteByNode] = useState<Record<string, SessionListItem[]>>({});
   const [syncProgress, setSyncProgress] = useState<{ done: number; total: number } | null>(null);
@@ -396,7 +398,9 @@ export function useClusterSessions(
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    // When `/api/cluster/events` SSE is live, the server pushes all online nodes' session updates
+    // in real time (direct + Relay, even while tab is hidden) — zero periodic HTTP polling needed!
+    if (!enabled || streamLive) return;
     void pollRemote(false);
     const timer = window.setInterval(() => {
       void pollRemote(false);
@@ -411,18 +415,32 @@ export function useClusterSessions(
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [enabled, targetKey, selectedHiveNodeId, pollRemote]);
+  }, [enabled, streamLive, targetKey, selectedHiveNodeId, pollRemote]);
 
-  // Full session map keyed by gateway ID, hydrated with live WS `currentSessions` ONLY once
-  // `currentSessionsLoaded` is true for the active node (avoiding empty-list flashes on node switch).
+  // Full session map keyed by gateway ID:
+  // 1. Base cache from legacy polling (`remoteByNode`)
+  // 2. Real-time SSE cluster stream (`streamSessionsByNode`) when connected
+  // 3. Authoritative live WS `currentSessions` for the active node once loaded
   const sessionsByNode = useMemo(() => {
     const merged: Record<string, SessionListItem[]> = { ...remoteByNode };
+    if (streamSessionsByNode) {
+      for (const [nid, list] of Object.entries(streamSessionsByNode)) {
+        merged[nid] = list;
+      }
+    }
     const liveHostId = activeNodeId ?? localGatewayId;
     if (liveHostId && currentSessionsLoaded) {
       merged[liveHostId] = currentSessions;
     }
     return merged;
-  }, [remoteByNode, activeNodeId, localGatewayId, currentSessions, currentSessionsLoaded]);
+  }, [
+    remoteByNode,
+    streamSessionsByNode,
+    activeNodeId,
+    localGatewayId,
+    currentSessions,
+    currentSessionsLoaded,
+  ]);
 
   // Flat sorted list of all sessions across online workbench nodes.
   const allClusterSessions = useMemo<ClusterSessionEntry[]>(() => {

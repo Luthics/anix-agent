@@ -751,8 +751,34 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         PluginAction::Install { path, id } => {
+            let web_sock = resolve_web_sock(args.socket.as_deref());
+            // Stop any already-running service subprocess for this plugin BEFORE overwriting files
+            // (crucial on Windows where a running `.exe` holds a filesystem lock).
+            let target_id = id.clone().or_else(|| {
+                let raw = fs::read_to_string(path.join("manifest.json")).ok()?;
+                let val: Value = serde_json::from_str(&raw).ok()?;
+                val.get("id")?.as_str().map(str::to_owned)
+            });
+            if let Some(ref tid) = target_id {
+                let _ = local_web_ipc_json(
+                    &web_sock,
+                    "POST",
+                    &format!("/api/plugins/{}/reload", percent_encode_segment(tid)),
+                    Some("{}"),
+                );
+            }
             match install_plugin_dir(&path, &plugins_dir, id.as_deref()) {
                 Ok(installed) => {
+                    // Notify running daemon + open WebUIs so sidebar refreshes immediately.
+                    let _ = local_web_ipc_json(
+                        &web_sock,
+                        "POST",
+                        &format!(
+                            "/api/plugins/{}/reload",
+                            percent_encode_segment(&installed.manifest.id)
+                        ),
+                        Some("{}"),
+                    );
                     if as_json {
                         println!(
                             "{}",
@@ -778,24 +804,30 @@ pub fn run_plugin(args: PluginCliArgs) -> ExitCode {
                 }
             }
         }
-        PluginAction::Remove { id } => match remove_plugin(&plugins_dir, &id) {
-            Ok(true) => {
-                if as_json {
-                    println!("{}", json!({ "ok": true, "removed": true, "id": id }));
-                } else {
-                    println!("◈ removed plugin `{id}` (PeerStore data preserved)");
+        PluginAction::Remove { id } => {
+            let web_sock = resolve_web_sock(args.socket.as_deref());
+            let reload_path = format!("/api/plugins/{}/reload", percent_encode_segment(&id));
+            let _ = local_web_ipc_json(&web_sock, "POST", &reload_path, Some("{}"));
+            match remove_plugin(&plugins_dir, &id) {
+                Ok(true) => {
+                    let _ = local_web_ipc_json(&web_sock, "POST", &reload_path, Some("{}"));
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "removed": true, "id": id }));
+                    } else {
+                        println!("◈ removed plugin `{id}` (PeerStore data preserved)");
+                    }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Ok(false) => {
+                    eprintln!("anix-agent plugin remove: plugin `{id}` is not installed");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("anix-agent plugin remove: {err}");
+                    ExitCode::FAILURE
+                }
             }
-            Ok(false) => {
-                eprintln!("anix-agent plugin remove: plugin `{id}` is not installed");
-                ExitCode::FAILURE
-            }
-            Err(err) => {
-                eprintln!("anix-agent plugin remove: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         PluginAction::Run { id, args: run_args } => {
             let plugin = match load_plugin(&plugins_dir, &id) {
                 Ok(p) => p,

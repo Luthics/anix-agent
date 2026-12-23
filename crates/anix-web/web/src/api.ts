@@ -554,6 +554,10 @@ export function buildHiveStreamUrl(entry?: string): string {
   return `/api/hive/stream${qs ? `?${qs}` : ''}`;
 }
 
+export function buildClusterEventsUrl(): string {
+  return '/api/cluster/events';
+}
+
 export function fetchHiveInvite(): Promise<HiveInviteResponse> {
   return requestJson<HiveInviteResponse>('/api/hive/invite');
 }

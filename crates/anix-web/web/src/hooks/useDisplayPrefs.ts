@@ -46,8 +46,10 @@ export interface DisplayPrefs {
   trackAttention: boolean;
   /** Composer submit shortcut (`mod_enter` = ⌘/Ctrl+Enter, `enter` = Enter / Shift+Enter newline). */
   sendKeyMode: SendKeyMode;
-  /** Trigger browser desktop notifications while the tab is hidden (`document.hidden`). */
+  /** Trigger browser desktop notifications when the tab is hidden or window unfocused. */
   desktopNotifications: boolean;
+  /** Play a soft synthesized chime alongside browser desktop notifications. */
+  desktopNotifySound: boolean;
   /** Enable Anix Live UI (`:::ui` native interactive widgets) auto-injection on human root sessions. */
   visualUi: boolean;
 }
@@ -72,6 +74,7 @@ export const DEFAULT_DISPLAY_PREFS: DisplayPrefs = {
   trackAttention: true,
   sendKeyMode: 'mod_enter',
   desktopNotifications: false,
+  desktopNotifySound: true,
   visualUi: true,
 };
 
@@ -216,6 +219,10 @@ export function parseDisplayPrefs(raw: string | null): DisplayPrefs {
         typeof parsed.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications
           : DEFAULT_DISPLAY_PREFS.desktopNotifications,
+      desktopNotifySound:
+        typeof parsed.desktopNotifySound === 'boolean'
+          ? parsed.desktopNotifySound
+          : DEFAULT_DISPLAY_PREFS.desktopNotifySound,
       visualUi:
         typeof parsed.visualUi === 'boolean'
           ? parsed.visualUi

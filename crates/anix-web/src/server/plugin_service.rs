@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
@@ -160,12 +160,34 @@ impl hyper::body::Body for PooledPluginBody {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServiceBinFingerprint {
+    mtime: Option<SystemTime>,
+    len: Option<u64>,
+}
+
+fn read_bin_fingerprint(path: &Path) -> ServiceBinFingerprint {
+    match std::fs::metadata(path) {
+        Ok(meta) => ServiceBinFingerprint {
+            mtime: meta.modified().ok(),
+            len: Some(meta.len()),
+        },
+        Err(_) => ServiceBinFingerprint {
+            mtime: None,
+            len: None,
+        },
+    }
+}
+
 #[derive(Debug)]
 struct RunningPluginService {
     child: Child,
     port: u16,
     token: String,
     bin_path: PathBuf,
+    bin_fingerprint: ServiceBinFingerprint,
+    manifest_version: String,
+    args: Vec<String>,
     idle_timeout: Duration,
     last_active: Instant,
     active_ws: usize,
@@ -255,13 +277,25 @@ impl PluginServiceManager {
         }
     }
 
-    /// Stop a single running plugin service (e.g. when permissions are fully revoked).
+    /// Stop a single running plugin service (e.g. when permissions are revoked or binary is upgraded).
     pub fn stop_plugin(&self, plugin_id: &str) {
         self.notify_permissions_changed(plugin_id);
         if let Ok(mut map) = self.running.lock()
             && let Some(mut svc) = map.remove(plugin_id)
         {
             svc.terminate();
+        }
+    }
+
+    /// Stop all running plugin services (used for global plugin reload).
+    pub fn stop_all(&self) {
+        let ids: Vec<String> = if let Ok(map) = self.running.lock() {
+            map.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        for id in ids {
+            self.stop_plugin(&id);
         }
     }
 
@@ -304,27 +338,45 @@ impl PluginServiceManager {
             ));
         };
         let bin_path = resolve_contained_plugin_exe(&plugin.dir, &svc_spec.bin)?;
+        let bin_fingerprint = read_bin_fingerprint(&bin_path);
         let idle_timeout = Duration::from_secs(svc_spec.idle_timeout_secs);
 
-        // Fast path: already running with the same binary path.
+        // Fast path: already running with the exact same binary fingerprint, manifest version, and args.
+        // If the binary was replaced on disk (mtime/size changed) or manifest updated, gracefully
+        // drop open WS tunnels, terminate the stale process, and hot-spawn the new binary.
+        let mut restart_needed = false;
         {
             let mut map = self
                 .running
                 .lock()
                 .map_err(|_| "plugin service lock poisoned".to_owned())?;
             if let Some(existing) = map.get_mut(&plugin.manifest.id) {
-                if existing.bin_path == bin_path && existing.is_alive() {
+                let same_spec = existing.bin_path == bin_path
+                    && existing.bin_fingerprint == bin_fingerprint
+                    && existing.manifest_version == plugin.manifest.version
+                    && existing.args == svc_spec.args;
+                if same_spec && existing.is_alive() {
                     existing.last_active = Instant::now();
                     existing.idle_timeout = idle_timeout;
                     return Ok((existing.port, existing.token.clone()));
                 }
+                restart_needed = true;
                 if let Some(mut old) = map.remove(&plugin.manifest.id) {
                     old.terminate();
                 }
             }
         }
+        if restart_needed {
+            self.notify_permissions_changed(&plugin.manifest.id);
+        }
 
-        let spawned = spawn_plugin_service_process(plugin, &bin_path, &svc_spec.args, idle_timeout)?;
+        let spawned = spawn_plugin_service_process(
+            plugin,
+            &bin_path,
+            bin_fingerprint,
+            &svc_spec.args,
+            idle_timeout,
+        )?;
         let port = spawned.port;
         let token = spawned.token.clone();
 
@@ -350,6 +402,7 @@ fn generate_ephemeral_token() -> String {
 fn spawn_plugin_service_process(
     plugin: &InstalledPlugin,
     bin_path: &Path,
+    bin_fingerprint: ServiceBinFingerprint,
     args: &[String],
     idle_timeout: Duration,
 ) -> Result<RunningPluginService, String> {
@@ -473,6 +526,9 @@ fn spawn_plugin_service_process(
         port,
         token,
         bin_path: bin_path.to_path_buf(),
+        bin_fingerprint,
+        manifest_version: plugin.manifest.version.clone(),
+        args: args.to_vec(),
         idle_timeout,
         last_active: Instant::now(),
         active_ws: 0,
@@ -1128,5 +1184,118 @@ srv.serve_forever()
 
         front_task.abort();
         mock_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_service_hot_reloads_when_binary_changes_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        use workbench_core::plugins::{install_plugin_dir, load_plugin};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anix-plugin-hot-reload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = tmp.join("src");
+        let plugins_dir = tmp.join("plugins");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{
+                "id": "ver-svc",
+                "name": "Versioned Service",
+                "version": "0.1.0",
+                "permissions": [
+                    { "scope": "view", "label": "View", "access": "read" }
+                ],
+                "service": { "bin": "bin/svc.py", "default_scopes": ["view"], "idle_timeout_secs": 300 }
+            }"#,
+        )
+        .unwrap();
+
+        let make_script = |tag: &str| {
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+TOKEN = os.environ["ANIX_PLUGIN_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.headers.get("X-Anix-Plugin-Token") != TOKEN:
+            self.send_response(401); self.end_headers(); return
+        body = json.dumps({{"ver": "{tag}", "pid": os.getpid()}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+srv = S(("127.0.0.1", 0), H)
+sys.stdout.write(json.dumps({{"port": srv.server_address[1]}}) + "\n")
+sys.stdout.flush()
+srv.serve_forever()
+"#
+            )
+        };
+
+        let script_path = src.join("bin/svc.py");
+        std::fs::write(&script_path, make_script("v1")).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        install_plugin_dir(&src, &plugins_dir, None).unwrap();
+        let plugin_v1 = load_plugin(&plugins_dir, "ver-svc").unwrap();
+        let mgr = PluginServiceManager::new();
+        let (port1, tok1) = mgr.ensure_running(&plugin_v1).expect("spawn v1");
+
+        let resp1 = proxy_http_to_plugin_service(
+            PluginProxyTarget {
+                port: port1,
+                secret_token: &tok1,
+                granted_scopes: &["view".to_owned()],
+                caller_id: "local",
+            },
+            hyper::Method::GET,
+            "ver",
+            None,
+            &HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
+        let v1_json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp1.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(v1_json["ver"], "v1");
+
+        // Overwrite installed binary with a different length/content (simulating hot upgrade without daemon restart).
+        let installed_bin = plugins_dir.join("ver-svc/bin/svc.py");
+        std::fs::write(&installed_bin, make_script("v2-upgraded-hot")).unwrap();
+        std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (port2, tok2) = mgr.ensure_running(&plugin_v1).expect("hot respawn v2");
+        assert_ne!(tok1, tok2, "fresh process must receive a new ephemeral token");
+
+        let resp2 = proxy_http_to_plugin_service(
+            PluginProxyTarget {
+                port: port2,
+                secret_token: &tok2,
+                granted_scopes: &["view".to_owned()],
+                caller_id: "local",
+            },
+            hyper::Method::GET,
+            "ver",
+            None,
+            &HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
+        let v2_json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp2.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(v2_json["ver"], "v2-upgraded-hot");
+        assert_ne!(v1_json["pid"], v2_json["pid"]);
+
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -34,6 +34,7 @@ import {
   type NotificationRecordDto,
 } from './api';
 import { useAttentionTracker } from './hooks/useAttentionTracker';
+import { useClusterEvents } from './hooks/useClusterEvents';
 import { useClusterSessions } from './hooks/useClusterSessions';
 import { formatAcpSessionTitle } from './lib/acpProfiles';
 import { copyTextToClipboard } from './lib/clipboard';
@@ -41,8 +42,10 @@ import { cleanSessionTitle } from './lib/format';
 import {
   detectDesktopNotificationTriggers,
   resolveWalTurnTarget,
+  shouldFireDesktopNotification,
   type SessionNotifyPrevState,
 } from './lib/messageActions';
+import { playNotificationChime } from './lib/notifySound';
 import {
   COMPACT_MODE_PATCH,
   isCompactModeEnabled,
@@ -162,6 +165,19 @@ export function App() {
   });
   const [notifications, setNotifications] = useState<NotificationRecordDto[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [watchedNotifyKeys, setWatchedNotifyKeys] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('anix.notify.watched.v1');
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((x): x is string => typeof x === 'string').slice(0, 64));
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return new Set();
+  });
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [forkingSession, setForkingSession] = useState(false);
   const [composerExternalInsert, setComposerExternalInsert] = useState<{
@@ -208,6 +224,7 @@ export function App() {
   } = useWorkbench(activeNodeId, initialRoute.view === 'chat' ? initialRoute.sessionId : null);
 
   const hiveMesh = useHiveMesh(!authRequired);
+  const clusterEvents = useClusterEvents(!authRequired);
   const needsClusterPolling =
     !authRequired &&
     (activeView === 'hive' ||
@@ -229,8 +246,10 @@ export function App() {
     sessions,
     sessionsLoaded,
     activeNodeId,
-    hiveMesh.mesh?.local_node_id ?? null,
+    clusterEvents.localNodeId ?? hiveMesh.mesh?.local_node_id ?? null,
     displayPrefs.hiveActiveWindow,
+    clusterEvents.sessionsByNode,
+    clusterEvents.streamLive,
   );
   const handleChangeSidebarViewMode = useCallback((mode: SidebarViewMode) => {
     setSidebarViewMode(mode);
@@ -437,14 +456,30 @@ export function App() {
     }
   }, [authRequired]);
 
+  // Sync Hive notifications live from `/api/cluster/events` SSE (zero 10s polling when live).
+  useEffect(() => {
+    if (clusterEvents.notifications === null) return;
+    setNotifications(clusterEvents.notifications);
+    setUnreadNotifications(clusterEvents.unreadNotifications);
+  }, [clusterEvents.notifications, clusterEvents.unreadNotifications]);
+
   useEffect(() => {
     if (authRequired) return;
+    // When SSE cluster stream is live, notifications arrive via real-time push.
+    // Keep periodic polling ONLY as a fallback for older daemons without `/api/cluster/events`.
+    if (clusterEvents.streamLive) return;
     void refreshNotifications();
+    if (!clusterEvents.streamUnsupported) return;
     const timer = window.setInterval(() => {
       void refreshNotifications();
     }, 10000);
     return () => window.clearInterval(timer);
-  }, [authRequired, refreshNotifications]);
+  }, [
+    authRequired,
+    clusterEvents.streamLive,
+    clusterEvents.streamUnsupported,
+    refreshNotifications,
+  ]);
 
   // Auto-recover persisted `sidebarNodeScope` if that remote node went offline or disappeared,
   // preventing the sidebar from getting bricked empty with no visible scope dropdown.
@@ -479,6 +514,7 @@ export function App() {
     const syncReadIfVisible = () => {
       if (
         document.visibilityState === 'visible' &&
+        document.hasFocus() &&
         !manuallyUnreadKeysRef.current.has(`${activeNodeId ?? '__local__'}:${activeSid}`)
       ) {
         markRead(activeSid);
@@ -620,6 +656,16 @@ export function App() {
   useEffect(() => {
     void refreshPlugins();
   }, [refreshPlugins]);
+
+  // Hot-reload sidebar plugin list immediately whenever `anix-agent plugin install/remove`
+  // broadcasts a `plugins_changed` revision over `/api/cluster/events`.
+  const lastPluginsRevRef = useRef<number>(0);
+  useEffect(() => {
+    if (clusterEvents.pluginsRev > 0 && clusterEvents.pluginsRev !== lastPluginsRevRef.current) {
+      lastPluginsRevRef.current = clusterEvents.pluginsRev;
+      void refreshPlugins();
+    }
+  }, [clusterEvents.pluginsRev, refreshPlugins]);
 
   const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'usage') => {
     setActiveView(view);
@@ -1284,26 +1330,98 @@ export function App() {
     }
   }, [displayPrefs.showDevControls, inspectorTab]);
 
-  // Browser desktop notifications on rising-edge approvals, questions, and completed replies
-  // strictly when the tab is hidden (`document.hidden`) and the user opted in.
+  const activeSessionWatchKey =
+    activeView === 'chat' && activeLightNodeId === null && snapshot?.session_id
+      ? `${activeNodeId ?? localGatewayId}:${snapshot.session_id}`
+      : null;
+
+  const persistWatchedNotifyKeys = useCallback((next: Set<string>) => {
+    try {
+      window.localStorage.setItem('anix.notify.watched.v1', JSON.stringify(Array.from(next)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const handleToggleSessionWatch = useCallback(
+    (watchKey: string) => {
+      const currentlyWatched = watchedNotifyKeys.has(watchKey);
+      if (currentlyWatched) {
+        setWatchedNotifyKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(watchKey);
+          persistWatchedNotifyKeys(next);
+          return next;
+        });
+        pushToast('Completion alert turned off for this conversation', 'info');
+        return;
+      }
+
+      const armWatch = () => {
+        setWatchedNotifyKeys((prev) => {
+          const next = new Set(prev);
+          next.add(watchKey);
+          persistWatchedNotifyKeys(next);
+          return next;
+        });
+        pushToast('Will notify you in browser when this conversation finishes', 'success');
+      };
+
+      if (typeof Notification === 'undefined') {
+        pushToast('This browser does not support desktop notifications (requires localhost or HTTPS)', 'error');
+        return;
+      }
+      if (Notification.permission === 'granted') {
+        armWatch();
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        pushToast('Browser blocked desktop notifications — enable them in site settings', 'error');
+        return;
+      }
+      void Notification.requestPermission().then((perm) => {
+        if (perm === 'granted') {
+          armWatch();
+        } else {
+          pushToast('Browser blocked desktop notifications — enable them in site settings', 'error');
+        }
+      });
+    },
+    [watchedNotifyKeys, persistWatchedNotifyKeys, pushToast],
+  );
+
+  // Browser native desktop notifications on rising-edge approvals, questions, and completed replies:
+  // - Global `desktopNotifications` alerts across all Hive nodes when tab is hidden or window unfocused.
+  // - Per-session watched conversations (`watchedNotifyKeys`) alert whenever you aren't actively
+  //   focused on that exact session (even while reading another conversation in the same tab).
   useEffect(() => {
     const { triggers, nextMap } = detectDesktopNotificationTriggers(
       notifyPrevStateRef.current,
       allClusterSessions,
+      watchedNotifyKeys,
     );
     notifyPrevStateRef.current = nextMap;
 
     if (
       triggers.length === 0 ||
-      !displayPrefs.desktopNotifications ||
       typeof Notification === 'undefined' ||
-      Notification.permission !== 'granted' ||
-      !document.hidden
+      Notification.permission !== 'granted'
     ) {
       return;
     }
 
+    const deliveryCtx = {
+      globalEnabled: displayPrefs.desktopNotifications,
+      isTabHidden: document.hidden,
+      isWindowFocused: document.hasFocus(),
+      activeSessionKey: activeSessionWatchKey,
+    };
+
+    let playedChime = false;
     for (const trig of triggers) {
+      if (!shouldFireDesktopNotification(trig, deliveryCtx)) {
+        continue;
+      }
       const { entry, kind } = trig;
       const titleName = cleanSessionTitle(entry.session.title);
       const nodeSuffix = entry.isLocal ? '' : ` · ${entry.nodeId}`;
@@ -1324,11 +1442,22 @@ export function App() {
           handleOpenAgentSession(entry.hostNodeId, entry.session.id);
           n.close();
         };
+        if (displayPrefs.desktopNotifySound && !playedChime) {
+          playNotificationChime(kind);
+          playedChime = true;
+        }
       } catch {
         // Ignore browser notification construction errors on restricted mobile contexts.
       }
     }
-  }, [allClusterSessions, displayPrefs.desktopNotifications, handleOpenAgentSession]);
+  }, [
+    allClusterSessions,
+    watchedNotifyKeys,
+    activeSessionWatchKey,
+    displayPrefs.desktopNotifications,
+    displayPrefs.desktopNotifySound,
+    handleOpenAgentSession,
+  ]);
 
   const composerElement = (variant: 'hero' | 'docked') => (
     <Composer
@@ -1655,6 +1784,13 @@ export function App() {
               }}
               onForkSession={() => void handleForkSession()}
               forkingSession={forkingSession}
+              isSessionWatched={Boolean(
+                activeSessionWatchKey && watchedNotifyKeys.has(activeSessionWatchKey),
+              )}
+              onToggleSessionWatch={() => {
+                if (!activeSessionWatchKey) return;
+                handleToggleSessionWatch(activeSessionWatchKey);
+              }}
               isActiveUnread={Boolean(activeSessionMeta?.has_unread)}
               onMarkUnread={() => {
                 if (!snapshot) return;

@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { fmtBytes, fmtDuration } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { playNotificationChime } from '../lib/notifySound';
 import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { LocaleSection } from './LocaleSection';
 import {
@@ -1414,35 +1415,101 @@ export function SettingsModal({
                       {t('settings.display_desktop_notify_desc')}
                     </span>
                   </div>
-                  <label className="anix-toggle">
-                    <input
-                      type="checkbox"
-                      checked={displayPrefs.desktopNotifications}
-                      onChange={(e) => {
-                        const want = e.target.checked;
-                        if (!want) {
-                          onUpdateDisplayPrefs({ desktopNotifications: false });
-                          return;
-                        }
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="anix-btn anix-btn-ghost"
+                      style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => {
                         if (typeof Notification === 'undefined') {
                           onToast(t('settings.display_desktop_notify_unsupported'), 'error');
                           return;
                         }
-                        if (Notification.permission === 'granted') {
-                          onUpdateDisplayPrefs({ desktopNotifications: true });
-                          return;
-                        }
-                        if (Notification.permission === 'denied') {
-                          onToast(t('settings.display_desktop_notify_blocked'), 'error');
-                          return;
-                        }
-                        void Notification.requestPermission().then((perm) => {
-                          if (perm === 'granted') {
-                            onUpdateDisplayPrefs({ desktopNotifications: true });
-                          } else {
-                            onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                        const fireTest = () => {
+                          try {
+                            new Notification('Anix · Test Notification', {
+                              body: 'Browser completion notifications are working across all Hive nodes.',
+                              tag: 'anix-notify-test',
+                            });
+                            if (displayPrefs.desktopNotifySound) {
+                              playNotificationChime('reply');
+                            }
+                            onToast(t('settings.display_desktop_notify_test_sent'), 'success');
+                          } catch {
+                            onToast(t('settings.display_desktop_notify_unsupported'), 'error');
                           }
-                        });
+                        };
+                        if (Notification.permission === 'granted') {
+                          fireTest();
+                        } else if (Notification.permission === 'denied') {
+                          onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                        } else {
+                          void Notification.requestPermission().then((perm) => {
+                            if (perm === 'granted') {
+                              onUpdateDisplayPrefs({ desktopNotifications: true });
+                              fireTest();
+                            } else {
+                              onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      {t('settings.display_desktop_notify_test')}
+                    </button>
+                    <label className="anix-toggle">
+                      <input
+                        type="checkbox"
+                        checked={displayPrefs.desktopNotifications}
+                        onChange={(e) => {
+                          const want = e.target.checked;
+                          if (!want) {
+                            onUpdateDisplayPrefs({ desktopNotifications: false });
+                            return;
+                          }
+                          if (typeof Notification === 'undefined') {
+                            onToast(t('settings.display_desktop_notify_unsupported'), 'error');
+                            return;
+                          }
+                          if (Notification.permission === 'granted') {
+                            onUpdateDisplayPrefs({ desktopNotifications: true });
+                            return;
+                          }
+                          if (Notification.permission === 'denied') {
+                            onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                            return;
+                          }
+                          void Notification.requestPermission().then((perm) => {
+                            if (perm === 'granted') {
+                              onUpdateDisplayPrefs({ desktopNotifications: true });
+                            } else {
+                              onToast(t('settings.display_desktop_notify_blocked'), 'error');
+                            }
+                          });
+                        }}
+                      />
+                      <span className="anix-toggle-track" />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="anix-disp-row">
+                  <div className="anix-disp-row-info">
+                    <span className="anix-disp-row-label">
+                      {t('settings.display_desktop_notify_sound')}
+                    </span>
+                    <span className="anix-disp-row-desc">
+                      {t('settings.display_desktop_notify_sound_desc')}
+                    </span>
+                  </div>
+                  <label className="anix-toggle">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.desktopNotifySound}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        onUpdateDisplayPrefs({ desktopNotifySound: enabled });
+                        if (enabled) playNotificationChime('reply');
                       }}
                     />
                     <span className="anix-toggle-track" />

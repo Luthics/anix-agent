@@ -83,6 +83,7 @@ export interface DesktopNotifyTrigger {
   kind: 'approval' | 'elicitation' | 'reply';
   key: string;
   entry: ClusterSessionEntry;
+  watched: boolean;
 }
 
 /**
@@ -90,10 +91,14 @@ export interface DesktopNotifyTrigger {
  *
  * Never triggers on the first observation of a session (`prev === undefined`) so opening the
  * page or connecting a new Hive node never spams historical notifications.
+ *
+ * When a session is explicitly watched (`watchedKeys.has(key)`), completion alerts also fire for
+ * automated/subagent sessions and regardless of whether the read flag raced ahead.
  */
 export function detectDesktopNotificationTriggers(
   prevMap: Map<string, SessionNotifyPrevState>,
   entries: ClusterSessionEntry[],
+  watchedKeys?: ReadonlySet<string>,
 ): {
   triggers: DesktopNotifyTrigger[];
   nextMap: Map<string, SessionNotifyPrevState>;
@@ -104,6 +109,7 @@ export function detectDesktopNotificationTriggers(
   for (const entry of entries) {
     const s = entry.session;
     const key = `${entry.nodeId}:${s.id}`;
+    const watched = Boolean(watchedKeys?.has(key));
     const cur: SessionNotifyPrevState = {
       approval: Boolean(s.has_pending_approval),
       elicitation: Boolean(s.has_pending_elicitation),
@@ -116,20 +122,48 @@ export function detectDesktopNotificationTriggers(
     if (!prev) continue;
 
     if (!prev.approval && cur.approval) {
-      triggers.push({ kind: 'approval', key, entry });
+      triggers.push({ kind: 'approval', key, entry, watched });
     } else if (!prev.elicitation && cur.elicitation) {
-      triggers.push({ kind: 'elicitation', key, entry });
+      triggers.push({ kind: 'elicitation', key, entry, watched });
     } else if (
       prev.busy &&
       !cur.busy &&
-      cur.unread &&
       !cur.approval &&
       !cur.elicitation &&
-      !isAutomatedSubsession(s)
+      (watched || (cur.unread && !isAutomatedSubsession(s)))
     ) {
-      triggers.push({ kind: 'reply', key, entry });
+      triggers.push({ kind: 'reply', key, entry, watched });
     }
   }
 
   return { triggers, nextMap };
+}
+
+export interface DesktopNotifyDeliveryContext {
+  globalEnabled: boolean;
+  isTabHidden: boolean;
+  isWindowFocused: boolean;
+  activeSessionKey: string | null;
+}
+
+/**
+ * Decide whether a rising-edge trigger should fire an OS browser notification right now:
+ * - Explicitly watched sessions (`trig.watched`) alert whenever you aren't actively focused on
+ *   that exact session (works when viewing another conversation, another tab, or another monitor).
+ * - Unwatched sessions alert when global `desktopNotifications` is enabled AND the browser tab is
+ *   hidden or the window has lost focus (e.g. sitting on a secondary monitor).
+ */
+export function shouldFireDesktopNotification(
+  trig: DesktopNotifyTrigger,
+  ctx: DesktopNotifyDeliveryContext,
+): boolean {
+  const activelyViewingThisSession =
+    !ctx.isTabHidden && ctx.isWindowFocused && ctx.activeSessionKey === trig.key;
+  if (activelyViewingThisSession) {
+    return false;
+  }
+  if (trig.watched) {
+    return true;
+  }
+  return ctx.globalEnabled && (ctx.isTabHidden || !ctx.isWindowFocused);
 }

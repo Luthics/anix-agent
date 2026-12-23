@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   Bell,
+  BellRing,
   ChevronRight,
   FileDiff,
   Folder,
@@ -45,6 +46,8 @@ interface HeaderProps {
   forkingSession?: boolean;
   isActiveUnread?: boolean;
   onMarkUnread?: () => void;
+  isSessionWatched?: boolean;
+  onToggleSessionWatch?: () => void;
   unreadNotifications: number;
   onOpenNotifications: () => void;
   onOpenSecurity: () => void;
@@ -70,6 +73,8 @@ export function Header({
   forkingSession = false,
   isActiveUnread = false,
   onMarkUnread,
+  isSessionWatched = false,
+  onToggleSessionWatch,
   unreadNotifications,
   onOpenNotifications,
   onOpenSecurity,
@@ -213,6 +218,21 @@ export function Header({
         {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
 
         <div className="anix-header-group" role="group" aria-label="Cluster utilities">
+          {!isHero && snapshot && snapshot.persisted && onToggleSessionWatch && (
+            <button
+              type="button"
+              className={`anix-icon-btn${isSessionWatched ? ' active' : ''}`}
+              onClick={onToggleSessionWatch}
+              aria-pressed={isSessionWatched}
+              title={
+                isSessionWatched
+                  ? t('header.watch_notify_on_tip')
+                  : t('header.watch_notify_off_tip')
+              }
+            >
+              <BellRing size={15} />
+            </button>
+          )}
           {!isHero && snapshot && snapshot.persisted && onMarkUnread && (
             <button
               type="button"

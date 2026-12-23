@@ -148,6 +148,7 @@ fn is_local_only_path(path: &str) -> bool {
         || path == "/api/auth/approve"
         || path == "/api/auth/login-ticket"
         || path.starts_with("/api/hive/register")
+        || (path.starts_with("/api/plugins/") && path.ends_with("/reload"))
 }
 
 fn check_proxy_auth(state: &ProxyState, headers: &HeaderMap) -> Result<(), Response> {

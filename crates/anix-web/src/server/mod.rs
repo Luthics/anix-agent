@@ -87,6 +87,8 @@ pub struct AppState {
     pub peer_guard: Arc<StdMutex<PeerMessageGuard>>,
     /// Generic lazy lifecycle manager for plugin local HTTP services (`/api/plugins/{id}/service/*`).
     pub plugin_services: Arc<PluginServiceManager>,
+    /// Ref-counted cluster event aggregator (`GET /api/cluster/events` SSE).
+    pub cluster_events: Arc<ClusterEventHub>,
 }
 
 /// Bounded in-memory loop-prevention and reply-deduplication state for peer `anix.send`.
@@ -343,6 +345,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/status", get(api_hive_status))
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
+        .route("/api/cluster/events", get(api_cluster_events))
         .route(
             "/api/hive/invite",
             get(api_hive_invite).post(api_hive_create_invite),
@@ -463,6 +466,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_store_peer_merge).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/api/plugins", get(api_list_plugins))
+        .route("/api/plugins/{id}/reload", post(api_reload_plugin))
         .route(
             "/api/plugins/{id}/permissions",
             get(api_get_plugin_permissions).put(api_put_plugin_permissions),
@@ -637,6 +641,7 @@ async fn api_host(
 mod assets;
 mod attention;
 mod auth;
+mod cluster_events;
 mod config;
 mod files_ws;
 mod fleet_api;
@@ -656,6 +661,8 @@ mod workflows;
 pub(crate) use assets::*;
 use attention::*;
 use auth::*;
+pub use cluster_events::ClusterEventHub;
+use cluster_events::*;
 use config::*;
 use files_ws::*;
 use fleet_api::*;

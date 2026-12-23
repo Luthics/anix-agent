@@ -421,6 +421,7 @@ pub(super) struct WsInitParams {
     since_seq: Option<u64>,
     opts: SnapshotOptions,
     compress: bool,
+    events_only: bool,
     prompt_origin: workbench_proto::PromptOrigin,
 }
 
@@ -457,6 +458,9 @@ pub(super) async fn ws_handler(
     let since_seq = params.get("since_seq").and_then(|s| s.parse::<u64>().ok());
     let slim = parse_bool_param(params.get("slim").map(String::as_str));
     let compress = parse_bool_param(params.get("gz").map(String::as_str));
+    let events_only = params
+        .get("mode")
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("events"));
     let init = WsInitParams {
         session_id: params.get("session_id").cloned(),
         since_seq,
@@ -466,9 +470,117 @@ pub(super) async fn ws_handler(
             slim,
         },
         compress,
+        events_only,
         prompt_origin,
     };
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, init))
+    if init.events_only {
+        ws.on_upgrade(move |socket| handle_ws_events_only(socket, state.engine, compress))
+    } else {
+        ws.on_upgrade(move |socket| handle_ws_client(socket, state.engine, init))
+    }
+}
+
+/// Lightweight event-only WebSocket handler (`/ws?mode=events`) used by `ClusterEventHub`
+/// to observe session summary transitions across Hive nodes without loading or streaming
+/// full session snapshots or per-token timeline patches.
+async fn handle_ws_events_only(socket: WebSocket, engine: WorkbenchEngine, compress: bool) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut rx = engine.subscribe_events();
+
+    let build_frame = |eng: WorkbenchEngine| async move {
+        tokio::task::spawn_blocking(move || {
+            let gen_num = eng.sessions_generation();
+            let list = eng.list_sessions_filtered(false);
+            serde_json::to_string(&serde_json::json!({
+                "type": "sessions_snapshot",
+                "gen": gen_num,
+                "sessions": list,
+            }))
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
+    let mut last_payload = String::new();
+    if let Some(initial) = build_frame(engine.clone()).await {
+        last_payload = initial.clone();
+        if ws_tx
+            .send(encode_ws_outgoing(initial, compress))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let _ = keepalive.tick().await;
+
+    const EVENTS_DEBOUNCE: Duration = Duration::from_millis(250);
+
+    loop {
+        let mut dirty = false;
+        tokio::select! {
+            broadcast_res = rx.recv() => {
+                match broadcast_res {
+                    Ok((_, ev)) => {
+                        dirty = matches!(
+                            ev,
+                            ServerEvent::SessionsChanged
+                                | ServerEvent::WorkersUpdated { .. }
+                                | ServerEvent::ApprovalRequested { .. }
+                                | ServerEvent::ApprovalResolved { .. }
+                                | ServerEvent::ElicitationRequested { .. }
+                                | ServerEvent::ElicitationResolved { .. }
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        dirty = true;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = keepalive.tick() => {
+                if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws_tx.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+
+        if !dirty {
+            continue;
+        }
+        // Coalesce bursty events (e.g. rapid worker/session mutations) into one compact frame.
+        tokio::time::sleep(EVENTS_DEBOUNCE).await;
+        while rx.try_recv().is_ok() {}
+
+        if let Some(payload) = build_frame(engine.clone()).await
+            && payload != last_payload
+        {
+            last_payload = payload.clone();
+            if ws_tx
+                .send(encode_ws_outgoing(payload, compress))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
 }
 
 pub(super) fn serialize_ws_event(ev: &ServerEvent, seq: u64) -> Option<String> {
