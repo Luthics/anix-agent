@@ -2,9 +2,9 @@
 
 [package]
 name = "anix-desktop-view"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Standalone POSIX plugin service for cross-node desktop viewing and optional pointer/keyboard interaction over Anix Hive"
+description = "Standalone POSIX plugin service for hardware-accelerated H.264 desktop & single-window streaming and 60Hz pointer/keyboard control over Anix Hive"
 license = "Apache-2.0"
 
 [[bin]]
@@ -12,12 +12,41 @@ name = "anix-desktop-view"
 path = "src/main.rs"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+bytes = "1"
 enigo = "0.6"
+futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tiny_http = "0.12"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 xcap = "0.11"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
 
 [profile.release]
 lto = "thin"

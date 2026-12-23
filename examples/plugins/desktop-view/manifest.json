@@ -1,8 +1,8 @@
 {
   "id": "desktop-view",
   "name": "Remote Desktop",
-  "version": "0.1.0",
-  "description": "View and optionally interact with any Hive node's desktop directly in your browser (per-host read/write permission controls).",
+  "version": "0.2.0",
+  "description": "Ultra-low-latency hardware H.264 remote desktop & single-window streaming with optional 60Hz pointer/keyboard control over Anix Hive.",
   "icon": "monitor",
   "entry": "ui/index.html",
   "permissions": [
