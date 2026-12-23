@@ -1,18 +1,22 @@
-//! Standalone POSIX Plugin Service for `desktop-view` (v0.2.0).
+//! Standalone POSIX Plugin Service for `desktop-view` (v0.3.0).
 //!
 //! Architecture:
 //! - Binds `127.0.0.1:0` (or `ANIX_PLUGIN_HOST:ANIX_PLUGIN_PORT`), emits `{"port": N}` on stdout
 //!   as its first line, and serves HTTP discovery (`/info`, `/health`) + multiplexed binary
-//!   WebSocket streaming (`/ws` and root `/`) behind `anix-web`'s generic Core Plugin Proxy.
-//! - Zero idle burn: capture + hardware video encoder NEVER run when 0 viewers are subscribed,
-//!   and stop immediately when the last viewer unsubscribes or disconnects.
+//!   WebSocket streaming & WebRTC UDP signaling (`/ws` and root `/`) behind `anix-web`'s generic
+//!   Core Plugin Proxy.
+//! - 1-Hop Direct WebRTC UDP (`str0m` pure Rust) signaled over `/ws`, with seamless automatic
+//!   fallback to WebCodecs-over-WS when UDP is blocked.
+//! - Zero idle burn: capture + hardware video encoder + WebRTC UDP sockets NEVER run when 0
+//!   viewers are connected, and tear down immediately when `/ws` disconnects or permissions revoke.
 //! - Strict security boundary: constant-time verification of `X-Anix-Plugin-Token` on every HTTP
 //!   and WS upgrade, plus strict `X-Anix-Plugin-Scopes` enforcement (`view` required for
-//!   info/stream; `control` required for any pointer/keyboard input).
+//!   info/stream; `control` required for any pointer/keyboard input on BOTH WS and WebRTC DC).
 
 mod capture;
 mod input;
 mod protocol;
+mod rtc;
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -35,6 +39,7 @@ use crate::protocol::{
     ClientMessage, CodecChoice, FrameHeader, ServerMessage, StreamTarget, TargetBounds,
     encode_frame_packet,
 };
+use crate::rtc::RtcSessionHandle;
 
 const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -100,12 +105,53 @@ fn now_epoch_ms() -> u64 {
 
 fn permission_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Grant Screen Recording permission to anix-agent / Terminal in System Settings → Privacy & Security → Screen Recording."
+        "Grant BOTH Screen Recording (for live video) and Accessibility (for mouse/keyboard control) to anix-agent / Terminal in System Settings → Privacy & Security, then relaunch."
     } else if cfg!(target_os = "windows") {
         "Ensure an active graphical desktop session is unlocked on this Windows host."
     } else {
         "Ensure an active graphical desktop session (X11/Wayland) is available on this host."
     }
+}
+
+fn structured_capture_error_body(
+    err: &str,
+    granted: &[String],
+    codec: &'static str,
+    encoder: &'static str,
+) -> serde_json::Value {
+    let lower = err.to_ascii_lowercase();
+    let is_tcc = cfg!(target_os = "macos")
+        && (lower.contains("declined")
+            || lower.contains("permission")
+            || lower.contains("tcc")
+            || lower.contains("screen")
+            || lower.contains("authorized")
+            || lower.contains("shareable"));
+    let code = if is_tcc {
+        "tcc_denied"
+    } else {
+        "capture_unavailable"
+    };
+    let mut body = serde_json::json!({
+        "ok": false,
+        "code": code,
+        "version": SERVICE_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "codec": codec,
+        "encoder": encoder,
+        "granted_scopes": granted,
+        "can_control": granted.iter().any(|s| s == "control"),
+        "error": err,
+        "hint": permission_hint(),
+    });
+    if cfg!(target_os = "macos") {
+        body["tcc"] = serde_json::json!({
+            "screen_recording": "System Settings → Privacy & Security → Screen & System Audio Recording → enable anix-agent / Terminal",
+            "accessibility": "System Settings → Privacy & Security → Accessibility → enable anix-agent / Terminal (required for remote mouse/keyboard control)",
+        });
+    }
+    body
 }
 
 async fn handle_root(
@@ -172,33 +218,30 @@ async fn handle_info(State(state): State<AppState>, headers: HeaderMap) -> Respo
     };
 
     let (codec, encoder) = capture::default_capabilities();
+    let mut granted: Vec<String> = scopes.into_iter().collect();
+    granted.sort();
     match targets_res {
-        Ok(targets) => {
-            let mut granted: Vec<String> = scopes.into_iter().collect();
-            granted.sort();
-            Json(serde_json::json!({
-                "ok": true,
-                "version": SERVICE_VERSION,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "codec": codec,
-                "encoder": encoder,
-                "granted_scopes": granted,
-                "can_control": granted.iter().any(|s| s == "control"),
-                "displays": targets.displays,
-                "windows": targets.windows,
-            }))
+        Ok(targets) => Json(serde_json::json!({
+            "ok": true,
+            "version": SERVICE_VERSION,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "codec": codec,
+            "encoder": encoder,
+            "granted_scopes": granted,
+            "can_control": granted.iter().any(|s| s == "control"),
+            "displays": targets.displays,
+            "windows": targets.windows,
+        }))
+        .into_response(),
+        Err(err) => {
+            // Return clean structured JSON (200 with ok=false) so reverse proxies preserve
+            // actionable macOS TCC (Screen Recording + Accessibility) guidance without 500 wrapping.
+            Json(structured_capture_error_body(
+                &err, &granted, codec, encoder,
+            ))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": err,
-                "hint": permission_hint(),
-            })),
-        )
-            .into_response(),
     }
 }
 
@@ -284,6 +327,7 @@ async fn run_ws_session(
 
     let mut cached_targets = initial_targets;
     let mut active_sub: Option<StreamSubscription> = None;
+    let mut active_rtc: Option<RtcSessionHandle> = None;
     let mut active_target = StreamTarget::default();
     let mut announced_dims: (u16, u16) = (0, 0);
     let mut announced_avc: Option<String> = None;
@@ -292,15 +336,15 @@ async fn run_ws_session(
     let mut waiting_for_keyframe = false;
     let mut frame_seq: u32 = 0;
 
-    // Receive input-worker runtime errors without blocking anything.
-    let (input_err_tx, mut input_err_rx) = mpsc::unbounded_channel::<String>();
-    let _session_err_tx = input_err_tx; // reserved if per-session input feedback is wired
+    // Receive WebRTC signaling / state messages and rate-limited OS input worker errors.
+    let (rtc_sig_tx, mut rtc_sig_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let mut input_err_rx = state.input.subscribe_errors();
 
     loop {
         tokio::select! {
             biased;
 
-            // 1. Always prioritize incoming control / input / ping messages over video frames.
+            // 1. Always prioritize incoming control / signaling / input / ping messages.
             maybe_msg = ws_rx.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
@@ -310,7 +354,10 @@ async fn run_ws_session(
                         let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                         match parsed {
                             Ok(ClientMessage::Ping { t }) => {
-                                let encode_us = active_sub.as_ref().map(StreamSubscription::last_encode_us);
+                                let encode_us = active_sub
+                                    .as_ref()
+                                    .map(StreamSubscription::last_encode_us)
+                                    .or_else(|| active_rtc.as_ref().and_then(RtcSessionHandle::last_encode_us));
                                 let pong = ServerMessage::Pong {
                                     t,
                                     server_ms: now_epoch_ms(),
@@ -323,6 +370,9 @@ async fn run_ws_session(
                             Ok(ClientMessage::Keyframe) => {
                                 if let Some(ref sub) = active_sub {
                                     sub.request_keyframe();
+                                }
+                                if let Some(ref rtc) = active_rtc {
+                                    rtc.request_keyframe();
                                 }
                             }
                             Ok(ClientMessage::RefreshTargets) => {
@@ -358,7 +408,8 @@ async fn run_ws_session(
                                 }
                             }
                             Ok(ClientMessage::Unsubscribe) => {
-                                // Dropping `active_sub` immediately stops capture if 0 viewers remain.
+                                // Dropping `active_sub` immediately stops WS video path (zero duplicate
+                                // bandwidth when WebRTC is active, zero idle burn when paused!).
                                 active_sub = None;
                                 waiting_for_keyframe = false;
                             }
@@ -433,6 +484,54 @@ async fn run_ws_session(
                                     }
                                 }
                             }
+                            Ok(ClientMessage::RtcOffer { sdp, target, max_w, fps, bitrate_kbps }) => {
+                                // Tear down any previous RTC session cleanly before negotiating a new one.
+                                active_rtc = None;
+                                active_target = target.clone();
+                                let cfg = CaptureConfig::normalized(
+                                    target,
+                                    max_w,
+                                    fps,
+                                    bitrate_kbps,
+                                    CodecChoice::H264,
+                                );
+                                match rtc::start_rtc_session(
+                                    sdp,
+                                    cfg,
+                                    Arc::clone(&state.hub),
+                                    state.input.clone(),
+                                    can_control,
+                                    cached_targets.clone(),
+                                    rtc_sig_tx.clone(),
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok((answer_sdp, handle)) => {
+                                        active_rtc = Some(handle);
+                                        let answer_msg = ServerMessage::RtcAnswer { sdp: answer_sdp };
+                                        if !send_json(&mut ws_tx, &answer_msg).await {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[anix-desktop-view] rtc_offer fallback to WS: {err}");
+                                        // Clean seamless fallback to WS WebCodecs/JPEG without scary toast.
+                                        let state_msg = ServerMessage::RtcState {
+                                            connected: false,
+                                            mode: "ws_webcodecs",
+                                        };
+                                        if !send_json(&mut ws_tx, &state_msg).await {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::RtcCandidate { candidate, .. }) => {
+                                if let Some(ref rtc) = active_rtc {
+                                    rtc.add_remote_candidate(candidate);
+                                }
+                            }
                             Ok(ClientMessage::Input(payload)) => {
                                 if !can_control {
                                     let notice = ServerMessage::Error {
@@ -480,7 +579,7 @@ async fn run_ws_session(
                 }
             }
 
-            // 2. Forward video frames from the active subscription (only active when subscribed!).
+            // 2. Forward video frames & cursor events from the active WS subscription.
             ev = async {
                 match active_sub.as_mut() {
                     Some(sub) => Some(sub.rx.recv().await),
@@ -499,8 +598,6 @@ async fn run_ws_session(
                             waiting_for_keyframe = false;
                         }
 
-                        // Announce updated stream metadata whenever resolution, codec, encoder,
-                        // or parsed SPS avc1 string changes (e.g. first IDR or window resize).
                         let dims = (frame.width, frame.height);
                         let avc_changed = frame.avc_codec.is_some() && frame.avc_codec != announced_avc;
                         let codec_changed = announced_codec != Some(frame.codec) || announced_encoder != frame.encoder;
@@ -543,6 +640,17 @@ async fn run_ws_session(
                             break;
                         }
                     }
+                    Ok(StreamEvent::Cursor(cursor)) => {
+                        let msg = ServerMessage::Cursor {
+                            visible: cursor.visible,
+                            x: cursor.x,
+                            y: cursor.y,
+                            shape: cursor.shape,
+                        };
+                        if !send_json(&mut ws_tx, &msg).await {
+                            break;
+                        }
+                    }
                     Ok(StreamEvent::Error(err_msg)) => {
                         let notice = ServerMessage::Error {
                             code: "stream_error".to_owned(),
@@ -553,8 +661,6 @@ async fn run_ws_session(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        // Slow client congestion recovery: discard stale delta backlog and request
-                        // a fresh IDR keyframe so latency stays bounded near zero.
                         if announced_codec == Some(CodecChoice::H264) {
                             waiting_for_keyframe = true;
                             if let Some(ref sub) = active_sub {
@@ -568,19 +674,34 @@ async fn run_ws_session(
                 }
             }
 
-            Some(err_msg) = input_err_rx.recv() => {
-                let notice = ServerMessage::Error {
-                    code: "input_error".to_owned(),
-                    message: err_msg,
-                };
-                if !send_json(&mut ws_tx, &notice).await {
+            // 3. Forward WebRTC session state / stream metadata notices over WS.
+            Some(sig_msg) = rtc_sig_rx.recv() => {
+                if !send_json(&mut ws_tx, &sig_msg).await {
                     break;
+                }
+            }
+
+            // 4. Surface rate-limited OS input execution errors (never silent!).
+            err_res = input_err_rx.recv() => {
+                match err_res {
+                    Ok(err_msg) => {
+                        let notice = ServerMessage::Error {
+                            code: "input_error".to_owned(),
+                            message: err_msg,
+                        };
+                        if !send_json(&mut ws_tx, &notice).await {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => {}
                 }
             }
         }
     }
 
-    // Explicit drop guarantees capture stops immediately on disconnect if last viewer.
+    // Explicit drop guarantees WebRTC UDP sockets & capture stop IMMEDIATELY on disconnect!
+    drop(active_rtc);
     drop(active_sub);
 }
 
@@ -620,6 +741,11 @@ fn build_router(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() {
+    // Enable Windows Per-Monitor DPI Awareness V2 BEFORE any DXGI / DWM / SendInput call.
+    input::init_dpi_awareness();
+    // Initialize pure-Rust WebRTC crypto provider once at startup.
+    rtc::ensure_crypto_init();
+
     let host = std::env::var("ANIX_PLUGIN_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
     let port = std::env::var("ANIX_PLUGIN_PORT").unwrap_or_else(|_| "0".to_owned());
     let token = std::env::var("ANIX_PLUGIN_TOKEN").unwrap_or_default();
@@ -643,7 +769,7 @@ async fn main() {
     let state = AppState {
         expected_token: Arc::new(token),
         hub: StreamHub::new(),
-        input: InputWorker::spawn(None),
+        input: InputWorker::spawn(),
         skip_initial_enum_for_tests: false,
     };
     let app = build_router(state);
@@ -670,7 +796,7 @@ mod tests {
         let state = AppState {
             expected_token: Arc::new(token.to_owned()),
             hub: Arc::clone(&hub),
-            input: InputWorker::spawn(None),
+            input: InputWorker::spawn(),
             skip_initial_enum_for_tests: true,
         };
         let app = build_router(state);
@@ -785,5 +911,416 @@ mod tests {
         assert_eq!(hub.active_stream_count(), 0);
         let _ = ws.close(None).await;
         task.abort();
+    }
+
+    /// Live hardware benchmark against the compiled release binary (`target/release/anix-desktop-view`).
+    /// Run manually on a graphical desktop host:
+    /// `cargo test live_release_binary_benchmark -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "live GPU + WebRTC benchmark against compiled release binary"]
+    async fn live_release_binary_benchmark() {
+        use std::io::{BufRead, BufReader};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        use str0m::change::SdpAnswer;
+        use str0m::channel::{ChannelConfig, Reliability};
+        use str0m::format::Codec;
+        use str0m::media::{Direction, MediaKind};
+        use str0m::net::{DatagramRecv, Protocol, Receive};
+        use str0m::{Candidate, Event, Input, Output, Rtc};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UdpSocket;
+
+        rtc::ensure_crypto_init();
+
+        let bin_name = if cfg!(windows) {
+            "anix-desktop-view.exe"
+        } else {
+            "anix-desktop-view"
+        };
+        let bin_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("release")
+            .join(bin_name);
+        assert!(
+            bin_path.exists(),
+            "release binary missing at {} (run `cargo build --release` first)",
+            bin_path.display()
+        );
+
+        let token = "bench-token-v030";
+        let mut child = Command::new(&bin_path)
+            .env("ANIX_PLUGIN_TOKEN", token)
+            .env("ANIX_PLUGIN_HOST", "127.0.0.1")
+            .env("ANIX_PLUGIN_PORT", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn release anix-desktop-view");
+
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let ready: serde_json::Value = serde_json::from_str(line.trim()).expect("ready json");
+        let port = ready["port"].as_u64().expect("bound port") as u16;
+        eprintln!("[BENCH] spawned release binary on 127.0.0.1:{port}");
+
+        // Helper to query /health over raw TCP HTTP/1.1.
+        async fn fetch_health(port: u16, token: &str) -> serde_json::Value {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Anix-Plugin-Token: {token}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            serde_json::from_str(body).expect("parse /health json")
+        }
+
+        // Phase 1: WS H.264 GPU zero-copy throughput, encode_us latency, and cursor event check.
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(ws_req(port, "/ws", token, "view,control"))
+                .await
+                .expect("connect benchmark ws");
+
+        let _hello = ws.next().await.unwrap().unwrap();
+        ws.send(TungMsg::Text(
+            r#"{"type":"subscribe","target":{"kind":"display","index":0},"max_w":1920,"fps":60,"bitrate_kbps":6000,"codec":"h264"}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut encoder_seen = String::new();
+        let mut ws_frames = 0u64;
+        let mut ws_bytes = 0u64;
+        let mut ws_cursors = 0u64;
+        let mut encode_samples_us: Vec<u64> = Vec::new();
+        let mut ws_first_frame_at: Option<Instant> = None;
+        let mut ws_last_frame_at: Option<Instant> = None;
+
+        let bench_start = Instant::now();
+        let mut last_ping = Instant::now();
+        let mut move_step = 0u32;
+        let bench_dur = Duration::from_secs(3);
+
+        while bench_start.elapsed() < bench_dur {
+            if last_ping.elapsed() >= Duration::from_millis(80) {
+                last_ping = Instant::now();
+                let _ = ws
+                    .send(TungMsg::Text(
+                        format!(r#"{{"type":"ping","t":{}}}"#, now_epoch_ms()).into(),
+                    ))
+                    .await;
+                // Gentle synthetic cursor oscillation inside [0.45, 0.55] to trigger DXGI cursor events.
+                let nx = 0.45 + ((move_step % 20) as f64) * 0.005;
+                let ny = 0.45 + (((move_step + 7) % 20) as f64) * 0.005;
+                move_step += 1;
+                let _ = ws
+                    .send(TungMsg::Text(
+                        format!(r#"{{"type":"input","kind":"move","x":{nx:.4},"y":{ny:.4}}}"#)
+                            .into(),
+                    ))
+                    .await;
+            }
+            match tokio::time::timeout(Duration::from_millis(25), ws.next()).await {
+                Ok(Some(Ok(TungMsg::Binary(bin)))) => {
+                    let now = Instant::now();
+                    if ws_first_frame_at.is_none() {
+                        ws_first_frame_at = Some(now);
+                    }
+                    ws_last_frame_at = Some(now);
+                    ws_frames += 1;
+                    ws_bytes += bin.len() as u64;
+                }
+                Ok(Some(Ok(TungMsg::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        match v["type"].as_str().unwrap_or("") {
+                            "stream" => {
+                                if let Some(enc) = v["encoder"].as_str() {
+                                    encoder_seen = enc.to_owned();
+                                }
+                            }
+                            "pong" => {
+                                if let Some(us) = v["encode_us"].as_u64()
+                                    && us > 0
+                                {
+                                    encode_samples_us.push(us);
+                                }
+                            }
+                            "cursor" => {
+                                ws_cursors += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ws_span = match (ws_first_frame_at, ws_last_frame_at) {
+            (Some(a), Some(b)) if b > a => b.duration_since(a).as_secs_f64(),
+            _ => bench_start.elapsed().as_secs_f64(),
+        };
+        let ws_fps = ws_frames.saturating_sub(1) as f64 / ws_span.max(0.1);
+        let avg_enc_ms = if encode_samples_us.is_empty() {
+            0.0
+        } else {
+            encode_samples_us.iter().sum::<u64>() as f64 / encode_samples_us.len() as f64 / 1000.0
+        };
+        let min_enc_ms = encode_samples_us.iter().copied().min().unwrap_or(0) as f64 / 1000.0;
+        let max_enc_ms = encode_samples_us.iter().copied().max().unwrap_or(0) as f64 / 1000.0;
+        eprintln!(
+            "[BENCH-WS] encoder={encoder_seen} frames={ws_frames} ({ws_fps:.1} steady fps over {ws_span:.2}s) bytes={ws_bytes} avg_encode={avg_enc_ms:.2}ms (min={min_enc_ms:.2}ms max={max_enc_ms:.2}ms n={}) cursors={ws_cursors}",
+            encode_samples_us.len()
+        );
+
+        // Unsubscribe WS video path, then run Phase 2: Real Loopback WebRTC UDP + DataChannel!
+        ws.send(TungMsg::Text(r#"{"type":"unsubscribe"}"#.into()))
+            .await
+            .unwrap();
+
+        let client_sock = Arc::new(
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap(),
+        );
+        let client_addr = client_sock.local_addr().unwrap();
+        let mut client_rtc = Rtc::builder()
+            .set_ice_lite(false)
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        client_rtc.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+
+        let mut offer_api = client_rtc.sdp_api();
+        let _vid_mid = offer_api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let ctrl_cid = offer_api.add_channel("anix-ctrl".to_owned());
+        let hover_cid = offer_api.add_channel_with_config(ChannelConfig {
+            label: "anix-hover".to_owned(),
+            ordered: false,
+            reliability: Reliability::MaxRetransmits { retransmits: 0 },
+            ..Default::default()
+        });
+        let (offer, pending) = offer_api.apply().unwrap();
+
+        let offer_msg = serde_json::json!({
+            "type": "rtc_offer",
+            "sdp": offer.to_sdp_string(),
+            "target": { "kind": "display", "index": 0 },
+            "max_w": 1920,
+            "fps": 60,
+            "bitrate_kbps": 6000
+        });
+        ws.send(TungMsg::Text(offer_msg.to_string().into()))
+            .await
+            .unwrap();
+
+        // Wait for rtc_answer over WS (draining any trailing Phase-1 binary frames cleanly!).
+        let mut answer_sdp = None;
+        let ans_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ans_deadline && answer_sdp.is_none() {
+            match tokio::time::timeout(Duration::from_millis(100), ws.next()).await {
+                Ok(Some(Ok(TungMsg::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if v["type"] == "rtc_answer" {
+                            answer_sdp = v["sdp"].as_str().map(str::to_owned);
+                        } else if v["type"] == "rtc_state" || v["type"] == "error" {
+                            eprintln!("[BENCH-RTC-WS] {txt}");
+                        }
+                    }
+                }
+                Ok(Some(Ok(TungMsg::Binary(_)))) => {}
+                _ => {}
+            }
+        }
+        let answer_sdp = answer_sdp.expect("must receive rtc_answer over WS");
+        let answer = SdpAnswer::from_sdp_string(&answer_sdp).expect("parse rtc_answer");
+        client_rtc.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut rtc_frames = 0u64;
+        let mut rtc_bytes = 0u64;
+        let mut rtc_cursors = 0u64;
+        let mut rtc_pong_ok = false;
+        let mut rtc_ping_sent = false;
+        let mut dc_ctrl_open = false;
+        let mut dc_hover_open = false;
+        let mut dc_move_sent = 0u32;
+        let mut udp_buf = vec![0u8; 2048];
+
+        let rtc_start = Instant::now();
+        let mut rtc_media_start: Option<Instant> = None;
+        let mut rtc_media_last: Option<Instant> = None;
+        let mut last_dc_move = Instant::now();
+        let rtc_dur = Duration::from_secs(4);
+
+        while rtc_start.elapsed() < rtc_dur {
+            loop {
+                match client_rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(tx) => {
+                        let _ = client_sock.send_to(&tx.contents, tx.destination).await;
+                    }
+                    Output::Event(Event::Connected) => {
+                        eprintln!(
+                            "[BENCH-CLIENT] Connected at +{}ms",
+                            rtc_start.elapsed().as_millis()
+                        );
+                    }
+                    Output::Event(Event::ChannelOpen(cid, lbl)) => {
+                        eprintln!(
+                            "[BENCH-CLIENT] ChannelOpen {cid:?} ({lbl}) at +{}ms",
+                            rtc_start.elapsed().as_millis()
+                        );
+                        if cid == ctrl_cid {
+                            dc_ctrl_open = true;
+                        } else if cid == hover_cid {
+                            dc_hover_open = true;
+                        }
+                    }
+                    Output::Event(Event::MediaAdded(ma)) => {
+                        eprintln!(
+                            "[BENCH-CLIENT] MediaAdded {:?} {:?} {:?}",
+                            ma.mid, ma.kind, ma.direction
+                        );
+                    }
+                    Output::Event(Event::MediaData(md)) => {
+                        if md.params.spec().codec == Codec::H264 && !md.data.is_empty() {
+                            let now = Instant::now();
+                            if rtc_media_start.is_none() {
+                                rtc_media_start = Some(now);
+                                eprintln!(
+                                    "[BENCH-CLIENT] First H.264 MediaData ({}B) at +{}ms",
+                                    md.data.len(),
+                                    rtc_start.elapsed().as_millis()
+                                );
+                            }
+                            rtc_media_last = Some(now);
+                            rtc_frames += 1;
+                            rtc_bytes += md.data.len() as u64;
+                        }
+                    }
+                    Output::Event(Event::ChannelData(cd)) => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&cd.data) {
+                            match v["type"].as_str().unwrap_or("") {
+                                "cursor" => rtc_cursors += 1,
+                                "pong" => rtc_pong_ok = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+
+            if dc_ctrl_open
+                && !rtc_ping_sent
+                && let Some(mut ch) = client_rtc.channel(ctrl_cid)
+            {
+                let _ = ch.write(
+                    false,
+                    format!(r#"{{"type":"ping","t":{}}}"#, now_epoch_ms()).as_bytes(),
+                );
+                rtc_ping_sent = true;
+                continue;
+            }
+
+            if dc_hover_open
+                && last_dc_move.elapsed() >= Duration::from_millis(50)
+                && let Some(mut ch) = client_rtc.channel(hover_cid)
+            {
+                last_dc_move = Instant::now();
+                let nx = 0.46 + ((dc_move_sent % 16) as f64) * 0.005;
+                let ny = 0.46 + (((dc_move_sent + 5) % 16) as f64) * 0.005;
+                dc_move_sent += 1;
+                let _ = ch.write(
+                    false,
+                    format!(r#"{{"type":"input","kind":"move","x":{nx:.4},"y":{ny:.4}}}"#)
+                        .as_bytes(),
+                );
+                continue;
+            }
+
+            tokio::select! {
+                res = client_sock.recv_from(&mut udp_buf) => {
+                    if let Ok((n, src)) = res
+                        && let Ok(contents) = DatagramRecv::try_from(&udp_buf[..n])
+                    {
+                        client_rtc.handle_input(Input::Receive(
+                            Instant::now(),
+                            Receive {
+                                proto: Protocol::Udp,
+                                source: src,
+                                destination: client_addr,
+                                contents,
+                            },
+                        )).unwrap();
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(8)) => {
+                    client_rtc.handle_input(Input::Timeout(Instant::now())).unwrap();
+                }
+            }
+        }
+
+        let rtc_media_secs = match (rtc_media_start, rtc_media_last) {
+            (Some(a), Some(b)) if b > a => b.duration_since(a).as_secs_f64(),
+            _ => 1.0,
+        };
+        let rtc_fps = rtc_frames.saturating_sub(1) as f64 / rtc_media_secs.max(0.1);
+        eprintln!(
+            "[BENCH-RTC] connected={} frames={rtc_frames} ({rtc_fps:.1} steady fps over {rtc_media_secs:.2}s) bytes={rtc_bytes} dc_pong={rtc_pong_ok} dc_moves_sent={dc_move_sent} dc_cursors={rtc_cursors}",
+            client_rtc.is_connected()
+        );
+
+        let health_active = fetch_health(port, token).await;
+        eprintln!("[BENCH-HEALTH-ACTIVE] {health_active}");
+
+        // Close WS -> verify ZERO idle burn immediately (`active_streams == 0`)!
+        let _ = ws.close(None).await;
+        drop(ws);
+        let mut active_after = u64::MAX;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let h = fetch_health(port, token).await;
+            active_after = h["active_streams"].as_u64().unwrap_or(99);
+            if active_after == 0 {
+                break;
+            }
+        }
+        eprintln!("[BENCH-HEALTH-AFTER-CLOSE] active_streams={active_after}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            encoder_seen, "mf_h264_d3d11",
+            "expected Windows GPU zero-copy encoder mf_h264_d3d11"
+        );
+        assert!(ws_frames >= 10, "expected live H.264 frames over WS");
+        assert!(
+            ws_cursors + rtc_cursors > 0,
+            "expected real DXGI cursor events"
+        );
+        assert!(
+            client_rtc.is_connected(),
+            "expected WebRTC UDP connection on loopback"
+        );
+        assert!(
+            rtc_frames >= 10,
+            "expected live H.264 video frames over WebRTC SRTP UDP"
+        );
+        assert!(rtc_pong_ok, "expected WebRTC DataChannel pong");
+        assert_eq!(
+            active_after, 0,
+            "active_streams MUST return to 0 immediately after WS close"
+        );
     }
 }

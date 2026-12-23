@@ -324,6 +324,44 @@ pub struct TargetBounds {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CursorEvent {
+    pub visible: bool,
+    pub x: f64,
+    pub y: f64,
+    pub shape: String,
+}
+
+/// Normalize an absolute desktop pixel coordinate `(abs_x, abs_y)` into `[0.0, 1.0]` relative to
+/// `bounds` (either a Display or single Window). Coordinates outside `bounds` automatically clamp
+/// and mark `visible = false` so single-window cursor overlays hide cleanly when the pointer
+/// leaves the window.
+#[allow(dead_code)]
+pub fn normalize_cursor_position(
+    bounds: TargetBounds,
+    abs_x: i32,
+    abs_y: i32,
+    visible: bool,
+    shape: impl Into<String>,
+) -> Option<CursorEvent> {
+    if bounds.width == 0 || bounds.height == 0 {
+        return None;
+    }
+    let max_x = bounds.x.saturating_add(bounds.width as i32);
+    let max_y = bounds.y.saturating_add(bounds.height as i32);
+    let in_bounds = abs_x >= bounds.x && abs_x < max_x && abs_y >= bounds.y && abs_y < max_y;
+    let denom_x = bounds.width.saturating_sub(1).max(1) as f64;
+    let denom_y = bounds.height.saturating_sub(1).max(1) as f64;
+    let nx = ((abs_x - bounds.x) as f64 / denom_x).clamp(0.0, 1.0);
+    let ny = ((abs_y - bounds.y) as f64 / denom_y).clamp(0.0, 1.0);
+    Some(CursorEvent {
+        visible: visible && in_bounds,
+        x: nx,
+        y: ny,
+        shape: shape.into(),
+    })
+}
+
 /// Map normalized `[0.0, 1.0]` coordinates onto absolute screen coordinates for either a Display
 /// or an individual Window (supporting negative multi-monitor coordinates).
 pub fn map_normalized_to_screen(
@@ -459,6 +497,23 @@ pub enum ClientMessage {
         t: u64,
     },
     Input(InputPayload),
+    RtcOffer {
+        sdp: String,
+        #[serde(default)]
+        target: StreamTarget,
+        #[serde(default = "default_max_w")]
+        max_w: u32,
+        #[serde(default = "default_fps")]
+        fps: u32,
+        #[serde(default = "default_bitrate_kbps")]
+        bitrate_kbps: u32,
+    },
+    RtcCandidate {
+        candidate: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        sdp_mid: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -520,6 +575,19 @@ pub enum ServerMessage {
         server_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         encode_us: Option<u64>,
+    },
+    RtcAnswer {
+        sdp: String,
+    },
+    RtcState {
+        connected: bool,
+        mode: &'static str,
+    },
+    Cursor {
+        visible: bool,
+        x: f64,
+        y: f64,
+        shape: String,
     },
     Error {
         code: String,
@@ -721,5 +789,74 @@ mod tests {
 
         assert_eq!(compute_even_dimensions(3024, 1964, 1920), (1920, 1246));
         assert_eq!(compute_even_dimensions(801, 601, 1920), (800, 600));
+    }
+
+    #[test]
+    fn cursor_normalization_display_negative_monitor_and_window_bounds() {
+        let primary = TargetBounds {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let c = normalize_cursor_position(primary, 0, 0, true, "default").unwrap();
+        assert!(c.visible);
+        assert_eq!(c.x, 0.0);
+        assert_eq!(c.y, 0.0);
+        assert_eq!(c.shape, "default");
+
+        let c_end = normalize_cursor_position(primary, 2559, 1439, true, "pointer").unwrap();
+        assert!(c_end.visible);
+        assert!((c_end.x - 1.0).abs() < 1e-9);
+        assert!((c_end.y - 1.0).abs() < 1e-9);
+        assert_eq!(c_end.shape, "pointer");
+
+        // Secondary display on the left (negative origin).
+        let left = TargetBounds {
+            x: -1920,
+            y: 100,
+            width: 1920,
+            height: 1080,
+        };
+        let c_left = normalize_cursor_position(left, -960, 640, true, "text").unwrap();
+        assert!(c_left.visible);
+        assert!((c_left.x - (960.0 / 1919.0)).abs() < 1e-9);
+        assert!((c_left.y - (540.0 / 1079.0)).abs() < 1e-9);
+
+        // Single window: pointer inside vs outside bounds.
+        let win = TargetBounds {
+            x: 400,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let inside = normalize_cursor_position(win, 800, 500, true, "default").unwrap();
+        assert!(inside.visible);
+        assert!((inside.x - (400.0 / 799.0)).abs() < 1e-9);
+        assert!((inside.y - (300.0 / 599.0)).abs() < 1e-9);
+
+        let outside = normalize_cursor_position(win, 200, 500, true, "default").unwrap();
+        assert!(!outside.visible);
+        assert_eq!(outside.x, 0.0);
+
+        let hidden = normalize_cursor_position(win, 800, 500, false, "default").unwrap();
+        assert!(!hidden.visible);
+
+        // Empty bounds rejected cleanly.
+        assert!(
+            normalize_cursor_position(
+                TargetBounds {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 600
+                },
+                10,
+                10,
+                true,
+                "default"
+            )
+            .is_none()
+        );
     }
 }

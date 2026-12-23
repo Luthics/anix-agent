@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
-use crate::protocol::{CodecChoice, DisplayDto, StreamTarget, TargetBounds, WindowDto};
+use crate::protocol::{
+    CodecChoice, CursorEvent, DisplayDto, StreamTarget, TargetBounds, WindowDto,
+};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -71,6 +73,7 @@ pub struct EncodedFrame {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Frame(EncodedFrame),
+    Cursor(CursorEvent),
     Error(String),
 }
 
@@ -98,6 +101,10 @@ impl FrameSink {
             *g = Some(c.clone());
         }
         let _ = self.tx.send(StreamEvent::Frame(frame));
+    }
+
+    pub fn push_cursor(&self, cursor: CursorEvent) {
+        let _ = self.tx.send(StreamEvent::Cursor(cursor));
     }
 
     pub fn push_error(&self, message: String) {
@@ -218,7 +225,7 @@ impl StreamHub {
         }
 
         // Cold start: launch platform hardware capture + encoder outside the hub mutex.
-        let (tx, rx) = broadcast::channel::<StreamEvent>(32);
+        let (tx, rx) = broadcast::channel::<StreamEvent>(64);
         let live_bounds = Arc::new(Mutex::new(TargetBounds {
             x: 0,
             y: 0,
@@ -286,6 +293,37 @@ impl StreamHub {
             last_encode_us,
             last_avc_codec,
         })
+    }
+
+    #[cfg(test)]
+    pub fn insert_mock_pipeline(
+        self: &Arc<Self>,
+        config: CaptureConfig,
+        session: Arc<dyn CaptureSession>,
+    ) -> FrameSink {
+        let (tx, _rx) = broadcast::channel::<StreamEvent>(64);
+        let live_bounds = Arc::new(Mutex::new(session.initial_bounds()));
+        let last_encode_us = Arc::new(AtomicU64::new(0));
+        let last_avc_codec = Arc::new(Mutex::new(None));
+        let sink = FrameSink {
+            tx: tx.clone(),
+            live_bounds: Arc::clone(&live_bounds),
+            last_encode_us: Arc::clone(&last_encode_us),
+            last_avc_codec: Arc::clone(&last_avc_codec),
+        };
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            config,
+            ActivePipeline {
+                session,
+                tx,
+                live_bounds,
+                last_encode_us,
+                last_avc_codec,
+                subscribers: 0,
+            },
+        );
+        sink
     }
 }
 

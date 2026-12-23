@@ -3,11 +3,25 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use tokio::sync::mpsc;
+use tokio::sync::broadcast;
 
 use crate::protocol::{InputPayload, TargetBounds, map_normalized_to_screen};
+
+/// Enable Per-Monitor DPI Awareness V2 on Windows so DXGI physical monitor coordinates,
+/// DWM window bounds, and `enigo` / `SendInput` pointer coordinates align 1:1 on scaled displays.
+pub fn init_dpi_awareness() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
+}
 
 const MAX_DISCRETE_QUEUE: usize = 256;
 
@@ -63,10 +77,11 @@ struct InputQueueState {
 #[derive(Clone)]
 pub struct InputWorker {
     inner: Arc<(Mutex<InputQueueState>, Condvar)>,
+    err_tx: broadcast::Sender<String>,
 }
 
 impl InputWorker {
-    pub fn spawn(err_tx: Option<mpsc::UnboundedSender<String>>) -> Self {
+    pub fn spawn() -> Self {
         let inner = Arc::new((
             Mutex::new(InputQueueState {
                 pending_move: None,
@@ -75,12 +90,20 @@ impl InputWorker {
             }),
             Condvar::new(),
         ));
+        let (err_tx, _) = broadcast::channel::<String>(32);
         let worker_ref = Arc::clone(&inner);
+        let worker_err_tx = err_tx.clone();
         std::thread::Builder::new()
             .name("desktop-input-worker".to_owned())
-            .spawn(move || run_worker_loop(worker_ref, err_tx))
+            .spawn(move || run_worker_loop(worker_ref, worker_err_tx))
             .expect("spawn desktop-input-worker");
-        Self { inner }
+        Self { inner, err_tx }
+    }
+
+    /// Subscribe to rate-limited OS input execution errors (e.g., Windows UIPI / elevated window
+    /// blocks or macOS Accessibility permission denials) so connected sessions surface real toasts.
+    pub fn subscribe_errors(&self) -> broadcast::Receiver<String> {
+        self.err_tx.subscribe()
     }
 
     /// Validate and enqueue a parsed client `InputPayload` against the caller's active target
@@ -261,12 +284,74 @@ enum NextWork {
     Closed,
 }
 
+fn format_platform_input_error(op: &str, err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("access")
+            || lower.contains("denied")
+            || lower.contains("uipi")
+            || lower.contains("sendinput")
+            || lower.contains("simulate")
+            || lower.contains("could not send")
+        {
+            return format!(
+                "Windows blocked {op} (UIPI blocks simulated input into elevated Administrator windows — click a normal window or run anix-agent elevated): {raw}"
+            );
+        }
+        format!("Windows input error ({op}): {raw}")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "macOS input error ({op}) — grant Accessibility permission to anix-agent in System Settings → Privacy & Security → Accessibility: {raw}"
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        format!("{op}: {raw}")
+    }
+}
+
+struct ErrorRateLimiter {
+    last_sent: Option<Instant>,
+    last_msg: String,
+}
+
+impl ErrorRateLimiter {
+    fn new() -> Self {
+        Self {
+            last_sent: None,
+            last_msg: String::new(),
+        }
+    }
+
+    fn should_emit(&mut self, msg: &str, now: Instant) -> bool {
+        if let Some(prev) = self.last_sent {
+            let min_gap = if self.last_msg == msg {
+                Duration::from_millis(2000)
+            } else {
+                Duration::from_millis(500)
+            };
+            if now.duration_since(prev) < min_gap {
+                return false;
+            }
+        }
+        self.last_sent = Some(now);
+        self.last_msg.clear();
+        self.last_msg.push_str(msg);
+        true
+    }
+}
+
 fn run_worker_loop(
     inner: Arc<(Mutex<InputQueueState>, Condvar)>,
-    err_tx: Option<mpsc::UnboundedSender<String>>,
+    err_tx: broadcast::Sender<String>,
 ) {
     let (lock, cvar) = &*inner;
     let mut enigo_opt: Option<Enigo> = None;
+    let mut limiter = ErrorRateLimiter::new();
 
     loop {
         let work = {
@@ -293,11 +378,9 @@ fn run_worker_loop(
             match Enigo::new(&Settings::default()) {
                 Ok(e) => enigo_opt = Some(e),
                 Err(err) => {
-                    let msg = format!(
-                        "failed initializing OS input backend (check Accessibility permissions): {err}"
-                    );
-                    if let Some(tx) = &err_tx {
-                        let _ = tx.send(msg);
+                    let msg = format_platform_input_error("input backend init", err);
+                    if limiter.should_emit(&msg, Instant::now()) {
+                        let _ = err_tx.send(msg);
                     }
                     continue;
                 }
@@ -310,7 +393,7 @@ fn run_worker_loop(
                 map_normalized_to_screen(bounds, nx, ny).and_then(|(x, y)| {
                     enigo
                         .move_mouse(x, y, Coordinate::Abs)
-                        .map_err(|e| format!("move_mouse: {e}"))
+                        .map_err(|e| format_platform_input_error("move_mouse", e))
                 })
             }
             NextWork::Discrete(ev) => execute_discrete(enigo, ev),
@@ -318,9 +401,9 @@ fn run_worker_loop(
         };
 
         if let Err(err) = res
-            && let Some(tx) = &err_tx
+            && limiter.should_emit(&err, Instant::now())
         {
-            let _ = tx.send(err);
+            let _ = err_tx.send(err);
         }
     }
 }
@@ -336,10 +419,10 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             let (x, y) = map_normalized_to_screen(bounds, nx, ny)?;
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse: {e}"))?;
+                .map_err(|e| format_platform_input_error("move_mouse", e))?;
             enigo
                 .button(button, Direction::Press)
-                .map_err(|e| format!("mouse_down: {e}"))
+                .map_err(|e| format_platform_input_error("mouse_down", e))
         }
         DiscreteInput::Up {
             bounds,
@@ -350,10 +433,10 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             let (x, y) = map_normalized_to_screen(bounds, nx, ny)?;
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse: {e}"))?;
+                .map_err(|e| format_platform_input_error("move_mouse", e))?;
             enigo
                 .button(button, Direction::Release)
-                .map_err(|e| format!("mouse_up: {e}"))
+                .map_err(|e| format_platform_input_error("mouse_up", e))
         }
         DiscreteInput::Click {
             bounds,
@@ -364,10 +447,10 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             let (x, y) = map_normalized_to_screen(bounds, nx, ny)?;
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse: {e}"))?;
+                .map_err(|e| format_platform_input_error("move_mouse", e))?;
             enigo
                 .button(button, Direction::Click)
-                .map_err(|e| format!("click: {e}"))
+                .map_err(|e| format_platform_input_error("click", e))
         }
         DiscreteInput::DblClick {
             bounds,
@@ -378,13 +461,13 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             let (x, y) = map_normalized_to_screen(bounds, nx, ny)?;
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse: {e}"))?;
+                .map_err(|e| format_platform_input_error("move_mouse", e))?;
             enigo
                 .button(button, Direction::Click)
-                .map_err(|e| format!("dblclick(1): {e}"))?;
+                .map_err(|e| format_platform_input_error("dblclick(1)", e))?;
             enigo
                 .button(button, Direction::Click)
-                .map_err(|e| format!("dblclick(2): {e}"))
+                .map_err(|e| format_platform_input_error("dblclick(2)", e))
         }
         DiscreteInput::Wheel {
             bounds,
@@ -396,16 +479,16 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             let (x, y) = map_normalized_to_screen(bounds, nx, ny)?;
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse: {e}"))?;
+                .map_err(|e| format_platform_input_error("move_mouse", e))?;
             if dy != 0 {
                 enigo
                     .scroll(dy, Axis::Vertical)
-                    .map_err(|e| format!("scroll vertical: {e}"))?;
+                    .map_err(|e| format_platform_input_error("scroll vertical", e))?;
             }
             if dx != 0 {
                 enigo
                     .scroll(dx, Axis::Horizontal)
-                    .map_err(|e| format!("scroll horizontal: {e}"))?;
+                    .map_err(|e| format_platform_input_error("scroll horizontal", e))?;
             }
             Ok(())
         }
@@ -420,7 +503,7 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
                 }
                 let res = enigo
                     .key(key, Direction::Click)
-                    .map_err(|e| format!("key: {e}"));
+                    .map_err(|e| format_platform_input_error("key", e));
                 for &m in modifiers.iter().rev() {
                     let _ = enigo.key(m, Direction::Release);
                 }
@@ -428,10 +511,12 @@ fn execute_discrete(enigo: &mut Enigo, ev: DiscreteInput) -> Result<(), String> 
             } else {
                 enigo
                     .key(key, direction)
-                    .map_err(|e| format!("key({direction:?}): {e}"))
+                    .map_err(|e| format_platform_input_error(&format!("key({direction:?})"), e))
             }
         }
-        DiscreteInput::Text { text } => enigo.text(&text).map_err(|e| format!("text: {e}")),
+        DiscreteInput::Text { text } => enigo
+            .text(&text)
+            .map_err(|e| format_platform_input_error("text", e)),
     }
 }
 
@@ -530,5 +615,20 @@ mod tests {
         });
         assert!(st.pending_move.is_none());
         assert_eq!(st.discrete.len(), 1);
+    }
+
+    #[test]
+    fn error_rate_limiter_suppresses_60hz_spam_while_surfacing_new_errors() {
+        let mut lim = ErrorRateLimiter::new();
+        let t0 = Instant::now();
+        assert!(lim.should_emit("uipi blocked", t0));
+        // Repeated identical error within 2000ms suppressed.
+        assert!(!lim.should_emit("uipi blocked", t0 + Duration::from_millis(16)));
+        assert!(!lim.should_emit("uipi blocked", t0 + Duration::from_millis(1500)));
+        // Distinct error allowed after 500ms.
+        assert!(!lim.should_emit("different err", t0 + Duration::from_millis(200)));
+        assert!(lim.should_emit("different err", t0 + Duration::from_millis(600)));
+        // Same error allowed again after 2000ms.
+        assert!(lim.should_emit("different err", t0 + Duration::from_millis(2700)));
     }
 }

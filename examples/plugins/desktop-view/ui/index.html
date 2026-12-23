@@ -20,6 +20,8 @@
       --accent-soft: rgba(59, 130, 246, 0.16);
       --green: #22c55e;
       --green-soft: rgba(34, 197, 94, 0.15);
+      --cyan: #06b6d4;
+      --cyan-soft: rgba(6, 182, 212, 0.18);
       --amber: #f59e0b;
       --amber-soft: rgba(245, 158, 11, 0.16);
       --red: #ef4444;
@@ -43,6 +45,8 @@
       --accent-soft: rgba(37, 99, 235, 0.12);
       --green: #16a34a;
       --green-soft: rgba(22, 163, 74, 0.13);
+      --cyan: #0891b2;
+      --cyan-soft: rgba(8, 145, 178, 0.14);
       --amber: #d97706;
       --amber-soft: rgba(217, 119, 6, 0.14);
       --red: #dc2626;
@@ -245,7 +249,7 @@
       box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25), 0 18px 42px rgba(0, 0, 0, 0.4);
     }
 
-    canvas#screen {
+    .stage-media {
       display: block;
       max-width: 100%;
       max-height: calc(100vh - 155px);
@@ -254,19 +258,31 @@
       outline: none;
       touch-action: none;
       cursor: default;
+      background: #000;
     }
-    .canvas-shell.interactive canvas#screen { cursor: crosshair; }
+
+    .remote-cursor {
+      position: absolute;
+      top: 0;
+      left: 0;
+      pointer-events: none;
+      z-index: 6;
+      will-change: transform, opacity;
+      transition: opacity 0.12s ease;
+      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+    }
 
     .hud {
       position: absolute;
       top: 10px;
       right: 12px;
+      z-index: 8;
       display: inline-flex;
       align-items: center;
       gap: 7px;
       padding: 4px 10px;
       border-radius: 999px;
-      background: rgba(11, 12, 16, 0.8);
+      background: rgba(11, 12, 16, 0.82);
       backdrop-filter: blur(10px);
       color: #e5e7eb;
       font-family: var(--font-mono);
@@ -280,12 +296,13 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 1px 6px;
+      padding: 1px 7px;
       border-radius: 999px;
       font-size: 10.5px;
       font-weight: 600;
       letter-spacing: 0.01em;
     }
+    .hud-pill.udp { background: rgba(6, 182, 212, 0.24); color: #22d3ee; border: 1px solid rgba(34, 211, 238, 0.42); }
     .hud-pill.hw { background: rgba(34, 197, 94, 0.22); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
     .hud-pill.sw { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
     .hud-pill.jpeg { background: rgba(59, 130, 246, 0.22); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.35); }
@@ -293,6 +310,7 @@
 
     .ripple {
       position: absolute;
+      z-index: 5;
       width: 24px;
       height: 24px;
       margin-left: -12px;
@@ -309,7 +327,7 @@
     }
 
     .empty-card {
-      max-width: 500px;
+      max-width: 540px;
       padding: 22px 24px;
       border-radius: 14px;
       border: 1px solid var(--hairline);
@@ -330,7 +348,8 @@
       font-size: 11.5px;
       color: var(--text-primary);
       overflow-x: auto;
-      white-space: pre;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
 
     .inputbar {
@@ -401,7 +420,8 @@
       </select>
       <select id="bitrateSelect" class="select" title="Target Bitrate">
         <option value="2000">2 Mbps</option>
-        <option value="4000" selected>4 Mbps</option>
+        <option value="4000">4 Mbps</option>
+        <option value="6000" selected>6 Mbps</option>
         <option value="8000">8 Mbps</option>
         <option value="12000">12 Mbps</option>
       </select>
@@ -425,13 +445,15 @@
       <!-- Remote host permission indicator -->
       <span id="remotePermBadge" class="badge view hidden"></span>
 
-      <!-- Viewer click-safety toggle (enabled when target host allows control) -->
+      <!-- Viewer click-safety toggle (defaults ON when target host allows control) -->
       <button id="interactBtn" class="btn hidden" type="button"></button>
     </div>
 
     <div id="stageWrap" class="stage-wrap">
       <div id="canvasShell" class="canvas-shell hidden">
-        <canvas id="screen" tabindex="0"></canvas>
+        <video id="rtcVideo" class="stage-media hidden" autoplay playsinline muted tabindex="0"></video>
+        <canvas id="screen" class="stage-media" tabindex="0"></canvas>
+        <div id="remoteCursor" class="remote-cursor hidden" aria-hidden="true"></div>
         <div id="hud" class="hud">connecting…</div>
       </div>
 
@@ -463,6 +485,7 @@
       const HAS_WEBCODECS =
         typeof window.VideoDecoder === 'function' &&
         typeof window.EncodedVideoChunk === 'function';
+      const HAS_WEBRTC = typeof window.RTCPeerConnection === 'function';
 
       const STRINGS = {
         en: {
@@ -536,7 +559,13 @@
         return s;
       };
 
+      let lastToastText = '';
+      let lastToastAt = 0;
       const toast = (text, kind = 'info') => {
+        const now = performance.now();
+        if (text === lastToastText && now - lastToastAt < 2000) return;
+        lastToastText = text;
+        lastToastAt = now;
         try {
           window.parent.postMessage({ type: 'anix:toast', text, kind }, window.location.origin);
         } catch {}
@@ -561,8 +590,10 @@
       const elInteractBtn = document.getElementById('interactBtn');
       const elStageWrap = document.getElementById('stageWrap');
       const elCanvasShell = document.getElementById('canvasShell');
+      const elRtcVideo = document.getElementById('rtcVideo');
       const elCanvas = document.getElementById('screen');
       const ctx = elCanvas.getContext('2d', { alpha: false, desynchronized: true });
+      const elRemoteCursor = document.getElementById('remoteCursor');
       const elHud = document.getElementById('hud');
       const elEmptyCard = document.getElementById('emptyCard');
       const elEmptyTitle = document.getElementById('emptyTitle');
@@ -579,10 +610,12 @@
       let activeTarget = { kind: 'display', index: 0 };
       let paused = false;
       let interactEnabled = false;
+      let userLockedInteract = false;
       let forceJpegFallback = !HAS_WEBCODECS;
       let sessionGen = 0;
 
-      // Active WS & decoder state
+      // Transport & WebRTC state
+      let transportMode = 'ws_webcodecs'; // 'webrtc_udp' | 'ws_webcodecs'
       let ws = null;
       let reconnectTimer = null;
       let reconnectDelayMs = 500;
@@ -590,6 +623,28 @@
       let hiddenPauseTimer = null;
       let pausedByHidden = false;
 
+      let pc = null;
+      let dcCtrl = null;
+      let dcHover = null;
+      let rtcOfferSent = false;
+      let rtcFallbackTimer = null;
+      let rtcStatsTimer = null;
+      let rtcDisconnectTimer = null;
+      let rtcStats = {
+        fps: 0,
+        kbps: 0,
+        rttMs: null,
+        jitterMs: null,
+        lossPct: 0,
+        width: 0,
+        height: 0,
+        prevBytes: 0,
+        prevTs: 0,
+        prevLost: 0,
+        prevRecv: 0,
+      };
+
+      // WebCodecs WS fallback decoder state
       let decoder = null;
       let decoderCodec = null;
       let decoderHwMode = 'prefer-hardware';
@@ -608,15 +663,21 @@
       let rttMs = null;
       let decodeMs = null;
       let frameTimestamps = [];
-      let byteSamples = []; // [{ ts, bytes }]
+      let byteSamples = [];
       const decodeStartByTs = new Map();
 
-      // 60Hz hover coalescing state
+      // 60Hz hover coalescing + local/remote cursor state
       let pendingHoverPt = null;
       let hoverRafScheduled = false;
       let pointerCapturedId = null;
+      let pointerCaptureEl = null;
+      let localHoverOverStage = false;
+      let localPointerPx = { x: -9999, y: -9999 };
+      let remoteCursorState = { visible: false, x: 0.5, y: 0.5, shape: 'default', hasData: false };
+      let renderedCursorShape = '';
 
       const activeNode = () => nodes.find((n) => n.id === activeNodeId) || null;
+      const activeMediaEl = () => (transportMode === 'webrtc_udp' && !elRtcVideo.classList.contains('hidden')) ? elRtcVideo : elCanvas;
       const nodeApiBase = (node) =>
         node.isLocal ? '' : `/api/nodes/${encodeURIComponent(node.id)}`;
       const serviceHttpBase = (node) =>
@@ -686,6 +747,99 @@
       }
 
       // ---------------------------------------------------------------------
+      // Hardware-Accelerated Remote Cursor Overlay (DXGI / Server Sync)
+      // ---------------------------------------------------------------------
+      const CURSOR_SVGS = {
+        default: {
+          hx: 2, hy: 2,
+          svg: '<svg width="20" height="22" viewBox="0 0 20 22" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2 2L2 18.5L6.5 14.2L9.8 20.5L12.3 19.2L9 13L15.5 13L2 2Z" fill="#ffffff" stroke="#111827" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+        },
+        text: {
+          hx: 8, hy: 10,
+          svg: '<svg width="16" height="20" viewBox="0 0 16 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M5 2H11M5 18H11M8 2V18" stroke="#111827" stroke-width="3.2" stroke-linecap="round"/><path d="M5 2H11M5 18H11M8 2V18" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/></svg>',
+        },
+        pointer: {
+          hx: 7, hy: 2,
+          svg: '<svg width="20" height="22" viewBox="0 0 20 22" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7 2C7.8 2 8.5 2.7 8.5 3.5V9.2L10.3 8.5C11.1 8.2 12 8.7 12.2 9.5L13.7 9.2C14.5 9 15.3 9.5 15.5 10.3L16.7 10.5C17.4 10.7 18 11.4 18 12.2V15.2C18 18.2 15.6 20.5 12.6 20.5H9.6C7.6 20.5 6.1 19.4 5 17.7L2.6 13.7C2.1 12.9 2.4 11.8 3.2 11.4C3.9 11 4.8 11.3 5.3 11.9L5.5 12.2V3.5C5.5 2.7 6.2 2 7 2Z" fill="#ffffff" stroke="#111827" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+        },
+        crosshair: {
+          hx: 10, hy: 10,
+          svg: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M10 2V18M2 10H18" stroke="#111827" stroke-width="3" stroke-linecap="round"/><path d="M10 2V18M2 10H18" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        },
+        move: {
+          hx: 10, hy: 10,
+          svg: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M10 2L7.5 4.8H12.5L10 2ZM10 18L7.5 15.2H12.5L10 18ZM2 10L4.8 7.5V12.5L2 10ZM18 10L15.2 7.5V12.5L18 10ZM10 4.5V15.5M4.5 10H15.5" fill="#ffffff" stroke="#111827" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+        },
+        'ew-resize': {
+          hx: 10, hy: 10,
+          svg: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2 10L6 6.5V9H14V6.5L18 10L14 13.5V11H6V13.5L2 10Z" fill="#ffffff" stroke="#111827" stroke-width="1.3" stroke-linejoin="round"/></svg>',
+        },
+        'ns-resize': {
+          hx: 10, hy: 10,
+          svg: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M10 2L6.5 6H9V14H6.5L10 18L13.5 14H11V6H13.5L10 2Z" fill="#ffffff" stroke="#111827" stroke-width="1.3" stroke-linejoin="round"/></svg>',
+        },
+      };
+
+      function normalizeCssCursor(shape) {
+        const allowed = new Set([
+          'default', 'pointer', 'text', 'crosshair', 'move',
+          'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize',
+          'not-allowed', 'wait', 'progress',
+        ]);
+        return allowed.has(shape) ? shape : 'default';
+      }
+
+      function renderRemoteCursor() {
+        const media = activeMediaEl();
+        const cssShape = normalizeCssCursor(remoteCursorState.shape);
+        if (interactEnabled) {
+          elCanvas.style.cursor = cssShape;
+          elRtcVideo.style.cursor = cssShape;
+        } else {
+          elCanvas.style.cursor = 'default';
+          elRtcVideo.style.cursor = 'default';
+        }
+
+        if (!remoteCursorState.hasData || !remoteCursorState.visible || elCanvasShell.classList.contains('hidden')) {
+          elRemoteCursor.classList.add('hidden');
+          return;
+        }
+        const rect = media.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          elRemoteCursor.classList.add('hidden');
+          return;
+        }
+
+        const spec = CURSOR_SVGS[cssShape] || CURSOR_SVGS.default;
+        if (renderedCursorShape !== cssShape) {
+          renderedCursorShape = cssShape;
+          elRemoteCursor.innerHTML = spec.svg;
+        }
+
+        const px = remoteCursorState.x * rect.width;
+        const py = remoteCursorState.y * rect.height;
+        elRemoteCursor.style.transform = `translate3d(${(px - spec.hx).toFixed(1)}px, ${(py - spec.hy).toFixed(1)}px, 0)`;
+        elRemoteCursor.classList.remove('hidden');
+
+        // Never fight the user's native cursor when actively controlling right on top of it!
+        if (interactEnabled && localHoverOverStage) {
+          const dist = Math.hypot(px - localPointerPx.x, py - localPointerPx.y);
+          elRemoteCursor.style.opacity = dist < 20 ? '0' : '0.68';
+        } else {
+          elRemoteCursor.style.opacity = '0.96';
+        }
+      }
+
+      function handleRemoteCursorMessage(msg) {
+        remoteCursorState.hasData = true;
+        remoteCursorState.visible = Boolean(msg.visible);
+        if (typeof msg.x === 'number') remoteCursorState.x = Math.min(1, Math.max(0, msg.x));
+        if (typeof msg.y === 'number') remoteCursorState.y = Math.min(1, Math.max(0, msg.y));
+        if (typeof msg.shape === 'string' && msg.shape) remoteCursorState.shape = msg.shape;
+        renderRemoteCursor();
+      }
+
+      // ---------------------------------------------------------------------
       // Annex-B SPS -> WebCodecs RFC 6381 codec string (`avc1.PPCCLL`)
       // ---------------------------------------------------------------------
       function parseAvcCodecFromAnnexB(bytes) {
@@ -711,7 +865,7 @@
       }
 
       // ---------------------------------------------------------------------
-      // WebCodecs VideoDecoder & zero-leak RAF canvas renderer
+      // WebCodecs VideoDecoder & zero-leak RAF canvas renderer (WS fallback)
       // ---------------------------------------------------------------------
       function releasePendingFrame() {
         if (pendingVideoFrame) {
@@ -750,30 +904,28 @@
             }
             ctx.drawImage(frame, 0, 0, elCanvas.width, elCanvas.height);
           } finally {
-            // Mandatory immediate close -> zero GPU texture memory leak!
             frame.close();
           }
         });
       }
 
       function requestKeyframeThrottled(forceNow = false) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const now = performance.now();
         if (!forceNow && now - lastKeyReqAt < 350) return;
         lastKeyReqAt = now;
-        try {
-          ws.send(JSON.stringify({ type: 'keyframe' }));
-        } catch {}
+        const msg = JSON.stringify({ type: 'keyframe' });
+        if (dcCtrl && dcCtrl.readyState === 'open') {
+          try { dcCtrl.send(msg); } catch {}
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(msg); } catch {}
+        }
       }
 
       function ensureDecoderConfigured(avcCodec, width, height) {
         if (!HAS_WEBCODECS) return false;
         const codecStr = avcCodec || 'avc1.4d002a';
-        if (
-          decoder &&
-          decoder.state === 'configured' &&
-          decoderCodec === codecStr
-        ) {
+        if (decoder && decoder.state === 'configured' && decoderCodec === codecStr) {
           return true;
         }
         closeDecoder();
@@ -800,7 +952,6 @@
                 decoderHwMode = 'no-preference';
                 requestKeyframeThrottled(true);
               } else if (decoderErrorCount >= 4) {
-                // Automatic graceful fallback to JPEG if browser H.264 decoder refuses stream.
                 forceJpegFallback = true;
                 sendSubscribe();
               } else {
@@ -832,10 +983,11 @@
       }
 
       function handleBinaryPacket(arrayBuffer) {
+        if (transportMode === 'webrtc_udp') return;
         if (!arrayBuffer || arrayBuffer.byteLength < FRAME_HEADER_LEN) return;
         const view = new DataView(arrayBuffer);
-        if (view.getUint8(0) !== 0x41 || view.getUint8(1) !== 0x58) return; // "AX"
-        if (view.getUint8(2) !== 1) return; // version 1
+        if (view.getUint8(0) !== 0x41 || view.getUint8(1) !== 0x58) return;
+        if (view.getUint8(2) !== 1) return;
 
         const flags = view.getUint8(3);
         const isKeyframe = (flags & FLAG_KEYFRAME) !== 0;
@@ -877,7 +1029,6 @@
             requestKeyframeThrottled(false);
             return;
           }
-          // Backpressure guard: if decode queue backs up, flush & request fresh IDR.
           if (decoder.decodeQueueSize > 6) {
             closeDecoder();
             requestKeyframeThrottled(false);
@@ -897,7 +1048,6 @@
             requestKeyframeThrottled(false);
           }
         } else if (!isH264) {
-          // Seamless JPEG fallback path using createImageBitmap.
           if (jpegBusy) return;
           jpegBusy = true;
           const t0 = performance.now();
@@ -922,21 +1072,429 @@
       }
 
       // ---------------------------------------------------------------------
+      // 1-Hop Direct WebRTC UDP Engine + Seamless Fallback to WS WebCodecs
+      // ---------------------------------------------------------------------
+      function closeWebRtc() {
+        if (rtcFallbackTimer) {
+          clearTimeout(rtcFallbackTimer);
+          rtcFallbackTimer = null;
+        }
+        if (rtcDisconnectTimer) {
+          clearTimeout(rtcDisconnectTimer);
+          rtcDisconnectTimer = null;
+        }
+        if (rtcStatsTimer) {
+          clearInterval(rtcStatsTimer);
+          rtcStatsTimer = null;
+        }
+        if (dcCtrl) {
+          dcCtrl.onopen = dcCtrl.onmessage = dcCtrl.onclose = dcCtrl.onerror = null;
+          try { dcCtrl.close(); } catch {}
+          dcCtrl = null;
+        }
+        if (dcHover) {
+          dcHover.onopen = dcHover.onmessage = dcHover.onclose = dcHover.onerror = null;
+          try { dcHover.close(); } catch {}
+          dcHover = null;
+        }
+        if (pc) {
+          pc.ontrack = pc.onicecandidate = pc.oniceconnectionstatechange = pc.onconnectionstatechange = null;
+          try { pc.close(); } catch {}
+          pc = null;
+        }
+        rtcOfferSent = false;
+        elRtcVideo.srcObject = null;
+        elRtcVideo.classList.add('hidden');
+        elCanvas.classList.remove('hidden');
+        transportMode = 'ws_webcodecs';
+        rtcStats = {
+          fps: 0,
+          kbps: 0,
+          rttMs: null,
+          jitterMs: null,
+          lossPct: 0,
+          width: 0,
+          height: 0,
+          prevBytes: 0,
+          prevTs: 0,
+          prevLost: 0,
+          prevRecv: 0,
+        };
+      }
+
+      function fallbackToWs(gen) {
+        if (gen !== sessionGen) return;
+        const wasRtc = transportMode === 'webrtc_udp';
+        closeWebRtc();
+        if (!paused && !pausedByHidden && (wasRtc || !decoder)) {
+          sendSubscribeWs();
+        }
+        renderRemoteCursor();
+        renderHud();
+      }
+
+      function activateRtcStage(gen) {
+        if (gen !== sessionGen || !pc) return;
+        if (rtcFallbackTimer) {
+          clearTimeout(rtcFallbackTimer);
+          rtcFallbackTimer = null;
+        }
+        transportMode = 'webrtc_udp';
+        elRtcVideo.classList.remove('hidden');
+        elCanvas.classList.add('hidden');
+        closeDecoder();
+        // Immediately stop WS binary video frames -> ZERO duplicate bandwidth!
+        sendUnsubscribeWs();
+        if (interactEnabled) {
+          try { elRtcVideo.focus(); } catch {}
+        }
+        renderRemoteCursor();
+        startRtcStatsPolling(gen);
+        renderHud();
+      }
+
+      function startRtcStatsPolling(gen) {
+        if (rtcStatsTimer) clearInterval(rtcStatsTimer);
+        rtcStatsTimer = setInterval(async () => {
+          if (gen !== sessionGen || !pc || transportMode !== 'webrtc_udp') {
+            if (rtcStatsTimer) {
+              clearInterval(rtcStatsTimer);
+              rtcStatsTimer = null;
+            }
+            return;
+          }
+          try {
+            const report = await pc.getStats();
+            const now = performance.now();
+            report.forEach((stat) => {
+              if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+                if (typeof stat.framesPerSecond === 'number') {
+                  rtcStats.fps = stat.framesPerSecond;
+                }
+                if (typeof stat.frameWidth === 'number' && stat.frameWidth > 0) {
+                  rtcStats.width = stat.frameWidth;
+                  streamWidth = stat.frameWidth;
+                }
+                if (typeof stat.frameHeight === 'number' && stat.frameHeight > 0) {
+                  rtcStats.height = stat.frameHeight;
+                  streamHeight = stat.frameHeight;
+                }
+                if (typeof stat.jitter === 'number') {
+                  rtcStats.jitterMs = stat.jitter * 1000;
+                }
+                const bytes = stat.bytesReceived || 0;
+                const lost = stat.packetsLost || 0;
+                const recv = stat.packetsReceived || 0;
+                if (rtcStats.prevTs > 0 && now > rtcStats.prevTs) {
+                  const dtSec = (now - rtcStats.prevTs) / 1000;
+                  const dBytes = Math.max(0, bytes - rtcStats.prevBytes);
+                  rtcStats.kbps = (dBytes * 8) / (dtSec * 1000);
+                  const dLost = Math.max(0, lost - rtcStats.prevLost);
+                  const dRecv = Math.max(0, recv - rtcStats.prevRecv);
+                  const totalPkts = dLost + dRecv;
+                  rtcStats.lossPct = totalPkts > 0 ? (dLost / totalPkts) * 100 : 0;
+                }
+                rtcStats.prevBytes = bytes;
+                rtcStats.prevTs = now;
+                rtcStats.prevLost = lost;
+                rtcStats.prevRecv = recv;
+              } else if (
+                stat.type === 'candidate-pair' &&
+                (stat.nominated || stat.state === 'succeeded') &&
+                typeof stat.currentRoundTripTime === 'number'
+              ) {
+                rtcStats.rttMs = stat.currentRoundTripTime * 1000;
+              }
+            });
+            renderHud();
+          } catch {}
+        }, 1000);
+      }
+
+      function handleServerControlJson(gen, node, msg) {
+        switch (msg.type) {
+          case 'hello':
+            if (Array.isArray(msg.displays)) displays = msg.displays;
+            if (Array.isArray(msg.windows)) windows = msg.windows;
+            if (msg.encoder) streamEncoder = msg.encoder;
+            if (msg.codec) streamCodec = msg.codec;
+            if (msg.os) node.os = msg.os;
+            if (Array.isArray(msg.granted_scopes)) {
+              node.scopes = msg.granted_scopes;
+              if (node.scopes.includes('control') && !userLockedInteract) {
+                interactEnabled = true;
+              }
+              renderNodeStrip();
+              renderToolbarState();
+            }
+            renderTargetOptions();
+            break;
+          case 'stream':
+            if (Array.isArray(msg.displays)) displays = msg.displays;
+            if (Array.isArray(msg.windows)) windows = msg.windows;
+            if (msg.codec) streamCodec = msg.codec;
+            if (msg.encoder) streamEncoder = msg.encoder;
+            if (msg.width) streamWidth = msg.width;
+            if (msg.height) streamHeight = msg.height;
+            if (msg.target) activeTarget = msg.target;
+            renderTargetOptions();
+            if (
+              transportMode !== 'webrtc_udp' &&
+              msg.codec === 'h264' &&
+              msg.avc_codec &&
+              HAS_WEBCODECS &&
+              !forceJpegFallback
+            ) {
+              ensureDecoderConfigured(msg.avc_codec, msg.width, msg.height);
+            }
+            renderHud();
+            break;
+          case 'targets':
+            if (Array.isArray(msg.displays)) displays = msg.displays;
+            if (Array.isArray(msg.windows)) windows = msg.windows;
+            renderTargetOptions();
+            break;
+          case 'cursor':
+            handleRemoteCursorMessage(msg);
+            break;
+          case 'pong':
+            if (typeof msg.t === 'number') {
+              rttMs = Math.max(0, Date.now() - msg.t);
+              if (transportMode === 'webrtc_udp' && rtcStats.rttMs === null) {
+                rtcStats.rttMs = rttMs;
+              }
+              renderHud();
+            }
+            break;
+          case 'rtc_answer':
+            if (pc && typeof msg.sdp === 'string') {
+              pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch((err) => {
+                console.warn('[desktop-view] setRemoteDescription failed:', err);
+                fallbackToWs(gen);
+              });
+            }
+            break;
+          case 'rtc_state':
+            if (!msg.connected && msg.mode === 'ws_webcodecs') {
+              fallbackToWs(gen);
+            }
+            break;
+          case 'error':
+            toast(msg.message || 'Stream error', 'error');
+            if (msg.code === 'forbidden') {
+              interactEnabled = false;
+              userLockedInteract = true;
+              node.scopes = node.scopes.filter((s) => s !== 'control');
+              renderNodeStrip();
+              renderToolbarState();
+            } else if (msg.code === 'stream_error' || msg.code === 'subscribe_failed') {
+              if (activeTarget.kind === 'window') {
+                activeTarget = { kind: 'display', index: 0 };
+                renderTargetOptions();
+                setTimeout(() => {
+                  if (gen === sessionGen) sendSubscribe();
+                }, 400);
+              }
+            }
+            break;
+        }
+      }
+
+      function wireDataChannel(gen, node, ch) {
+        ch.onmessage = (ev) => {
+          if (gen !== sessionGen) return;
+          if (typeof ev.data !== 'string') return;
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          handleServerControlJson(gen, node, msg);
+        };
+        ch.onopen = () => {
+          if (gen !== sessionGen) return;
+          if (ch.label === 'anix-ctrl') {
+            try { ch.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
+          }
+        };
+      }
+
+      async function startWebRtc(gen, node) {
+        if (!HAS_WEBRTC || forceJpegFallback) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (paused || pausedByHidden) return;
+
+        closeWebRtc();
+        if (gen !== sessionGen) return;
+
+        let peer;
+        try {
+          peer = new RTCPeerConnection({ iceServers: [] });
+        } catch (err) {
+          console.warn('[desktop-view] RTCPeerConnection init failed:', err);
+          return;
+        }
+        pc = peer;
+
+        // 1. Receive-only H.264 video transceiver (preferring H.264 packetization-mode=1).
+        const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
+        try {
+          if (
+            typeof RTCRtpReceiver !== 'undefined' &&
+            typeof RTCRtpReceiver.getCapabilities === 'function' &&
+            typeof transceiver.setCodecPreferences === 'function'
+          ) {
+            const caps = RTCRtpReceiver.getCapabilities('video');
+            if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
+              const h264Pm1 = [];
+              const h264Other = [];
+              const rest = [];
+              for (const c of caps.codecs) {
+                const mime = (c.mimeType || '').toLowerCase();
+                if (mime === 'video/h264') {
+                  if ((c.sdpFmtpLine || '').includes('packetization-mode=1')) {
+                    h264Pm1.push(c);
+                  } else {
+                    h264Other.push(c);
+                  }
+                } else {
+                  rest.push(c);
+                }
+              }
+              const ordered = [...h264Pm1, ...h264Other, ...rest];
+              if (h264Pm1.length + h264Other.length > 0) {
+                transceiver.setCodecPreferences(ordered);
+              }
+            }
+          }
+        } catch {}
+
+        // 2. Dual DataChannels: reliable `anix-ctrl` for clicks/keys/control, unreliable `anix-hover` for 60Hz move!
+        dcCtrl = peer.createDataChannel('anix-ctrl', { ordered: true });
+        dcHover = peer.createDataChannel('anix-hover', { ordered: false, maxRetransmits: 0 });
+        wireDataChannel(gen, node, dcCtrl);
+        wireDataChannel(gen, node, dcHover);
+
+        const maybeActivateRtcStage = () => {
+          if (gen !== sessionGen || pc !== peer) return;
+          if (transportMode === 'webrtc_udp') return;
+          const iceReady =
+            peer.iceConnectionState === 'connected' ||
+            peer.iceConnectionState === 'completed' ||
+            peer.connectionState === 'connected';
+          const hasVideoFrame = elRtcVideo.videoWidth > 0 && elRtcVideo.videoHeight > 0;
+          if (iceReady && hasVideoFrame) {
+            activateRtcStage(gen);
+          }
+        };
+
+        peer.ontrack = (ev) => {
+          if (gen !== sessionGen || pc !== peer) return;
+          const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+          elRtcVideo.srcObject = stream;
+          elRtcVideo.onplaying = maybeActivateRtcStage;
+          elRtcVideo.onloadeddata = maybeActivateRtcStage;
+          elRtcVideo.onresize = maybeActivateRtcStage;
+          elRtcVideo.play().then(maybeActivateRtcStage).catch(() => {});
+        };
+
+        peer.onicecandidate = (ev) => {
+          if (gen !== sessionGen || pc !== peer) return;
+          if (!ev.candidate || !ev.candidate.candidate) return;
+          if (rtcOfferSent && ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({
+                type: 'rtc_candidate',
+                candidate: ev.candidate.candidate,
+                sdp_mid: ev.candidate.sdpMid || null,
+              }));
+            } catch {}
+          }
+        };
+
+        const checkState = () => {
+          if (gen !== sessionGen || pc !== peer) return;
+          const ice = peer.iceConnectionState;
+          const conn = peer.connectionState;
+          if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+            if (rtcDisconnectTimer) {
+              clearTimeout(rtcDisconnectTimer);
+              rtcDisconnectTimer = null;
+            }
+            maybeActivateRtcStage();
+          } else if (ice === 'failed' || conn === 'failed' || conn === 'closed') {
+            fallbackToWs(gen);
+          } else if (ice === 'disconnected' || conn === 'disconnected') {
+            if (!rtcDisconnectTimer) {
+              rtcDisconnectTimer = setTimeout(() => {
+                rtcDisconnectTimer = null;
+                if (gen === sessionGen && pc === peer) {
+                  fallbackToWs(gen);
+                }
+              }, 1600);
+            }
+          }
+        };
+        peer.oniceconnectionstatechange = checkState;
+        peer.onconnectionstatechange = checkState;
+
+        // 2.5s direct UDP connection budget -> seamless WS WebCodecs fallback if UDP is blocked!
+        rtcFallbackTimer = setTimeout(() => {
+          rtcFallbackTimer = null;
+          if (gen !== sessionGen || pc !== peer) return;
+          if (transportMode !== 'webrtc_udp') {
+            fallbackToWs(gen);
+          }
+        }, 2500);
+
+        try {
+          const offer = await peer.createOffer();
+          if (gen !== sessionGen || pc !== peer) return;
+          await peer.setLocalDescription(offer);
+          if (gen !== sessionGen || pc !== peer) return;
+
+          // Brief 400ms ICE gather window so LAN/Tailscale host candidates embed directly in offer.
+          await new Promise((resolve) => {
+            if (peer.iceGatheringState === 'complete') {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(resolve, 400);
+            peer.onicegatheringstatechange = () => {
+              if (peer.iceGatheringState === 'complete') {
+                clearTimeout(timer);
+                resolve();
+              }
+            };
+          });
+
+          if (gen !== sessionGen || pc !== peer || !ws || ws.readyState !== WebSocket.OPEN) return;
+          rtcOfferSent = true;
+          const maxW = Number(elResSelect.value) || 1920;
+          const fps = Number(elFpsSelect.value) || 60;
+          const bitrateKbps = Number(elBitrateSelect.value) || 6000;
+          ws.send(JSON.stringify({
+            type: 'rtc_offer',
+            sdp: peer.localDescription.sdp,
+            target: activeTarget,
+            max_w: maxW,
+            fps,
+            bitrate_kbps: bitrateKbps,
+          }));
+        } catch (err) {
+          console.warn('[desktop-view] WebRTC offer failed:', err);
+          fallbackToWs(gen);
+        }
+      }
+
+      // ---------------------------------------------------------------------
       // Telemetry HUD
       // ---------------------------------------------------------------------
-      function encoderBadgeInfo() {
-        if (streamCodec === 'jpeg') {
-          return { label: 'JPEG', cls: 'jpeg' };
-        }
+      function encoderShortName() {
+        if (streamCodec === 'jpeg') return 'JPEG';
         switch (streamEncoder) {
-          case 'videotoolbox':
-            return { label: 'H.264 · VideoToolbox', cls: 'hw' };
-          case 'mf_h264':
-            return { label: 'H.264 · MF-HW', cls: 'hw' };
-          case 'mf_h264_sw':
-            return { label: 'H.264 · MF-SW', cls: 'sw' };
-          default:
-            return { label: 'H.264', cls: 'hw' };
+          case 'videotoolbox': return 'VideoToolbox';
+          case 'mf_h264_d3d11': return 'MF-HW (D3D11)';
+          case 'mf_h264': return 'MF-HW';
+          case 'mf_h264_sw': return 'MF-SW';
+          default: return 'H.264';
         }
       }
 
@@ -945,6 +1503,28 @@
           elHud.textContent = overrideText;
           return;
         }
+        const encLabel = encoderShortName();
+
+        if (transportMode === 'webrtc_udp') {
+          const bwText = rtcStats.kbps >= 1000
+            ? `${(rtcStats.kbps / 1000).toFixed(2)} Mbps`
+            : `${Math.round(rtcStats.kbps)} kbps`;
+          const effRtt = rtcStats.rttMs !== null ? rtcStats.rttMs : rttMs;
+          const w = rtcStats.width || elRtcVideo.videoWidth || streamWidth;
+          const h = rtcStats.height || elRtcVideo.videoHeight || streamHeight;
+          const parts = [
+            `<span class="hud-pill udp">⚡ WebRTC UDP · ${encLabel}</span>`,
+            `${(rtcStats.fps || 0).toFixed(1)} fps`,
+          ];
+          if (effRtt !== null) parts.push(`rtt ${Math.round(effRtt)}ms`);
+          if (rtcStats.jitterMs !== null) parts.push(`jit ${rtcStats.jitterMs.toFixed(1)}ms`);
+          if (rtcStats.lossPct > 0.05) parts.push(`loss ${rtcStats.lossPct.toFixed(1)}%`);
+          parts.push(bwText);
+          if (w > 0 && h > 0) parts.push(`${w}×${h}`);
+          elHud.innerHTML = parts.join('<span class="hud-sep">·</span>');
+          return;
+        }
+
         const now = performance.now();
         while (frameTimestamps.length > 0 && now - frameTimestamps[0] > 2000) {
           frameTimestamps.shift();
@@ -968,9 +1548,9 @@
           ? `${(kbps / 1000).toFixed(2)} Mbps`
           : `${Math.round(kbps)} kbps`;
 
-        const badge = encoderBadgeInfo();
+        const pillCls = streamCodec === 'jpeg' ? 'jpeg' : streamEncoder === 'mf_h264_sw' ? 'sw' : 'hw';
         const parts = [
-          `<span class="hud-pill ${badge.cls}">${badge.label}</span>`,
+          `<span class="hud-pill ${pillCls}">WS · ${encLabel}</span>`,
           `${fps.toFixed(1)} fps`,
         ];
         if (decodeMs !== null) parts.push(`dec ${decodeMs.toFixed(1)}ms`);
@@ -1037,7 +1617,6 @@
           elTargetSelect.appendChild(winGroup);
         }
 
-        // Preserve selection if still available; else default to primary display.
         const allVals = Array.from(elTargetSelect.options).map((o) => o.value);
         if (allVals.includes(currentVal)) {
           elTargetSelect.value = currentVal;
@@ -1051,7 +1630,7 @@
       // ---------------------------------------------------------------------
       // WebSocket Connection Management
       // ---------------------------------------------------------------------
-      function disconnectWs() {
+      function disconnectAll() {
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
@@ -1060,6 +1639,7 @@
           clearInterval(pingTimer);
           pingTimer = null;
         }
+        closeWebRtc();
         if (ws) {
           const old = ws;
           ws = null;
@@ -1067,43 +1647,65 @@
           try { old.close(); } catch {}
         }
         closeDecoder();
+        remoteCursorState.hasData = false;
+        elRemoteCursor.classList.add('hidden');
         frameTimestamps = [];
         byteSamples = [];
         rttMs = null;
         decodeMs = null;
       }
 
-      function sendSubscribe() {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        if (paused || pausedByHidden) return;
-        closeDecoder();
+      function buildSubscribeMsg(codecOverride = null) {
         const maxW = Number(elResSelect.value) || 1920;
         const fps = Number(elFpsSelect.value) || 60;
-        const bitrateKbps = Number(elBitrateSelect.value) || 4000;
-        const codec = (HAS_WEBCODECS && !forceJpegFallback) ? 'h264' : 'jpeg';
-        ws.send(JSON.stringify({
+        const bitrateKbps = Number(elBitrateSelect.value) || 6000;
+        const codec = codecOverride || ((HAS_WEBCODECS && !forceJpegFallback) ? 'h264' : 'jpeg');
+        return JSON.stringify({
           type: 'subscribe',
           target: activeTarget,
           max_w: maxW,
           fps,
           bitrate_kbps: bitrateKbps,
           codec,
-        }));
+        });
+      }
+
+      function sendSubscribeWs() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (paused || pausedByHidden) return;
+        closeDecoder();
+        ws.send(buildSubscribeMsg());
+      }
+
+      function sendUnsubscribeWs() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        try { ws.send(JSON.stringify({ type: 'unsubscribe' })); } catch {}
+      }
+
+      function sendSubscribe() {
+        if (paused || pausedByHidden) return;
+        if (transportMode === 'webrtc_udp' && dcCtrl && dcCtrl.readyState === 'open') {
+          try {
+            dcCtrl.send(buildSubscribeMsg('h264'));
+            return;
+          } catch {}
+        }
+        sendSubscribeWs();
       }
 
       function sendUnsubscribe() {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        try {
-          ws.send(JSON.stringify({ type: 'unsubscribe' }));
-        } catch {}
+        if (dcCtrl && dcCtrl.readyState === 'open') {
+          try { dcCtrl.send(JSON.stringify({ type: 'unsubscribe' })); } catch {}
+        }
+        sendUnsubscribeWs();
       }
 
       function openWsForNode(gen, node) {
-        disconnectWs();
+        disconnectAll();
         if (gen !== sessionGen) return;
 
         const url = serviceWsUrl(node);
-        renderHud('connecting ws…');
+        renderHud('connecting…');
         let sock;
         try {
           sock = new WebSocket(url);
@@ -1122,18 +1724,21 @@
           }
           reconnectDelayMs = 500;
           if (!paused && !pausedByHidden) {
-            sendSubscribe();
+            // Fast-start WS subscription (shared in StreamHub!) AND race 1-hop WebRTC UDP!
+            sendSubscribeWs();
+            void startWebRtc(gen, node);
           } else {
             renderHud(t('pausedHud'));
           }
           pingTimer = setInterval(() => {
-            if (ws === sock && sock.readyState === WebSocket.OPEN) {
-              try {
-                sock.send(JSON.stringify({ type: 'ping', t: Date.now() }));
-              } catch {}
+            if (gen !== sessionGen) return;
+            const pingPayload = JSON.stringify({ type: 'ping', t: Date.now() });
+            if (transportMode === 'webrtc_udp' && dcCtrl && dcCtrl.readyState === 'open') {
+              try { dcCtrl.send(pingPayload); } catch {}
+            } else if (ws === sock && sock.readyState === WebSocket.OPEN) {
+              try { sock.send(pingPayload); } catch {}
             }
           }, 2000);
-          // Immediate initial RTT probe
           try { sock.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
         };
 
@@ -1146,65 +1751,10 @@
           if (typeof ev.data !== 'string') return;
           let msg;
           try { msg = JSON.parse(ev.data); } catch { return; }
-
-          switch (msg.type) {
-            case 'hello':
-              if (Array.isArray(msg.displays)) displays = msg.displays;
-              if (Array.isArray(msg.windows)) windows = msg.windows;
-              if (msg.encoder) streamEncoder = msg.encoder;
-              if (msg.codec) streamCodec = msg.codec;
-              if (msg.os) node.os = msg.os;
-              renderTargetOptions();
-              break;
-            case 'stream':
-              if (Array.isArray(msg.displays)) displays = msg.displays;
-              if (Array.isArray(msg.windows)) windows = msg.windows;
-              if (msg.codec) streamCodec = msg.codec;
-              if (msg.encoder) streamEncoder = msg.encoder;
-              if (msg.width) streamWidth = msg.width;
-              if (msg.height) streamHeight = msg.height;
-              if (msg.target) activeTarget = msg.target;
-              renderTargetOptions();
-              if (msg.codec === 'h264' && msg.avc_codec && HAS_WEBCODECS && !forceJpegFallback) {
-                ensureDecoderConfigured(msg.avc_codec, msg.width, msg.height);
-              }
-              renderHud();
-              break;
-            case 'targets':
-              if (Array.isArray(msg.displays)) displays = msg.displays;
-              if (Array.isArray(msg.windows)) windows = msg.windows;
-              renderTargetOptions();
-              break;
-            case 'pong':
-              if (typeof msg.t === 'number') {
-                rttMs = Math.max(0, Date.now() - msg.t);
-                renderHud();
-              }
-              break;
-            case 'error':
-              toast(msg.message || 'Stream error', 'error');
-              if (msg.code === 'forbidden') {
-                interactEnabled = false;
-                node.scopes = node.scopes.filter((s) => s !== 'control');
-                renderNodeStrip();
-                renderToolbarState();
-              } else if (msg.code === 'stream_error' || msg.code === 'subscribe_failed') {
-                // If a single window closed, gracefully fall back to primary display.
-                if (activeTarget.kind === 'window') {
-                  activeTarget = { kind: 'display', index: 0 };
-                  renderTargetOptions();
-                  setTimeout(() => {
-                    if (gen === sessionGen) sendSubscribe();
-                  }, 400);
-                }
-              }
-              break;
-          }
+          handleServerControlJson(gen, node, msg);
         };
 
-        sock.onerror = () => {
-          // `onclose` handles reconnect cleanly.
-        };
+        sock.onerror = () => {};
 
         sock.onclose = () => {
           if (ws === sock) {
@@ -1214,6 +1764,7 @@
             clearInterval(pingTimer);
             pingTimer = null;
           }
+          closeWebRtc();
           if (gen !== sessionGen) return;
           closeDecoder();
           renderHud('reconnecting…');
@@ -1233,7 +1784,7 @@
       }
 
       // ---------------------------------------------------------------------
-      // Node Discovery & Permissions
+      // Node Discovery & Permissions (Default-ON Interaction when control granted!)
       // ---------------------------------------------------------------------
       async function probeNodePlugin(node) {
         const res = await fetchJson(`${nodeApiBase(node)}/api/plugins`);
@@ -1286,6 +1837,7 @@
         if (!activeNodeId || !nodes.some((n) => n.id === activeNodeId)) {
           const preferred = nodes.find((n) => n.hasService && n.scopes.includes('view')) || nodes[0];
           activeNodeId = preferred ? preferred.id : null;
+          userLockedInteract = false;
         }
         renderNodeStrip();
         await connectActiveNode();
@@ -1327,7 +1879,9 @@
           btn.addEventListener('click', () => {
             if (activeNodeId === n.id) return;
             activeNodeId = n.id;
-            interactEnabled = false;
+            // Default-ON when switching to another node that grants `control`!
+            userLockedInteract = false;
+            interactEnabled = n.hasService && n.scopes.includes('control');
             forceJpegFallback = !HAS_WEBCODECS;
             decoderHwMode = 'prefer-hardware';
             decoderErrorCount = 0;
@@ -1343,7 +1897,11 @@
         const node = activeNode();
         const hasView = Boolean(node && node.hasService && node.scopes.includes('view'));
         const hasCtrl = Boolean(node && node.hasService && node.scopes.includes('control'));
-        if (!hasCtrl) interactEnabled = false;
+        if (!hasCtrl) {
+          interactEnabled = false;
+        } else if (!userLockedInteract) {
+          interactEnabled = true;
+        }
 
         elPauseBtn.innerHTML = paused
           ? `▶ <span>${t('resume')}</span>`
@@ -1385,6 +1943,7 @@
 
         elCanvasShell.classList.toggle('interactive', hasCtrl && interactEnabled);
         elInputBar.classList.toggle('hidden', !(hasCtrl && interactEnabled));
+        renderRemoteCursor();
       }
 
       async function setLocalHostScopes(scopes) {
@@ -1400,6 +1959,10 @@
           return;
         }
         node.scopes = res.data.granted_scopes || [];
+        if (node.scopes.includes('control')) {
+          userLockedInteract = false;
+          interactEnabled = true;
+        }
         toast(t('permUpdated', { scopes: node.scopes.length ? node.scopes.join(', ') : 'none' }), 'success');
         renderNodeStrip();
         renderToolbarState();
@@ -1407,7 +1970,7 @@
           await connectActiveNode();
         } else {
           sessionGen++;
-          disconnectWs();
+          disconnectAll();
           showEmpty(
             t('disabledTitle', { node: node.id }),
             t('disabledDesc', { node: node.id }),
@@ -1418,11 +1981,15 @@
 
       async function connectActiveNode() {
         const myGen = ++sessionGen;
-        disconnectWs();
-        renderToolbarState();
+        disconnectAll();
 
         const node = activeNode();
         if (!node) return;
+        if (node.hasService && node.scopes.includes('control') && !userLockedInteract) {
+          interactEnabled = true;
+        }
+        renderToolbarState();
+
         if (!node.hasService) {
           showEmpty(
             t('notInstalledTitle', { node: node.id }),
@@ -1440,12 +2007,19 @@
           return;
         }
 
-        // HTTP discovery probe before opening WS so permissions/capabilities/hints surface cleanly.
         const infoRes = await fetchJson(`${serviceHttpBase(node)}/info`);
         if (myGen !== sessionGen) return;
         if (!infoRes.ok || !infoRes.data || !infoRes.data.ok) {
           const errMsg = (infoRes.data && infoRes.data.error) || infoRes.text || `HTTP ${infoRes.status}`;
-          const hint = (infoRes.data && infoRes.data.hint) || '';
+          let hint = (infoRes.data && infoRes.data.hint) || '';
+          if (infoRes.data && infoRes.data.tcc) {
+            const tcc = infoRes.data.tcc;
+            hint = [
+              hint,
+              tcc.screen_recording ? `• Screen Recording: ${tcc.screen_recording}` : '',
+              tcc.accessibility ? `• Accessibility: ${tcc.accessibility}` : '',
+            ].filter(Boolean).join('\n');
+          }
           showEmpty(t('captureErr', { node: node.id }), errMsg, hint);
           return;
         }
@@ -1457,6 +2031,9 @@
         if (infoRes.data.codec) streamCodec = infoRes.data.codec;
         if (Array.isArray(infoRes.data.granted_scopes)) {
           node.scopes = infoRes.data.granted_scopes;
+          if (node.scopes.includes('control') && !userLockedInteract) {
+            interactEnabled = true;
+          }
           renderNodeStrip();
           renderToolbarState();
         }
@@ -1471,22 +2048,26 @@
       }
 
       // ---------------------------------------------------------------------
-      // Real-time 60Hz Hover & Pointer/Keyboard Input over WebSocket
+      // Real-time 60Hz Hover & Pointer/Keyboard Input (WebRTC DC -> WS fallback)
       // ---------------------------------------------------------------------
       function canSendInput() {
         const node = activeNode();
+        const hasTransport = Boolean(
+          (dcCtrl && dcCtrl.readyState === 'open') ||
+          (dcHover && dcHover.readyState === 'open') ||
+          (ws && ws.readyState === WebSocket.OPEN)
+        );
         return Boolean(
           node &&
           node.hasService &&
           node.scopes.includes('control') &&
           interactEnabled &&
-          ws &&
-          ws.readyState === WebSocket.OPEN
+          hasTransport
         );
       }
 
-      function normalizedCoordsFromEvent(ev) {
-        const rect = elCanvas.getBoundingClientRect();
+      function normalizedCoordsFromEvent(ev, targetEl) {
+        const rect = targetEl.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return null;
         const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
         const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
@@ -1502,11 +2083,26 @@
         setTimeout(() => r.remove(), 480);
       }
 
-      function sendInputWs(payload) {
+      function sendInputMessage(payload) {
         if (!canSendInput()) return;
-        try {
-          ws.send(JSON.stringify({ type: 'input', ...payload }));
-        } catch {}
+        const wire = JSON.stringify({ type: 'input', ...payload });
+        // Route 60Hz hover over unreliable UDP DataChannel (`anix-hover`), discrete events over
+        // reliable UDP DataChannel (`anix-ctrl`), seamlessly falling back to WS!
+        if (payload.kind === 'move') {
+          if (dcHover && dcHover.readyState === 'open') {
+            try { dcHover.send(wire); return; } catch {}
+          }
+          if (dcCtrl && dcCtrl.readyState === 'open') {
+            try { dcCtrl.send(wire); return; } catch {}
+          }
+        } else {
+          if (dcCtrl && dcCtrl.readyState === 'open') {
+            try { dcCtrl.send(wire); return; } catch {}
+          }
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(wire); } catch {}
+        }
       }
 
       function flushHoverMove() {
@@ -1514,98 +2110,120 @@
         const pt = pendingHoverPt;
         pendingHoverPt = null;
         if (!pt || !canSendInput()) return;
-        sendInputWs({ kind: 'move', x: pt.nx, y: pt.ny });
+        sendInputMessage({ kind: 'move', x: pt.nx, y: pt.ny });
       }
 
       const mouseBtnName = (button) => (button === 2 ? 'right' : button === 1 ? 'middle' : 'left');
 
-      elCanvas.addEventListener('contextmenu', (ev) => {
-        if (canSendInput()) ev.preventDefault();
-      });
-
-      // Real-time 60Hz hover coalesced on requestAnimationFrame (NOT gated on pointerdown!).
-      elCanvas.addEventListener('pointermove', (ev) => {
-        if (!canSendInput()) return;
-        const pt = normalizedCoordsFromEvent(ev);
-        if (!pt) return;
-        pendingHoverPt = pt;
-        if (!hoverRafScheduled) {
-          hoverRafScheduled = true;
-          requestAnimationFrame(flushHoverMove);
-        }
-      });
-
-      elCanvas.addEventListener('pointerdown', (ev) => {
-        if (!canSendInput()) return;
-        ev.preventDefault();
-        elCanvas.focus();
-        const pt = normalizedCoordsFromEvent(ev);
-        if (!pt) return;
-        pendingHoverPt = null;
-        try {
-          elCanvas.setPointerCapture(ev.pointerId);
-          pointerCapturedId = ev.pointerId;
-        } catch {}
-        spawnRipple(pt.px, pt.py);
-        sendInputWs({
-          kind: 'down',
-          x: pt.nx,
-          y: pt.ny,
-          button: mouseBtnName(ev.button),
+      function bindStageInput(el) {
+        el.addEventListener('contextmenu', (ev) => {
+          if (canSendInput()) ev.preventDefault();
         });
-      });
 
-      elCanvas.addEventListener('pointerup', (ev) => {
-        if (!canSendInput()) return;
-        ev.preventDefault();
-        const pt = normalizedCoordsFromEvent(ev);
-        if (pointerCapturedId === ev.pointerId) {
-          try { elCanvas.releasePointerCapture(ev.pointerId); } catch {}
-          pointerCapturedId = null;
-        }
-        if (!pt) return;
-        sendInputWs({
-          kind: 'up',
-          x: pt.nx,
-          y: pt.ny,
-          button: mouseBtnName(ev.button),
+        el.addEventListener('pointerenter', () => {
+          localHoverOverStage = true;
+          renderRemoteCursor();
         });
-      });
 
-      elCanvas.addEventListener('wheel', (ev) => {
-        if (!canSendInput()) return;
-        ev.preventDefault();
-        const pt = normalizedCoordsFromEvent(ev);
-        if (!pt) return;
-        const dy = ev.deltaY ? Math.sign(ev.deltaY) * Math.min(6, Math.max(1, Math.round(Math.abs(ev.deltaY) / 40))) : 0;
-        const dx = ev.deltaX ? Math.sign(ev.deltaX) * Math.min(6, Math.max(1, Math.round(Math.abs(ev.deltaX) / 40))) : 0;
-        if (dx !== 0 || dy !== 0) {
-          sendInputWs({ kind: 'wheel', x: pt.nx, y: pt.ny, dx, dy });
-        }
-      }, { passive: false });
+        el.addEventListener('pointerleave', () => {
+          localHoverOverStage = false;
+          localPointerPx = { x: -9999, y: -9999 };
+          renderRemoteCursor();
+        });
 
-      elCanvas.addEventListener('keydown', (ev) => {
-        if (!canSendInput()) return;
-        ev.preventDefault();
-        const modifiers = [];
-        if (ev.metaKey) modifiers.push('meta');
-        if (ev.ctrlKey) modifiers.push('ctrl');
-        if (ev.altKey) modifiers.push('alt');
-        if (ev.shiftKey) modifiers.push('shift');
-        if (['Meta', 'Control', 'Alt', 'Shift'].includes(ev.key)) return;
-        if (ev.key.length === 1 && modifiers.length === 0) {
-          sendInputWs({ kind: 'text', text: ev.key });
-        } else {
-          sendInputWs({ kind: 'key', key: ev.key, modifiers });
-        }
-      });
+        el.addEventListener('pointermove', (ev) => {
+          const pt = normalizedCoordsFromEvent(ev, el);
+          if (!pt) return;
+          localHoverOverStage = true;
+          localPointerPx = { x: pt.px, y: pt.py };
+          renderRemoteCursor();
+          if (!canSendInput()) return;
+          pendingHoverPt = pt;
+          if (!hoverRafScheduled) {
+            hoverRafScheduled = true;
+            requestAnimationFrame(flushHoverMove);
+          }
+        });
+
+        el.addEventListener('pointerdown', (ev) => {
+          if (!canSendInput()) return;
+          ev.preventDefault();
+          el.focus();
+          const pt = normalizedCoordsFromEvent(ev, el);
+          if (!pt) return;
+          pendingHoverPt = null;
+          try {
+            el.setPointerCapture(ev.pointerId);
+            pointerCapturedId = ev.pointerId;
+            pointerCaptureEl = el;
+          } catch {}
+          spawnRipple(pt.px, pt.py);
+          sendInputMessage({
+            kind: 'down',
+            x: pt.nx,
+            y: pt.ny,
+            button: mouseBtnName(ev.button),
+          });
+        });
+
+        el.addEventListener('pointerup', (ev) => {
+          if (!canSendInput()) return;
+          ev.preventDefault();
+          const pt = normalizedCoordsFromEvent(ev, el);
+          if (pointerCapturedId === ev.pointerId && pointerCaptureEl === el) {
+            try { el.releasePointerCapture(ev.pointerId); } catch {}
+            pointerCapturedId = null;
+            pointerCaptureEl = null;
+          }
+          if (!pt) return;
+          sendInputMessage({
+            kind: 'up',
+            x: pt.nx,
+            y: pt.ny,
+            button: mouseBtnName(ev.button),
+          });
+        });
+
+        el.addEventListener('wheel', (ev) => {
+          if (!canSendInput()) return;
+          ev.preventDefault();
+          const pt = normalizedCoordsFromEvent(ev, el);
+          if (!pt) return;
+          const dy = ev.deltaY ? Math.sign(ev.deltaY) * Math.min(6, Math.max(1, Math.round(Math.abs(ev.deltaY) / 40))) : 0;
+          const dx = ev.deltaX ? Math.sign(ev.deltaX) * Math.min(6, Math.max(1, Math.round(Math.abs(ev.deltaX) / 40))) : 0;
+          if (dx !== 0 || dy !== 0) {
+            sendInputMessage({ kind: 'wheel', x: pt.nx, y: pt.ny, dx, dy });
+          }
+        }, { passive: false });
+
+        el.addEventListener('keydown', (ev) => {
+          if (!canSendInput()) return;
+          ev.preventDefault();
+          const modifiers = [];
+          if (ev.metaKey) modifiers.push('meta');
+          if (ev.ctrlKey) modifiers.push('ctrl');
+          if (ev.altKey) modifiers.push('alt');
+          if (ev.shiftKey) modifiers.push('shift');
+          if (['Meta', 'Control', 'Alt', 'Shift'].includes(ev.key)) return;
+          if (ev.key.length === 1 && modifiers.length === 0) {
+            sendInputMessage({ kind: 'text', text: ev.key });
+          } else {
+            sendInputMessage({ kind: 'key', key: ev.key, modifiers });
+          }
+        });
+      }
+
+      bindStageInput(elCanvas);
+      bindStageInput(elRtcVideo);
+
+      window.addEventListener('resize', () => renderRemoteCursor());
 
       // Quick text input bar (mobile & CJK friendly)
       const flushTextInput = () => {
         const val = elTextInput.value;
         if (!val) return;
         elTextInput.value = '';
-        sendInputWs({ kind: 'text', text: val });
+        sendInputMessage({ kind: 'text', text: val });
       };
       document.getElementById('sendTextBtn').addEventListener('click', flushTextInput);
       elTextInput.addEventListener('keydown', (ev) => {
@@ -1624,7 +2242,7 @@
           if (mod === 'auto') {
             modifiers.push(node && String(node.os).toLowerCase().includes('mac') ? 'meta' : 'ctrl');
           }
-          if (key) sendInputWs({ kind: 'key', key, modifiers });
+          if (key) sendInputMessage({ kind: 'key', key, modifiers });
         });
       }
 
@@ -1642,12 +2260,18 @@
       });
       elInteractBtn.addEventListener('click', () => {
         interactEnabled = !interactEnabled;
+        userLockedInteract = !interactEnabled;
         renderToolbarState();
-        if (interactEnabled) elCanvas.focus();
+        if (interactEnabled) {
+          try { activeMediaEl().focus(); } catch {}
+        }
       });
 
       document.getElementById('refreshBtn').addEventListener('click', () => void discoverNodes());
       elRefreshTargetsBtn.addEventListener('click', () => {
+        if (dcCtrl && dcCtrl.readyState === 'open') {
+          try { dcCtrl.send(JSON.stringify({ type: 'refresh_targets' })); return; } catch {}
+        }
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'refresh_targets' }));
         } else {
@@ -1675,15 +2299,27 @@
       });
 
       elSnapBtn.addEventListener('click', () => {
-        if (elCanvas.width === 0 || elCanvas.height === 0) return;
-        elCanvas.toBlob((blob) => {
+        const downloadBlob = (blob) => {
           if (!blob) return;
           const a = document.createElement('a');
           a.href = URL.createObjectURL(blob);
           a.download = `desktop-${activeNodeId || 'node'}-${Date.now()}.png`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-        }, 'image/png');
+        };
+        if (transportMode === 'webrtc_udp' && elRtcVideo.videoWidth > 0 && elRtcVideo.videoHeight > 0) {
+          const tmp = document.createElement('canvas');
+          tmp.width = elRtcVideo.videoWidth;
+          tmp.height = elRtcVideo.videoHeight;
+          const tctx = tmp.getContext('2d');
+          if (tctx) {
+            tctx.drawImage(elRtcVideo, 0, 0, tmp.width, tmp.height);
+            tmp.toBlob(downloadBlob, 'image/png');
+          }
+          return;
+        }
+        if (elCanvas.width === 0 || elCanvas.height === 0) return;
+        elCanvas.toBlob(downloadBlob, 'image/png');
       });
 
       elFsBtn.addEventListener('click', () => {
@@ -1717,7 +2353,7 @@
         }
       });
 
-      window.addEventListener('beforeunload', () => disconnectWs());
+      window.addEventListener('beforeunload', () => disconnectAll());
 
       applyLocale();
       void discoverNodes();
