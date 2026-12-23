@@ -326,10 +326,8 @@ pub fn enumerate_targets() -> Result<TargetList, String> {
         out: Vec::new(),
     };
     let _ = unsafe { EnumWindows(Some(enum_window_proc), LPARAM(&mut ctx as *mut _ as isize)) };
-    Ok(TargetList {
-        displays,
-        windows: ctx.out,
-    })
+    let windows = ctx.out;
+    Ok(TargetList { displays, windows })
 }
 
 // ---------------------------------------------------------------------------
@@ -594,7 +592,7 @@ impl MfH264Encoder {
         if self.is_async {
             let eg = self
                 .event_gen
-                .as_ref()
+                .clone()
                 .ok_or_else(|| "missing async MFT event generator".to_owned())?;
             // Wait for METransformNeedInput while draining any queued METransformHaveOutput.
             for _ in 0..8 {
@@ -940,8 +938,8 @@ impl DxgiDuplicator {
     }
 }
 
-struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
-impl Drop for FrameReleaseGuard<'_> {
+struct FrameReleaseGuard(IDXGIOutputDuplication);
+impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
         let _ = unsafe { self.0.ReleaseFrame() };
     }
@@ -1224,7 +1222,7 @@ fn run_win_capture_loop(
             Ok(()) => {}
         }
 
-        let _release = FrameReleaseGuard(&dupl.dupl);
+        let _release = FrameReleaseGuard(dupl.dupl.clone());
         let want_key = force_keyframe.swap(false, Ordering::AcqRel);
 
         // Skip redundant encode when desktop had zero dirty pixels and we already sent a frame.
