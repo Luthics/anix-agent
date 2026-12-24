@@ -1,7 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  AlertCircle,
   BarChart3,
   Bell,
   Bot,
@@ -15,15 +14,14 @@ import {
   Moon,
   Network,
   PanelLeft,
-  Plus,
   Puzzle,
   RefreshCw,
   Rocket,
-  Search,
   Server,
   Settings,
   ShieldCheck,
   Sparkles,
+  SquarePen,
   Sun,
   Workflow,
   X,
@@ -139,10 +137,10 @@ export function scoreMatch(queryTokens: string[], titleLower: string, searchLowe
 
 const SCOPES: Array<{ id: PaletteScope; label: string; prefix?: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'attention', label: 'Attention', prefix: '!' },
-  { id: 'sessions', label: 'Sessions' },
-  { id: 'nodes', label: 'Nodes', prefix: '@' },
+  { id: 'sessions', label: 'Chats' },
   { id: 'actions', label: 'Actions', prefix: '>' },
+  { id: 'attention', label: 'Attention', prefix: '!' },
+  { id: 'nodes', label: 'Nodes', prefix: '@' },
 ];
 
 export function CommandPaletteModal({
@@ -342,23 +340,32 @@ export function CommandPaletteModal({
         else if (s.model) subtitlePieces.push(s.model);
         if (s.delegated_by) subtitlePieces.push(`by ${s.delegated_by}`);
 
+        const rightLoc = [dir || folderBaseName(s.cwd, ''), idx.isLocal ? null : idx.nodeId]
+          .filter(Boolean)
+          .join(' · ');
+        const statusClass = s.has_pending_approval || s.has_pending_elicitation
+          ? 'warn'
+          : s.is_busy
+            ? 'busy'
+            : s.has_unread
+              ? 'unread'
+              : 'idle';
+
+        const attnBadges: PaletteItem['badges'] = [];
+        if (s.has_pending_approval) {
+          attnBadges.push({ label: 'APPROVAL', tone: 'error' });
+        } else if (s.has_pending_elicitation) {
+          attnBadges.push({ label: 'INPUT', tone: 'warn' });
+        }
+
         const paletteItem: PaletteItem = {
           id: `sess:${idx.nodeId}:${s.id}`,
           group: attn && wantAttention ? 'Attention' : 'Sessions',
           title,
-          subtitle: subtitlePieces.filter(Boolean).join(' · '),
-          nodeTag: idx.isLocal ? `${idx.nodeId} (local)` : idx.nodeId,
-          badges,
-          meta: fmtRelativeTime(s.updated_at),
-          icon: s.has_pending_approval ? (
-            <AlertCircle size={15} className="anix-cmdk-ico-error" />
-          ) : s.parent_session_id ? (
-            <GitBranch size={15} />
-          ) : s.acp_profile ? (
-            <Bot size={15} />
-          ) : (
-            <MessageSquare size={15} />
-          ),
+          subtitle: hasQuery ? subtitlePieces.filter(Boolean).join(' · ') : '',
+          meta: rightLoc || fmtRelativeTime(s.updated_at),
+          badges: attnBadges.length > 0 ? attnBadges : undefined,
+          icon: <span className={`anix-cmdk-status-dot ${statusClass}`} aria-hidden="true" />,
           scoreBoost: matchScore + (attn ? sessionPriorityRank(s) * 0.2 : 0) + (idx.isLocal ? 4 : 0),
           searchText: searchLower,
           onSelect: () => runAndClose(() => onOpenSession(idx.hostNodeId, s.id)),
@@ -434,9 +441,14 @@ export function CommandPaletteModal({
           id: `node:${gw.id}`,
           group: 'Nodes',
           title: gw.id,
-          subtitle: subParts.join(' · ') || 'Hive node',
-          badges,
-          meta: light ? 'IoT console' : 'Open node',
+          subtitle: hasQuery ? subParts.join(' · ') : '',
+          meta: !gw.online
+            ? 'offline'
+            : light
+              ? 'IoT'
+              : gw.is_local
+                ? 'local'
+                : gw.os || 'online',
           icon: light ? (
             <Cpu size={15} className="anix-cmdk-ico-accent" />
           ) : gw.is_local ? (
@@ -469,9 +481,9 @@ export function CommandPaletteModal({
       const rawActions: Array<Omit<PaletteItem, 'scoreBoost' | 'group'>> = [
         {
           id: 'act:new-session',
-          title: 'New Agent Session',
-          subtitle: 'Create a native Anix or ACP session on the active node',
-          icon: <Plus size={15} />,
+          title: t('sidebar.new_session'),
+          subtitle: '',
+          icon: <SquarePen size={15} />,
           searchText: 'new session create chat agent acp claude codex agy',
           onSelect: () => runAndClose(onOpenNewSession),
         },
@@ -678,8 +690,13 @@ export function CommandPaletteModal({
       }
       if (hasQuery) {
         actionItems.sort((a, b) => b.scoreBoost - a.scoreBoost);
+        result.push(...actionItems.slice(0, effectiveScope === 'actions' ? 20 : 8));
+      } else if (effectiveScope === 'actions') {
+        result.push(...actionItems.slice(0, 20));
+      } else {
+        // ChatGPT Desktop order when empty: Quick Actions on top (top 3), then Chats & Nodes!
+        result.unshift(...actionItems.slice(0, 3));
       }
-      result.push(...actionItems.slice(0, effectiveScope === 'actions' ? 20 : hasQuery ? 8 : 6));
     }
 
     return result;
@@ -695,8 +712,11 @@ export function CommandPaletteModal({
     isCompactMode,
     transcriptMode,
     activeView,
+    installedPlugins,
+    onSelectPlugin,
     unreadNotifications,
     supportsWalTree,
+    t,
     runAndClose,
     onOpenSession,
     onSwitchNode,
@@ -775,6 +795,13 @@ export function CommandPaletteModal({
 
   if (!open) return null;
 
+  const groupLabel = (g: PaletteItem['group']) => {
+    if (g === 'Actions') return t('cmdk.group_actions');
+    if (g === 'Attention') return t('cmdk.group_attention');
+    if (g === 'Sessions') return t('cmdk.group_sessions');
+    return t('cmdk.group_nodes');
+  };
+
   // Group flat list sequentially for section headers while preserving flat keyboard index.
   const renderedRows: Array<
     | { kind: 'header'; label: string }
@@ -783,13 +810,11 @@ export function CommandPaletteModal({
   let lastGroup: string | null = null;
   items.forEach((item, flatIndex) => {
     if (item.group !== lastGroup) {
-      renderedRows.push({ kind: 'header', label: item.group });
+      renderedRows.push({ kind: 'header', label: groupLabel(item.group) });
       lastGroup = item.group;
     }
     renderedRows.push({ kind: 'item', item, flatIndex });
   });
-
-  const onlineNodeCount = gateways.filter((g) => g.online).length;
 
   return (
     <div
@@ -803,9 +828,8 @@ export function CommandPaletteModal({
       onKeyDown={handleKeyDown}
     >
       <div className="anix-cmdk-card">
-        {/* Search Bar */}
+        {/* Clean Borderless Search Input — ChatGPT Desktop style */}
         <div className="anix-cmdk-input-row">
-          <Search size={16} className="anix-cmdk-search-ico" />
           <input
             ref={inputRef}
             className="anix-cmdk-input"
@@ -816,67 +840,28 @@ export function CommandPaletteModal({
             autoComplete="off"
             spellCheck={false}
           />
-          {syncProgress ? (
+          {syncProgress && (
             <span className="anix-cmdk-sync-pill" title="Syncing remote Hive node sessions">
               <Loader2 size={12} className="anix-spin" />
               {syncProgress.done}/{syncProgress.total}
             </span>
-          ) : (
+          )}
+          {rawQuery && (
             <button
               type="button"
-              className="anix-icon-btn"
-              title="Refresh sessions across all online Hive nodes"
-              onClick={() => void onRefreshSessions()}
+              className="anix-icon-btn quiet"
+              title="Clear"
+              onClick={() => {
+                setRawQuery('');
+                inputRef.current?.focus();
+              }}
             >
-              <RefreshCw size={13} />
+              <X size={14} />
             </button>
           )}
-          <button type="button" className="anix-icon-btn" title="Close (Esc)" onClick={onClose}>
-            <X size={15} />
-          </button>
         </div>
 
-        {/* Scope Filter Pills */}
-        <div className="anix-cmdk-scopes">
-          {SCOPES.map((sc) => {
-            const active = effectiveScope === sc.id;
-            return (
-              <button
-                key={sc.id}
-                type="button"
-                className={`anix-cmdk-scope-pill${active ? ' active' : ''}`}
-                onClick={() => {
-                  setManualScope(sc.id);
-                  if (/^[>@!]/.test(rawQuery.trimStart())) {
-                    setRawQuery(rawQuery.trimStart().slice(1).trimStart());
-                  }
-                  inputRef.current?.focus();
-                }}
-              >
-                <span>
-                  {sc.id === 'all'
-                    ? t('cmdk.scope_all')
-                    : sc.id === 'attention'
-                      ? t('cmdk.scope_attention')
-                      : sc.id === 'sessions'
-                        ? t('cmdk.scope_sessions')
-                        : sc.id === 'nodes'
-                          ? t('cmdk.scope_nodes')
-                          : t('cmdk.scope_actions')}
-                </span>
-                {sc.id === 'attention' && attentionCount > 0 && (
-                  <span className="anix-cmdk-scope-count">{attentionCount}</span>
-                )}
-                {sc.prefix && <kbd className="anix-cmdk-prefix-kbd">{sc.prefix}</kbd>}
-              </button>
-            );
-          })}
-          <span className="anix-cmdk-stats">
-            {onlineNodeCount} online · {allIndexedSessions.length} sessions
-          </span>
-        </div>
-
-        {/* Results List */}
+        {/* Clean Single-Line Results List */}
         <div className="anix-cmdk-list" ref={listRef} role="listbox">
           {renderedRows.length === 0 ? (
             <div className="anix-cmdk-empty">
@@ -910,42 +895,69 @@ export function CommandPaletteModal({
                   onClick={item.onSelect}
                 >
                   <span className="anix-cmdk-item-ico">{item.icon}</span>
-                  <div className="anix-cmdk-item-main">
-                    <div className="anix-cmdk-item-top">
-                      <span className="anix-cmdk-item-title">{item.title}</span>
-                      {item.nodeTag && <span className="anix-cmdk-node-tag">{item.nodeTag}</span>}
-                      {item.badges?.map((b, bi) => (
-                        <span key={`${b.label}-${bi}`} className={`anix-cmdk-badge ${b.tone}`}>
-                          {b.label}
-                        </span>
-                      ))}
-                    </div>
-                    {item.subtitle && <div className="anix-cmdk-item-sub">{item.subtitle}</div>}
-                  </div>
-                  <div className="anix-cmdk-item-right">
+                  <span className="anix-cmdk-item-title">{item.title}</span>
+                  {item.subtitle && queryTokens.length > 0 && (
+                    <span className="anix-cmdk-item-sub-inline">{item.subtitle}</span>
+                  )}
+                  <span className="anix-cmdk-item-right">
+                    {item.badges?.map((b) => (
+                      <span key={b.label} className={`anix-cmdk-pill ${b.tone}`}>
+                        {b.label}
+                      </span>
+                    ))}
                     {item.meta && <span className="anix-cmdk-item-meta">{item.meta}</span>}
                     {item.shortcut && <kbd className="anix-cmdk-kbd">{item.shortcut}</kbd>}
-                  </div>
+                  </span>
                 </button>
               );
             })
           )}
         </div>
 
-        {/* Footer Hints */}
-        <div className="anix-cmdk-footer">
-          <span>
-            <kbd className="anix-cmdk-kbd">↑↓</kbd> Navigate
-          </span>
-          <span>
-            <kbd className="anix-cmdk-kbd">↵</kbd> Open
-          </span>
-          <span>
-            <kbd className="anix-cmdk-kbd">Tab</kbd> Scope
-          </span>
-          <span>
-            <kbd className="anix-cmdk-kbd">Esc</kbd> Close
-          </span>
+        {/* Bottom Category Filter Bar — exact match to ChatGPT Desktop */}
+        <div className="anix-cmdk-bottom-bar">
+          <div className="anix-cmdk-scopes">
+            {SCOPES.map((sc) => {
+              const active = effectiveScope === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  className={`anix-cmdk-scope-pill${active ? ' active' : ''}`}
+                  onClick={() => {
+                    setManualScope(sc.id);
+                    if (/^[>@!]/.test(rawQuery.trimStart())) {
+                      setRawQuery(rawQuery.trimStart().slice(1).trimStart());
+                    }
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <span>
+                    {sc.id === 'all'
+                      ? t('cmdk.scope_all')
+                      : sc.id === 'attention'
+                        ? t('cmdk.scope_attention')
+                        : sc.id === 'sessions'
+                          ? t('cmdk.scope_sessions')
+                          : sc.id === 'nodes'
+                            ? t('cmdk.scope_nodes')
+                            : t('cmdk.scope_actions')}
+                  </span>
+                  {sc.id === 'attention' && attentionCount > 0 && (
+                    <span className="anix-cmdk-scope-count">{attentionCount}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className="anix-icon-btn quiet"
+            title="Refresh sessions"
+            onClick={() => void onRefreshSessions()}
+          >
+            <RefreshCw size={13} className={syncProgress ? 'anix-spin' : undefined} />
+          </button>
         </div>
       </div>
     </div>

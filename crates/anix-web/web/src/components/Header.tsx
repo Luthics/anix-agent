@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
   BellRing,
+  Check,
   ChevronRight,
   FileDiff,
   Folder,
@@ -12,6 +13,7 @@ import {
   Loader2,
   Mail,
   Menu,
+  MoreHorizontal,
   Network,
   PanelRight,
   Search,
@@ -84,10 +86,31 @@ export function Header({
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setEditing(false);
+    setMoreOpen(false);
   }, [snapshot?.session_id]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [moreOpen]);
 
   const rawTitle = snapshot?.title || 'New session';
   const cleanTitle = cleanSessionTitle(rawTitle);
@@ -110,8 +133,16 @@ export function Header({
     onRenameSession(finalTitle);
   };
 
+  const defaultInspectorTab: InspectorTab = showDevControls
+    ? snapshot?.capabilities.supports_wal_tree
+      ? 'tree'
+      : 'diff'
+    : hasDeviceTools
+      ? 'device'
+      : 'hive';
+
   return (
-    <header className={`anix-header${isHero ? ' blank' : ''}`}>
+    <header className={`anix-header${isHero ? ' blank' : ''}${moreOpen ? ' has-open-menu' : ''}`}>
       <div className="anix-crumbs">
         {isMobile && (
           <button
@@ -189,200 +220,38 @@ export function Header({
         )}
       </div>
 
+      {/* Ultra-quiet top-right matching ChatGPT Desktop: only Inspector + Overflow (Bell/Watch pop out only when active!) */}
       <div className="anix-header-utils">
-        {isMobile ? (
+        {!isHero && snapshot && snapshot.persisted && isSessionWatched && onToggleSessionWatch && (
           <button
             type="button"
-            className="anix-icon-btn"
-            onClick={onOpenCommandPalette}
-            title={t('sidebar.command_palette_tip')}
-            aria-label={t('sidebar.command_palette_tip')}
+            className="anix-icon-btn active"
+            onClick={onToggleSessionWatch}
+            aria-pressed
+            title={t('header.watch_notify_on_tip')}
           >
-            <Search size={15} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="anix-cmdk-trigger"
-            onClick={onOpenCommandPalette}
-            title={t('header.search_tip')}
-          >
-            <span className="anix-cmdk-trigger-left">
-              <Search size={13} />
-              <span>{t('header.search')}</span>
-            </span>
-            <kbd className="anix-cmdk-kbd">⌘K</kbd>
+            <BellRing size={14.5} />
           </button>
         )}
 
-        {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
-
-        <div className="anix-header-group" role="group" aria-label="Cluster utilities">
-          {!isHero && snapshot && snapshot.persisted && onToggleSessionWatch && (
-            <button
-              type="button"
-              className={`anix-icon-btn${isSessionWatched ? ' active' : ''}`}
-              onClick={onToggleSessionWatch}
-              aria-pressed={isSessionWatched}
-              title={
-                isSessionWatched
-                  ? t('header.watch_notify_on_tip')
-                  : t('header.watch_notify_off_tip')
-              }
-            >
-              <BellRing size={15} />
-            </button>
-          )}
-          {!isHero && snapshot && snapshot.persisted && onMarkUnread && (
-            <button
-              type="button"
-              className={`anix-icon-btn${isActiveUnread ? ' active' : ''}`}
-              onClick={onMarkUnread}
-              disabled={isActiveUnread}
-              title={isActiveUnread ? t('header.already_unread_tip') : t('header.mark_unread_tip')}
-            >
-              <Mail size={15} />
-            </button>
-          )}
-          {!isHero && snapshot && snapshot.capabilities.supports_fork && onForkSession && (
-            <button
-              type="button"
-              className="anix-icon-btn"
-              onClick={onForkSession}
-              disabled={forkingSession}
-              title={t('header.fork_session_tip')}
-            >
-              {forkingSession ? (
-                <Loader2 size={15} className="anix-spin" />
-              ) : (
-                <GitFork size={15} />
-              )}
-            </button>
-          )}
+        {unreadNotifications > 0 && (
           <button
             type="button"
-            className={`anix-icon-btn${isCompactMode ? ' active' : ''}`}
-            onClick={onToggleCompactMode}
-            aria-pressed={isCompactMode}
-            title={isCompactMode ? t('header.compact_on_tip') : t('header.compact_off_tip')}
-          >
-            <ListCollapse size={15} />
-          </button>
-          <button
-            type="button"
-            className="anix-icon-btn"
-            onClick={onOpenSettings}
-            title={t('header.settings_tip')}
-          >
-            <Settings size={15} />
-          </button>
-          <button
-            type="button"
-            className="anix-icon-btn"
-            onClick={onOpenSecurity}
-            title={t('header.security_tip')}
-          >
-            <ShieldCheck size={15} />
-          </button>
-          <button
-            type="button"
-            className="anix-icon-btn anix-bell-btn"
+            className="anix-icon-btn anix-bell-btn has-unread"
             onClick={onOpenNotifications}
-            title={
-              unreadNotifications > 0
-                ? t('header.notifications_unread_tip', { count: unreadNotifications })
-                : t('header.notifications_tip')
-            }
+            title={t('header.notifications_unread_tip', { count: unreadNotifications })}
           >
             <Bell size={15} />
-            {unreadNotifications > 0 && (
-              <span className="anix-bell-badge">
-                {unreadNotifications > 9 ? '9+' : unreadNotifications}
-              </span>
-            )}
+            <span className="anix-bell-badge">
+              {unreadNotifications > 9 ? '9+' : unreadNotifications}
+            </span>
           </button>
-        </div>
-
-        {!isMobile && <span className="anix-header-divider" aria-hidden="true" />}
-
-        {!isMobile && (
-          <div className="anix-inspector-rail" role="tablist" aria-label="Inspector views">
-            {hasDeviceTools && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === 'device'}
-                className={`anix-inspector-rail-btn${inspectorTab === 'device' ? ' active' : ''}`}
-                onClick={() => onToggleInspector('device')}
-                title={t('header.device_tools')}
-              >
-                <Wrench size={14} />
-              </button>
-            )}
-            {showDevControls && snapshot?.capabilities.supports_wal_tree && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorTab === 'tree'}
-                className={`anix-inspector-rail-btn${inspectorTab === 'tree' ? ' active' : ''}`}
-                onClick={() => onToggleInspector('tree')}
-                title={t('header.wal_tree')}
-              >
-                <GitBranch size={14} />
-              </button>
-            )}
-            {showDevControls && (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectorTab === 'diff'}
-                  className={`anix-inspector-rail-btn${inspectorTab === 'diff' ? ' active' : ''}`}
-                  onClick={() => onToggleInspector('diff')}
-                  title={t('header.git_diff')}
-                >
-                  <FileDiff size={14} />
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectorTab === 'info'}
-                  className={`anix-inspector-rail-btn${inspectorTab === 'info' ? ' active' : ''}`}
-                  onClick={() => onToggleInspector('info')}
-                  title={t('header.telemetry')}
-                >
-                  <Activity size={14} />
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === 'hive'}
-              className={`anix-inspector-rail-btn${inspectorTab === 'hive' ? ' active' : ''}`}
-              onClick={() => onToggleInspector('hive')}
-              title={t('header.hive_mesh')}
-            >
-              <Network size={14} />
-            </button>
-          </div>
         )}
 
         <button
           type="button"
-          className={`anix-icon-btn${inspectorTab !== null ? ' active' : ''}`}
-          onClick={() =>
-            onToggleInspector(
-              inspectorTab ??
-                (showDevControls
-                  ? snapshot?.capabilities.supports_wal_tree
-                    ? 'tree'
-                    : 'diff'
-                  : hasDeviceTools
-                    ? 'device'
-                    : 'hive'),
-            )
-          }
+          className={`anix-icon-btn${inspectorTab !== null ? ' active' : ' quiet'}`}
+          onClick={() => onToggleInspector(inspectorTab ?? defaultInspectorTab)}
           title={
             isMobile
               ? showDevControls
@@ -391,8 +260,212 @@ export function Header({
               : t('header.toggle_inspector')
           }
         >
-          <PanelRight size={isMobile ? 18 : 15} />
+          <PanelRight size={isMobile ? 17 : 15} />
         </button>
+
+        <div className="anix-header-more-anchor" ref={moreRef}>
+          <button
+            type="button"
+            className={`anix-icon-btn${moreOpen ? ' active' : ' quiet'}`}
+            aria-expanded={moreOpen}
+            aria-haspopup="menu"
+            title={t('header.more_actions')}
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+
+          {moreOpen && (
+            <div className="anix-header-more-menu" role="menu">
+              {!isHero && snapshot && snapshot.persisted && onToggleSessionWatch && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`anix-header-more-item${isSessionWatched ? ' active' : ''}`}
+                  onClick={() => {
+                    onToggleSessionWatch();
+                    setMoreOpen(false);
+                  }}
+                >
+                  <BellRing size={13.5} />
+                  <span>{t('header.watch_notify_label')}</span>
+                  {isSessionWatched && <Check size={13} className="anix-header-more-check" />}
+                </button>
+              )}
+
+              {!isHero && snapshot && snapshot.persisted && onMarkUnread && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="anix-header-more-item"
+                  disabled={isActiveUnread}
+                  onClick={() => {
+                    onMarkUnread();
+                    setMoreOpen(false);
+                  }}
+                >
+                  <Mail size={13.5} />
+                  <span>{t('header.mark_unread_label')}</span>
+                </button>
+              )}
+
+              {!isHero && snapshot && snapshot.capabilities.supports_fork && onForkSession && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="anix-header-more-item"
+                  disabled={forkingSession}
+                  onClick={() => {
+                    onForkSession();
+                    setMoreOpen(false);
+                  }}
+                >
+                  {forkingSession ? (
+                    <Loader2 size={13.5} className="anix-spin" />
+                  ) : (
+                    <GitFork size={13.5} />
+                  )}
+                  <span>{t('header.fork_session_label')}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                className={`anix-header-more-item${isCompactMode ? ' active' : ''}`}
+                onClick={() => {
+                  onToggleCompactMode();
+                  setMoreOpen(false);
+                }}
+              >
+                <ListCollapse size={13.5} />
+                <span>{t('header.compact_mode_label')}</span>
+                {isCompactMode && <Check size={13} className="anix-header-more-check" />}
+              </button>
+
+              <div className="anix-header-more-sep" />
+              <div className="anix-header-more-label">{t('header.inspector_section')}</div>
+              {hasDeviceTools && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`anix-header-more-item${inspectorTab === 'device' ? ' active' : ''}`}
+                  onClick={() => {
+                    onToggleInspector('device');
+                    setMoreOpen(false);
+                  }}
+                >
+                  <Wrench size={13.5} />
+                  <span>{t('header.device_tools')}</span>
+                </button>
+              )}
+              {snapshot?.capabilities.supports_wal_tree && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`anix-header-more-item${inspectorTab === 'tree' ? ' active' : ''}`}
+                  onClick={() => {
+                    onToggleInspector('tree');
+                    setMoreOpen(false);
+                  }}
+                >
+                  <GitBranch size={13.5} />
+                  <span>{t('header.wal_tree')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                className={`anix-header-more-item${inspectorTab === 'diff' ? ' active' : ''}`}
+                onClick={() => {
+                  onToggleInspector('diff');
+                  setMoreOpen(false);
+                }}
+              >
+                <FileDiff size={13.5} />
+                <span>{t('header.git_diff')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`anix-header-more-item${inspectorTab === 'info' ? ' active' : ''}`}
+                onClick={() => {
+                  onToggleInspector('info');
+                  setMoreOpen(false);
+                }}
+              >
+                <Activity size={13.5} />
+                <span>{t('header.telemetry')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`anix-header-more-item${inspectorTab === 'hive' ? ' active' : ''}`}
+                onClick={() => {
+                  onToggleInspector('hive');
+                  setMoreOpen(false);
+                }}
+              >
+                <Network size={13.5} />
+                <span>{t('header.hive_mesh')}</span>
+              </button>
+
+              <div className="anix-header-more-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="anix-header-more-item"
+                onClick={() => {
+                  onOpenNotifications();
+                  setMoreOpen(false);
+                }}
+              >
+                <Bell size={13.5} />
+                <span>{t('header.notifications_label')}</span>
+                {unreadNotifications > 0 && (
+                  <span className="anix-header-more-kbd">{unreadNotifications}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="anix-header-more-item"
+                onClick={() => {
+                  onOpenCommandPalette();
+                  setMoreOpen(false);
+                }}
+              >
+                <Search size={13.5} />
+                <span>{t('header.search')}</span>
+                <kbd className="anix-header-more-kbd">⌘K</kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="anix-header-more-item"
+                onClick={() => {
+                  onOpenSettings();
+                  setMoreOpen(false);
+                }}
+              >
+                <Settings size={13.5} />
+                <span>{t('sidebar.settings_label')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="anix-header-more-item"
+                onClick={() => {
+                  onOpenSecurity();
+                  setMoreOpen(false);
+                }}
+              >
+                <ShieldCheck size={13.5} />
+                <span>{t('sidebar.security_label')}</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

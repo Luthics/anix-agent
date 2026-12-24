@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -7,13 +7,15 @@ import {
   ChevronRight,
   Cpu,
   Folder,
+  Laptop,
   Loader2,
   Search,
   Server,
   X,
   Zap,
 } from 'lucide-react';
-import { fetchExternalSessions } from '../api';
+import { fetchExternalSessions, fetchHost } from '../api';
+import type { ClusterSessionEntry } from '../hooks/useClusterSessions';
 import {
   KNOWN_ACP_PROFILES,
   formatAcpSessionTitle,
@@ -21,11 +23,13 @@ import {
   type KnownAcpProfileId,
 } from '../lib/acpProfiles';
 import { fmtRelativeTime, folderBaseName, shortPath } from '../lib/format';
+import { isOnlineWorkbenchGateway } from '../lib/lightNode';
 import { useI18n } from '../lib/i18n';
 import type {
   ApprovalPolicy,
   CreateSessionRequest,
   ExternalSessionDto,
+  GlobalMeshNode,
   HostInfo,
 } from '../types';
 
@@ -33,11 +37,16 @@ interface NewSessionModalProps {
   open: boolean;
   initialTab?: 'new' | 'external';
   initialCwd?: string | null;
+  initialNodeId?: string | null;
+  activeNodeId?: string | null;
+  localGatewayId?: string | null;
+  gateways?: GlobalMeshNode[];
+  clusterSessions?: ClusterSessionEntry[];
   host: HostInfo | null;
   nodeLabel?: string | null;
   recentWorkspaces?: string[];
   onClose: () => void;
-  onCreate: (req: CreateSessionRequest) => Promise<unknown>;
+  onCreate: (req: CreateSessionRequest, targetNodeId: string | null) => Promise<unknown>;
 }
 
 type ModalTab = 'new' | 'external';
@@ -80,23 +89,41 @@ function saveLastEngine(engine: EngineChoice): void {
   }
 }
 
-export function NewSessionModal({
-  open,
+export function NewSessionModal(props: NewSessionModalProps) {
+  const hostCacheRef = useRef<Record<string, HostInfo>>({});
+  if (!props.open) return null;
+  return <NewSessionModalInner {...props} hostCacheRef={hostCacheRef} />;
+}
+
+function NewSessionModalInner({
   initialTab = 'new',
   initialCwd = null,
+  initialNodeId,
+  activeNodeId = null,
+  localGatewayId = null,
+  gateways = [],
+  clusterSessions = [],
   host,
   nodeLabel = null,
   recentWorkspaces = [],
   onClose,
   onCreate,
-}: NewSessionModalProps) {
+  hostCacheRef,
+}: NewSessionModalProps & { hostCacheRef: React.MutableRefObject<Record<string, HostInfo>> }) {
   const { t } = useI18n();
+  const initNode = initialNodeId !== undefined ? initialNodeId : (activeNodeId ?? null);
   const [tab, setTab] = useState<ModalTab>(initialTab);
+  const [targetNodeId, setTargetNodeId] = useState<string | null>(initNode);
+  const [resolvedHost, setResolvedHost] = useState<HostInfo | null>(() => {
+    if (initNode === activeNodeId && host) return host;
+    return hostCacheRef.current[initNode ?? '__local__'] ?? null;
+  });
+  const [hostLoading, setHostLoading] = useState(false);
   const [engine, setEngine] = useState<EngineChoice>(() => readLastEngine());
   const [policy, setPolicy] = useState<PolicyChoice>('default');
   const [model, setModel] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
-  const [cwd, setCwd] = useState('');
+  const [cwd, setCwd] = useState(() => initialCwd || (initNode === activeNodeId ? host?.cwd || '' : ''));
   const [showResumeId, setShowResumeId] = useState(false);
   const [resumeId, setResumeId] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -107,30 +134,104 @@ export function NewSessionModal({
   const [extQuery, setExtQuery] = useState('');
   const [extSource, setExtSource] = useState<string>('all');
 
+  const workbenchNodes = useMemo(
+    () =>
+      gateways
+        .filter(isOnlineWorkbenchGateway)
+        .sort((a, b) =>
+          a.is_local !== b.is_local ? (a.is_local ? -1 : 1) : a.id.localeCompare(b.id),
+        ),
+    [gateways],
+  );
+
+  // Seed cache whenever the active workbench host updates
   useEffect(() => {
-    if (!open) return;
-    setTab(initialTab);
-    setError(null);
-    setSubmitting(false);
-    setResumeId('');
-    setShowResumeId(false);
-    setModel('');
-    setPolicy('default');
-    setCustomModelMode(false);
-    setCwd(initialCwd || host?.cwd || '');
-    setEngine((prev) => {
-      if (host && !host.acp_available && prev !== 'native') {
-        return 'native';
+    if (!host) return;
+    const key = activeNodeId ?? '__local__';
+    hostCacheRef.current[key] = host;
+    if (targetNodeId === activeNodeId) {
+      setResolvedHost(host);
+    }
+  }, [host, activeNodeId, targetNodeId, hostCacheRef]);
+
+  const targetRecentWorkspaces = useMemo(() => {
+    if (targetNodeId === activeNodeId && recentWorkspaces.length > 0) {
+      return recentWorkspaces;
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const matchNode = (entry: ClusterSessionEntry) =>
+      targetNodeId === null
+        ? entry.isLocal || entry.hostNodeId === null
+        : entry.hostNodeId === targetNodeId || entry.nodeId === targetNodeId;
+    for (const entry of clusterSessions) {
+      if (!matchNode(entry)) continue;
+      const s = entry.session;
+      const raw = (s.cwd || '').trim();
+      if (!raw || s.parent_session_id || s.worktree_repo_root) continue;
+      const norm = raw.replace(/[\\/]+$/, '').toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(raw);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }, [targetNodeId, activeNodeId, recentWorkspaces, clusterSessions]);
+
+  const recentWorkspacesRef = useRef<string[]>(targetRecentWorkspaces);
+  recentWorkspacesRef.current = targetRecentWorkspaces;
+
+  // Load real HostInfo for whichever machine is selected inside the modal
+  useEffect(() => {
+    const key = targetNodeId ?? '__local__';
+    const applyHost = (h: HostInfo) => {
+      setResolvedHost(h);
+      setHostLoading(false);
+      if (!h.acp_available) {
+        setEngine((prev) => (prev !== 'native' ? 'native' : prev));
+        setTab((prev) => (prev === 'external' ? 'new' : prev));
       }
-      return prev;
-    });
-  }, [open, initialTab, initialCwd, host?.cwd, host?.acp_available]);
+      setCwd((prev) => {
+        if (prev.trim()) return prev;
+        return recentWorkspacesRef.current[0] || h.cwd || '';
+      });
+    };
+
+    if (targetNodeId === activeNodeId && host) {
+      applyHost(host);
+      return;
+    }
+    const cached = hostCacheRef.current[key];
+    if (cached) {
+      applyHost(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setHostLoading(true);
+    setResolvedHost(null);
+    fetchHost(targetNodeId)
+      .then((h) => {
+        if (cancelled) return;
+        hostCacheRef.current[key] = h;
+        applyHost(h);
+      })
+      .catch((e: Error) => {
+        if (cancelled) return;
+        setHostLoading(false);
+        setError(e.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetNodeId, activeNodeId, host, hostCacheRef]);
 
   useEffect(() => {
-    if (!open || tab !== 'external') return;
+    if (tab !== 'external') return;
     let cancelled = false;
     setExtLoading(true);
-    fetchExternalSessions()
+    setExtSessions([]);
+    fetchExternalSessions(targetNodeId)
       .then((list) => {
         if (!cancelled) setExtSessions(list);
       })
@@ -143,19 +244,21 @@ export function NewSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [open, tab]);
+  }, [tab, targetNodeId]);
+
+  const effectiveHost = resolvedHost;
 
   const engineModelChoices = useMemo<Array<{ id: string; label: string }>>(() => {
-    if (!host) return [];
+    if (!effectiveHost) return [];
     if (engine === 'native') {
-      return (host.known_models ?? []).map((m) => ({ id: m, label: m }));
+      return (effectiveHost.known_models ?? []).map((m) => ({ id: m, label: m }));
     }
-    const opts = getAcpModelOptions(host, engine);
+    const opts = getAcpModelOptions(effectiveHost, engine);
     return opts.map((o) => ({
       id: o.id,
       label: o.group ? `${o.label} · ${o.group}` : o.label,
     }));
-  }, [host, engine]);
+  }, [effectiveHost, engine]);
 
   const workspaceQuickPicks = useMemo(() => {
     const out: string[] = [];
@@ -168,11 +271,11 @@ export function NewSessionModal({
       seen.add(norm);
       out.push(clean);
     };
-    add(initialCwd);
-    add(host?.cwd);
-    for (const w of recentWorkspaces) add(w);
+    if (targetNodeId === initNode) add(initialCwd);
+    add(effectiveHost?.cwd);
+    for (const w of targetRecentWorkspaces) add(w);
     return out.slice(0, 4);
-  }, [initialCwd, host?.cwd, recentWorkspaces]);
+  }, [initialCwd, initNode, targetNodeId, effectiveHost?.cwd, targetRecentWorkspaces]);
 
   const filteredExternal = useMemo(() => {
     const q = extQuery.trim().toLowerCase();
@@ -192,9 +295,18 @@ export function NewSessionModal({
     return KNOWN_ACP_PROFILES.find((p) => p.id === engine)?.title ?? engine;
   }, [engine]);
 
-  if (!open) return null;
+  const acpDisabled = Boolean(effectiveHost && !effectiveHost.acp_available);
 
-  const acpDisabled = Boolean(host && !host.acp_available);
+  const handleSelectTargetNode = (nextNodeId: string | null) => {
+    if (nextNodeId === targetNodeId || submitting) return;
+    setTargetNodeId(nextNodeId);
+    setError(null);
+    setModel('');
+    setCustomModelMode(false);
+    setResumeId('');
+    setShowResumeId(false);
+    setCwd('');
+  };
 
   const selectEngine = (next: EngineChoice) => {
     setEngine(next);
@@ -211,7 +323,7 @@ export function NewSessionModal({
   };
 
   const handleSubmitNew = async () => {
-    if (submitting) return;
+    if (submitting || hostLoading) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -232,7 +344,7 @@ export function NewSessionModal({
           req.acp_resume_session = resumeId.trim();
         }
       }
-      await onCreate(req);
+      await onCreate(req, targetNodeId);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -247,14 +359,17 @@ export function NewSessionModal({
     setError(null);
     try {
       const isAgyTurbo = ext.acp_profile === 'agy' && policy === 'turbo';
-      await onCreate({
-        acp_profile: ext.acp_profile,
-        acp_resume_session: ext.id,
-        acp_mode: isAgyTurbo ? 'bypassPermissions' : undefined,
-        cwd: ext.cwd || undefined,
-        title: formatAcpSessionTitle(ext.title, ext.acp_profile),
-        policy: policy === 'default' ? undefined : policy === 'turbo' ? 'auto' : policy,
-      });
+      await onCreate(
+        {
+          acp_profile: ext.acp_profile,
+          acp_resume_session: ext.id,
+          acp_mode: isAgyTurbo ? 'bypassPermissions' : undefined,
+          cwd: ext.cwd || undefined,
+          title: formatAcpSessionTitle(ext.title, ext.acp_profile),
+          policy: policy === 'default' ? undefined : policy === 'turbo' ? 'auto' : policy,
+        },
+        targetNodeId,
+      );
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -298,7 +413,8 @@ export function NewSessionModal({
     }
   };
 
-  const effectiveNode = nodeLabel || host?.hostname || null;
+  const effectiveNode =
+    targetNodeId || localGatewayId || effectiveHost?.hostname || nodeLabel || null;
 
   return (
     <div
@@ -368,6 +484,43 @@ export function NewSessionModal({
         <div className="anix-ns-body">
           {error && <div className="anix-ns-error">{error}</div>}
 
+          {/* 1-Click Target Machine Switcher (when multiple online Hive nodes exist) */}
+          {workbenchNodes.length > 1 && (
+            <div className="anix-ns-section">
+              <div className="anix-ns-label-row">
+                <label className="anix-ns-label">{t('new_session.target_node')}</label>
+                {hostLoading && <Loader2 size={12} className="anix-spin" style={{ color: 'var(--dsw-alias-label-tertiary)' }} />}
+              </div>
+              <div className="anix-ns-nodes" role="radiogroup" aria-label={t('new_session.target_node')}>
+                {workbenchNodes.map((gw) => {
+                  const gwNodeTarget = gw.is_local ? null : gw.id;
+                  const active =
+                    gw.is_local ? targetNodeId === null : targetNodeId === gw.id;
+                  return (
+                    <button
+                      key={gw.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={submitting}
+                      className={`anix-ns-node-btn${active ? ' active' : ''}`}
+                      onClick={() => handleSelectTargetNode(gwNodeTarget)}
+                      title={`${gw.id}${gw.os ? ` · ${gw.os}` : ''}`}
+                    >
+                      {gw.is_local ? <Laptop size={13} /> : <Server size={13} />}
+                      <span className="anix-ns-node-btn-name">{gw.id}</span>
+                      {gw.is_local && (
+                        <span className="anix-ns-node-btn-tag">
+                          {t('new_session.local_tag')}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {tab === 'new' ? (
             <>
               {/* Engine Selection: Balanced 2x2 ACP grid + full-width Native kernel row */}
@@ -380,7 +533,7 @@ export function NewSessionModal({
                   {KNOWN_ACP_PROFILES.map((prof) => {
                     const active = engine === prof.id;
                     const brand = ENGINE_BRAND[prof.id];
-                    const cachedCount = getAcpModelOptions(host, prof.id).length;
+                    const cachedCount = getAcpModelOptions(effectiveHost, prof.id).length;
                     return (
                       <button
                         key={prof.id}
@@ -728,7 +881,7 @@ export function NewSessionModal({
                 type="button"
                 className="anix-btn-primary anix-ns-submit-btn"
                 onClick={() => void handleSubmitNew()}
-                disabled={submitting}
+                disabled={submitting || hostLoading}
               >
                 {submitting ? (
                   <>

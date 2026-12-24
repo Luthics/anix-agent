@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   Download,
   FileCode2,
   History,
   KeyRound,
+  Laptop,
   Loader2,
   Monitor,
   Moon,
@@ -18,7 +21,9 @@ import {
   RefreshCw,
   Rocket,
   RotateCcw,
-  Settings,
+  Search,
+  Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Trash2,
@@ -71,6 +76,7 @@ export type SettingsTab = 'display' | 'providers' | 'anix' | 'agent' | 'cluster'
 
 interface SettingsModalProps {
   open: boolean;
+  suppressEscape?: boolean;
   initialNodeId: string | null;
   initialTab?: SettingsTab;
   localNodeId: string | null;
@@ -81,6 +87,7 @@ interface SettingsModalProps {
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
   onClose: () => void;
+  onOpenSecurity?: () => void;
   onConfigChanged?: (nodeId: string | null) => void;
   onToast: (msg: string, kind?: 'info' | 'error' | 'success') => void;
 }
@@ -93,10 +100,10 @@ const PROVIDER_BINS = [
 
 const INPUT_STYLE: React.CSSProperties = {
   width: '100%',
-  padding: '6px 9px',
-  borderRadius: 7,
-  border: '1px solid var(--dsw-alias-border-l3)',
-  background: 'var(--dsw-alias-bg-layer-1)',
+  padding: '7px 10px',
+  borderRadius: 8,
+  border: '0.5px solid var(--dsw-alias-border-l2)',
+  background: 'var(--dsw-alias-bg-base)',
   color: 'var(--dsw-alias-label-primary)',
   fontSize: 12.5,
   fontFamily: 'inherit',
@@ -104,13 +111,20 @@ const INPUT_STYLE: React.CSSProperties = {
 };
 
 const CARD_STYLE: React.CSSProperties = {
-  padding: 12,
-  borderRadius: 10,
-  border: '1px solid var(--dsw-alias-border-l3)',
-  background: 'var(--dsw-alias-bg-layer-2)',
+  padding: '16px 18px',
+  borderRadius: 12,
+  border: '0.5px solid var(--dsw-alias-border-l1)',
+  background: 'color-mix(in srgb, var(--dsw-alias-bg-layer-1) 55%, transparent)',
   display: 'flex',
   flexDirection: 'column',
-  gap: 10,
+  gap: 12,
+};
+
+const FLAT_SECTION_STYLE: React.CSSProperties = {
+  padding: '0 0 8px',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 0,
 };
 
 function formatLabelsToText(labels: Record<string, string>): string {
@@ -145,6 +159,7 @@ const DEFAULT_SYNC_POLICY: NodeSyncPolicyDto = {
 
 export function SettingsModal({
   open,
+  suppressEscape = false,
   initialNodeId,
   initialTab = 'providers',
   localNodeId,
@@ -155,12 +170,14 @@ export function SettingsModal({
   themePref,
   onChangeTheme,
   onClose,
+  onOpenSecurity,
   onConfigChanged,
   onToast,
 }: SettingsModalProps) {
   const { t } = useI18n();
   const [targetNodeId, setTargetNodeId] = useState<string | null>(initialNodeId);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [navQuery, setNavQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [snap, setSnap] = useState<NodeConfigSnapshotDto | null>(null);
@@ -254,6 +271,7 @@ export function SettingsModal({
     if (open) {
       setTargetNodeId(initialNodeId);
       setTab(initialTab);
+      setNavQuery('');
     }
   }, [open, initialNodeId, initialTab]);
 
@@ -342,7 +360,7 @@ export function SettingsModal({
           setFleetLatestTag(res.latest_tag);
           setFleetTargetTag((prev) => (forceRefresh || !prev.trim() ? res.latest_tag ?? '' : prev));
           if (forceRefresh) {
-            onToast(`Latest release: ${res.latest_tag}`, 'success');
+            onToast(t('settings.toast_latest_release', { tag: res.latest_tag }), 'success');
           }
         } else if (forceRefresh && res.error) {
           onToast(res.error, 'error');
@@ -373,17 +391,19 @@ export function SettingsModal({
   }, [open, tab, loadFleetMatrix, checkFleetLatest]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || suppressEscape) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, suppressEscape, onClose]);
 
   if (!open) return null;
 
-  const targetLabel = targetNodeId ?? (localNodeId ? `${localNodeId} (This Computer)` : 'This Computer');
+  const targetLabel =
+    targetNodeId ??
+    (localNodeId ? `${localNodeId} (${t('common.this_computer')})` : t('common.this_computer'));
   const effectiveSourceNodeId = targetNodeId ?? localNodeId;
 
   const saveSyncPolicyPatch = async (patch: Partial<NodeSyncPolicyDto>, toastLabel: string) => {
@@ -407,7 +427,9 @@ export function SettingsModal({
     else cur.add(name);
     void saveSyncPolicyPatch(
       { pinned_providers: Array.from(cur) },
-      wasPinned ? `Unpinned provider "${name}"` : `Pinned provider "${name}" (local override)`,
+      wasPinned
+        ? t('settings.toast_provider_unpinned', { name })
+        : t('settings.toast_provider_pinned', { name }),
     );
   };
 
@@ -418,7 +440,9 @@ export function SettingsModal({
     else cur.add(name);
     void saveSyncPolicyPatch(
       { pinned_agents: Array.from(cur) },
-      wasPinned ? `Unpinned ${name}` : `Pinned ${name} (local override)`,
+      wasPinned
+        ? t('settings.toast_agent_unpinned', { name })
+        : t('settings.toast_agent_pinned', { name }),
     );
   };
 
@@ -449,7 +473,7 @@ export function SettingsModal({
   const handleSaveProvider = async () => {
     const trimmedName = pName.trim();
     if (!trimmedName) {
-      onToast('Provider name is required', 'error');
+      onToast(t('settings.toast_provider_name_required'), 'error');
       return;
     }
     setSavingProvider(true);
@@ -473,7 +497,7 @@ export function SettingsModal({
       setAddingProvider(false);
       setPApiKey('');
       onConfigChanged?.(targetNodeId);
-      onToast(`Saved provider "${trimmedName}" on ${targetLabel}`, 'success');
+      onToast(t('settings.toast_provider_saved', { name: trimmedName, node: targetLabel }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -482,12 +506,12 @@ export function SettingsModal({
   };
 
   const handleDeleteProvider = async (name: string) => {
-    if (!window.confirm(`Delete provider "${name}" on ${targetLabel}?`)) return;
+    if (!window.confirm(t('settings.confirm_delete_provider', { name, node: targetLabel }))) return;
     try {
       const res = await updateNodeProviders(targetNodeId, { delete: [name] });
       hydrateFromSnapshot(res.config);
       onConfigChanged?.(targetNodeId);
-      onToast(`Deleted provider "${name}"`, 'success');
+      onToast(t('settings.toast_provider_deleted', { name }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -499,7 +523,11 @@ export function SettingsModal({
       const res = await testNodeProviders(targetNodeId);
       onConfigChanged?.(targetNodeId);
       onToast(
-        `${targetLabel}: ${res.provider_count} provider(s), ${res.model_count} model(s) verified`,
+        t('settings.toast_providers_tested', {
+          node: targetLabel,
+          providers: res.provider_count,
+          models: res.model_count,
+        }),
         'success',
       );
     } catch (err) {
@@ -533,7 +561,7 @@ export function SettingsModal({
       });
       hydrateFromSnapshot(res.config);
       onConfigChanged?.(targetNodeId);
-      onToast(`Saved Anix kernel config on ${targetLabel}`, 'success');
+      onToast(t('settings.toast_anix_saved', { node: targetLabel }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -563,7 +591,7 @@ export function SettingsModal({
       });
       hydrateFromSnapshot(res.config);
       onConfigChanged?.(targetNodeId);
-      onToast(`Saved Agent config on ${targetLabel}`, 'success');
+      onToast(t('settings.toast_agent_saved', { node: targetLabel }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -588,7 +616,7 @@ export function SettingsModal({
   const handleSaveAgentFile = async () => {
     const name = afName.trim();
     if (!name.endsWith('.agent')) {
-      onToast('Filename must end with .agent (e.g. reviewer.agent)', 'error');
+      onToast(t('settings.toast_agent_file_ext'), 'error');
       return;
     }
     setSavingAgentFile(true);
@@ -597,7 +625,7 @@ export function SettingsModal({
       hydrateFromSnapshot(res.config);
       setEditingAgentFile(null);
       setAddingAgentFile(false);
-      onToast(`Saved ${name} on ${targetLabel}`, 'success');
+      onToast(t('settings.toast_agent_file_saved', { name, node: targetLabel }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -606,11 +634,11 @@ export function SettingsModal({
   };
 
   const handleDeleteAgentFile = async (name: string) => {
-    if (!window.confirm(`Delete agent file "${name}" on ${targetLabel}?`)) return;
+    if (!window.confirm(t('settings.confirm_delete_agent_file', { name, node: targetLabel }))) return;
     try {
       const res = await deleteNodeAgentFile(targetNodeId, name);
       hydrateFromSnapshot(res.config);
-      onToast(`Deleted ${name}`, 'success');
+      onToast(t('settings.toast_agent_file_deleted', { name }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -618,7 +646,7 @@ export function SettingsModal({
 
   const handlePromoteToCluster = async () => {
     if (!promoteAnix && !promoteProviders && !promoteAgent) {
-      onToast('Select at least one section to promote', 'error');
+      onToast(t('settings.toast_select_promote'), 'error');
       return;
     }
     setPromoting(true);
@@ -636,7 +664,22 @@ export function SettingsModal({
       const appliedCount = res.results.filter((r) => r.applied).length;
       const failed = res.results.filter((r) => !r.ok);
       onToast(
-        `Promoted ${res.source_node} → Cluster Baseline rev #${res.rev} (${okCount}/${res.results.length} peer(s) notified, ${appliedCount} auto-applied${failed.length ? `, ${failed.length} failed` : ''})`,
+        failed.length
+          ? t('settings.toast_promoted_failed', {
+              node: res.source_node,
+              rev: res.rev,
+              ok: okCount,
+              total: res.results.length,
+              applied: appliedCount,
+              failed: failed.length,
+            })
+          : t('settings.toast_promoted', {
+              node: res.source_node,
+              rev: res.rev,
+              ok: okCount,
+              total: res.results.length,
+              applied: appliedCount,
+            }),
         failed.length ? 'info' : 'success',
       );
       await loadConfig(targetNodeId);
@@ -650,7 +693,7 @@ export function SettingsModal({
 
   const handleApplyBaseline = async () => {
     if (!promoteAnix && !promoteProviders && !promoteAgent) {
-      onToast('Select at least one section to apply', 'error');
+      onToast(t('settings.toast_select_apply'), 'error');
       return;
     }
     setApplyingBaseline(true);
@@ -664,7 +707,7 @@ export function SettingsModal({
       onConfigChanged?.(targetNodeId);
       onToast(
         res.applied
-          ? `Applied Cluster Baseline to ${targetLabel}: ${res.summary}`
+          ? t('settings.toast_baseline_applied', { node: targetLabel, summary: res.summary })
           : res.summary,
         'success',
       );
@@ -677,13 +720,13 @@ export function SettingsModal({
   };
 
   const handleRollback = async (snapshotId: string, reason: string) => {
-    if (!window.confirm(`Rollback ${targetLabel} config to "${reason}" (${snapshotId})?`)) return;
+    if (!window.confirm(t('settings.confirm_rollback', { node: targetLabel, reason, id: snapshotId }))) return;
     setRollingBackId(snapshotId);
     try {
       const res = await rollbackNodeConfig(targetNodeId, snapshotId);
       hydrateFromSnapshot(res.config);
       onConfigChanged?.(targetNodeId);
-      onToast(`Rolled back ${targetLabel}: ${res.summary}`, 'success');
+      onToast(t('settings.toast_rolled_back', { node: targetLabel, summary: res.summary }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -711,7 +754,7 @@ export function SettingsModal({
         spawner_max_agents: Number.isNaN(maxAgents) ? 8 : maxAgents,
       });
       hydrateFromSnapshot(res.config);
-      onToast(`Saved Hive network config on ${targetLabel}`, 'success');
+      onToast(t('settings.toast_hive_saved', { node: targetLabel }), 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -732,16 +775,12 @@ export function SettingsModal({
 
   const handleFleetPush = async (nodeIds: string[]) => {
     if (nodeIds.length === 0) {
-      onToast('Select at least one node to upgrade', 'error');
+      onToast(t('settings.toast_select_upgrade_node'), 'error');
       return;
     }
     const localId = fleetMatrix?.local_node_id ?? localNodeId;
     if (localId && nodeIds.includes(localId) && fleetRestartDaemon) {
-      if (
-        !window.confirm(
-          `Upgrading "${localId}" with "Restart daemon" enabled will briefly restart this host daemon and interrupt active local sessions. Continue?`,
-        )
-      ) {
+      if (!window.confirm(t('settings.confirm_upgrade_local_restart', { node: localId }))) {
         return;
       }
     }
@@ -757,10 +796,17 @@ export function SettingsModal({
       setFleetPushResult(res);
       const okCount = res.results.filter((r) => r.ok).length;
       if (res.ok) {
-        onToast(`Pushed ${res.tag} to ${okCount}/${res.results.length} node(s)`, 'success');
+        onToast(
+          t('settings.toast_fleet_push_ok', { tag: res.tag, ok: okCount, total: res.results.length }),
+          'success',
+        );
       } else {
         onToast(
-          `Push ${res.tag}: ${okCount}/${res.results.length} succeeded (check details below)`,
+          t('settings.toast_fleet_push_partial', {
+            tag: res.tag,
+            ok: okCount,
+            total: res.results.length,
+          }),
           'error',
         );
       }
@@ -793,161 +839,252 @@ export function SettingsModal({
     }
   };
 
+  const tabMeta: Record<
+    SettingsTab,
+    { label: string; sub: string; nodeScoped: boolean; keywords: string }
+  > = {
+    display: {
+      label: t('settings.tab_display'),
+      sub: t('settings.sub_display'),
+      nodeScoped: false,
+      keywords: t('settings.kw_display').toLowerCase(),
+    },
+    providers: {
+      label: t('settings.tab_providers'),
+      sub: t('settings.sub_providers'),
+      nodeScoped: true,
+      keywords: t('settings.kw_providers').toLowerCase(),
+    },
+    anix: {
+      label: t('settings.tab_anix'),
+      sub: t('settings.sub_anix'),
+      nodeScoped: true,
+      keywords: t('settings.kw_anix').toLowerCase(),
+    },
+    agent: {
+      label: t('settings.tab_agent'),
+      sub: t('settings.sub_agent'),
+      nodeScoped: true,
+      keywords: t('settings.kw_agent').toLowerCase(),
+    },
+    cluster: {
+      label: t('settings.tab_hive'),
+      sub: t('settings.sub_cluster'),
+      nodeScoped: false,
+      keywords: t('settings.kw_cluster').toLowerCase(),
+    },
+  };
+  const currentTabMeta = tabMeta[tab];
+  const activeNodeDisplay = targetNodeId ?? localNodeId ?? t('common.this_computer');
+  const normNavQ = navQuery.trim().toLowerCase();
+  const matchesNav = (id: SettingsTab, label: string) =>
+    !normNavQ ||
+    label.toLowerCase().includes(normNavQ) ||
+    tabMeta[id].sub.toLowerCase().includes(normNavQ) ||
+    tabMeta[id].keywords.includes(normNavQ);
+
+  const handleNavSearchChange = (nextVal: string) => {
+    setNavQuery(nextVal);
+    const q = nextVal.trim().toLowerCase();
+    if (!q) return;
+    const order: SettingsTab[] = ['display', 'providers', 'anix', 'agent', 'cluster'];
+    const hits = order.filter((id) => {
+      const m = tabMeta[id];
+      return (
+        m.label.toLowerCase().includes(q) ||
+        m.sub.toLowerCase().includes(q) ||
+        m.keywords.includes(q)
+      );
+    });
+    if (hits.length > 0 && !hits.includes(tab)) {
+      setTab(hits[0]);
+    }
+  };
+
+  const renderNavBtn = (
+    id: SettingsTab,
+    label: string,
+    Icon: typeof Palette,
+    autoOn = false,
+  ) => {
+    if (!matchesNav(id, label)) return null;
+    return (
+      <button
+        key={id}
+        type="button"
+        className={`anix-settings-nav-btn${tab === id ? ' active' : ''}`}
+        onClick={() => setTab(id)}
+      >
+        <Icon size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
+        <span className="anix-settings-nav-label">{label}</span>
+        {autoOn && (
+          <span className="anix-settings-sync-dot" title={t('settings.auto_sync_enabled_tip')} />
+        )}
+      </button>
+    );
+  };
+
+  const showGeneralGroup = matchesNav('display', t('settings.tab_display'));
+  const showNodeGroup =
+    matchesNav('providers', t('settings.tab_providers')) ||
+    matchesNav('anix', t('settings.tab_anix')) ||
+    matchesNav('agent', t('settings.tab_agent'));
+  const showSecurityItem =
+    Boolean(onOpenSecurity) &&
+    (!normNavQ ||
+      t('sidebar.security_label').toLowerCase().includes(normNavQ) ||
+      'security acl cert auth token'.includes(normNavQ));
+  const showClusterGroup =
+    matchesNav('cluster', t('settings.tab_hive')) || showSecurityItem;
+
   return (
     <div
-      className="anix-modal-backdrop"
+      className="anix-settings-page"
       role="dialog"
       aria-modal="true"
-      aria-label="Node & Cluster Settings"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      aria-label={t('settings.title')}
     >
-      <div
-        className="anix-modal"
-        style={{
-          width: 'min(860px, 94vw)',
-          maxWidth: '94vw',
-          maxHeight: '88vh',
-          background: 'var(--dsw-alias-bg-layer-1)',
-          border: '1px solid var(--dsw-alias-border-l2)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-        }}
-      >
-        {/* Header */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '14px 18px',
-            borderBottom: '1px solid var(--dsw-alias-border-l2)',
-            gap: 12,
-            flexWrap: 'wrap',
-          }}
+      {/* Left Navigation Column — Full-Screen ChatGPT Desktop Settings */}
+      <aside className="anix-settings-nav">
+        <button
+          type="button"
+          className="anix-settings-back-btn"
+          onClick={onClose}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <Settings size={17} style={{ color: 'var(--dsw-alias-label-secondary)', flexShrink: 0 }} />
-            <div>
-              <div style={{ fontSize: 15, fontWeight: 600 }}>Node & Cluster Config</div>
-              <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                Per-node overrides + decentralized Cluster Baseline (write-only secrets, max 5 rollback snapshots)
-              </div>
-            </div>
-          </div>
+          <ArrowLeft size={15} strokeWidth={1.8} />
+          <span>{t('settings.back_to_app')}</span>
+        </button>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <select
-              aria-label="Target node"
-              value={targetNodeId ?? '__local__'}
-              onChange={(e) => setTargetNodeId(e.target.value === '__local__' ? null : e.target.value)}
-              style={{
-                ...INPUT_STYLE,
-                width: 'auto',
-                minWidth: 185,
-                fontWeight: 500,
-              }}
-            >
-              <option value="__local__">
-                {localNodeId ? `${localNodeId} (This Computer)` : 'This Computer'}
-              </option>
-              {remoteGateways.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.id} ({g.os || 'remote'})
-                </option>
-              ))}
-            </select>
+        <div className="anix-settings-search-box">
+          <Search size={13.5} className="anix-settings-search-ico" />
+          <input
+            type="text"
+            className="anix-settings-search-input"
+            placeholder={t('settings.search_placeholder')}
+            value={navQuery}
+            onChange={(e) => handleNavSearchChange(e.target.value)}
+          />
+          {navQuery && (
             <button
               type="button"
-              className="anix-icon-btn"
-              title="Reload config"
-              onClick={() => void loadConfig(targetNodeId)}
+              className="anix-settings-search-clear"
+              aria-label={t('settings.clear_search')}
+              onClick={() => setNavQuery('')}
             >
-              <RefreshCw size={15} className={loading ? 'anix-spin' : undefined} />
+              <X size={12} />
             </button>
-            <button type="button" className="anix-icon-btn" title="Close" onClick={onClose}>
-              <X size={16} />
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Tabs */}
-        <div
-          style={{
-            display: 'flex',
-            gap: 6,
-            padding: '10px 18px 0',
-            borderBottom: '1px solid var(--dsw-alias-border-l2)',
-            overflowX: 'auto',
-          }}
-        >
-          {(
-            [
-              ['display', t('settings.tab_display'), Palette],
-              ['providers', t('settings.tab_providers'), KeyRound],
-              ['anix', 'Anix Kernel', Cpu],
-              ['agent', t('settings.tab_agent'), SlidersHorizontal],
-              ['cluster', t('settings.tab_hive'), Network],
-            ] as const
-          ).map(([id, label, Icon]) => {
-            const active = tab === id;
-            const autoOn =
-              (id === 'providers' && syncPolicy.auto_sync_providers) ||
-              (id === 'anix' && syncPolicy.auto_sync_anix) ||
-              (id === 'agent' && syncPolicy.auto_sync_agent);
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 12px',
-                  fontSize: 13,
-                  fontWeight: active ? 600 : 500,
-                  color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
-                  background: 'transparent',
-                  border: 'none',
-                  borderBottom: active ? '2px solid var(--dsw-alias-label-primary)' : '2px solid transparent',
-                  cursor: 'pointer',
-                  marginBottom: -1,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                <Icon size={14} />
-                {label}
-                {autoOn && (
-                  <span
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: '50%',
-                      background: 'var(--dsw-alias-state-success-primary)',
-                    }}
-                    title="Auto-sync enabled"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+        <div className="anix-settings-nav-scroll">
+          {showGeneralGroup && (
+            <div className="anix-settings-nav-group">
+              <div className="anix-settings-group-label">{t('settings.group_general')}</div>
+              {renderNavBtn('display', t('settings.tab_display'), Palette)}
+            </div>
+          )}
 
-        {/* Body */}
-        <div style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {showNodeGroup && (
+            <div className="anix-settings-nav-group">
+              <div className="anix-settings-group-label">{t('settings.group_node')}</div>
+              <div className="anix-settings-node-box">
+                <span className="anix-settings-node-ico">
+                  {targetNodeId ? <Server size={13} /> : <Laptop size={13} />}
+                </span>
+                <select
+                  aria-label={t('settings.target_node')}
+                  className="anix-settings-node-select"
+                  value={targetNodeId ?? '__local__'}
+                  onChange={(e) =>
+                    setTargetNodeId(e.target.value === '__local__' ? null : e.target.value)
+                  }
+                >
+                  <option value="__local__">
+                    {localNodeId
+                      ? `${localNodeId} (${t('common.this_computer')})`
+                      : t('common.this_computer')}
+                  </option>
+                  {remoteGateways.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.id} ({g.os || 'remote'})
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={12} className="anix-settings-node-caret" aria-hidden="true" />
+              </div>
+              {renderNavBtn(
+                'providers',
+                t('settings.tab_providers'),
+                KeyRound,
+                syncPolicy.auto_sync_providers,
+              )}
+              {renderNavBtn('anix', t('settings.tab_anix'), Cpu, syncPolicy.auto_sync_anix)}
+              {renderNavBtn(
+                'agent',
+                t('settings.tab_agent'),
+                SlidersHorizontal,
+                syncPolicy.auto_sync_agent,
+              )}
+            </div>
+          )}
+
+          {showClusterGroup && (
+            <div className="anix-settings-nav-group">
+              <div className="anix-settings-group-label">{t('settings.group_cluster')}</div>
+              {renderNavBtn('cluster', t('settings.tab_hive'), Network)}
+              {showSecurityItem && onOpenSecurity && (
+                <button
+                  type="button"
+                  className="anix-settings-nav-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSecurity();
+                  }}
+                >
+                  <ShieldCheck size={15} strokeWidth={1.75} className="anix-settings-nav-ico" />
+                  <span className="anix-settings-nav-label">{t('sidebar.security_label')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Right Full-Bleed Canvas — Zero top header divider, flat ChatGPT Desktop rhythm */}
+      <section className="anix-settings-main">
+        <div className="anix-settings-body">
+          <div className="anix-settings-inner">
+            <div className="anix-settings-page-hdr">
+              <div className="anix-settings-page-hdr-copy">
+                <div className="anix-settings-page-title-row">
+                  <h1 className="anix-settings-heading">{currentTabMeta.label}</h1>
+                  {currentTabMeta.nodeScoped && (
+                    <span className="anix-settings-node-tag">{activeNodeDisplay}</span>
+                  )}
+                </div>
+                <p className="anix-settings-page-sub">{currentTabMeta.sub}</p>
+              </div>
+              {tab !== 'display' && (
+                <button
+                  type="button"
+                  className="anix-icon-btn quiet"
+                  title={t('settings.reload_tip')}
+                  onClick={() => void loadConfig(targetNodeId)}
+                >
+                  <RefreshCw size={15} className={loading ? 'anix-spin' : undefined} />
+                </button>
+              )}
+            </div>
           {tab === 'display' ? (
             <div className="anix-display-settings">
-              <LocaleSection cardStyle={CARD_STYLE} onToast={onToast} />
+              <LocaleSection cardStyle={FLAT_SECTION_STYLE} onToast={onToast} />
               {/* Appearance & Typography */}
-              <div style={CARD_STYLE}>
+              <div style={FLAT_SECTION_STYLE}>
                 <div className="anix-disp-card-hdr">
                   <div>
-                    <div className="anix-disp-card-title">Appearance & Typography</div>
+                    <div className="anix-disp-card-title">{t('settings.disp_appearance')}</div>
                     <div className="anix-disp-card-sub">
-                      Browser-local preferences — apply immediately without restarting any daemon.
+                      {t('settings.disp_appearance_sub')}
                     </div>
                   </div>
                   <button
@@ -956,25 +1093,25 @@ export function SettingsModal({
                     style={{ fontSize: 11.5, padding: '4px 9px', display: 'inline-flex', alignItems: 'center', gap: 5 }}
                     onClick={() => {
                       onResetDisplayPrefs();
-                      onToast('Display settings reset to defaults', 'info');
+                      onToast(t('settings.disp_reset_toast'), 'info');
                     }}
                   >
                     <RotateCcw size={12} />
-                    Reset defaults
+                    {t('settings.disp_reset')}
                   </button>
                 </div>
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Theme</span>
-                    <span className="anix-disp-row-desc">Color scheme for this browser</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_theme')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_theme_desc')}</span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
                       [
-                        ['light', 'Light', Sun],
-                        ['dark', 'Dark', Moon],
-                        ['system', 'Auto', Monitor],
+                        ['light', t('sidebar.theme_light'), Sun],
+                        ['dark', t('sidebar.theme_dark'), Moon],
+                        ['system', t('sidebar.theme_auto'), Monitor],
                       ] as const
                     ).map(([val, label, Icon]) => (
                       <button
@@ -992,15 +1129,15 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Message font size</span>
-                    <span className="anix-disp-row-desc">Body text size in conversations</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_font_size')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_font_size_desc')}</span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
                       [
-                        [13, 'Compact'],
-                        [14, 'Default'],
-                        [15, 'Large'],
+                        [13, t('settings.disp_font_compact')],
+                        [14, t('settings.disp_font_default')],
+                        [15, t('settings.disp_font_large')],
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -1017,8 +1154,8 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Code font size</span>
-                    <span className="anix-disp-row-desc">Monospace text in code blocks & diffs</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_code_size')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_code_size_desc')}</span>
                   </div>
                   <div className="anix-disp-seg">
                     {([11, 12, 13] as const).map((val) => (
@@ -1036,15 +1173,15 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Chat reading width</span>
-                    <span className="anix-disp-row-desc">Wider columns help with diffs, tables & code</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_chat_width')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_chat_width_desc')}</span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
                       [
-                        ['default', 'Default'],
-                        ['wide', 'Wide'],
-                        ['full', 'Full'],
+                        ['default', t('settings.disp_width_default')],
+                        ['wide', t('settings.disp_width_wide')],
+                        ['full', t('settings.disp_width_full')],
                       ] as const satisfies ReadonlyArray<readonly [ChatWidthPreset, string]>
                     ).map(([val, label]) => (
                       <button
@@ -1061,25 +1198,25 @@ export function SettingsModal({
               </div>
 
               {/* Hive Honeycomb Canvas */}
-              <div style={CARD_STYLE}>
-                <div className="anix-disp-card-title">Hive Topology Canvas</div>
+              <div style={FLAT_SECTION_STYLE}>
+                <div className="anix-disp-card-title">{t('settings.disp_hive_title')}</div>
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Active agent time window</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_hive_window')}</span>
                     <span className="anix-disp-row-desc">
-                      Show agents active within this window (running, unread & pending approval are always shown)
+                      {t('settings.disp_hive_window_desc')}
                     </span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
                       [
-                        ['live', 'Live'],
+                        ['live', t('settings.disp_hive_live')],
                         ['1h', '1h'],
                         ['6h', '6h'],
                         ['24h', '24h'],
                         ['7d', '7d'],
-                        ['all', 'All'],
+                        ['all', t('settings.disp_hive_all')],
                       ] as const satisfies ReadonlyArray<readonly [HiveActiveWindow, string]>
                     ).map(([val, label]) => (
                       <button
@@ -1096,9 +1233,9 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Show all orbiting agents (no +N collapse)</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_hive_show_all')}</span>
                     <span className="anix-disp-row-desc">
-                      Expand concentric rings around each node instead of truncating into a +N badge
+                      {t('settings.disp_hive_show_all_desc')}
                     </span>
                   </div>
                   <label className="anix-toggle">
@@ -1114,8 +1251,8 @@ export function SettingsModal({
                 {!displayPrefs.hiveShowAllAgents && (
                   <div className="anix-disp-row">
                     <div className="anix-disp-row-info">
-                      <span className="anix-disp-row-label">Max orbiting agents per node</span>
-                      <span className="anix-disp-row-desc">Excess agents fold into a +N badge</span>
+                      <span className="anix-disp-row-label">{t('settings.disp_hive_max_agents')}</span>
+                      <span className="anix-disp-row-desc">{t('settings.disp_hive_max_agents_desc')}</span>
                     </div>
                     <div className="anix-disp-seg">
                       {([6, 12, 18, 24] as const).map((val) => (
@@ -1134,13 +1271,13 @@ export function SettingsModal({
               </div>
 
               {/* Sidebar */}
-              <div style={CARD_STYLE}>
-                <div className="anix-disp-card-title">Sidebar</div>
+              <div style={FLAT_SECTION_STYLE}>
+                <div className="anix-disp-card-title">{t('settings.disp_sidebar_title')}</div>
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Sessions shown per folder</span>
-                    <span className="anix-disp-row-desc">Initial visible rows before “Show more”</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_sidebar_per_folder')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_sidebar_per_folder_desc')}</span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
@@ -1148,7 +1285,7 @@ export function SettingsModal({
                         [3, '3'],
                         [5, '5'],
                         [10, '10'],
-                        [0, 'All'],
+                        [0, t('settings.disp_hive_all')],
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -1165,8 +1302,8 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Show node label on folders</span>
-                    <span className="anix-disp-row-desc">Display muted host tag next to folder names in All-Nodes view</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_sidebar_node_tag')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_sidebar_node_tag_desc')}</span>
                   </div>
                   <label className="anix-toggle">
                     <input
@@ -1180,8 +1317,8 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Show runtime badge (agy / codex)</span>
-                    <span className="anix-disp-row-desc">Show compact backend tag on session rows</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_sidebar_acp_chip')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_sidebar_acp_chip_desc')}</span>
                   </div>
                   <label className="anix-toggle">
                     <input
@@ -1195,8 +1332,8 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Show last-active timestamps</span>
-                    <span className="anix-disp-row-desc">Display relative last-active time on session rows</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_sidebar_timestamps')}</span>
+                    <span className="anix-disp-row-desc">{t('settings.disp_sidebar_timestamps_desc')}</span>
                   </div>
                   <label className="anix-toggle">
                     <input
@@ -1210,14 +1347,14 @@ export function SettingsModal({
               </div>
 
               {/* Conversation Behavior */}
-              <div style={CARD_STYLE}>
-                <div className="anix-disp-card-title">Conversation</div>
+              <div style={FLAT_SECTION_STYLE}>
+                <div className="anix-disp-card-title">{t('settings.disp_conv_title')}</div>
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Compact mode</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_compact_mode')}</span>
                     <span className="anix-disp-row-desc">
-                      Results-first interface: fold tool steps, condense telemetry, and hide developer panels
+                      {t('settings.disp_compact_mode_desc')}
                     </span>
                   </div>
                   <label className="anix-toggle">
@@ -1236,21 +1373,21 @@ export function SettingsModal({
 
                 <div className="anix-disp-row">
                   <div className="anix-disp-row-info">
-                    <span className="anix-disp-row-label">Work steps</span>
+                    <span className="anix-disp-row-label">{t('settings.disp_work_steps')}</span>
                     <span className="anix-disp-row-desc">
                       {displayPrefs.transcriptMode === 'compact'
-                        ? 'Semantic live status only; completed turns fold automatically'
+                        ? t('settings.disp_steps_compact_desc')
                         : displayPrefs.transcriptMode === 'standard'
-                          ? 'Grouped steps with live command/thought preview; completed turns fold'
-                          : 'Show every thinking block and tool call inline'}
+                          ? t('settings.disp_steps_standard_desc')
+                          : t('settings.disp_steps_detailed_desc')}
                     </span>
                   </div>
                   <div className="anix-disp-seg">
                     {(
                       [
-                        ['compact', 'Compact'],
-                        ['standard', 'Standard'],
-                        ['detailed', 'Detailed'],
+                        ['compact', t('settings.disp_steps_compact')],
+                        ['standard', t('settings.disp_steps_standard')],
+                        ['detailed', t('settings.disp_steps_detailed')],
                       ] as const satisfies ReadonlyArray<readonly [TranscriptMode, string]>
                     ).map(([val, label]) => (
                       <button
@@ -1268,16 +1405,16 @@ export function SettingsModal({
                 {displayPrefs.transcriptMode !== 'detailed' && (
                   <div className="anix-disp-row">
                     <div className="anix-disp-row-info">
-                      <span className="anix-disp-row-label">Replies when folded</span>
+                      <span className="anix-disp-row-label">{t('settings.disp_folded_replies')}</span>
                       <span className="anix-disp-row-desc">
-                        Choose whether intermediate assistant updates stay visible outside collapsed work
+                        {t('settings.disp_folded_replies_desc')}
                       </span>
                     </div>
                     <div className="anix-disp-seg">
                       {(
                         [
-                          ['all', 'All replies'],
-                          ['final', 'Final only'],
+                          ['all', t('settings.disp_folded_all')],
+                          ['final', t('settings.disp_folded_final')],
                         ] as const satisfies ReadonlyArray<readonly [FoldedRepliesMode, string]>
                       ).map(([val, label]) => (
                         <button
@@ -1427,8 +1564,8 @@ export function SettingsModal({
                         }
                         const fireTest = () => {
                           try {
-                            new Notification('Anix · Test Notification', {
-                              body: 'Browser completion notifications are working across all Hive nodes.',
+                            new Notification(t('settings.notify_test_title'), {
+                              body: t('settings.notify_test_body'),
                               tag: 'anix-notify-test',
                             });
                             if (displayPrefs.desktopNotifySound) {
@@ -1535,7 +1672,7 @@ export function SettingsModal({
           ) : loading && !snap ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 24, color: 'var(--dsw-alias-label-secondary)' }}>
               <Loader2 size={16} className="anix-spin" />
-              Loading configuration from {targetLabel}...
+              {t('settings.loading_config', { node: targetLabel })}
             </div>
           ) : loadError ? (
             <div
@@ -1545,7 +1682,7 @@ export function SettingsModal({
                 color: 'var(--dsw-alias-state-error-primary)',
               }}
             >
-              <div style={{ fontWeight: 600 }}>Failed to load node configuration</div>
+              <div style={{ fontWeight: 600 }}>{t('settings.load_failed')}</div>
               <div style={{ fontSize: 12.5 }}>{loadError}</div>
             </div>
           ) : snap ? (
@@ -1573,19 +1710,25 @@ export function SettingsModal({
                           void saveSyncPolicyPatch(
                             { auto_sync_providers: e.target.checked },
                             e.target.checked
-                              ? `Enabled Providers auto-sync on ${targetLabel}`
-                              : `Switched Providers to per-node only on ${targetLabel}`,
+                              ? t('settings.toast_autosync_on', {
+                                  section: t('settings.tab_providers'),
+                                  node: targetLabel,
+                                })
+                              : t('settings.toast_autosync_off', {
+                                  section: t('settings.tab_providers'),
+                                  node: targetLabel,
+                                }),
                           )
                         }
                       />
                       <span>
-                        <b>Auto-sync Providers</b> from Cluster Baseline (skips pinned providers)
+                        <b>{t('settings.prov_auto_sync')}</b> {t('settings.prov_auto_sync_desc')}
                       </span>
                     </label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       {snap.sync_state.applied_cluster_rev > 0 && (
                         <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                          Applied rev #{snap.sync_state.applied_cluster_rev}
+                          {t('settings.prov_applied_rev', { rev: snap.sync_state.applied_cluster_rev })}
                         </span>
                       )}
                       <button
@@ -1596,7 +1739,7 @@ export function SettingsModal({
                         onClick={() => void handleTestProviders()}
                       >
                         {testingProviders ? <Loader2 size={12} className="anix-spin" /> : <CheckCircle2 size={12} />}
-                        Test Providers
+                        {t('settings.prov_test')}
                       </button>
                       <button
                         type="button"
@@ -1605,7 +1748,7 @@ export function SettingsModal({
                         onClick={openAddProvider}
                       >
                         <Plus size={13} />
-                        Add Provider
+                        {t('settings.prov_add')}
                       </button>
                     </div>
                   </div>
@@ -1614,7 +1757,7 @@ export function SettingsModal({
                   <div style={CARD_STYLE}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        Providers ({snap.providers.length})
+                        {t('settings.prov_list_title', { count: snap.providers.length })}
                       </div>
                       <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
                         {snap.config_path}
@@ -1623,7 +1766,7 @@ export function SettingsModal({
 
                     {snap.providers.length === 0 && !addingProvider && (
                       <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)', padding: '6px 0' }}>
-                        No providers configured on this node. Add one or apply the Cluster Baseline.
+                        {t('settings.prov_empty')}
                       </div>
                     )}
 
@@ -1661,7 +1804,7 @@ export function SettingsModal({
                                     fontWeight: 600,
                                   }}
                                 >
-                                  Local Pin
+                                  {t('settings.prov_local_pin')}
                                 </span>
                               )}
                               {p.has_api_key ? (
@@ -1700,13 +1843,13 @@ export function SettingsModal({
                                     color: 'var(--dsw-alias-state-warn-primary)',
                                   }}
                                 >
-                                  no key
+                                  {t('settings.prov_no_key')}
                                 </span>
                               )}
                             </div>
                             <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 2 }}>
-                              {p.base_url || '(default endpoint)'}
-                              {p.timeout_sec ? ` · timeout ${p.timeout_sec}s` : ''}
+                              {p.base_url || t('settings.prov_default_endpoint')}
+                              {p.timeout_sec ? ` · ${p.timeout_sec}s` : ''}
                             </div>
                           </div>
 
@@ -1714,7 +1857,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title={pinned ? 'Unpin (allow cluster sync)' : 'Pin local override (skip cluster sync)'}
+                              title={pinned ? t('settings.prov_unpin_tip') : t('settings.prov_pin_tip')}
                               disabled={savingPolicy}
                               onClick={() => togglePinProvider(p.name)}
                             >
@@ -1723,7 +1866,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title="Edit provider"
+                              title={t('settings.prov_edit_tip')}
                               onClick={() => openEditProvider(p)}
                             >
                               <Pencil size={14} />
@@ -1731,7 +1874,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title="Delete provider"
+                              title={t('settings.prov_delete_tip')}
                               onClick={() => void handleDeleteProvider(p.name)}
                             >
                               <Trash2 size={14} />
@@ -1746,7 +1889,7 @@ export function SettingsModal({
                         style={{
                           padding: 12,
                           borderRadius: 8,
-                          border: '1px solid var(--dsw-alias-border-l3)',
+                          border: '0.5px solid var(--dsw-alias-border-l2)',
                           background: 'var(--dsw-alias-bg-layer-1)',
                           display: 'flex',
                           flexDirection: 'column',
@@ -1754,11 +1897,13 @@ export function SettingsModal({
                         }}
                       >
                         <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {addingProvider ? 'New Provider' : `Edit Provider: ${editingProvider}`}
+                          {addingProvider
+                            ? t('settings.prov_new_title')
+                            : t('settings.prov_edit_title', { name: editingProvider || '' })}
                         </div>
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 9 }}>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>Name</span>
+                            <span>{t('settings.prov_name')}</span>
                             <input
                               style={INPUT_STYLE}
                               value={pName}
@@ -1768,7 +1913,7 @@ export function SettingsModal({
                             />
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>Provider Binary</span>
+                            <span>{t('settings.prov_bin')}</span>
                             <select style={INPUT_STYLE} value={pBin} onChange={(e) => setPBin(e.target.value)}>
                               {PROVIDER_BINS.map((b) => (
                                 <option key={b.value} value={b.value}>
@@ -1781,7 +1926,7 @@ export function SettingsModal({
                             </select>
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                            <span>Base URL</span>
+                            <span>{t('settings.prov_base_url')}</span>
                             <input
                               style={INPUT_STYLE}
                               value={pBaseUrl}
@@ -1790,7 +1935,7 @@ export function SettingsModal({
                             />
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>API Key (write-only; blank keeps existing)</span>
+                            <span>{t('settings.prov_api_key')}</span>
                             <input
                               style={INPUT_STYLE}
                               type="password"
@@ -1801,7 +1946,7 @@ export function SettingsModal({
                             />
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>API Key Env Var</span>
+                            <span>{t('settings.prov_api_key_env')}</span>
                             <input
                               style={INPUT_STYLE}
                               value={pApiKeyEnv}
@@ -1810,7 +1955,7 @@ export function SettingsModal({
                             />
                           </label>
                           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                            <span>Timeout (sec)</span>
+                            <span>{t('settings.prov_timeout')}</span>
                             <input
                               style={INPUT_STYLE}
                               value={pTimeout}
@@ -1825,7 +1970,7 @@ export function SettingsModal({
                                 checked={pClearKey}
                                 onChange={(e) => setPClearKey(e.target.checked)}
                               />
-                              Clear stored inline API key
+                              {t('settings.prov_clear_key')}
                             </label>
                           )}
                         </div>
@@ -1838,7 +1983,7 @@ export function SettingsModal({
                               setEditingProvider(null);
                             }}
                           >
-                            Cancel
+                            {t('common.cancel')}
                           </button>
                           <button
                             type="button"
@@ -1847,7 +1992,7 @@ export function SettingsModal({
                             onClick={() => void handleSaveProvider()}
                           >
                             {savingProvider ? <Loader2 size={13} className="anix-spin" /> : null}
-                            Save Provider
+                            {t('settings.prov_save')}
                           </button>
                         </div>
                       </div>
@@ -1878,13 +2023,19 @@ export function SettingsModal({
                           void saveSyncPolicyPatch(
                             { auto_sync_anix: e.target.checked },
                             e.target.checked
-                              ? `Enabled Anix kernel auto-sync on ${targetLabel}`
-                              : `Switched Anix kernel to per-node only on ${targetLabel}`,
+                              ? t('settings.toast_autosync_on', {
+                                  section: t('settings.tab_anix'),
+                                  node: targetLabel,
+                                })
+                              : t('settings.toast_autosync_off', {
+                                  section: t('settings.tab_anix'),
+                                  node: targetLabel,
+                                }),
                           )
                         }
                       />
                       <span>
-                        <b>Auto-sync Anix Kernel</b> (`[defaults]`, `[compact]`, `models.toml`)
+                        <b>{t('settings.anix_auto_sync')}</b> (`[defaults]`, `[compact]`, `models.toml`)
                       </span>
                     </label>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
@@ -1895,20 +2046,22 @@ export function SettingsModal({
                         onChange={(e) =>
                           void saveSyncPolicyPatch(
                             { pin_local_shell: e.target.checked },
-                            e.target.checked ? 'Pinned local shell (recommended cross-OS)' : 'Unpinned local shell',
+                            e.target.checked
+                              ? t('settings.toast_shell_pinned')
+                              : t('settings.toast_shell_unpinned'),
                           )
                         }
                       />
-                      Pin local <code>shell</code>
+                      {t('settings.anix_pin_shell')}
                     </label>
                   </div>
 
                   {/* [defaults] */}
                   <div style={CARD_STYLE}>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[defaults]`</div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.anix_defaults_title')}</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: 'span 2' }}>
-                        <span>Default Model (`provider/model`)</span>
+                        <span>{t('settings.anix_default_model')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={defModel}
@@ -1917,7 +2070,7 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Shell {syncPolicy.pin_local_shell ? '(Pinned)' : ''}</span>
+                        <span>{t('settings.anix_shell')}{syncPolicy.pin_local_shell ? ` (${t('settings.anix_pinned')})` : ''}</span>
                         <input
                           style={INPUT_STYLE}
                           value={defShell}
@@ -1926,7 +2079,7 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Max Turns</span>
+                        <span>{t('settings.anix_max_turns')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={defMaxTurns}
@@ -1935,7 +2088,7 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Max Tokens</span>
+                        <span>{t('settings.anix_max_tokens')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={defMaxTokens}
@@ -1944,7 +2097,7 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Compact Threshold</span>
+                        <span>{t('settings.anix_compact_threshold')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={defCompactThreshold}
@@ -1957,28 +2110,28 @@ export function SettingsModal({
 
                   {/* [compact] */}
                   <div style={CARD_STYLE}>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>Anix `[compact]`</div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.anix_compact_title')}</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Compact Model (`provider/model`)</span>
+                        <span>{t('settings.anix_compact_model')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={compModel}
                           onChange={(e) => setCompModel(e.target.value)}
-                          placeholder="(reuse session)"
+                          placeholder={t('settings.anix_compact_model_ph')}
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>External Compact Bin</span>
+                        <span>{t('settings.anix_compact_bin')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={compBin}
                           onChange={(e) => setCompBin(e.target.value)}
-                          placeholder="(builtin)"
+                          placeholder={t('settings.anix_compact_bin_ph')}
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                        <span>Compact Prompt File</span>
+                        <span>{t('settings.anix_compact_prompt_file')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={compPromptFile}
@@ -1987,12 +2140,12 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                        <span>Inline Compact Prompt</span>
+                        <span>{t('settings.anix_compact_prompt_inline')}</span>
                         <textarea
                           style={{ ...INPUT_STYLE, minHeight: 54, resize: 'vertical' }}
                           value={compPrompt}
                           onChange={(e) => setCompPrompt(e.target.value)}
-                          placeholder="Optional inline compaction prompt..."
+                          placeholder={t('settings.anix_compact_prompt_ph')}
                         />
                       </label>
                     </div>
@@ -2001,9 +2154,9 @@ export function SettingsModal({
                   {/* models.toml */}
                   <div style={CARD_STYLE}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <div style={{ fontSize: 13, fontWeight: 600 }}>`models.toml` (Pricing & Effort Profiles)</div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.anix_models_toml_title')}</div>
                       <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                        Strictly validated before save
+                        {t('settings.anix_models_validated')}
                       </span>
                     </div>
                     <textarea
@@ -2016,7 +2169,7 @@ export function SettingsModal({
                       }}
                       value={modelsToml}
                       onChange={(e) => setModelsToml(e.target.value)}
-                      placeholder="# Optional custom model context windows, pricing & effort profiles"
+                      placeholder={t('settings.anix_models_ph')}
                     />
                     <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                       <button
@@ -2026,7 +2179,7 @@ export function SettingsModal({
                         onClick={() => void handleSaveAnix()}
                       >
                         {savingAnix ? <Loader2 size={13} className="anix-spin" /> : null}
-                        Save Anix Config
+                        {t('settings.anix_save')}
                       </button>
                     </div>
                   </div>
@@ -2054,23 +2207,29 @@ export function SettingsModal({
                           void saveSyncPolicyPatch(
                             { auto_sync_agent: e.target.checked },
                             e.target.checked
-                              ? `Enabled Agent auto-sync on ${targetLabel}`
-                              : `Switched Agent config to per-node only on ${targetLabel}`,
+                              ? t('settings.toast_autosync_on', {
+                                  section: t('settings.tab_agent'),
+                                  node: targetLabel,
+                                })
+                              : t('settings.toast_autosync_off', {
+                                  section: t('settings.tab_agent'),
+                                  node: targetLabel,
+                                }),
                           )
                         }
                       />
                       <span>
-                        <b>Auto-sync Agent</b> (`config.json` + unpinned `.agent` files)
+                        <b>{t('settings.agent_auto_sync')}</b> {t('settings.agent_auto_sync_desc')}
                       </span>
                     </label>
                   </div>
 
                   {/* config.json prefs */}
                   <div style={CARD_STYLE}>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>Agent Preferences (`config.json`)</div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.agent_prefs_title')}</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Approval Mode</span>
+                        <span>{t('settings.agent_approval_mode')}</span>
                         <select
                           style={INPUT_STYLE}
                           value={agentMode}
@@ -2082,7 +2241,7 @@ export function SettingsModal({
                         </select>
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Bang (`!`) Mode</span>
+                        <span>{t('settings.agent_bang_mode')}</span>
                         <select
                           style={INPUT_STYLE}
                           value={bangMode}
@@ -2094,7 +2253,7 @@ export function SettingsModal({
                         </select>
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Currency</span>
+                        <span>{t('settings.agent_currency')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={agentCurrency}
@@ -2103,16 +2262,16 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Max Turns Override</span>
+                        <span>{t('settings.agent_max_turns')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={agentMaxTurns}
                           onChange={(e) => setAgentMaxTurns(e.target.value)}
-                          placeholder="(defer to anix)"
+                          placeholder={t('settings.agent_max_turns_ph')}
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        <span>Replay Turns</span>
+                        <span>{t('settings.agent_replay_turns')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={replayTurns}
@@ -2127,7 +2286,7 @@ export function SettingsModal({
                             checked={expandDetails}
                             onChange={(e) => setExpandDetails(e.target.checked)}
                           />
-                          Expand tool details
+                          {t('settings.agent_expand_details')}
                         </label>
                         <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                           <input
@@ -2135,11 +2294,11 @@ export function SettingsModal({
                             checked={autoResume}
                             onChange={(e) => setAutoResume(e.target.checked)}
                           />
-                          Auto-resume last
+                          {t('settings.agent_auto_resume')}
                         </label>
                       </div>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                        <span>Always Allowed Commands (comma-separated)</span>
+                        <span>{t('settings.agent_always_allowed')}</span>
                         <input
                           style={INPUT_STYLE}
                           value={alwaysAllowedText}
@@ -2148,7 +2307,7 @@ export function SettingsModal({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                        <span>Status Bar Template</span>
+                        <span>{t('settings.agent_status_bar')}</span>
                         <input
                           style={{ ...INPUT_STYLE, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
                           value={agentStatusBar}
@@ -2164,7 +2323,7 @@ export function SettingsModal({
                         onClick={() => void handleSaveAgent()}
                       >
                         {savingAgent ? <Loader2 size={13} className="anix-spin" /> : null}
-                        Save Agent Prefs
+                        {t('settings.agent_save')}
                       </button>
                     </div>
                   </div>
@@ -2174,7 +2333,7 @@ export function SettingsModal({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
                         <FileCode2 size={14} />
-                        Custom Agent Files ({snap.agents?.length ?? 0})
+                        {t('settings.agent_files_title', { count: snap.agents?.length ?? 0 })}
                       </div>
                       <button
                         type="button"
@@ -2183,13 +2342,13 @@ export function SettingsModal({
                         onClick={openAddAgentFile}
                       >
                         <Plus size={13} />
-                        New `.agent`
+                        {t('settings.agent_new_file')}
                       </button>
                     </div>
 
                     {(snap.agents ?? []).length === 0 && !addingAgentFile && (
                       <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                        No custom `.agent` files in `~/.config/anix-agent/agents/`.
+                        {t('settings.agent_files_empty')}
                       </div>
                     )}
 
@@ -2227,7 +2386,7 @@ export function SettingsModal({
                                   fontWeight: 600,
                                 }}
                               >
-                                Local Pin
+                                {t('settings.prov_local_pin')}
                               </span>
                             )}
                           </div>
@@ -2235,7 +2394,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title={pinned ? 'Unpin' : 'Pin local override'}
+                              title={pinned ? t('settings.prov_unpin_tip') : t('settings.prov_pin_tip')}
                               onClick={() => togglePinAgentFile(f.name)}
                             >
                               {pinned ? <PinOff size={14} /> : <Pin size={14} />}
@@ -2243,7 +2402,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title="Edit"
+                              title={t('common.edit')}
                               onClick={() => openEditAgentFile(f)}
                             >
                               <Pencil size={14} />
@@ -2251,7 +2410,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               className="anix-icon-btn"
-                              title="Delete"
+                              title={t('common.delete')}
                               onClick={() => void handleDeleteAgentFile(f.name)}
                             >
                               <Trash2 size={14} />
@@ -2266,7 +2425,7 @@ export function SettingsModal({
                         style={{
                           padding: 10,
                           borderRadius: 8,
-                          border: '1px solid var(--dsw-alias-border-l3)',
+                          border: '0.5px solid var(--dsw-alias-border-l2)',
                           background: 'var(--dsw-alias-bg-layer-1)',
                           display: 'flex',
                           flexDirection: 'column',
@@ -2300,7 +2459,7 @@ export function SettingsModal({
                               setEditingAgentFile(null);
                             }}
                           >
-                            Cancel
+                            {t('common.cancel')}
                           </button>
                           <button
                             type="button"
@@ -2309,7 +2468,7 @@ export function SettingsModal({
                             onClick={() => void handleSaveAgentFile()}
                           >
                             {savingAgentFile ? <Loader2 size={13} className="anix-spin" /> : null}
-                            Save File
+                            {t('settings.agent_save_file')}
                           </button>
                         </div>
                       </div>
@@ -2335,10 +2494,10 @@ export function SettingsModal({
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                           <Rocket size={14} />
-                          Fleet Version &amp; Config Sync Matrix
+                          {t('settings.fleet_title')}
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
-                          Admin node downloads &amp; SHA-256 verifies once, then pushes chunks over Hive (direct or Relay) — target nodes need zero GitHub access.
+                          {t('settings.fleet_desc')}
                         </div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -2354,7 +2513,7 @@ export function SettingsModal({
                               fontFamily: 'var(--ds-font-family-code)',
                             }}
                           >
-                            Latest {fleetLatestTag}
+                            {t('settings.fleet_latest', { tag: fleetLatestTag })}
                           </span>
                         )}
                         <button
@@ -2365,7 +2524,7 @@ export function SettingsModal({
                           onClick={() => void checkFleetLatest(true)}
                         >
                           {fleetCheckingLatest ? <Loader2 size={12} className="anix-spin" /> : <Download size={12} />}
-                          Check Latest
+                          {t('settings.fleet_check_latest')}
                         </button>
                         <button
                           type="button"
@@ -2375,7 +2534,7 @@ export function SettingsModal({
                           onClick={() => void loadFleetMatrix(false)}
                         >
                           <RefreshCw size={12} className={fleetLoading ? 'anix-spin' : undefined} />
-                          Refresh
+                          {t('common.refresh')}
                         </button>
                       </div>
                     </div>
@@ -2390,11 +2549,11 @@ export function SettingsModal({
                         padding: '8px 10px',
                         borderRadius: 8,
                         background: 'var(--dsw-alias-bg-layer-1)',
-                        border: '1px solid var(--dsw-alias-border-l2)',
+                        border: '0.5px solid var(--dsw-alias-border-l2)',
                       }}
                     >
                       <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                        <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>Release tag:</span>
+                        <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>{t('settings.fleet_release_tag')}</span>
                         <input
                           style={{
                             ...INPUT_STYLE,
@@ -2411,14 +2570,14 @@ export function SettingsModal({
 
                       {(fleetMatrix?.cached_tags ?? []).length > 0 && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 11 }}>
-                          <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>Cached:</span>
+                          <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>{t('settings.fleet_cached')}</span>
                           {(fleetMatrix?.cached_tags ?? []).map((ct) => (
                             <button
                               key={ct}
                               type="button"
                               onClick={() => setFleetTargetTag(ct)}
                               style={{
-                                border: '1px solid var(--dsw-alias-border-l3)',
+                                border: '0.5px solid var(--dsw-alias-border-l2)',
                                 borderRadius: 6,
                                 padding: '2px 6px',
                                 background:
@@ -2444,7 +2603,7 @@ export function SettingsModal({
                             checked={fleetRestartDaemon}
                             onChange={(e) => setFleetRestartDaemon(e.target.checked)}
                           />
-                          Restart daemon
+                          {t('settings.fleet_restart_daemon')}
                         </label>
                         <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                           <input
@@ -2452,7 +2611,7 @@ export function SettingsModal({
                             checked={fleetRestartWeb}
                             onChange={(e) => setFleetRestartWeb(e.target.checked)}
                           />
-                          Restart web
+                          {t('settings.fleet_restart_web')}
                         </label>
                         <button
                           type="button"
@@ -2462,7 +2621,7 @@ export function SettingsModal({
                           onClick={() => void handleFleetPush(fleetSelectedNodes)}
                         >
                           {fleetPushing ? <Loader2 size={13} className="anix-spin" /> : <Upload size={13} />}
-                          Push Upgrade ({fleetSelectedNodes.length})
+                          {t('settings.fleet_push_btn', { count: fleetSelectedNodes.length })}
                         </button>
                       </div>
                     </div>
@@ -2502,7 +2661,7 @@ export function SettingsModal({
                             <th style={{ padding: '6px 6px', width: 26 }}>
                               <input
                                 type="checkbox"
-                                aria-label="Select all upgradable nodes"
+                                aria-label={t('settings.fleet_select_all')}
                                 checked={
                                   (fleetMatrix?.nodes ?? []).filter((n) => n.fleet_supported).length > 0 &&
                                   (fleetMatrix?.nodes ?? [])
@@ -2517,11 +2676,11 @@ export function SettingsModal({
                                 }}
                               />
                             </th>
-                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Node</th>
-                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Version</th>
-                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Target</th>
-                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>Config Sync</th>
-                            <th style={{ padding: '6px 8px', fontWeight: 600, textAlign: 'right' }}>Action</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>{t('settings.fleet_col_node')}</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>{t('settings.fleet_col_version')}</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>{t('settings.fleet_col_target')}</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600 }}>{t('settings.fleet_col_sync')}</th>
+                            <th style={{ padding: '6px 8px', fontWeight: 600, textAlign: 'right' }}>{t('settings.fleet_col_action')}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2536,7 +2695,7 @@ export function SettingsModal({
                                 }}
                               >
                                 <Loader2 size={14} className="anix-spin" style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                                Probing cluster nodes...
+                                {t('settings.fleet_probing')}
                               </td>
                             </tr>
                           ) : (fleetMatrix?.nodes ?? []).length === 0 ? (
@@ -2548,7 +2707,7 @@ export function SettingsModal({
                                   color: 'var(--dsw-alias-label-tertiary)',
                                 }}
                               >
-                                No workbench nodes discovered yet.
+                                {t('settings.fleet_empty')}
                               </td>
                             </tr>
                           ) : (
@@ -2595,7 +2754,7 @@ export function SettingsModal({
                                             fontWeight: 600,
                                           }}
                                         >
-                                          LOCAL
+                                          {t('settings.fleet_local_tag')}
                                         </span>
                                       )}
                                       <span
@@ -2644,7 +2803,7 @@ export function SettingsModal({
                                       </span>
                                     ) : (
                                       <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>
-                                        {node.online ? 'legacy' : 'offline'}
+                                        {node.online ? t('settings.fleet_legacy') : t('settings.fleet_offline')}
                                       </span>
                                     )}
                                   </td>
@@ -2671,11 +2830,11 @@ export function SettingsModal({
                                             fontWeight: cfgBehind ? 600 : 400,
                                           }}
                                         >
-                                          {baselineRev > 0 ? `rev #${appliedRev}/#${baselineRev}` : 'no baseline'}
+                                          {baselineRev > 0 ? `rev #${appliedRev}/#${baselineRev}` : t('settings.fleet_no_baseline')}
                                         </span>
                                         {autoFlags.length > 0 && (
                                           <span
-                                            title="Auto-sync enabled: P=Providers, A=Anix, G=Agent"
+                                            title={t('settings.fleet_autosync_tip')}
                                             style={{
                                               fontSize: 10,
                                               padding: '1px 5px',
@@ -2711,7 +2870,7 @@ export function SettingsModal({
                                             {fleetApplyingNodeId === node.node_id ? (
                                               <Loader2 size={10} className="anix-spin" />
                                             ) : (
-                                              'Apply'
+                                              t('settings.fleet_apply')
                                             )}
                                           </button>
                                         )}
@@ -2728,7 +2887,7 @@ export function SettingsModal({
                                       disabled={!node.fleet_supported || fleetPushing}
                                       onClick={() => void handleFleetPush([node.node_id])}
                                     >
-                                      Push
+                                      {t('settings.fleet_push_one')}
                                     </button>
                                   </td>
                                 </tr>
@@ -2755,12 +2914,12 @@ export function SettingsModal({
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <span style={{ fontWeight: 600 }}>
-                            Push Result ({fleetPushResult.tag})
+                            {t('settings.fleet_result_title', { tag: fleetPushResult.tag })}
                           </span>
                           <button
                             type="button"
                             className="anix-icon-btn"
-                            title="Dismiss result"
+                            title={t('common.close')}
                             onClick={() => setFleetPushResult(null)}
                           >
                             <X size={13} />
@@ -2801,12 +2960,16 @@ export function SettingsModal({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                          Cluster Config Baseline (Decentralized)
+                          {t('settings.baseline_title')}
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
                           {snap.cluster_baseline
-                            ? `rev #${snap.cluster_baseline.rev} · promoted from ${snap.cluster_baseline.source_node} · ${snap.cluster_baseline.updated_at}`
-                            : 'No baseline published yet — validate any healthy node and promote it below.'}
+                            ? t('settings.baseline_rev_info', {
+                                rev: snap.cluster_baseline.rev,
+                                node: snap.cluster_baseline.source_node,
+                                time: snap.cluster_baseline.updated_at,
+                              })
+                            : t('settings.baseline_empty')}
                         </div>
                       </div>
                       {snap.sync_state.applied_cluster_rev > 0 && (
@@ -2820,7 +2983,7 @@ export function SettingsModal({
                             fontWeight: 600,
                           }}
                         >
-                          Node at rev #{snap.sync_state.applied_cluster_rev}
+                          {t('settings.baseline_node_rev', { rev: snap.sync_state.applied_cluster_rev })}
                         </span>
                       )}
                     </div>
@@ -2831,7 +2994,7 @@ export function SettingsModal({
                           padding: '8px 10px',
                           borderRadius: 8,
                           background: 'var(--dsw-alias-bg-layer-1)',
-                          border: '1px solid var(--dsw-alias-border-l2)',
+                          border: '0.5px solid var(--dsw-alias-border-l2)',
                           fontSize: 12,
                           display: 'flex',
                           flexWrap: 'wrap',
@@ -2840,19 +3003,22 @@ export function SettingsModal({
                         }}
                       >
                         <span>
-                          <b>Anix:</b> {snap.cluster_baseline.anix ? (snap.cluster_baseline.anix.defaults.model || '-') : 'not included'}
+                          <b>{t('settings.tab_anix')}:</b>{' '}
+                          {snap.cluster_baseline.anix
+                            ? snap.cluster_baseline.anix.defaults.model || '-'
+                            : t('settings.baseline_not_included')}
                         </span>
                         <span>
-                          <b>Providers:</b>{' '}
+                          <b>{t('settings.tab_providers')}:</b>{' '}
                           {snap.cluster_baseline.providers
                             ? snap.cluster_baseline.providers.map((p) => p.name).join(', ') || '0'
-                            : 'not included'}
+                            : t('settings.baseline_not_included')}
                         </span>
                         <span>
-                          <b>Agent:</b>{' '}
+                          <b>{t('settings.tab_agent')}:</b>{' '}
                           {snap.cluster_baseline.agent
-                            ? `${snap.cluster_baseline.agent.prefs.default_mode} · ${Object.keys(snap.cluster_baseline.agent.agents ?? {}).length} file(s)`
-                            : 'not included'}
+                            ? `${snap.cluster_baseline.agent.prefs.default_mode} · ${Object.keys(snap.cluster_baseline.agent.agents ?? {}).length}`
+                            : t('settings.baseline_not_included')}
                         </span>
                       </div>
                     )}
@@ -2864,7 +3030,7 @@ export function SettingsModal({
                           checked={promoteProviders}
                           onChange={(e) => setPromoteProviders(e.target.checked)}
                         />
-                        Providers
+                        {t('settings.tab_providers')}
                       </label>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <input
@@ -2872,7 +3038,7 @@ export function SettingsModal({
                           checked={promoteAnix}
                           onChange={(e) => setPromoteAnix(e.target.checked)}
                         />
-                        Anix Kernel
+                        {t('settings.tab_anix')}
                       </label>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <input
@@ -2880,7 +3046,7 @@ export function SettingsModal({
                           checked={promoteAgent}
                           onChange={(e) => setPromoteAgent(e.target.checked)}
                         />
-                        Agent Config
+                        {t('settings.tab_agent')}
                       </label>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary)' }}>
                         <input
@@ -2888,7 +3054,7 @@ export function SettingsModal({
                           checked={requireProviderTest}
                           onChange={(e) => setRequireProviderTest(e.target.checked)}
                         />
-                        Pre-flight verify providers before promoting
+                        {t('settings.baseline_verify')}
                       </label>
                     </div>
 
@@ -2900,7 +3066,9 @@ export function SettingsModal({
                         onClick={() => void handlePromoteToCluster()}
                       >
                         {promoting ? <Loader2 size={13} className="anix-spin" /> : <Upload size={13} />}
-                        Promote {effectiveSourceNodeId || 'This Node'} → Cluster Baseline
+                        {t('settings.baseline_promote', {
+                          node: effectiveSourceNodeId || t('common.this_computer'),
+                        })}
                       </button>
                       <button
                         type="button"
@@ -2909,7 +3077,7 @@ export function SettingsModal({
                         onClick={() => void handleApplyBaseline()}
                       >
                         {applyingBaseline ? <Loader2 size={13} className="anix-spin" /> : <Download size={13} />}
-                        Apply Baseline → {targetLabel}
+                        {t('settings.baseline_apply', { node: targetLabel })}
                       </button>
                     </div>
                   </div>
@@ -2918,11 +3086,14 @@ export function SettingsModal({
                   <div style={CARD_STYLE}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
                       <History size={14} />
-                      Rollback Snapshots on {targetLabel} ({snap.snapshots?.length ?? 0}/5)
+                      {t('settings.rollback_title', {
+                        node: targetLabel,
+                        count: snap.snapshots?.length ?? 0,
+                      })}
                     </div>
                     {(snap.snapshots ?? []).length === 0 ? (
                       <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
-                        Snapshots are captured automatically before every edit or cluster sync.
+                        {t('settings.rollback_empty')}
                       </div>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2933,7 +3104,7 @@ export function SettingsModal({
                               padding: '7px 10px',
                               borderRadius: 7,
                               background: 'var(--dsw-alias-bg-layer-1)',
-                              border: '1px solid var(--dsw-alias-border-l2)',
+                              border: '0.5px solid var(--dsw-alias-border-l2)',
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
@@ -2959,7 +3130,7 @@ export function SettingsModal({
                               ) : (
                                 <RotateCcw size={12} />
                               )}
-                              Rollback
+                              {t('settings.rollback_btn')}
                             </button>
                           </div>
                         ))}
@@ -2971,23 +3142,23 @@ export function SettingsModal({
                   {snap.hive && (
                     <div style={CARD_STYLE}>
                       <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        Hive Network (`hive.toml` · strictly per-node)
+                        {t('settings.hive_net_title')}
                       </div>
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>Listen</span>
+                          <span>{t('settings.hive_listen')}</span>
                           <input style={INPUT_STYLE} value={hiveListen} onChange={(e) => setHiveListen(e.target.value)} placeholder="0.0.0.0:19001" />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>Advertise</span>
+                          <span>{t('settings.hive_advertise')}</span>
                           <input style={INPUT_STYLE} value={hiveAdvertise} onChange={(e) => setHiveAdvertise(e.target.value)} placeholder="100.64.0.1:19001" />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, gridColumn: '1 / -1' }}>
-                          <span>Relay URL</span>
+                          <span>{t('settings.hive_relay')}</span>
                           <input style={INPUT_STYLE} value={hiveRelay} onChange={(e) => setHiveRelay(e.target.value)} placeholder="http://49.234.221.216:39777" />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>Labels (`k=v` per line)</span>
+                          <span>{t('settings.hive_labels')}</span>
                           <textarea
                             style={{ ...INPUT_STYLE, minHeight: 54, fontFamily: 'var(--ds-font-family-code)', fontSize: 11.5 }}
                             value={hiveLabelsText}
@@ -2995,7 +3166,7 @@ export function SettingsModal({
                           />
                         </label>
                         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                          <span>Taints (comma-separated)</span>
+                          <span>{t('settings.hive_taints')}</span>
                           <input style={INPUT_STYLE} value={hiveTaintsText} onChange={(e) => setHiveTaintsText(e.target.value)} />
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
                             <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -3004,7 +3175,7 @@ export function SettingsModal({
                                 checked={hiveDirectReachable}
                                 onChange={(e) => setHiveDirectReachable(e.target.checked)}
                               />
-                              Direct reachable
+                              {t('settings.hive_direct')}
                             </label>
                             <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                               <input
@@ -3012,13 +3183,13 @@ export function SettingsModal({
                                 checked={hiveSpawnerEnabled}
                                 onChange={(e) => setHiveSpawnerEnabled(e.target.checked)}
                               />
-                              Spawner
+                              {t('settings.hive_spawner')}
                             </label>
                             <input
                               style={{ ...INPUT_STYLE, width: 54 }}
                               value={hiveSpawnerMax}
                               onChange={(e) => setHiveSpawnerMax(e.target.value)}
-                              title="Max spawned agents"
+                              title={t('settings.hive_spawner_max_tip')}
                             />
                           </div>
                         </label>
@@ -3031,7 +3202,7 @@ export function SettingsModal({
                           onClick={() => void handleSaveHive()}
                         >
                           {savingHive ? <Loader2 size={13} className="anix-spin" /> : null}
-                          Save Hive Config
+                          {t('settings.hive_save')}
                         </button>
                       </div>
                     </div>
@@ -3040,7 +3211,7 @@ export function SettingsModal({
                   {/* Audit Trail */}
                   {snap.audit_recent.length > 0 && (
                     <div style={CARD_STYLE}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>Recent Config Audit</div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('settings.audit_title')}</div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, fontFamily: 'var(--ds-font-family-code)' }}>
                         {snap.audit_recent.slice(0, 8).map((a, idx) => (
                           <div key={`${a.ts}-${idx}`} style={{ color: 'var(--dsw-alias-label-secondary)' }}>
@@ -3055,8 +3226,9 @@ export function SettingsModal({
               )}
             </>
           ) : null}
+          </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

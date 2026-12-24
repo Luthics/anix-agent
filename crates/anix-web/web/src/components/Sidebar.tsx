@@ -14,6 +14,7 @@ import {
   GitBranch,
   Laptop,
   Layers,
+  LayoutGrid,
   ListFilter,
   Loader2,
   Mail,
@@ -25,11 +26,12 @@ import {
   PanelLeft,
   Pin,
   PinOff,
-  Plus,
   Puzzle,
   RotateCcw,
   Search,
   Server,
+  Settings,
+  ShieldCheck,
   SquarePen,
   Sun,
   Trash2,
@@ -127,6 +129,8 @@ interface SidebarProps {
   onToast?: (text: string, kind?: 'info' | 'error' | 'success') => void;
   themePref: ThemePref;
   onChangeTheme: (pref: ThemePref) => void;
+  onOpenSettings?: () => void;
+  onOpenSecurity?: () => void;
   displayPrefs: DisplayPrefs;
   activeLightNodeId?: string | null;
   onSelectLightNode?: (nodeId: string) => void;
@@ -227,7 +231,7 @@ export function Sidebar({
   clusterSessions,
   syncProgress,
   onOpenCommandPalette,
-  onSwitchLocalNode,
+  onSwitchLocalNode: _onSwitchLocalNode,
   host,
   activeSessionId,
   switchingSessionId,
@@ -241,12 +245,43 @@ export function Sidebar({
   onToast,
   themePref,
   onChangeTheme,
+  onOpenSettings,
+  onOpenSecurity,
   displayPrefs,
   activeLightNodeId = null,
   onSelectLightNode,
 }: SidebarProps) {
   const { t } = useI18n();
-  const [query, setQuery] = useState('');
+  const query = '';
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const scopeMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!scopeMenuOpen && !moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (scopeMenuOpen && scopeMenuRef.current && !scopeMenuRef.current.contains(target)) {
+        setScopeMenuOpen(false);
+      }
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setScopeMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [scopeMenuOpen, moreMenuOpen]);
   const [, setTimeTick] = useState(0);
   useEffect(() => {
     const id = window.setInterval(() => setTimeTick((n) => (n + 1) % 10000), 30_000);
@@ -277,7 +312,6 @@ export function Sidebar({
     position: 'before' | 'after';
   } | null>(null);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -620,31 +654,6 @@ export function Sidebar({
             </button>
           )}
 
-          {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy || isUnread) && (
-            <span className="anix-session-slot">
-              <span
-                className={`anix-state-dot ${
-                  s.has_pending_approval
-                    ? 'approval'
-                    : s.has_pending_elicitation
-                      ? 'elicitation'
-                      : s.is_busy
-                        ? 'busy'
-                        : 'unread'
-                }`}
-                title={
-                  s.has_pending_approval
-                    ? 'Pending approval'
-                    : s.has_pending_elicitation
-                      ? 'Waiting for input'
-                      : s.is_busy
-                        ? 'Running'
-                        : 'Unread reply'
-                }
-              />
-            </span>
-          )}
-
           <span className="anix-session-title">{cleanTitle}</span>
 
           {s.draft_preview && (
@@ -653,12 +662,6 @@ export function Sidebar({
               title={`${t('sidebar.draft_prefix')} ${s.draft_preview}`}
             >
               {t('sidebar.draft_badge')}
-            </span>
-          )}
-
-          {isUnread && (
-            <span className="anix-unread-chip" title="New unread reply">
-              new
             </span>
           )}
 
@@ -714,6 +717,31 @@ export function Sidebar({
 
           {displayPrefs.sidebarShowTimestamps && (
             <span className="anix-session-time">{fmtRelativeTime(s.updated_at)}</span>
+          )}
+
+          {(s.has_pending_approval || s.has_pending_elicitation || s.is_busy || isUnread) && (
+            <span className="anix-session-status-end">
+              <span
+                className={`anix-state-dot ${
+                  s.has_pending_approval
+                    ? 'approval'
+                    : s.has_pending_elicitation
+                      ? 'elicitation'
+                      : s.is_busy
+                        ? 'busy'
+                        : 'unread'
+                }`}
+                title={
+                  s.has_pending_approval
+                    ? 'Pending approval'
+                    : s.has_pending_elicitation
+                      ? 'Waiting for input'
+                      : s.is_busy
+                        ? 'Running'
+                        : 'Unread reply'
+                }
+              />
+            </span>
           )}
 
           {(!isChild ||
@@ -1165,23 +1193,67 @@ export function Sidebar({
 
         <div style={{ flex: 1 }} />
 
+        {onOpenSettings && (
+          <button
+            type="button"
+            className="anix-rail-btn"
+            title={t('header.settings_tip')}
+            onClick={onOpenSettings}
+          >
+            <Settings size={16} />
+          </button>
+        )}
+
+        {onOpenSecurity && (
+          <button
+            type="button"
+            className="anix-rail-btn"
+            title={t('header.security_tip')}
+            style={{ marginTop: 2 }}
+            onClick={onOpenSecurity}
+          >
+            <ShieldCheck size={16} />
+          </button>
+        )}
+
         <button
           type="button"
           className="anix-rail-btn"
-          title={t('sidebar.appearance_cycle', { theme: themePref })}
+          title={t('sidebar.appearance_cycle', {
+            theme:
+              themePref === 'light'
+                ? t('sidebar.theme_light')
+                : themePref === 'dark'
+                  ? t('sidebar.theme_dark')
+                  : t('sidebar.theme_auto'),
+          })}
+          style={{ marginTop: 2 }}
           onClick={cycleTheme}
         >
           {themePref === 'light' ? (
-            <Sun size={17} />
+            <Sun size={16} />
           ) : themePref === 'dark' ? (
-            <Moon size={17} />
+            <Moon size={16} />
           ) : (
-            <Monitor size={17} />
+            <Monitor size={16} />
           )}
         </button>
       </aside>
     );
   }
+
+  const uiPlugins = installedPlugins.filter((p) => p.has_ui);
+  const primaryPlugins = uiPlugins.slice(0, 1);
+  const overflowPlugins = uiPlugins.slice(1);
+  const moreHasActive =
+    activeView === 'usage' ||
+    (activeView === 'plugin' && overflowPlugins.some((p) => p.id === activePluginId));
+  const scopeTitle =
+    !showNodeScopeBar || isAllNodesScope
+      ? 'Anix'
+      : effectiveNodeScope === localGatewayId
+        ? 'Anix'
+        : shortNodeTag(effectiveNodeScope);
 
   return (
     <>
@@ -1194,12 +1266,83 @@ export function Sidebar({
         }`}
         style={isMobile ? undefined : { width }}
       >
+        {/* Top Row — ChatGPT Desktop style: [Anix ∨] on left, [≡] [🔍] [◧] on right */}
         <div className="anix-logo-row">
-          <div className="anix-brand">
-            <AnixMark size={20} />
-            <span className="anix-brand-name">Anix</span>
-            {host && <span className="anix-brand-ver">v{host.version}</span>}
+          <div className="anix-scope-anchor" ref={scopeMenuRef}>
+            {showNodeScopeBar ? (
+              <button
+                type="button"
+                className={`anix-scope-trigger${scopeMenuOpen ? ' open' : ''}${
+                  !isAllNodesScope && effectiveNodeScope !== localGatewayId ? ' remote' : ''
+                }`}
+                aria-expanded={scopeMenuOpen}
+                aria-haspopup="menu"
+                title={
+                  host
+                    ? `${t('sidebar.node_scope_tip')} · Anix v${host.version}`
+                    : t('sidebar.node_scope_tip')
+                }
+                onClick={() => setScopeMenuOpen((v) => !v)}
+              >
+                <span className="anix-brand-name">{scopeTitle}</span>
+                {syncProgress ? (
+                  <Loader2
+                    size={12}
+                    className="anix-spin anix-scope-caret"
+                    aria-label={`Syncing ${syncProgress.done}/${syncProgress.total} nodes`}
+                  />
+                ) : (
+                  <ChevronDown size={13} className="anix-scope-caret" aria-hidden="true" />
+                )}
+              </button>
+            ) : (
+              <div className="anix-brand" title={host ? `Anix v${host.version}` : 'Anix'}>
+                <span className="anix-brand-name">Anix</span>
+              </div>
+            )}
+
+            {scopeMenuOpen && showNodeScopeBar && (
+              <div className="anix-sidebar-popover" role="menu">
+                {workbenchGateways.length > 1 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`anix-sidebar-pop-item${isAllNodesScope ? ' active' : ''}`}
+                    onClick={() => {
+                      onChangeSidebarNodeScope('__all__');
+                      setScopeMenuOpen(false);
+                    }}
+                  >
+                    <Layers size={13.5} />
+                    <span>{t('sidebar.all_nodes_online', { count: workbenchGateways.length })}</span>
+                    {isAllNodesScope && <Check size={13} className="anix-sidebar-pop-check" />}
+                  </button>
+                )}
+                {workbenchGateways.map((gw) => {
+                  const selected = !isAllNodesScope && effectiveNodeScope === gw.id;
+                  return (
+                    <button
+                      key={gw.id}
+                      type="button"
+                      role="menuitem"
+                      className={`anix-sidebar-pop-item${selected ? ' active' : ''}`}
+                      onClick={() => {
+                        onChangeSidebarNodeScope(gw.id);
+                        setScopeMenuOpen(false);
+                      }}
+                    >
+                      {gw.is_local ? <Laptop size={13.5} /> : <Server size={13.5} />}
+                      <span>
+                        {gw.is_local ? `${gw.id} (${t('common.this_computer')})` : gw.id}
+                      </span>
+                      {selected && <Check size={13} className="anix-sidebar-pop-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
+
           <div className="anix-logo-actions">
             <button
               type="button"
@@ -1216,7 +1359,7 @@ export function Sidebar({
                 onChangeSidebarViewMode(sidebarViewMode === 'priority' ? 'projects' : 'priority')
               }
             >
-              <ListFilter size={15} />
+              <ListFilter size={14.5} />
               {sidebarViewMode !== 'priority' && priorityCount > 0 && (
                 <span className="anix-triage-toggle-badge">
                   {priorityCount > 9 ? '9+' : priorityCount}
@@ -1226,219 +1369,171 @@ export function Sidebar({
             <button
               type="button"
               className="anix-icon-btn"
+              title={t('sidebar.command_palette_tip')}
+              aria-label={t('sidebar.command_palette_tip')}
+              onClick={() => {
+                onOpenCommandPalette();
+                if (isMobile) onCloseMobile();
+              }}
+            >
+              <Search size={14.5} />
+            </button>
+            <button
+              type="button"
+              className="anix-icon-btn anix-collapse-subtle"
               title={isMobile ? t('sidebar.close_menu') : t('sidebar.collapse')}
               onClick={isMobile ? onCloseMobile : onToggleCollapse}
             >
-              {isMobile ? <X size={17} /> : <PanelLeft size={15} />}
+              {isMobile ? <X size={16} /> : <PanelLeft size={14.5} />}
             </button>
           </div>
         </div>
 
-        <div className="anix-sidebar-controls">
-          <div className="anix-mode-switch" role="tablist" aria-label="Workspace View">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'chat'}
-              className={`anix-mode-tab${activeView === 'chat' ? ' active' : ''}`}
-              onClick={() => {
-                onChangeView('chat');
-                if (isMobile) onCloseMobile();
-              }}
-              title={t('sidebar.chat_workbench_tip')}
-            >
-              <MessageSquare size={13} />
-              <span>{t('nav.chat')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'hive'}
-              className={`anix-mode-tab${activeView === 'hive' ? ' active' : ''}`}
-              onClick={() => {
-                onChangeView('hive');
-                if (isMobile) onCloseMobile();
-              }}
-              title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
-            >
-              <Network size={13} />
-              <span>{t('nav.hive')}</span>
-              {hiveOnlineCount > 0 && (
-                <span className="anix-mode-badge">
-                  <span className="anix-mode-badge-dot" aria-hidden="true" />
-                  {hiveOnlineCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'workflows'}
-              className={`anix-mode-tab${activeView === 'workflows' ? ' active' : ''}`}
-              onClick={() => {
-                onChangeView('workflows');
-                if (isMobile) onCloseMobile();
-              }}
-              title={t('sidebar.workflows_tip')}
-            >
-              <Workflow size={13} />
-              <span>{t('nav.workflows')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'tasks'}
-              className={`anix-mode-tab${activeView === 'tasks' ? ' active' : ''}`}
-              onClick={() => {
-                onChangeView('tasks');
-                if (isMobile) onCloseMobile();
-              }}
-              title={t('sidebar.tasks_tip')}
-            >
-              <Activity size={13} />
-              <span>{t('nav.tasks')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'usage'}
-              className={`anix-mode-tab${activeView === 'usage' ? ' active' : ''}`}
-              onClick={() => {
-                onChangeView('usage');
-                if (isMobile) onCloseMobile();
-              }}
-              title={t('sidebar.usage_analytics_tip')}
-            >
-              <BarChart3 size={13} />
-              <span>{t('nav.usage')}</span>
-            </button>
-          </div>
-
-          {installedPlugins.some((p) => p.has_ui) && (
-            <div className="anix-sidebar-plugins" aria-label={t('plugins.section_title')}>
-              {installedPlugins
-                .filter((p) => p.has_ui)
-                .map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`anix-sidebar-plugin-chip${
-                      activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
-                    }`}
-                    title={p.description || t('plugins.open_tip', { name: p.name })}
-                    onClick={() => {
-                      onSelectPlugin?.(p.id);
-                      if (isMobile) onCloseMobile();
-                    }}
-                  >
-                    {renderPluginIcon(p.icon, 12.5)}
-                    <span>{p.name}</span>
-                  </button>
-                ))}
-            </div>
-          )}
-
+        {/* Airy Borderless Primary Nav — exact ChatGPT Desktop rhythm */}
+        <nav className="anix-sidebar-nav" aria-label="Workspace View">
           <button
             type="button"
-            className="anix-new-session-btn"
+            className="anix-nav-row"
             onClick={() => {
               onChangeView('chat');
               const targetHost =
-                isAllNodesScope
+                isAllNodesScope || effectiveNodeScope === '__all__'
                   ? activeNodeId
-                  : sidebarNodeScope === localGatewayId
+                  : effectiveNodeScope === localGatewayId
                     ? null
-                    : sidebarNodeScope;
+                    : effectiveNodeScope;
               onOpenNewModal(undefined, targetHost);
               if (isMobile) onCloseMobile();
             }}
           >
-            <span className="anix-new-session-main">
-              <SquarePen size={14} strokeWidth={1.85} />
-              <span>{t('sidebar.new_session')}</span>
-            </span>
-            <Plus size={13} className="anix-new-session-plus" aria-hidden="true" />
+            <SquarePen size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
+            <span className="anix-nav-row-label">{t('sidebar.new_session')}</span>
           </button>
 
-          {/* Multi-node scope switcher (All Nodes vs specific machine) */}
-          {showNodeScopeBar && (
-            <div className="anix-node-scope-row">
-              <span className="anix-node-scope-ico">
-                {isAllNodesScope ? (
-                  <Layers size={13} />
-                ) : effectiveNodeScope === localGatewayId ? (
-                  <Laptop size={13} />
-                ) : (
-                  <Server size={13} />
-                )}
-              </span>
-              <select
-                className="anix-node-scope-select"
-                aria-label="Filter sessions by Hive node"
-                value={effectiveNodeScope}
-                onChange={(e) => onChangeSidebarNodeScope(e.target.value)}
-              >
-                {workbenchGateways.length > 1 && (
-                  <option value="__all__">
-                    {t('sidebar.all_nodes_online', { count: workbenchGateways.length })}
-                  </option>
-                )}
-                {workbenchGateways.map((gw) => (
-                  <option key={gw.id} value={gw.id}>
-                    {gw.is_local ? `${gw.id} (${t('common.this_computer')})` : gw.id}
-                  </option>
-                ))}
-              </select>
-              {syncProgress ? (
-                <Loader2
-                  size={12}
-                  className="anix-spin anix-node-scope-spin"
-                  aria-label={`Syncing ${syncProgress.done}/${syncProgress.total} nodes`}
-                />
-              ) : (
-                <ChevronDown size={12} className="anix-node-scope-caret" aria-hidden="true" />
-              )}
-              {!isAllNodesScope && effectiveNodeScope !== localGatewayId && (
+          <button
+            type="button"
+            className={`anix-nav-row${activeView === 'hive' ? ' active' : ''}`}
+            onClick={() => {
+              onChangeView(activeView === 'hive' ? 'chat' : 'hive');
+              if (isMobile) onCloseMobile();
+            }}
+            title={t('sidebar.hive_topology_tip', { count: hiveOnlineCount })}
+          >
+            <Network size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
+            <span className="anix-nav-row-label">{t('nav.hive')}</span>
+            {hiveOnlineCount > 0 && (
+              <span className="anix-nav-row-meta">{hiveOnlineCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`anix-nav-row${activeView === 'tasks' ? ' active' : ''}`}
+            onClick={() => {
+              onChangeView(activeView === 'tasks' ? 'chat' : 'tasks');
+              if (isMobile) onCloseMobile();
+            }}
+            title={t('sidebar.tasks_tip')}
+          >
+            <Activity size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
+            <span className="anix-nav-row-label">{t('nav.tasks')}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`anix-nav-row${activeView === 'workflows' ? ' active' : ''}`}
+            onClick={() => {
+              onChangeView(activeView === 'workflows' ? 'chat' : 'workflows');
+              if (isMobile) onCloseMobile();
+            }}
+            title={t('sidebar.workflows_tip')}
+          >
+            <Workflow size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
+            <span className="anix-nav-row-label">{t('nav.workflows')}</span>
+          </button>
+
+          {primaryPlugins.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`anix-nav-row${
+                activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
+              }`}
+              title={p.description || t('plugins.open_tip', { name: p.name })}
+              onClick={() => {
+                onSelectPlugin?.(p.id);
+                if (isMobile) onCloseMobile();
+              }}
+            >
+              <span className="anix-nav-row-ico">{renderPluginIcon(p.icon, 15)}</span>
+              <span className="anix-nav-row-label">{p.name}</span>
+            </button>
+          ))}
+
+          <div className="anix-more-nav-anchor" ref={moreMenuRef}>
+            <button
+              type="button"
+              className={`anix-nav-row${moreMenuOpen || moreHasActive ? ' active' : ''}`}
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+            >
+              <LayoutGrid size={15} strokeWidth={1.75} className="anix-nav-row-ico" />
+              <span className="anix-nav-row-label">{t('sidebar.more_nav')}</span>
+            </button>
+
+            {moreMenuOpen && (
+              <div className="anix-sidebar-popover" role="menu">
                 <button
                   type="button"
-                  className="anix-remote-node-back"
+                  role="menuitem"
+                  className={`anix-sidebar-pop-item${activeView === 'usage' ? ' active' : ''}`}
                   onClick={() => {
-                    onChangeSidebarNodeScope(localGatewayId);
-                    onSwitchLocalNode();
+                    onChangeView('usage');
+                    setMoreMenuOpen(false);
+                    if (isMobile) onCloseMobile();
                   }}
-                  title="Switch back to this computer"
                 >
-                  Local
+                  <BarChart3 size={14} />
+                  <span>{t('nav.usage')}</span>
                 </button>
-              )}
-            </div>
-          )}
-
-          <div className="anix-search-box">
-            <Search size={12.5} className="anix-search-icon" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="anix-search-input"
-              placeholder={t('sidebar.filter_placeholder')}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            {query && (
-              <button
-                type="button"
-                className="anix-search-clear"
-                aria-label="Clear filter"
-                onClick={() => {
-                  setQuery('');
-                  searchInputRef.current?.focus();
-                }}
-              >
-                <X size={12} />
-              </button>
+                {overflowPlugins.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitem"
+                    className={`anix-sidebar-pop-item${
+                      activeView === 'plugin' && activePluginId === p.id ? ' active' : ''
+                    }`}
+                    onClick={() => {
+                      onSelectPlugin?.(p.id);
+                      setMoreMenuOpen(false);
+                      if (isMobile) onCloseMobile();
+                    }}
+                  >
+                    {renderPluginIcon(p.icon, 14)}
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+                <div className="anix-sidebar-pop-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="anix-sidebar-pop-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenCommandPalette();
+                    if (isMobile) onCloseMobile();
+                  }}
+                >
+                  <Search size={14} />
+                  <span>{t('header.search')}</span>
+                  <kbd className="anix-header-more-kbd">⌘K</kbd>
+                </button>
+              </div>
             )}
           </div>
-        </div>
+        </nav>
 
         <div className="anix-sidebar-scroll">
           {sidebarViewMode === 'priority' ? (
@@ -1594,6 +1689,7 @@ export function Sidebar({
           ) : (
             /* ─────────────────── PROJECT FOLDER TREE VIEW (SCHEME A) ─────────────────── */
             <>
+              <div className="anix-sidebar-section-label">{t('sidebar.projects_section')}</div>
               {workspaceGroups.map((grp) => {
               const hasQuery = Boolean(query.trim());
               const isClosed = Boolean(collapsedGroups[grp.groupKey]) && !hasQuery;
@@ -1987,24 +2083,57 @@ export function Sidebar({
         </div>
 
         <div className="anix-sidebar-footer">
-          <div className="anix-segmented" role="radiogroup" aria-label={t('sidebar.appearance_aria')}>
-            {(
-              [
-                ['light', Sun, t('sidebar.theme_light')],
-                ['dark', Moon, t('sidebar.theme_dark')],
-                ['system', Monitor, t('sidebar.theme_auto')],
-              ] as const
-            ).map(([val, Icon, label]) => (
+          <div className="anix-sidebar-util-bar">
+            {onOpenSettings && (
               <button
-                key={val}
                 type="button"
-                className={`anix-seg-btn${themePref === val ? ' active' : ''}`}
-                onClick={() => onChangeTheme(val)}
+                className="anix-sidebar-util-main"
+                title={t('header.settings_tip')}
+                onClick={() => {
+                  onOpenSettings();
+                  if (isMobile) onCloseMobile();
+                }}
               >
-                <Icon size={12} />
-                <span>{label}</span>
+                <Settings size={14} />
+                <span>{t('sidebar.settings_label')}</span>
               </button>
-            ))}
+            )}
+            <button
+              type="button"
+              className="anix-icon-btn quiet"
+              title={t('sidebar.appearance_cycle', {
+                theme:
+                  themePref === 'light'
+                    ? t('sidebar.theme_light')
+                    : themePref === 'dark'
+                      ? t('sidebar.theme_dark')
+                      : t('sidebar.theme_auto'),
+              })}
+              aria-label={t('sidebar.appearance_aria')}
+              onClick={cycleTheme}
+            >
+              {themePref === 'light' ? (
+                <Sun size={14.5} />
+              ) : themePref === 'dark' ? (
+                <Moon size={14.5} />
+              ) : (
+                <Monitor size={14.5} />
+              )}
+            </button>
+            {onOpenSecurity && (
+              <button
+                type="button"
+                className="anix-icon-btn quiet"
+                title={t('header.security_tip')}
+                aria-label={t('sidebar.security_label')}
+                onClick={() => {
+                  onOpenSecurity();
+                  if (isMobile) onCloseMobile();
+                }}
+              >
+                <ShieldCheck size={14.5} />
+              </button>
+            )}
           </div>
         </div>
       </aside>

@@ -203,6 +203,19 @@ body {
   --dsw-menu-backdrop-filter: blur(40px) saturate(150%);
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l4);
 
+  /* Compatibility aliases for component styles */
+  --anix-font-mono: var(--ds-font-family-code);
+  --dsw-alias-accent-primary: var(--dsw-alias-state-business-primary);
+  --dsw-alias-bg-canvas: var(--dsw-alias-bg-base);
+  --dsw-alias-bg-layer-0: var(--dsw-alias-bg-base);
+  --dsw-alias-bg-primary: var(--dsw-alias-bg-base);
+  --dsw-alias-bg-secondary: var(--dsw-alias-bg-layer-1);
+  --dsw-alias-bg-surface-1: var(--dsw-alias-bg-layer-1);
+  --dsw-alias-border-primary: var(--dsw-alias-border-l2);
+  --dsw-alias-border-subtle: var(--dsw-alias-border-l1);
+  --dsw-alias-state-info-primary: var(--dsw-alias-state-business-primary);
+  --dsw-alias-state-warning-primary: var(--dsw-alias-state-warn-primary);
+
   background-color: var(--dsw-alias-bg-base);
   color-scheme: light;
 }

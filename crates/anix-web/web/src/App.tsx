@@ -23,6 +23,7 @@ import { UsageDashboard } from './components/UsageDashboard';
 import { WorkflowsView } from './components/WorkflowsView';
 import {
   ackHiveNotification,
+  createSession as apiCreateSession,
   deleteHiveNotification,
   deleteSession,
   detachSession,
@@ -687,11 +688,13 @@ export function App() {
 
   const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
     setActiveView(view);
+    setSettingsModalOpen(false);
   }, []);
 
   const handleSelectPlugin = useCallback((pluginId: string) => {
     setActivePluginId(pluginId);
     setActiveView('plugin');
+    setSettingsModalOpen(false);
   }, []);
 
   // Keep browser URL path synchronized with the current view / node / session / IoT console
@@ -932,6 +935,7 @@ export function App() {
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalTab, setNewModalTab] = useState<'new' | 'external'>('new');
   const [newModalCwd, setNewModalCwd] = useState<string | null>(null);
+  const [newModalNodeId, setNewModalNodeId] = useState<string | null | undefined>(undefined);
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
     setInspectorTab((prev) => (prev === tab ? null : tab));
@@ -1198,6 +1202,8 @@ export function App() {
         case '/acp': {
           if (!rest || rest.toLowerCase() === 'load') {
             setNewModalTab('external');
+            setNewModalCwd(null);
+            setNewModalNodeId(activeNodeId);
             setNewModalOpen(true);
             return true;
           }
@@ -1223,6 +1229,8 @@ export function App() {
         }
         case '/import': {
           setNewModalTab('external');
+          setNewModalCwd(null);
+          setNewModalNodeId(activeNodeId);
           setNewModalOpen(true);
           return true;
         }
@@ -1511,6 +1519,7 @@ export function App() {
       onOpenHiveView={() => handleChangeView('hive')}
       onOpenNewModal={() => {
         setNewModalTab('new');
+        setNewModalNodeId(activeNodeId);
         setNewModalOpen(true);
       }}
       compactMetrics={displayPrefs.compactMetrics}
@@ -1599,11 +1608,9 @@ export function App() {
         }}
         onOpenNewModal={(cwd, hostNodeId) => {
           setActiveLightNodeId(null);
-          if (hostNodeId !== undefined && hostNodeId !== activeNodeId) {
-            handleSwitchNode(hostNodeId);
-          }
           setNewModalTab('new');
           setNewModalCwd(cwd ?? null);
+          setNewModalNodeId(hostNodeId !== undefined ? hostNodeId : activeNodeId);
           setNewModalOpen(true);
         }}
         onDeleteClusterSession={handleDeleteClusterSession}
@@ -1614,6 +1621,15 @@ export function App() {
         onToast={pushToast}
         themePref={themePref}
         onChangeTheme={setThemePref}
+        onOpenSettings={() => {
+          setSettingsTargetNodeId(activeNodeId);
+          setSettingsInitialTab('display');
+          setSettingsModalOpen(true);
+        }}
+        onOpenSecurity={() => {
+          setSecurityInitialTab('nodes');
+          setSecurityModalOpen(true);
+        }}
         displayPrefs={displayPrefs}
         activeLightNodeId={activeLightNode?.id ?? null}
         onSelectLightNode={(nid) => {
@@ -1690,6 +1706,7 @@ export function App() {
             onChatOnNode={handleChatOnNode}
             onConfigureNode={(nid) => {
               setSettingsTargetNodeId(nid);
+              setSettingsInitialTab('providers');
               setSettingsModalOpen(true);
             }}
             onToast={pushToast}
@@ -2115,14 +2132,28 @@ export function App() {
         open={newModalOpen}
         initialTab={newModalTab}
         initialCwd={newModalCwd}
+        initialNodeId={newModalNodeId}
+        activeNodeId={activeNodeId}
+        localGatewayId={localGatewayId}
+        gateways={hiveMesh.gateways}
+        clusterSessions={allClusterSessions}
         host={host}
         nodeLabel={activeNodeId || host?.hostname || null}
         recentWorkspaces={recentWorkspaces}
         onClose={() => {
           setNewModalOpen(false);
           setNewModalCwd(null);
+          setNewModalNodeId(undefined);
         }}
-        onCreate={createNewSession}
+        onCreate={async (req, targetNodeId) => {
+          handleChangeView('chat');
+          if (targetNodeId === activeNodeId) {
+            return createNewSession(req);
+          }
+          const created = await apiCreateSession(req, targetNodeId);
+          handleOpenAgentSession(targetNodeId, created.session_id);
+          return created;
+        }}
       />
 
       <SecurityModal
@@ -2134,6 +2165,13 @@ export function App() {
 
       <SettingsModal
         open={settingsModalOpen}
+        suppressEscape={
+          commandPaletteOpen ||
+          securityModalOpen ||
+          newModalOpen ||
+          spawnModalOpen ||
+          inboxModalOpen
+        }
         initialNodeId={settingsTargetNodeId}
         initialTab={settingsInitialTab}
         localNodeId={hiveMesh.mesh?.local_node_id ?? null}
@@ -2144,6 +2182,10 @@ export function App() {
         themePref={themePref}
         onChangeTheme={setThemePref}
         onClose={() => setSettingsModalOpen(false)}
+        onOpenSecurity={() => {
+          setSecurityInitialTab('nodes');
+          setSecurityModalOpen(true);
+        }}
         onConfigChanged={() => {
           void refreshHost();
           void hiveMesh.refresh();
@@ -2176,33 +2218,45 @@ export function App() {
         }}
         onChangeView={handleChangeView}
         onOpenNewSession={() => {
+          setSettingsModalOpen(false);
           setActiveLightNodeId(null);
           setNewModalTab('new');
           setNewModalCwd(null);
+          setNewModalNodeId(activeNodeId);
           setNewModalOpen(true);
         }}
         onOpenExternalImport={() => {
+          setSettingsModalOpen(false);
           setActiveLightNodeId(null);
           setNewModalTab('external');
           setNewModalCwd(null);
+          setNewModalNodeId(activeNodeId);
           setNewModalOpen(true);
         }}
-        onOpenSpawnModal={() => setSpawnModalOpen(true)}
+        onOpenSpawnModal={() => {
+          setSettingsModalOpen(false);
+          setSpawnModalOpen(true);
+        }}
         onOpenSettings={(nid, tab = 'providers') => {
           setSettingsTargetNodeId(nid);
           setSettingsInitialTab(tab);
           setSettingsModalOpen(true);
         }}
         onOpenSecurity={() => {
+          setSettingsModalOpen(false);
           setSecurityInitialTab('nodes');
           setSecurityModalOpen(true);
         }}
         onOpenNotifications={() => {
+          setSettingsModalOpen(false);
           setInboxModalOpen(true);
           void refreshNotifications();
         }}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
-        onToggleInspector={toggleInspector}
+        onToggleInspector={(tab) => {
+          setSettingsModalOpen(false);
+          toggleInspector(tab);
+        }}
         onChangeTheme={setThemePref}
         onToggleCompactMode={toggleCompactMode}
         onChangeTranscriptMode={(mode) => updateDisplayPrefs({ transcriptMode: mode })}
