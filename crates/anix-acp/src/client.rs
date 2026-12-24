@@ -1107,6 +1107,11 @@ impl AcpProcess {
         self.approval_broker = broker;
     }
 
+    /// OS PID of a directly spawned ACP server subprocess (`None` when connected via shared mux).
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     /// Suppress interactive `elicitation/create` prompts even when sharing a multiplexed upstream
     /// that advertised elicitation support (used for delegated subagents).
     pub fn set_disable_elicitation(&mut self, disabled: bool) {
@@ -1574,14 +1579,49 @@ impl AcpProcess {
         timeout: Duration,
         cancel_flag: Option<&AtomicBool>,
         steering_mode: NativeSteeringMode,
-        mut on_event: F,
-        mut poll_steer: S,
-        mut on_steered: O,
+        on_event: F,
+        poll_steer: S,
+        on_steered: O,
     ) -> Result<PromptTurnResult, String>
     where
         F: FnMut(&AcpEvent),
         S: FnMut() -> Option<(Vec<ContentBlock>, usize, Vec<String>)>,
         O: FnMut(usize, Vec<String>),
+    {
+        self.run_prompt_with_steering_and_controls(
+            session_id,
+            prompt,
+            timeout,
+            cancel_flag,
+            steering_mode,
+            on_event,
+            poll_steer,
+            on_steered,
+            Vec::new,
+        )
+    }
+
+    /// Variant of [`Self::run_prompt_with_steering`] that also polls out-of-band per-task cancel
+    /// controls (`(kind, id)` where `kind` is `"tool_call"` or `"terminal"`) mid-turn and emits
+    /// ACP v2 `tool_call/cancel` or `terminal/cancel` without cancelling the enclosing prompt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prompt_with_steering_and_controls<F, S, O, C>(
+        &mut self,
+        session_id: &str,
+        prompt: &[ContentBlock],
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+        steering_mode: NativeSteeringMode,
+        mut on_event: F,
+        mut poll_steer: S,
+        mut on_steered: O,
+        mut poll_task_cancels: C,
+    ) -> Result<PromptTurnResult, String>
+    where
+        F: FnMut(&AcpEvent),
+        S: FnMut() -> Option<(Vec<ContentBlock>, usize, Vec<String>)>,
+        O: FnMut(usize, Vec<String>),
+        C: FnMut() -> Vec<(String, String)>,
     {
         let (mut active_req_id, line) = self
             .codec
@@ -1606,8 +1646,23 @@ impl AcpProcess {
         let mut pending_concurrent_confirm: BTreeMap<RpcId, ConcurrentConfirm> = BTreeMap::new();
         let mut deferred_steers: Vec<Vec<ContentBlock>> = Vec::new();
         let poll_steer_ticks = steering_mode.supports_native_steer();
+        let poll_ticks = true;
 
         loop {
+            for (kind, target_id) in poll_task_cancels() {
+                let res = if kind == "terminal" {
+                    self.cancel_terminal(session_id, &target_id)
+                } else {
+                    self.cancel_tool_call(session_id, &target_id)
+                };
+                if let Err(err) = res {
+                    on_event(&AcpEvent::ProtocolWarning {
+                        message: format!(
+                            "failed sending ACP `{kind}` cancel for `{target_id}`: {err}"
+                        ),
+                    });
+                }
+            }
             if !cancel_sent
                 && poll_steer_ticks
                 && let Some((steer_blocks, env_count, msg_ids)) = poll_steer()
@@ -1655,7 +1710,7 @@ impl AcpProcess {
             let ev = match self.next_event_inner(
                 deadline,
                 cancel_flag,
-                poll_steer_ticks,
+                poll_ticks,
                 Some(session_id),
                 &mut cancel_sent,
             ) {
@@ -1787,6 +1842,7 @@ impl AcpProcess {
                         deferred_steers,
                     });
                 }
+                AcpEvent::TaskCancelled { .. } => {}
                 AcpEvent::ResponseError { id, error, .. } => {
                     if let Some((blocks, _, _)) = pending_ext_steers.remove(&id) {
                         deferred_steers.push(blocks);
@@ -1881,6 +1937,35 @@ impl AcpProcess {
             .encode_session_cancel(session_id)
             .map_err(|e| e.to_string())?;
         self.write_line(&line)
+    }
+
+    /// Send an ACP v2 `tool_call/cancel` request for one tool call without aborting the turn.
+    pub fn cancel_tool_call(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+    ) -> Result<RpcId, String> {
+        let (id, line) = self
+            .codec
+            .encode_tool_call_cancel(session_id, tool_call_id)
+            .map_err(|e| e.to_string())?;
+        self.write_line(&line)?;
+        Ok(id)
+    }
+
+    /// Send an ACP v2 `terminal/cancel` request (and kill locally mediated terminal if hosted here).
+    pub fn cancel_terminal(
+        &mut self,
+        session_id: &str,
+        terminal_id: &str,
+    ) -> Result<RpcId, String> {
+        let _ = self.terminals.kill(terminal_id);
+        let (id, line) = self
+            .codec
+            .encode_terminal_cancel(session_id, terminal_id)
+            .map_err(|e| e.to_string())?;
+        self.write_line(&line)?;
+        Ok(id)
     }
 
     fn record_update_metrics(&mut self, update: &SessionUpdate) {

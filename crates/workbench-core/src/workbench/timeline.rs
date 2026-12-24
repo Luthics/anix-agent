@@ -743,9 +743,7 @@ impl TimelineProjection {
         // Anchor the settled local history into `replay_texts`.
         let settled_end: usize = if settled_local_texts.is_empty() {
             0
-        } else if let Some(end) =
-            match_trailing_user_anchor(&settled_local_texts, &replay_texts)
-        {
+        } else if let Some(end) = match_trailing_user_anchor(&settled_local_texts, &replay_texts) {
             end
         } else if let Some(end) =
             match_settled_anchor_with_walkback(&settled_local_texts, &replay_texts)
@@ -1981,7 +1979,10 @@ fn build_replay_item_kind(
     match role {
         "user" => {
             let (origin, clean_text) = match workbench_proto::extract_framed_prompt(text) {
-                Some((orig, clean)) => (Some(orig), workbench_proto::strip_anix_ui_spec_prefix(&clean)),
+                Some((orig, clean)) => (
+                    Some(orig),
+                    workbench_proto::strip_anix_ui_spec_prefix(&clean),
+                ),
                 None => (None, workbench_proto::strip_anix_ui_spec_prefix(text)),
             };
             (

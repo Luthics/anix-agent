@@ -49,6 +49,114 @@ fn is_steer_queued_control(env: &MaildirEnvelope) -> bool {
         .is_some_and(|c| c.eq_ignore_ascii_case("steer_queued"))
 }
 
+fn is_cancel_task_control(env: &MaildirEnvelope) -> bool {
+    env.headers
+        .control
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("cancel_task"))
+}
+
+/// Parsed payload of an `Anix-Control: cancel_task` Maildir envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelTaskControl {
+    /// `"tool_call"` or `"terminal"`.
+    pub kind: String,
+    pub id: String,
+}
+
+/// Parse a `cancel_task` envelope body (`{"kind":"tool_call"|"terminal","id":"..."}`).
+pub fn parse_cancel_task_control(body: &str) -> Option<CancelTaskControl> {
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let id = val
+        .get("id")
+        .or_else(|| val.get("task_id"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = val
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("tool_call")
+        .trim()
+        .to_ascii_lowercase();
+    Some(CancelTaskControl {
+        kind,
+        id: id.to_owned(),
+    })
+}
+
+/// Non-consuming check for pending `Anix-Control: cancel_task` envelopes in `<dir>/new/`.
+pub fn has_cancel_task_signal(dir: &Path) -> bool {
+    let new_dir = dir.join("new");
+    let Ok(entries) = fs::read_dir(&new_dir) else {
+        return false;
+    };
+    for de in entries.filter_map(|e| e.ok()) {
+        let p = de.path();
+        if !p.is_file()
+            || !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
+        let env = MaildirEnvelope::parse(&raw, fname);
+        if is_cancel_task_control(&env) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Claim only `Anix-Control: cancel_task` envelopes from `<dir>/new/` into `<dir>/cur/`,
+/// leaving normal prompts, `set_config`, and `steer_queued` signals untouched.
+pub fn drain_cancel_task_controls(dir: &Path) -> io::Result<Vec<CancelTaskControl>> {
+    let new_dir = dir.join("new");
+    let cur_dir = dir.join("cur");
+    if !new_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&new_dir)?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    entries.sort();
+
+    let mut out = Vec::new();
+    for src in entries {
+        let Some(fname) = src.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&src) else {
+            continue;
+        };
+        let parsed = MaildirEnvelope::parse(&raw, &fname);
+        if !is_cancel_task_control(&parsed) {
+            continue;
+        }
+        let dst = cur_dir.join(&fname);
+        if fs::rename(&src, &dst).is_err() {
+            continue;
+        }
+        if let Some(ctrl) = parse_cancel_task_control(&parsed.body) {
+            out.push(ctrl);
+        }
+    }
+    Ok(out)
+}
+
 fn is_explicit_steer_delivery(env: &MaildirEnvelope) -> bool {
     env.headers
         .extra
@@ -82,7 +190,9 @@ pub fn has_immediate_steer_signal(dir: &Path) -> bool {
         let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("msg");
         let env = MaildirEnvelope::parse(&raw, fname);
         if is_steer_queued_control(&env)
-            || (!is_config_control(&env) && is_explicit_steer_delivery(&env))
+            || (!is_config_control(&env)
+                && !is_cancel_task_control(&env)
+                && is_explicit_steer_delivery(&env))
         {
             return true;
         }
@@ -127,7 +237,7 @@ pub fn drain_immediate_steers(dir: &Path) -> io::Result<Vec<MaildirEnvelope>> {
             continue;
         };
         let parsed = MaildirEnvelope::parse(&raw, &fname);
-        if is_config_control(&parsed) {
+        if is_config_control(&parsed) || is_cancel_task_control(&parsed) {
             continue;
         }
         if is_steer_queued_control(&parsed) {
@@ -386,6 +496,49 @@ mod tests {
             Some("ui_q_human")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_task_control_drains_without_touching_queued_prompts() {
+        let dir =
+            std::env::temp_dir().join(format!("anix-maildir-cancel-{}", Uuid::new_v4().simple()));
+        ensure_maildir(&dir).unwrap();
+
+        let queued = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("user".into()),
+                message_id: Some("msg_1".into()),
+                ..Default::default()
+            },
+            body: "keep waiting".into(),
+        };
+        let cancel_ctrl = MaildirEnvelope {
+            headers: MaildirHeaders {
+                from: Some("anix-agent".into()),
+                control: Some("cancel_task".into()),
+                ..Default::default()
+            },
+            body: r#"{"kind":"terminal","id":"term_42"}"#.into(),
+        };
+        deliver(&dir, &queued).unwrap();
+        deliver(&dir, &cancel_ctrl).unwrap();
+
+        assert!(!has_immediate_steer_signal(&dir));
+        assert!(has_cancel_task_signal(&dir));
+        let drained = drain_cancel_task_controls(&dir).unwrap();
+        assert_eq!(
+            drained,
+            vec![CancelTaskControl {
+                kind: "terminal".into(),
+                id: "term_42".into(),
+            }]
+        );
+        assert!(!has_cancel_task_signal(&dir));
+
+        let remaining = drain_new(&dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].body.trim(), "keep waiting");
         let _ = fs::remove_dir_all(&dir);
     }
 }

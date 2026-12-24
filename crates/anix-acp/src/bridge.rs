@@ -21,8 +21,8 @@ use std::thread;
 use std::time::Duration;
 
 use acp_codec::{
-    AcpEvent, ClientCapabilities, ContentBlock, ElicitationCapabilities, EnvVarSpec,
-    FsCapabilities, McpServerSpec, SessionUpdate,
+    AcpEvent, BackgroundWorkItem, ClientCapabilities, ContentBlock, ElicitationCapabilities,
+    EnvVarSpec, FsCapabilities, McpServerSpec, SessionUpdate,
 };
 use anix_proto::ir::MediaAttachment;
 use anix_proto::maildir::{MaildirEnvelope, MaildirHeaders};
@@ -564,6 +564,7 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
             "provider": provider_label,
             "shell": "acp",
             "acp_session_id": session.session_id,
+            "acp_pid": proc.child_pid(),
             "available_models": session_opts.available_models,
             "model_options": session_opts.model_options,
             "thought_level": session_opts.active_thought_level,
@@ -636,6 +637,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
     let mut interactive_tools: HashSet<String> = HashSet::new();
     let mut tool_outputs: HashMap<String, String> = HashMap::new();
     let mut tool_exit_codes: HashMap<String, i32> = HashMap::new();
+    let mut bg_state_tasks: Vec<Value> = Vec::new();
+    let mut bg_terminals: HashMap<String, Value> = HashMap::new();
+    let mut bg_async_tasks: HashMap<String, Value> = HashMap::new();
     let mut tool_seq = 0u64;
     #[cfg(unix)]
     let initial_ppid = trace.ppid;
@@ -729,6 +733,27 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     .is_some_and(|c| c.eq_ignore_ascii_case("steer_queued"))
                 {
                     // Stray `steer_queued` signal arriving after the previous turn already settled.
+                    continue;
+                }
+                if env
+                    .headers
+                    .control
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("cancel_task"))
+                {
+                    if let Some(ctrl) = maildir::parse_cancel_task_control(&env.body) {
+                        let res = if ctrl.kind == "terminal" {
+                            proc.cancel_terminal(&session.session_id, &ctrl.id)
+                        } else {
+                            proc.cancel_tool_call(&session.session_id, &ctrl.id)
+                        };
+                        if let Err(err) = res {
+                            trace.emit(
+                                "warning",
+                                json!({ "message": format!("ACP `{}` cancel failed: {err}", ctrl.kind) }),
+                            );
+                        }
+                    }
                     continue;
                 }
                 if let Some(ref rt) = env.headers.reply_to
@@ -905,13 +930,14 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
         let peer_name = &opts.name;
         let mut turn_started_tools: HashSet<String> = HashSet::new();
         let inbox_for_steer = opts.inbox.clone();
+        let inbox_for_cancel_tasks = opts.inbox.clone();
         let trace_attached = trace.is_attached();
         type ReplyTarget = (PathBuf, Option<String>);
         let steered_reply_targets: Arc<Mutex<Vec<ReplyTarget>>> = Arc::new(Mutex::new(Vec::new()));
         let steered_reply_targets_ref = Arc::clone(&steered_reply_targets);
 
         let mut last_usage_update_cost: Option<f64> = None;
-        let turn_res = proc.run_prompt_with_steering(
+        let turn_res = proc.run_prompt_with_steering_and_controls(
             &session.session_id,
             &prompt_blocks,
             turn_timeout,
@@ -950,6 +976,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 raw.get("locations"),
                                 raw.get("_meta"),
                             );
+                            let backgrounded = extract_tool_backgrounded(raw, status.as_deref());
+                            let cancellable = extract_tool_cancellable(raw);
+                            let terminal_id = extract_tool_terminal_id(raw);
                             let raw_tool_name = raw
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -980,9 +1009,15 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                         "tool_name": tool_name,
                                         "cmd": cmd,
                                         "input": input_detail,
+                                        "backgrounded": backgrounded,
+                                        "cancellable": cancellable,
+                                        "terminal_id": terminal_id,
                                     }),
                                 );
                             } else if input_detail.is_some()
+                                || backgrounded
+                                || cancellable
+                                || terminal_id.is_some()
                                 || (!cmd.is_empty() && !is_generic_tool_title(&cmd))
                             {
                                 trace.emit(
@@ -995,6 +1030,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             Value::String(cmd)
                                         },
                                         "input": input_detail,
+                                        "backgrounded": backgrounded,
+                                        "cancellable": cancellable,
+                                        "terminal_id": terminal_id,
                                     }),
                                 );
                             }
@@ -1096,6 +1134,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                 locations,
                                 raw.get("_meta"),
                             );
+                            let backgrounded = extract_tool_backgrounded(raw, status.as_deref());
+                            let cancellable = extract_tool_cancellable(raw);
+                            let terminal_id = extract_tool_terminal_id(raw);
                             let plan_steps = extract_plan_steps_from_tool(
                                 raw_tool_name,
                                 title_str,
@@ -1126,9 +1167,15 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                         "tool_name": tool_name,
                                         "cmd": start_cmd,
                                         "input": input_detail,
+                                        "backgrounded": backgrounded,
+                                        "cancellable": cancellable,
+                                        "terminal_id": terminal_id,
                                     }),
                                 );
                             } else if input_detail.is_some()
+                                || backgrounded
+                                || cancellable
+                                || terminal_id.is_some()
                                 || (!cmd.is_empty() && !is_generic_tool_title(&cmd))
                             {
                                 trace.emit(
@@ -1141,6 +1188,9 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                             Value::String(cmd)
                                         },
                                         "input": input_detail,
+                                        "backgrounded": backgrounded,
+                                        "cancellable": cancellable,
+                                        "terminal_id": terminal_id,
                                     }),
                                 );
                             }
@@ -1205,6 +1255,121 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                                     );
                                 }
                                 _ => {}
+                            }
+                        }
+                        SessionUpdate::StateUpdate {
+                            state,
+                            background: Some(items),
+                            ..
+                        } => {
+                            bg_state_tasks = items
+                                .iter()
+                                .map(background_work_item_to_json)
+                                .collect();
+                            emit_merged_background_tasks(
+                                &trace,
+                                Some(state.as_str()),
+                                &bg_state_tasks,
+                                &bg_terminals,
+                                &bg_async_tasks,
+                            );
+                        }
+                        SessionUpdate::StateUpdate { .. } => {}
+                        SessionUpdate::TerminalUpdate {
+                            terminal_id,
+                            command,
+                            cwd,
+                            exit_code,
+                            signal,
+                            cancellable,
+                            ..
+                        } => {
+                            if !terminal_id.is_empty() {
+                                if exit_code.is_some() || signal.is_some() {
+                                    bg_terminals.remove(terminal_id);
+                                } else {
+                                    let entry = bg_terminals
+                                        .entry(terminal_id.clone())
+                                        .or_insert_with(|| {
+                                            json!({
+                                                "id": terminal_id,
+                                                "kind": "terminal",
+                                                "title": command.clone().unwrap_or_else(|| format!("Terminal {terminal_id}")),
+                                                "cmd": command.clone().unwrap_or_default(),
+                                                "cwd": cwd,
+                                                "status": "running",
+                                                "cancellable": cancellable.unwrap_or(true),
+                                            })
+                                        });
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        if let Some(cmd) = command {
+                                            obj.insert("cmd".into(), Value::String(cmd.clone()));
+                                            obj.insert("title".into(), Value::String(cmd.clone()));
+                                        }
+                                        if let Some(c) = cwd {
+                                            obj.insert("cwd".into(), Value::String(c.clone()));
+                                        }
+                                        if let Some(can) = cancellable {
+                                            obj.insert("cancellable".into(), Value::Bool(*can));
+                                        }
+                                    }
+                                }
+                                emit_merged_background_tasks(
+                                    &trace,
+                                    None,
+                                    &bg_state_tasks,
+                                    &bg_terminals,
+                                    &bg_async_tasks,
+                                );
+                            }
+                        }
+                        SessionUpdate::AsyncTaskUpdate {
+                            kind,
+                            task_id,
+                            status,
+                            title,
+                            ..
+                        } => {
+                            if !task_id.is_empty() {
+                                let is_done = status
+                                    .as_deref()
+                                    .is_some_and(is_terminal_tool_status);
+                                if is_done {
+                                    bg_async_tasks.remove(task_id);
+                                } else {
+                                    let task_kind = if kind.starts_with("subagent") {
+                                        "subagent"
+                                    } else {
+                                        "async_task"
+                                    };
+                                    let entry = bg_async_tasks
+                                        .entry(task_id.clone())
+                                        .or_insert_with(|| {
+                                            json!({
+                                                "id": task_id,
+                                                "kind": task_kind,
+                                                "title": title.clone().unwrap_or_else(|| task_id.clone()),
+                                                "cmd": "",
+                                                "status": status.clone().unwrap_or_else(|| "running".to_owned()),
+                                                "cancellable": false,
+                                            })
+                                        });
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        if let Some(t) = title {
+                                            obj.insert("title".into(), Value::String(t.clone()));
+                                        }
+                                        if let Some(st) = status {
+                                            obj.insert("status".into(), Value::String(st.clone()));
+                                        }
+                                    }
+                                }
+                                emit_merged_background_tasks(
+                                    &trace,
+                                    None,
+                                    &bg_state_tasks,
+                                    &bg_terminals,
+                                    &bg_async_tasks,
+                                );
                             }
                         }
                         SessionUpdate::Plan { entries } => {
@@ -1302,6 +1467,16 @@ pub fn run_bridge(opts: &BridgeOptions) -> Result<(), String> {
                     "inbox_steered",
                     json!({ "count": steered_n, "message_ids": steered_ids }),
                 );
+            },
+            || {
+                if !maildir::has_cancel_task_signal(&inbox_for_cancel_tasks) {
+                    return Vec::new();
+                }
+                maildir::drain_cancel_task_controls(&inbox_for_cancel_tasks)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.kind, c.id))
+                    .collect()
             },
         );
 
@@ -2147,8 +2322,138 @@ fn is_waiting_tool_call(status: &str, is_interactive_question: bool) -> bool {
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled" | "error"
+        "completed" | "failed" | "cancelled" | "canceled" | "error" | "stopped" | "exited"
     )
+}
+
+fn extract_tool_backgrounded(raw: &Value, status: Option<&str>) -> bool {
+    if status.is_some_and(|s| s.eq_ignore_ascii_case("backgrounded")) {
+        return true;
+    }
+    if raw.get("backgrounded").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(meta) = raw.get("_meta") {
+        if meta.get("backgrounded").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if meta
+            .get("jetbrains")
+            .and_then(|j| j.get("air"))
+            .and_then(|a| a.get("backgrounded"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_tool_cancellable(raw: &Value) -> bool {
+    raw.get("capabilities")
+        .and_then(|c| c.get("cancel"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+fn extract_tool_terminal_id(raw: &Value) -> Option<String> {
+    raw.get("terminalId")
+        .or_else(|| raw.get("terminal_id"))
+        .or_else(|| {
+            raw.get("_meta")
+                .and_then(|m| m.get("terminal_info"))
+                .and_then(|t| t.get("terminal_id").or_else(|| t.get("terminalId")))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn background_work_item_to_json(item: &BackgroundWorkItem) -> Value {
+    match item {
+        BackgroundWorkItem::ToolCall { tool_call_id, .. } => json!({
+            "id": tool_call_id,
+            "kind": "tool_call",
+            "title": tool_call_id,
+            "cmd": "",
+            "status": "running",
+            "cancellable": true,
+        }),
+        BackgroundWorkItem::Terminal { terminal_id, .. } => json!({
+            "id": terminal_id,
+            "kind": "terminal",
+            "title": format!("Terminal {terminal_id}"),
+            "cmd": "",
+            "status": "running",
+            "cancellable": true,
+        }),
+        BackgroundWorkItem::Subagent { session_id, .. } => json!({
+            "id": session_id,
+            "kind": "subagent",
+            "title": format!("Subagent {session_id}"),
+            "cmd": "",
+            "status": "running",
+            "cancellable": false,
+        }),
+        BackgroundWorkItem::Other { kind, raw } => json!({
+            "id": raw.get("id").and_then(Value::as_str).unwrap_or(kind),
+            "kind": kind,
+            "title": raw.get("title").and_then(Value::as_str).unwrap_or(kind),
+            "cmd": "",
+            "status": "running",
+            "cancellable": false,
+        }),
+    }
+}
+
+fn emit_merged_background_tasks(
+    trace: &TraceSink,
+    state: Option<&str>,
+    state_items: &[Value],
+    terminals: &HashMap<String, Value>,
+    async_tasks: &HashMap<String, Value>,
+) {
+    let mut merged: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    // Prefer richer terminal/async entries first, then append any additional `state_update.background` items.
+    for val in terminals.values().chain(async_tasks.values()) {
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !id.is_empty() && seen.insert((kind, id)) {
+            merged.push(val.clone());
+        }
+    }
+    for val in state_items {
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !id.is_empty() && seen.insert((kind, id)) {
+            merged.push(val.clone());
+        }
+    }
+    trace.emit(
+        "background_tasks_update",
+        json!({
+            "state": state,
+            "tasks": merged,
+        }),
+    );
 }
 
 fn is_generic_tool_title(s: &str) -> bool {

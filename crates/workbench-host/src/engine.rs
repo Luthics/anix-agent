@@ -65,6 +65,41 @@ const OPEN_SESSION_SOFT_CAP: usize = 32;
 const OPEN_SESSION_OVER_CAP_IDLE: Duration = Duration::from_secs(120);
 const MAX_CACHED_JOURNAL_HANDLES: usize = 32;
 
+/// Live worker process + task telemetry returned by [`WorkbenchEngine::runtime_inventory`].
+#[derive(Debug, Clone)]
+pub struct EngineWorkerRuntimeInfo {
+    pub worker_id: String,
+    pub pid: u32,
+    pub acp_child_pid: Option<u32>,
+    pub alive: bool,
+    pub busy: bool,
+    pub active_tools: Vec<workbench_proto::ActiveToolSnapshot>,
+    pub background_tasks: Vec<workbench_proto::BackgroundTaskSnapshot>,
+    pub active_subagents: Vec<workbench_proto::ActiveSubagentSnapshot>,
+}
+
+/// Live session runtime state returned by [`WorkbenchEngine::runtime_inventory`].
+#[derive(Debug, Clone)]
+pub struct EngineSessionRuntimeInfo {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub backend: String,
+    pub acp_profile: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub busy: bool,
+    pub workers: Vec<EngineWorkerRuntimeInfo>,
+}
+
+/// Complete on-demand inventory of live host workers, ACP mux servers, and active tasks.
+#[derive(Debug, Clone)]
+pub struct EngineRuntimeInventory {
+    pub daemon_pid: u32,
+    pub sessions: Vec<EngineSessionRuntimeInfo>,
+    pub mux_servers: Vec<anix_acp::mux::MuxServerProcessInfo>,
+}
+
 /// Options passed from `anix-web` CLI to initialize [`WorkbenchEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -1152,6 +1187,7 @@ impl WorkbenchEngine {
                 | workbench_core::worker::WorkerEvent::CompactStart { .. }
                 | workbench_core::worker::WorkerEvent::Compact { .. }
                 | workbench_core::worker::WorkerEvent::SubagentUpdate { .. }
+                | workbench_core::worker::WorkerEvent::BackgroundTasksUpdate { .. }
                 | workbench_core::worker::WorkerEvent::CycleStart { .. }
         );
         let wid_for_delta = msg.event.worker_id().to_owned();
@@ -1690,6 +1726,7 @@ impl WorkbenchEngine {
                         && st.handle.alive
                         && !st.handle.busy
                         && st.active_tools.is_empty()
+                        && st.background_tasks.is_empty()
                         && st.queued_prompts.is_empty()
                         && now.duration_since(st.last_activity_at) >= max_idle
                     {
@@ -1702,10 +1739,10 @@ impl WorkbenchEngine {
                     }
 
                     if sess.any_worker_busy()
-                        || sess
-                            .workers
-                            .values()
-                            .any(|w| w.handle.alive && !w.active_tools.is_empty())
+                        || sess.workers.values().any(|w| {
+                            w.handle.alive
+                                && (!w.active_tools.is_empty() || !w.background_tasks.is_empty())
+                        })
                     {
                         any_busy_worker = true;
                     }
@@ -3496,6 +3533,112 @@ impl WorkbenchEngine {
         drop(guard);
         self.emit(ServerEvent::SessionsChanged);
         Ok(())
+    }
+
+    /// Snapshot all open sessions with live workers/tasks and all shared ACP mux upstream PIDs.
+    pub fn runtime_inventory(&self) -> EngineRuntimeInventory {
+        let now = Instant::now();
+        let guard = self.lock_inner();
+        let mux_servers = guard.acp_mux_pool.active_servers_snapshot();
+        let mut sessions = Vec::new();
+        for sid in guard.host.open_session_ids() {
+            let Some(sess) = guard.host.session(sid) else {
+                continue;
+            };
+            let workers: Vec<EngineWorkerRuntimeInfo> = sess
+                .workers
+                .iter()
+                .map(|(wid, w)| {
+                    let snap = w.snapshot(wid, now, false, None);
+                    EngineWorkerRuntimeInfo {
+                        worker_id: wid.clone(),
+                        pid: w.handle.pid,
+                        acp_child_pid: w.acp_child_pid,
+                        alive: w.handle.alive,
+                        busy: w.handle.busy,
+                        active_tools: snap.active_tools,
+                        background_tasks: snap.background_tasks,
+                        active_subagents: snap.active_subagents,
+                    }
+                })
+                .collect();
+            let has_live_worker = workers.iter().any(|w| {
+                w.alive
+                    || w.busy
+                    || !w.active_tools.is_empty()
+                    || !w.background_tasks.is_empty()
+                    || !w.active_subagents.is_empty()
+            });
+            if !has_live_worker && !sess.any_worker_busy() {
+                continue;
+            }
+            let backend = sess
+                .meta
+                .acp_profile
+                .as_deref()
+                .map(|p| format!("acp:{p}"))
+                .unwrap_or_else(|| "anix".to_owned());
+            sessions.push(EngineSessionRuntimeInfo {
+                session_id: sess.meta.id.clone(),
+                title: sess.meta.title.clone(),
+                cwd: sess.meta.cwd.clone(),
+                backend,
+                acp_profile: sess.meta.acp_profile.clone(),
+                acp_session_id: sess.meta.acp_session_id.clone(),
+                parent_session_id: sess.meta.parent_session_id.clone(),
+                busy: sess.any_worker_busy(),
+                workers,
+            });
+        }
+        EngineRuntimeInventory {
+            daemon_pid: std::process::id(),
+            sessions,
+            mux_servers,
+        }
+    }
+
+    /// Deliver an out-of-band `Anix-Control: cancel_task` envelope (`tool_call/cancel` or
+    /// `terminal/cancel`) to a live ACP worker without aborting its enclosing prompt turn.
+    pub fn cancel_session_acp_task(
+        &self,
+        session_id: &str,
+        worker_id: Option<&str>,
+        kind: &str,
+        task_id: &str,
+    ) -> Result<(), String> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Err("missing `task_id`".to_owned());
+        }
+        let norm_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "terminal" => "terminal",
+            _ => "tool_call",
+        };
+        let guard = self.lock_inner();
+        let sess = guard
+            .host
+            .session(session_id)
+            .ok_or_else(|| format!("session `{session_id}` is not active"))?;
+        let wid = worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sess.focused_worker);
+        let worker = sess
+            .workers
+            .get(wid)
+            .ok_or_else(|| format!("worker `{wid}` is not running on session `{session_id}`"))?;
+        if !worker.handle.alive {
+            return Err(format!("worker `{wid}` is not alive"));
+        }
+        let body = serde_json::json!({
+            "kind": norm_kind,
+            "id": tid,
+        })
+        .to_string();
+        worker
+            .handle
+            .send_control("cancel_task", &body)
+            .map_err(|e| format!("failed delivering cancel_task control: {e}"))
     }
 
     pub fn get_wal_tree(

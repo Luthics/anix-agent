@@ -45,6 +45,22 @@ pub struct ToolRunState {
     pub turn_id: Option<u64>,
     pub started_at: Instant,
     pub duration: Option<Duration>,
+    pub backgrounded: bool,
+    pub cancellable: bool,
+    pub terminal_id: Option<String>,
+}
+
+/// Live ACP v2 / async background task tracked on a [`WorkerRuntime`].
+#[derive(Debug, Clone)]
+pub struct TrackedBackgroundTask {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub status: String,
+    pub cancellable: bool,
+    pub started_at: Instant,
 }
 
 /// Maximum inter-delta silence still counted as continuous streaming decode.
@@ -570,7 +586,10 @@ pub struct WorkerRuntime {
     pub turn_reply_buf: String,
     pub last_assistant_reply: String,
     pub active_tools: Vec<ToolRunState>,
+    pub background_tasks: Vec<TrackedBackgroundTask>,
     pub active_subagents: Vec<TrackedSubagent>,
+    /// Direct OS PID of a non-mux ACP server subprocess reported via `run_start.acp_pid`.
+    pub acp_child_pid: Option<u32>,
     pub plan_steps: Vec<PlanStep>,
     /// Whether `plan_steps` received a `PlanUpdate` during the active non-compact cycle.
     pub plan_touched_this_cycle: bool,
@@ -635,7 +654,9 @@ impl WorkerRuntime {
             turn_reply_buf: String::new(),
             last_assistant_reply: String::new(),
             active_tools: Vec::new(),
+            background_tasks: Vec::new(),
             active_subagents: Vec::new(),
+            acp_child_pid: None,
             plan_steps: Vec::new(),
             plan_touched_this_cycle: false,
             plan_untouched_cycles: 0,
@@ -715,6 +736,23 @@ impl WorkerRuntime {
                     cmd: t.cmd.clone(),
                     elapsed_ms: now.saturating_duration_since(t.started_at).as_millis() as u64,
                     category: workbench_proto::tool_norm::classify_tool_name(&t.name, false),
+                    backgrounded: t.backgrounded,
+                    cancellable: t.cancellable,
+                    terminal_id: t.terminal_id.clone(),
+                })
+                .collect(),
+            background_tasks: self
+                .background_tasks
+                .iter()
+                .map(|t| workbench_proto::BackgroundTaskSnapshot {
+                    id: t.id.clone(),
+                    kind: t.kind.clone(),
+                    title: t.title.clone(),
+                    cmd: t.cmd.clone(),
+                    cwd: t.cwd.clone(),
+                    status: t.status.clone(),
+                    cancellable: t.cancellable,
+                    elapsed_ms: now.saturating_duration_since(t.started_at).as_millis() as u64,
                 })
                 .collect(),
             plan_steps: self.plan_steps.clone(),
@@ -1394,6 +1432,7 @@ impl SessionRuntime {
             | WorkerEvent::CompactStart { .. }
             | WorkerEvent::Compact { .. }
             | WorkerEvent::SubagentUpdate { .. }
+            | WorkerEvent::BackgroundTasksUpdate { .. }
             | WorkerEvent::PlanUpdate { .. } => Some((false, true)),
             _ => None,
         };
@@ -1416,6 +1455,7 @@ impl SessionRuntime {
                 acp_meta,
                 ..
             } => {
+                let reported_acp_pid = acp_meta.as_ref().and_then(|m| m.acp_pid);
                 let mut meta_dirty = false;
                 if worker_id == "main" {
                     if let Some(meta) = acp_meta {
@@ -1551,6 +1591,9 @@ impl SessionRuntime {
                         .push(RuntimeEffect::RecordRecentModel { canonical });
                 }
                 if let Some(st) = self.workers.get_mut(&worker_id) {
+                    if reported_acp_pid.is_some() {
+                        st.acp_child_pid = reported_acp_pid;
+                    }
                     st.handle.current_model = model;
                     st.handle.current_provider = provider;
                     // Backfill pre-seeded WAL turn records that lacked explicit `spec.model/provider`.
@@ -1853,6 +1896,9 @@ impl SessionRuntime {
                 tool_name,
                 cmd,
                 input,
+                backgrounded,
+                cancellable,
+                terminal_id,
             } => {
                 let mut flushed_reasoning = String::new();
                 let is_focused = worker_id == self.focused_worker;
@@ -1893,6 +1939,9 @@ impl SessionRuntime {
                         turn_id: None,
                         started_at: now,
                         duration: None,
+                        backgrounded,
+                        cancellable,
+                        terminal_id,
                     });
                 }
             }
@@ -1901,12 +1950,25 @@ impl SessionRuntime {
                 tool_call_id,
                 cmd,
                 input,
+                backgrounded,
+                cancellable,
+                terminal_id,
             } => {
-                if let Some(ref c) = cmd
-                    && let Some(st) = self.workers.get_mut(&worker_id)
+                if let Some(st) = self.workers.get_mut(&worker_id)
                     && let Some(t) = st.active_tools.iter_mut().find(|t| t.id == tool_call_id)
                 {
-                    t.cmd = c.clone();
+                    if let Some(ref c) = cmd {
+                        t.cmd = c.clone();
+                    }
+                    if backgrounded {
+                        t.backgrounded = true;
+                    }
+                    if cancellable {
+                        t.cancellable = true;
+                    }
+                    if terminal_id.is_some() {
+                        t.terminal_id = terminal_id;
+                    }
                 }
                 if let Some(patch) = self.timeline.on_tool_input(
                     &worker_id,
@@ -2204,6 +2266,36 @@ impl SessionRuntime {
                             started_at: now,
                         });
                     }
+                }
+            }
+            WorkerEvent::BackgroundTasksUpdate {
+                worker_id, tasks, ..
+            } => {
+                if let Some(st) = self.workers.get_mut(&worker_id) {
+                    let prev_started: std::collections::HashMap<(String, String), Instant> = st
+                        .background_tasks
+                        .iter()
+                        .map(|t| ((t.kind.clone(), t.id.clone()), t.started_at))
+                        .collect();
+                    st.background_tasks = tasks
+                        .into_iter()
+                        .map(|t| {
+                            let started_at = prev_started
+                                .get(&(t.kind.clone(), t.id.clone()))
+                                .copied()
+                                .unwrap_or(now);
+                            TrackedBackgroundTask {
+                                id: t.id,
+                                kind: t.kind,
+                                title: t.title,
+                                cmd: t.cmd,
+                                cwd: t.cwd,
+                                status: t.status,
+                                cancellable: t.cancellable,
+                                started_at,
+                            }
+                        })
+                        .collect();
                 }
             }
             WorkerEvent::CycleEnd {
@@ -2515,6 +2607,8 @@ impl SessionRuntime {
                     st.streaming_reasoning.clear();
                     st.turn_reply_buf.clear();
                     st.active_tools.clear();
+                    st.background_tasks.clear();
+                    st.acp_child_pid = None;
                     st.tps.on_abort_or_idle();
                     st.queued_prompts.clear();
                     iso = std::mem::take(&mut st.isolation);
@@ -2681,6 +2775,7 @@ mod tests {
                     context: None,
                     acp_meta: Some(Box::new(AcpRunStartMeta {
                         session_id: Some("brand-new-empty-uuid".into()),
+                        acp_pid: None,
                         available_models: Vec::new(),
                         model_options: Vec::new(),
                         thought_level: None,
@@ -2724,6 +2819,7 @@ mod tests {
                     context: None,
                     acp_meta: Some(Box::new(AcpRunStartMeta {
                         session_id: Some("orig-uuid-1234".into()),
+                        acp_pid: None,
                         available_models: vec!["gemini-4-neon".into(), "claude-opus-5-5".into()],
                         model_options: vec![workbench_proto::ModelOptionInfo {
                             id: "gemini-4-neon".into(),
@@ -3071,6 +3167,9 @@ mod tests {
                 turn_id: None,
                 started_at: Instant::now(),
                 duration: None,
+                backgrounded: false,
+                cancellable: false,
+                terminal_id: None,
             });
         assert_eq!(
             sess.live_activity_summary().as_deref(),

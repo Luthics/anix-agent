@@ -1646,9 +1646,9 @@ fn validate_plugin_route_id(raw: &str) -> Result<String, Response> {
         || clean.contains("..")
         || clean.starts_with('.')
         || clean.ends_with('.')
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || !clean.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
     {
         return Err(json_err(
             StatusCode::BAD_REQUEST,
@@ -1799,7 +1799,8 @@ async fn handle_workbench_http(
         )
             .into_response();
     };
-    let acl_plugin_access = acl_plugin_access_for_action(&state, &verified_caller, &required_action);
+    let acl_plugin_access =
+        acl_plugin_access_for_action(&state, &verified_caller, &required_action);
     let (parts, body) = req.into_parts();
     let raw_rest = parts
         .uri
@@ -2027,8 +2028,17 @@ async fn handle_workbench_plugin_ws_root(
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    handle_workbench_plugin_ws_inner(state, id, String::new(), caller, transport, headers, uri, ws)
-        .await
+    handle_workbench_plugin_ws_inner(
+        state,
+        id,
+        String::new(),
+        caller,
+        transport,
+        headers,
+        uri,
+        ws,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

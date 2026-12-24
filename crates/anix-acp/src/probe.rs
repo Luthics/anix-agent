@@ -86,6 +86,9 @@ pub fn run_probe(opts: &ProbeOptions) -> Result<ProbeReport, String> {
                     SessionUpdate::AgentThoughtChunk { .. } => push_kind("agent_thought_chunk"),
                     SessionUpdate::ToolCall { .. } => push_kind("tool_call"),
                     SessionUpdate::ToolCallUpdate { .. } => push_kind("tool_call_update"),
+                    SessionUpdate::StateUpdate { .. } => push_kind("state_update"),
+                    SessionUpdate::TerminalUpdate { .. } => push_kind("terminal_update"),
+                    SessionUpdate::AsyncTaskUpdate { kind, .. } => push_kind(kind),
                     SessionUpdate::Plan { .. } => push_kind("plan"),
                     SessionUpdate::AvailableCommands { .. } => {
                         push_kind("available_commands_update")

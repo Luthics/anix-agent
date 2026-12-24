@@ -12,6 +12,10 @@ export type AppRoute =
       workflowRunId: string | null;
     }
   | {
+      view: 'tasks';
+      tasksNodeId: string | null;
+    }
+  | {
       view: 'plugin';
       pluginId: string;
     }
@@ -80,6 +84,13 @@ export function parseAppRoute(pathname: string, hash = ''): AppRoute {
     };
   }
 
+  if (segs[0] === 'tasks') {
+    return {
+      view: 'tasks',
+      tasksNodeId: segs[1] || null,
+    };
+  }
+
   if (segs[0] === 'p' && segs[1]) {
     return {
       view: 'plugin',
@@ -135,6 +146,11 @@ export function formatAppRoute(route: AppRoute): string {
     return route.workflowRunId
       ? `/workflows/${encodeURIComponent(route.workflowRunId)}`
       : '/workflows';
+  }
+  if (route.view === 'tasks') {
+    return route.tasksNodeId
+      ? `/tasks/${encodeURIComponent(route.tasksNodeId)}`
+      : '/tasks';
   }
   if (route.view === 'plugin') {
     return `/p/${encodeURIComponent(route.pluginId)}`;

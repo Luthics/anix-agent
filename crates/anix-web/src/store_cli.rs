@@ -16,9 +16,7 @@ use std::process::{Command, ExitCode, Stdio};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use workbench_core::hostclient::HostClient;
-use workbench_core::peer_store::{
-    PeerStore, StoreRecord, validate_namespace, validate_record_key,
-};
+use workbench_core::peer_store::{PeerStore, StoreRecord, validate_namespace, validate_record_key};
 use workbench_core::plugins::{
     PluginAccessLevel, PluginPermissionStore, default_plugins_dir, discover_plugins,
     install_plugin_dir, load_plugin, remove_plugin, resolve_contained_plugin_exe,
@@ -30,7 +28,12 @@ use crate::local_web_ipc_json;
 #[derive(Debug, Args)]
 pub struct StoreCliArgs {
     /// Optional host daemon socket path (defaults to `<state dir>/anix-agent/host.sock`).
-    #[arg(long = "socket", env = "ANIX_AGENT_SOCKET", value_name = "PATH", global = true)]
+    #[arg(
+        long = "socket",
+        env = "ANIX_AGENT_SOCKET",
+        value_name = "PATH",
+        global = true
+    )]
     pub socket: Option<PathBuf>,
 
     /// Emit raw JSON output for scripting and agent consumption.
@@ -107,7 +110,12 @@ pub enum StoreAction {
 #[derive(Debug, Args)]
 pub struct PluginCliArgs {
     /// Optional host daemon socket path forwarded via `ANIX_AGENT_SOCKET`.
-    #[arg(long = "socket", env = "ANIX_AGENT_SOCKET", value_name = "PATH", global = true)]
+    #[arg(
+        long = "socket",
+        env = "ANIX_AGENT_SOCKET",
+        value_name = "PATH",
+        global = true
+    )]
     pub socket: Option<PathBuf>,
 
     /// Emit raw JSON output where applicable.
@@ -235,8 +243,8 @@ fn put_record_auto(
     let body = json!({ "value": value }).to_string();
     if let Ok((status, resp)) = local_web_ipc_json(web_sock, "PUT", &path, Some(&body)) {
         if status == 200 {
-            let parsed: Value = serde_json::from_str(&resp)
-                .map_err(|e| format!("invalid daemon response: {e}"))?;
+            let parsed: Value =
+                serde_json::from_str(&resp).map_err(|e| format!("invalid daemon response: {e}"))?;
             let rec: StoreRecord = serde_json::from_value(
                 parsed
                     .get("record")
@@ -255,11 +263,7 @@ fn put_record_auto(
     Ok((rec, false))
 }
 
-fn delete_record_auto(
-    web_sock: &Path,
-    ns: &str,
-    key: &str,
-) -> Result<(StoreRecord, bool), String> {
+fn delete_record_auto(web_sock: &Path, ns: &str, key: &str) -> Result<(StoreRecord, bool), String> {
     let clean_ns = validate_namespace(ns)?;
     let clean_key = validate_record_key(key)?;
     let path = format!(
@@ -270,8 +274,8 @@ fn delete_record_auto(
     );
     if let Ok((status, resp)) = local_web_ipc_json(web_sock, "DELETE", &path, None) {
         if status == 200 {
-            let parsed: Value = serde_json::from_str(&resp)
-                .map_err(|e| format!("invalid daemon response: {e}"))?;
+            let parsed: Value =
+                serde_json::from_str(&resp).map_err(|e| format!("invalid daemon response: {e}"))?;
             let rec: StoreRecord = serde_json::from_value(
                 parsed
                     .get("record")
@@ -350,7 +354,10 @@ pub fn run_store(args: StoreCliArgs) -> ExitCode {
                     })
                 );
             } else {
-                println!("◈ PeerStore (offline local mode: {})", store.root().display());
+                println!(
+                    "◈ PeerStore (offline local mode: {})",
+                    store.root().display()
+                );
                 for ns in namespaces {
                     println!(
                         "  {:<20} live={:<5} total={:<5} hive_sync={:<5} checksum={}",
@@ -407,10 +414,7 @@ pub fn run_store(args: StoreCliArgs) -> ExitCode {
             match store.get_record(&ns, &key) {
                 Ok(Some(rec)) => {
                     if as_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&rec).unwrap_or_default()
-                        );
+                        println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
                     } else {
                         println!(
                             "{}",
@@ -574,7 +578,10 @@ pub fn run_store(args: StoreCliArgs) -> ExitCode {
                         println!("{resp}");
                     } else if let Ok(v) = serde_json::from_str::<Value>(&resp) {
                         let rep = v.get("report").cloned().unwrap_or(Value::Null);
-                        let peers = rep.get("peers_checked").and_then(Value::as_u64).unwrap_or(0);
+                        let peers = rep
+                            .get("peers_checked")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         let merged = rep
                             .get("merged_from_peers")
                             .and_then(Value::as_u64)

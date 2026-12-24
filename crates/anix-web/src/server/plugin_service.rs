@@ -179,6 +179,17 @@ fn read_bin_fingerprint(path: &Path) -> ServiceBinFingerprint {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunningPluginServiceSnapshot {
+    pub plugin_id: String,
+    pub pid: u32,
+    pub port: u16,
+    pub manifest_version: String,
+    pub uptime_secs: u64,
+    pub idle_secs: u64,
+    pub active_ws: usize,
+}
+
 #[derive(Debug)]
 struct RunningPluginService {
     child: Child,
@@ -189,6 +200,7 @@ struct RunningPluginService {
     manifest_version: String,
     args: Vec<String>,
     idle_timeout: Duration,
+    started_at: Instant,
     last_active: Instant,
     active_ws: usize,
 }
@@ -244,10 +256,7 @@ impl PluginServiceManager {
     /// Subscribe to host permission changes for `plugin_id` so open WS tunnels drop immediately
     /// when permissions are changed or revoked.
     pub(super) fn subscribe_permissions(&self, plugin_id: &str) -> watch::Receiver<u64> {
-        let mut map = self
-            .perm_watchers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.perm_watchers.lock().unwrap_or_else(|e| e.into_inner());
         let tx = map
             .entry(plugin_id.to_owned())
             .or_insert_with(|| watch::channel(0u64).0);
@@ -275,6 +284,38 @@ impl PluginServiceManager {
             manager: Arc::clone(self),
             plugin_id: plugin_id.to_owned(),
         }
+    }
+
+    /// Snapshot all currently alive managed plugin services (on-demand; zero background polling).
+    pub fn list_running(&self) -> Vec<RunningPluginServiceSnapshot> {
+        let Ok(mut map) = self.running.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut dead = Vec::new();
+        for (id, svc) in map.iter_mut() {
+            if !svc.is_alive() {
+                dead.push(id.clone());
+                continue;
+            }
+            out.push(RunningPluginServiceSnapshot {
+                plugin_id: id.clone(),
+                pid: svc.child.id(),
+                port: svc.port,
+                manifest_version: svc.manifest_version.clone(),
+                uptime_secs: now.saturating_duration_since(svc.started_at).as_secs(),
+                idle_secs: now.saturating_duration_since(svc.last_active).as_secs(),
+                active_ws: svc.active_ws,
+            });
+        }
+        for id in dead {
+            if let Some(mut svc) = map.remove(&id) {
+                svc.terminate();
+            }
+        }
+        out.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        out
     }
 
     /// Stop a single running plugin service (e.g. when permissions are revoked or binary is upgraded).
@@ -521,6 +562,7 @@ fn spawn_plugin_service_process(
         }
     };
 
+    let now = Instant::now();
     Ok(RunningPluginService {
         child,
         port,
@@ -530,7 +572,8 @@ fn spawn_plugin_service_process(
         manifest_version: plugin.manifest.version.clone(),
         args: args.to_vec(),
         idle_timeout,
-        last_active: Instant::now(),
+        started_at: now,
+        last_active: now,
         active_ws: 0,
     })
 }
@@ -688,13 +731,9 @@ pub(super) async fn proxy_http_to_plugin_service(
                 Ok(s) => s,
                 Err(resp) => return resp,
             };
-            let Some(retry_req) = build_plugin_http_request(
-                &target,
-                method,
-                upstream_uri,
-                src_headers,
-                body_bytes,
-            ) else {
+            let Some(retry_req) =
+                build_plugin_http_request(&target, method, upstream_uri, src_headers, body_bytes)
+            else {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "failed building plugin service request",
@@ -1151,10 +1190,11 @@ srv.serve_forever()
             let _ = axum::serve(front_listener, front_app).await;
         });
 
-        let (mut client_ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws/plugins/demo/service/ws"))
-                .await
-                .expect("connect front ws");
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{front_addr}/ws/plugins/demo/service/ws"
+        ))
+        .await
+        .expect("connect front ws");
 
         // Hello JSON verifies scopes & caller headers reached the plugin service.
         let first = client_ws.next().await.unwrap().unwrap();
@@ -1262,9 +1302,12 @@ srv.serve_forever()
             Body::empty(),
         )
         .await;
-        let v1_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp1.into_body(), 65536).await.unwrap())
-                .unwrap();
+        let v1_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp1.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v1_json["ver"], "v1");
 
         // Overwrite installed binary with a different length/content (simulating hot upgrade without daemon restart).
@@ -1273,7 +1316,10 @@ srv.serve_forever()
         std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let (port2, tok2) = mgr.ensure_running(&plugin_v1).expect("hot respawn v2");
-        assert_ne!(tok1, tok2, "fresh process must receive a new ephemeral token");
+        assert_ne!(
+            tok1, tok2,
+            "fresh process must receive a new ephemeral token"
+        );
 
         let resp2 = proxy_http_to_plugin_service(
             PluginProxyTarget {
@@ -1289,9 +1335,12 @@ srv.serve_forever()
             Body::empty(),
         )
         .await;
-        let v2_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp2.into_body(), 65536).await.unwrap())
-                .unwrap();
+        let v2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp2.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v2_json["ver"], "v2-upgraded-hot");
         assert_ne!(v1_json["pid"], v2_json["pid"]);
 

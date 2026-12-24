@@ -779,7 +779,8 @@ mod tests {
         assert!(wildcard_acl.check(&admin, &Action::ConfigAdmin).allowed);
 
         // Plugin service actions: GET -> read, POST -> write, permissions mutation -> InternalAdmin!
-        let plugin_read = Action::for_workbench_http("GET", "api/plugins/desktop-view/service/frame");
+        let plugin_read =
+            Action::for_workbench_http("GET", "api/plugins/desktop-view/service/frame");
         let plugin_write =
             Action::for_workbench_http("POST", "api/plugins/desktop-view/service/input");
         let plugin_perms_put =

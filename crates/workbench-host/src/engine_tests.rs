@@ -469,6 +469,7 @@ fn acp_mode_switch_confirms_before_widening_and_holds_queue_across_pool_switch()
                     context: None,
                     acp_meta: Some(Box::new(AcpRunStartMeta {
                         session_id: None,
+                        acp_pid: None,
                         available_models: Vec::new(),
                         model_options: Vec::new(),
                         thought_level: None,

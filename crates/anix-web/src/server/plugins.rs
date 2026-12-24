@@ -562,11 +562,12 @@ async fn serve_plugin_asset_inner(
         let plugin = load_plugin(&plugins_dir, &plugin_id)?;
         let rel = match rel_asset {
             Some(r) if !r.trim().is_empty() => r,
-            _ => plugin
-                .manifest
-                .entry
-                .clone()
-                .ok_or_else(|| format!("plugin `{}` does not declare a UI `entry`", plugin.manifest.id))?,
+            _ => plugin.manifest.entry.clone().ok_or_else(|| {
+                format!(
+                    "plugin `{}` does not declare a UI `entry`",
+                    plugin.manifest.id
+                )
+            })?,
         };
         let resolved = resolve_contained_plugin_path(&plugin.dir, &rel)?;
         let bytes = std::fs::read(&resolved)
@@ -611,11 +612,12 @@ async fn serve_plugin_asset_inner(
                 .into_response()
         }
         Ok(Err(err)) => {
-            let status = if err.contains("escapes") || err.contains("unsafe") || err.contains("invalid") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::NOT_FOUND
-            };
+            let status =
+                if err.contains("escapes") || err.contains("unsafe") || err.contains("invalid") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                };
             json_err(status, err)
         }
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -714,10 +716,8 @@ pub(super) async fn api_list_mentions(
                         .get("group")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let hay = format!(
-                        "{prefix}:{short_key} {title} {group} {status}"
-                    )
-                    .to_ascii_lowercase();
+                    let hay = format!("{prefix}:{short_key} {title} {group} {status}")
+                        .to_ascii_lowercase();
                     if !sub_q.is_empty() && !hay.contains(sub_q) {
                         continue;
                     }
@@ -745,7 +745,10 @@ pub(super) async fn api_list_mentions(
         }
 
         // 2. Installed Skills (`~/.config/anix/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md`).
-        let skill_sub_q = query.strip_prefix("skill:").unwrap_or(query.as_str()).trim();
+        let skill_sub_q = query
+            .strip_prefix("skill:")
+            .unwrap_or(query.as_str())
+            .trim();
         let explicit_skill = query.starts_with("skill:");
         let mut skill_hits = 0usize;
         for entry in engine.discover_custom_slash_entries() {

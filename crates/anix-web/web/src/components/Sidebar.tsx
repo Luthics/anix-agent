@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BarChart3,
   BookOpen,
   Bot,
@@ -94,8 +95,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
-  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'usage';
-  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'usage') => void;
+  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
+  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   installedPlugins?: InstalledPluginDto[];
   activePluginId?: string | null;
   onSelectPlugin?: (pluginId: string) => void;
@@ -1103,6 +1104,16 @@ export function Sidebar({
 
         <button
           type="button"
+          className={`anix-rail-btn${activeView === 'tasks' ? ' active' : ''}`}
+          title={t('sidebar.tasks_tip')}
+          style={{ marginTop: 4 }}
+          onClick={() => onChangeView('tasks')}
+        >
+          <Activity size={17} />
+        </button>
+
+        <button
+          type="button"
           className={`anix-rail-btn${activeView === 'usage' ? ' active' : ''}`}
           title={t('sidebar.usage_analytics_tip')}
           style={{ marginTop: 4 }}
@@ -1272,6 +1283,20 @@ export function Sidebar({
             >
               <Workflow size={13} />
               <span>{t('nav.workflows')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'tasks'}
+              className={`anix-mode-tab${activeView === 'tasks' ? ' active' : ''}`}
+              onClick={() => {
+                onChangeView('tasks');
+                if (isMobile) onCloseMobile();
+              }}
+              title={t('sidebar.tasks_tip')}
+            >
+              <Activity size={13} />
+              <span>{t('nav.tasks')}</span>
             </button>
             <button
               type="button"

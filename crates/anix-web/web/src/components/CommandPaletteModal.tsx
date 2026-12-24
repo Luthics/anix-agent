@@ -1,5 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   BarChart3,
   Bell,
@@ -52,7 +53,7 @@ export type PaletteScope = 'all' | 'attention' | 'sessions' | 'nodes' | 'actions
 interface CommandPaletteModalProps {
   open: boolean;
   onClose: () => void;
-  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'usage';
+  activeView: 'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage';
   installedPlugins?: InstalledPluginDto[];
   onSelectPlugin?: (pluginId: string) => void;
   activeNodeId: string | null;
@@ -69,7 +70,7 @@ interface CommandPaletteModalProps {
   onOpenSession: (hostNodeId: string | null, sessionId: string) => void;
   onSwitchNode: (nodeId: string | null) => void;
   onFocusNodeInHive: (nodeId: string) => void;
-  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'usage') => void;
+  onChangeView: (view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => void;
   onOpenNewSession: () => void;
   onOpenExternalImport: () => void;
   onOpenSpawnModal: () => void;
@@ -511,6 +512,19 @@ export function CommandPaletteModal({
           searchText: 'workflow pipeline cron webhook trigger durable approval gate step',
           onSelect: () =>
             runAndClose(() => onChangeView(activeView === 'workflows' ? 'chat' : 'workflows')),
+        },
+        {
+          id: 'act:tasks',
+          title: activeView === 'tasks' ? 'Switch to Chat Workbench' : 'Runtime Background Tasks & Processes',
+          subtitle:
+            activeView === 'tasks'
+              ? 'Return to active agent conversation'
+              : 'Inspect live ACP background tasks, hung OS subprocesses, subagents, workflows, and plugin services across nodes',
+          shortcut: activeView === 'tasks' ? '⌘1' : '⌘5',
+          icon: activeView === 'tasks' ? <MessageSquare size={15} /> : <Activity size={15} />,
+          searchText: 'tasks background process pid kill stalled subprocess subagent runtime cluster',
+          onSelect: () =>
+            runAndClose(() => onChangeView(activeView === 'tasks' ? 'chat' : 'tasks')),
         },
         ...installedPlugins
           .filter((p) => p.has_ui)

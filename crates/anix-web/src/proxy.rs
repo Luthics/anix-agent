@@ -261,8 +261,7 @@ async fn ws_proxy_handler(
                 .into_response();
         }
     };
-    let is_plugin_ws =
-        uri.path().starts_with("/ws/plugins/") || uri.path().contains("/plugins/");
+    let is_plugin_ws = uri.path().starts_with("/ws/plugins/") || uri.path().contains("/plugins/");
     let client_gz = !is_plugin_ws
         && uri
             .query()
@@ -327,7 +326,8 @@ async fn ws_proxy_handler(
                     .into_response();
             }
         };
-        return ws.on_upgrade(move |client_ws| pump_upstream_websocket(client_ws, upstream_ws, false));
+        return ws
+            .on_upgrade(move |client_ws| pump_upstream_websocket(client_ws, upstream_ws, false));
     }
 
     ws.on_upgrade(move |client_ws| {

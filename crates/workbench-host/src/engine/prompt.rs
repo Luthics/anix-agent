@@ -591,7 +591,10 @@ fn resolve_mention_context_blocks(
         }) && let CustomSlashKind::Skill(ref skill_md) = entry.kind
             && let Some(body) = read_bounded_context_file(skill_md)
         {
-            let canon_name = entry.slash_name.trim_start_matches('/').to_ascii_lowercase();
+            let canon_name = entry
+                .slash_name
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
             let ctx_id = format!("skill:{canon_name}");
             let hash = context_content_hash(&body);
             let full_body = format!(

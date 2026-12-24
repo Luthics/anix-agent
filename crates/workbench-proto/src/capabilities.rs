@@ -153,6 +153,9 @@ pub fn agy_bypass_mode_option() -> ModeOptionInfo {
 pub struct AcpRunStartMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Direct OS PID of the ACP server subprocess when not running behind a shared mux pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_pid: Option<u32>,
     #[serde(default)]
     pub available_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -471,6 +474,7 @@ mod tests {
 
         acp.apply_acp_run_start(&AcpRunStartMeta {
             session_id: Some("uuid-1234".into()),
+            acp_pid: None,
             available_models: vec!["claude-opus-5-5".into()],
             model_options: Vec::new(),
             thought_level: Some("medium".into()),
@@ -573,6 +577,7 @@ mod tests {
         // Live `run_start` supersedes cached options, and subsequent cached calls never overwrite live data.
         acp.apply_acp_run_start(&AcpRunStartMeta {
             session_id: Some("sess-1".into()),
+            acp_pid: None,
             available_models: vec!["live-model".into()],
             model_options: vec![ModelOptionInfo {
                 id: "live-model".into(),

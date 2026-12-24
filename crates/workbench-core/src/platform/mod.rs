@@ -5,6 +5,7 @@
 //! system telemetry, local wall-clock timezone, and terminal flush quirks — live behind this
 //! module so business modules stay completely OS-agnostic.
 
+pub mod process_tree;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

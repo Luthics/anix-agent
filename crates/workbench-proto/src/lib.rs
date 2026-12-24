@@ -19,6 +19,11 @@ pub use capabilities::{
     ModeControlSpec, ModeOptionInfo, ModelOptionInfo, acp_mode_requires_pool_switch,
     agy_bypass_mode_option, is_agy_bypass_mode, policy_for_acp_mode,
 };
+pub use context_inject::{
+    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION,
+    apply_incremental_context, context_content_hash, extract_at_mentions, format_context_ref,
+    prepend_context_blocks, strip_anix_injected_prefixes,
+};
 pub use local_ipc::{
     ENV_HOST_SOCKET, LocalIpcError, LocalStream, append_query_param,
     connect_authenticated_local_stream, decode_chunked_body, decode_chunked_bytes,
@@ -34,14 +39,14 @@ pub use paths::{
     xdg_cache_root, xdg_config_root, xdg_data_root, xdg_state_root,
 };
 pub use protocol::{
-    ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent, ClientCommand,
-    ContextBreakdownDto, CreateSessionRequest, CustomSlashCommandDto, DiffFileDto, DiffResponse,
-    ExternalSessionDto, HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION, PromptDelivery,
-    PromptOrigin, QueuedPromptSnapshot, RemoteChildRef, ServerEvent, SessionListItem,
-    SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto, WalTreeResponse,
-    WorkerSnapshot, extract_framed_prompt, format_model_prompt, is_active_delegate_activity,
-    is_active_mcp_tool_activity, is_delegated_session_item, resolve_active_mcp_caller_session_id,
-    resolve_delegated_parent_session_id,
+    ActiveSubagentSnapshot, ActiveToolSnapshot, AgentMessageIntent, BackgroundTaskSnapshot,
+    ClientCommand, ContextBreakdownDto, CreateSessionRequest, CustomSlashCommandDto, DiffFileDto,
+    DiffResponse, ExternalSessionDto, HOST_CAPABILITIES, HostFrame, HostInfo, PROTOCOL_VERSION,
+    PromptDelivery, PromptOrigin, QueuedPromptSnapshot, RemoteChildRef, ServerEvent,
+    SessionListItem, SessionSnapshot, SubagentEvent, UploadedMediaDto, WalTreeNodeDto,
+    WalTreeResponse, WorkerSnapshot, extract_framed_prompt, format_model_prompt,
+    is_active_delegate_activity, is_active_mcp_tool_activity, is_delegated_session_item,
+    resolve_active_mcp_caller_session_id, resolve_delegated_parent_session_id,
 };
 pub use time::{
     civil_from_days, days_from_civil, now_rfc3339, now_unix_secs, parse_rfc3339_unix,
@@ -51,11 +56,6 @@ pub use timeline::{
     DeltaField, NoticeSeverity, SnapshotOptions, TimelineHistoryPage, TimelineItem,
     TimelineItemKind, TimelineMedia, TimelinePatch, TimelineSnapshot, ToolCallDetail, ToolCallMeta,
     ToolCategory, ToolChipTone, ToolParamChip,
-};
-pub use context_inject::{
-    ANIX_PLATFORM_CTX_ID, ANIX_PLATFORM_CTX_PROMPT, ANIX_PLATFORM_CTX_VERSION,
-    apply_incremental_context, context_content_hash, extract_at_mentions, format_context_ref,
-    prepend_context_blocks, strip_anix_injected_prefixes,
 };
 pub use visual_ui::{
     ANIX_UI_DISABLE_PROMPT, ANIX_UI_SPEC_PROMPT, ANIX_UI_SPEC_VERSION, strip_anix_ui_spec_prefix,

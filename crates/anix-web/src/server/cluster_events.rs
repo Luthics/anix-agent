@@ -378,7 +378,10 @@ async fn run_cluster_event_supervisor(hub: Arc<ClusterEventHub>, state: AppState
 
         // 3. Remote Hive workbench peer watchers (reconciled live via mesh topology).
         let mut remote_tasks: HashMap<String, (Arc<AtomicBool>, JoinHandle<()>)> = HashMap::new();
-        let mut mesh_rx = state.hive.as_ref().map(|h| h.mesh_shared.sse_tx.subscribe());
+        let mut mesh_rx = state
+            .hive
+            .as_ref()
+            .map(|h| h.mesh_shared.sse_tx.subscribe());
         let mut reconcile_tick = tokio::time::interval(REMOTE_RECONCILE_INTERVAL);
         reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -428,8 +431,8 @@ async fn run_cluster_event_supervisor(hub: Arc<ClusterEventHub>, state: AppState
         let mut idle_deadline: Option<tokio::time::Instant> = None;
         loop {
             if hub.subscribers.load(Ordering::Acquire) == 0 {
-                let deadline =
-                    *idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + hub.idle_grace);
+                let deadline = *idle_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + hub.idle_grace);
                 let sleep = tokio::time::sleep_until(deadline);
                 tokio::pin!(sleep);
                 tokio::select! {
@@ -509,7 +512,8 @@ async fn run_local_sessions_watcher(
     let mut rx = engine.subscribe_events();
     // Hydrate initial local session snapshot.
     let eng_init = engine.clone();
-    if let Ok(list) = tokio::task::spawn_blocking(move || eng_init.list_sessions_filtered(false)).await
+    if let Ok(list) =
+        tokio::task::spawn_blocking(move || eng_init.list_sessions_filtered(false)).await
     {
         hub.update_node_sessions(&local_node_id, list);
     }
@@ -535,7 +539,8 @@ async fn run_local_sessions_watcher(
         while rx.try_recv().is_ok() {}
 
         let eng_c = engine.clone();
-        if let Ok(list) = tokio::task::spawn_blocking(move || eng_c.list_sessions_filtered(false)).await
+        if let Ok(list) =
+            tokio::task::spawn_blocking(move || eng_c.list_sessions_filtered(false)).await
         {
             hub.update_node_sessions(&local_node_id, list);
         }
@@ -624,12 +629,11 @@ async fn connect_and_watch_remote_events_ws(
 
     let shared = Arc::clone(&hive.mesh_shared);
     let target = peer_id.to_owned();
-    let direct_addr = tokio::task::spawn_blocking(move || {
-        anix_hive::resolve_node_http_addr(&shared, &target)
-    })
-    .await
-    .ok()
-    .flatten();
+    let direct_addr =
+        tokio::task::spawn_blocking(move || anix_hive::resolve_node_http_addr(&shared, &target))
+            .await
+            .ok()
+            .flatten();
     let relay_fallback = hive
         .mesh_shared
         .relay_client()
@@ -743,12 +747,11 @@ async fn fetch_remote_sessions_legacy_http(
 ) -> Result<Option<Vec<SessionListItem>>, StatusCode> {
     let shared = Arc::clone(&hive.mesh_shared);
     let target = peer_id.to_owned();
-    let direct_addr = tokio::task::spawn_blocking(move || {
-        anix_hive::resolve_node_http_addr(&shared, &target)
-    })
-    .await
-    .ok()
-    .flatten();
+    let direct_addr =
+        tokio::task::spawn_blocking(move || anix_hive::resolve_node_http_addr(&shared, &target))
+            .await
+            .ok()
+            .flatten();
     let relay_fallback = hive
         .mesh_shared
         .relay_client()
@@ -799,7 +802,8 @@ async fn fetch_remote_sessions_legacy_http(
                     {
                         *etag = Some(new_etag.to_owned());
                     }
-                    if let Ok(collected) = axum::body::to_bytes(Body::new(resp.into_body()), 8 * 1024 * 1024).await
+                    if let Ok(collected) =
+                        axum::body::to_bytes(Body::new(resp.into_body()), 8 * 1024 * 1024).await
                         && let Ok(list) = serde_json::from_slice::<Vec<SessionListItem>>(&collected)
                     {
                         return Ok(Some(list));
@@ -948,12 +952,18 @@ pub(super) async fn api_cluster_events(
 
     let sse_stream = stream::unfold(s, |mut st| async move {
         if let Some(first) = st.initial.take() {
-            return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(first)), st));
+            return Some((
+                Ok::<SseEvent, Infallible>(SseEvent::default().data(first)),
+                st,
+            ));
         }
         loop {
             match st.rx.recv().await {
                 Ok(data) => {
-                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(data)), st));
+                    return Some((
+                        Ok::<SseEvent, Infallible>(SseEvent::default().data(data)),
+                        st,
+                    ));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Re-hydrate cleanly with a fresh `cluster_init` snapshot after lag.
@@ -1019,7 +1029,14 @@ mod tests {
     fn remote_workbench_peer_filter_handles_direct_relay_maildir_and_iot() {
         let local_id = "mac-local";
         assert!(is_remote_workbench_peer(
-            &sample_peer("win-1", "http", &["spawn.agent", "exec.win-1"], &[], false, true),
+            &sample_peer(
+                "win-1",
+                "http",
+                &["spawn.agent", "exec.win-1"],
+                &[],
+                false,
+                true
+            ),
             local_id
         ));
         assert!(is_remote_workbench_peer(

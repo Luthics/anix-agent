@@ -1064,6 +1064,18 @@ fn handle_upstream_eof(state: &Arc<Mutex<MuxState>>, generation: u64) {
     }
 }
 
+/// Live snapshot of one running shared ACP multiplexer upstream process.
+#[derive(Debug, Clone)]
+pub struct MuxServerProcessInfo {
+    pub pool_key: String,
+    pub profile: String,
+    pub command: String,
+    pub pid: u32,
+    pub cwd: PathBuf,
+    pub session_ids: Vec<String>,
+    pub client_count: usize,
+}
+
 /// Multi-profile pool owned by `anix-agent daemon` (`WorkbenchEngine`).
 #[derive(Debug)]
 pub struct AcpMuxPool {
@@ -1088,6 +1100,37 @@ impl AcpMuxPool {
             default_cwd,
             servers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Snapshot every live shared ACP upstream process currently owned by this pool, including its
+    /// OS PID, profile, working directory, and attached ACP session IDs.
+    pub fn active_servers_snapshot(&self) -> Vec<MuxServerProcessInfo> {
+        let servers: Vec<(String, Arc<MuxServer>)> = {
+            let guard = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (pool_key, srv) in servers {
+            let st = srv.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref up) = st.upstream {
+                let mut session_ids: Vec<String> = st.session_owner.keys().cloned().collect();
+                session_ids.sort();
+                out.push(MuxServerProcessInfo {
+                    pool_key,
+                    profile: srv.spec.profile.clone(),
+                    command: srv.spec.command.clone(),
+                    pid: up.child.id(),
+                    cwd: srv.spec.cwd.clone(),
+                    session_ids,
+                    client_count: st.clients.len(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.pool_key.cmp(&b.pool_key));
+        out
     }
 
     /// Return the local IPC endpoint for a multiplexed ACP profile, starting its listener lazily

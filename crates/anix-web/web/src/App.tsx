@@ -17,6 +17,7 @@ import { SecurityModal, type SecurityTab } from './components/SecurityModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { Sidebar, type SidebarViewMode } from './components/Sidebar';
 import { SpawnAgentModal } from './components/SpawnAgentModal';
+import { TasksView } from './components/TasksView';
 import { Timeline } from './components/Timeline';
 import { UsageDashboard } from './components/UsageDashboard';
 import { WorkflowsView } from './components/WorkflowsView';
@@ -96,16 +97,18 @@ export function App() {
   const isMobile = useIsMobile(768);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileHiveInspectorOpen, setMobileHiveInspectorOpen] = useState(false);
-  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'plugin' | 'workflows' | 'usage'>(() =>
+  const [activeView, setActiveView] = useState<'chat' | 'hive' | 'plugin' | 'workflows' | 'tasks' | 'usage'>(() =>
     initialRoute.view === 'hive'
       ? 'hive'
       : initialRoute.view === 'plugin'
         ? 'plugin'
         : initialRoute.view === 'workflows'
           ? 'workflows'
-          : initialRoute.view === 'usage'
-            ? 'usage'
-            : 'chat',
+          : initialRoute.view === 'tasks'
+            ? 'tasks'
+            : initialRoute.view === 'usage'
+              ? 'usage'
+              : 'chat',
   );
   const [activePluginId, setActivePluginId] = useState<string | null>(() =>
     initialRoute.view === 'plugin' ? initialRoute.pluginId : null,
@@ -125,6 +128,9 @@ export function App() {
   const [workflowNodeId, setWorkflowNodeId] = useState<string | null>(null);
   const [usageNodeId, setUsageNodeId] = useState<string | null>(() =>
     initialRoute.view === 'usage' ? initialRoute.usageNodeId : null,
+  );
+  const [tasksNodeId, setTasksNodeId] = useState<string | null>(() =>
+    initialRoute.view === 'tasks' ? initialRoute.tasksNodeId : null,
   );
   const [activeNodeId, setActiveNodeId] = useState<string | null>(() =>
     initialRoute.view === 'chat' ? initialRoute.nodeId : null,
@@ -560,7 +566,14 @@ export function App() {
     authRequired,
     isMobile,
     view: activeLightNodeId !== null ? 'iot' : activeView,
-    nodeId: activeView === 'chat' ? activeNodeId : activeView === 'usage' ? usageNodeId : null,
+    nodeId:
+      activeView === 'chat'
+        ? activeNodeId
+        : activeView === 'usage'
+          ? usageNodeId
+          : activeView === 'tasks'
+            ? tasksNodeId
+            : null,
     sessionId:
       activeView === 'chat' && activeLightNodeId === null
         ? (switchingSessionId ?? snapshot?.session_id ?? null)
@@ -608,6 +621,10 @@ export function App() {
             ? workflowRunId
               ? `Workflow · ${workflowRunId}`
               : 'Workflows'
+          : activeView === 'tasks'
+            ? tasksNodeId
+              ? `Tasks · ${tasksNodeId}`
+              : 'Tasks'
           : activeView === 'usage'
             ? usageNodeId
               ? `Usage · ${usageNodeId}`
@@ -638,6 +655,7 @@ export function App() {
     activePluginId,
     installedPlugins,
     workflowRunId,
+    tasksNodeId,
     usageNodeId,
     activeLightNodeId,
     snapshot?.title,
@@ -667,7 +685,7 @@ export function App() {
     }
   }, [clusterEvents.pluginsRev, refreshPlugins]);
 
-  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'usage') => {
+  const handleChangeView = useCallback((view: 'chat' | 'hive' | 'workflows' | 'tasks' | 'usage') => {
     setActiveView(view);
   }, []);
 
@@ -686,7 +704,9 @@ export function App() {
           ? formatAppRoute({ view: 'plugin', pluginId: activePluginId })
           : activeView === 'workflows'
             ? formatAppRoute({ view: 'workflows', workflowRunId })
-            : activeView === 'usage'
+            : activeView === 'tasks'
+              ? formatAppRoute({ view: 'tasks', tasksNodeId })
+              : activeView === 'usage'
               ? formatAppRoute({ view: 'usage', usageNodeId })
               : activeLightNodeId
                 ? formatAppRoute({ view: 'iot', lightNodeId: activeLightNodeId })
@@ -720,7 +740,7 @@ export function App() {
     }
     lastSyncedPathRef.current = targetPath;
     restoringFromPopstateRef.current = false;
-  }, [activeView, selectedHiveNodeId, activePluginId, workflowRunId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
+  }, [activeView, selectedHiveNodeId, activePluginId, workflowRunId, tasksNodeId, usageNodeId, activeLightNodeId, activeNodeId, switchingSessionId, snapshot?.session_id]);
 
   // Restore exact route when user presses browser Back / Forward.
   useEffect(() => {
@@ -750,6 +770,11 @@ export function App() {
       if (route.view === 'workflows') {
         setActiveView('workflows');
         setWorkflowRunId(route.workflowRunId);
+        return;
+      }
+      if (route.view === 'tasks') {
+        setActiveView('tasks');
+        setTasksNodeId(route.tasksNodeId);
         return;
       }
       if (route.view === 'plugin') {
@@ -952,6 +977,9 @@ export function App() {
       } else if (mod && e.key === '4') {
         e.preventDefault();
         handleChangeView('workflows');
+      } else if (mod && e.key === '5') {
+        e.preventDefault();
+        handleChangeView('tasks');
       } else if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         if (activeView === 'chat') {
@@ -1707,6 +1735,21 @@ export function App() {
             onToast={pushToast}
           />
         </main>
+      ) : activeView === 'tasks' ? (
+        <main className="anix-center">
+          <TasksView
+            isMobile={isMobile}
+            onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+            selectedNodeId={tasksNodeId}
+            onSelectNodeId={setTasksNodeId}
+            onOpenSession={handleOpenAgentSession}
+            onOpenWorkflow={(runId) => {
+              setWorkflowRunId(runId);
+              handleChangeView('workflows');
+            }}
+            onToast={pushToast}
+          />
+        </main>
       ) : activeView === 'usage' ? (
         <main className="anix-center">
           <UsageDashboard
@@ -1983,6 +2026,10 @@ export function App() {
                   onRewindAndEditMessage={(idx, text) =>
                     void handleRewindAndEditMessage(idx, text)
                   }
+                  onOpenTasksView={() => {
+                    setTasksNodeId(activeNodeId);
+                    handleChangeView('tasks');
+                  }}
                 />
                 <ApprovalBanner
                   approvals={snapshot.pending_approvals}

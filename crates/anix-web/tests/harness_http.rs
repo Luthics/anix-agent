@@ -221,6 +221,9 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/hive/mesh", Method::GET, true),
     ("/api/hive/stream", Method::GET, true),
     ("/api/cluster/events", Method::GET, true),
+    ("/api/cluster/tasks", Method::GET, true),
+    ("/api/runtime/tasks", Method::GET, true),
+    ("/api/runtime/tasks/kill", Method::POST, false),
     ("/api/hive/invite", Method::GET, true),
     ("/api/hive/certs", Method::GET, true),
     ("/api/hive/revoke", Method::POST, false),
@@ -299,6 +302,8 @@ const PROTECTED_API_PROBES: &[(&str, Method, bool)] = &[
     ("/api/sessions/{id}/wait", Method::POST, false),
     ("/api/sessions/{id}/approve", Method::POST, false),
     ("/api/sessions/{id}/cancel", Method::POST, true),
+    ("/api/sessions/{id}/tasks", Method::GET, true),
+    ("/api/sessions/{id}/tasks/cancel", Method::POST, false),
     ("/api/sessions/{id}/detach", Method::POST, true),
     ("/api/sessions/{id}/tree", Method::GET, true),
     ("/api/sessions/{id}/context", Method::GET, true),
@@ -1874,7 +1879,10 @@ async fn peer_store_http_api_roundtrip_and_peer_spoofing_guard() {
     assert_eq!(pol_on.status(), StatusCode::OK);
     let pol_on_json: serde_json::Value =
         serde_json::from_slice(&pol_on.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(pol_on_json["sync_namespaces"], serde_json::json!(["tech_tree"]));
+    assert_eq!(
+        pol_on_json["sync_namespaces"],
+        serde_json::json!(["tech_tree"])
+    );
 
     let pol_resp = app
         .clone()
@@ -1991,8 +1999,16 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
         }"#,
     )
     .unwrap();
-    fs::write(demo_dir.join("SKILL.md"), "Use `anix-agent store put demo_ns ...`").unwrap();
-    fs::write(demo_dir.join("ui/index.html"), "<!doctype html><h1>Plugin OK</h1>").unwrap();
+    fs::write(
+        demo_dir.join("SKILL.md"),
+        "Use `anix-agent store put demo_ns ...`",
+    )
+    .unwrap();
+    fs::write(
+        demo_dir.join("ui/index.html"),
+        "<!doctype html><h1>Plugin OK</h1>",
+    )
+    .unwrap();
     workbench_core::peer_store::PeerStore::open(state.engine.peer_store_dir())
         .put_record(
             "demo_ns",
@@ -2035,10 +2051,9 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
         .await
         .unwrap();
     assert_eq!(mention_resp.status(), StatusCode::OK);
-    let mention_json: serde_json::Value = serde_json::from_slice(
-        &mention_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let mention_json: serde_json::Value =
+        serde_json::from_slice(&mention_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let labels: Vec<&str> = mention_json["items"]
         .as_array()
         .unwrap()
@@ -2068,8 +2083,16 @@ async fn plugins_api_lists_serves_static_ui_and_blocks_traversal() {
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
-    let html = String::from_utf8(ui_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
-        .unwrap();
+    let html = String::from_utf8(
+        ui_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(html.contains("Plugin OK"));
 
     // Traversal outside plugin dir is blocked.
@@ -2298,10 +2321,11 @@ srv.serve_forever()
     let local_task = tokio::spawn(async move {
         let _ = axum::serve(local_listener, app).await;
     });
-    let revoked_err =
-        tokio_tungstenite::connect_async(format!("ws://{local_addr}/ws/plugins/scope-probe/service/ws"))
-            .await
-            .expect_err("revoked host view scope must reject plugin WS");
+    let revoked_err = tokio_tungstenite::connect_async(format!(
+        "ws://{local_addr}/ws/plugins/scope-probe/service/ws"
+    ))
+    .await
+    .expect_err("revoked host view scope must reject plugin WS");
     match revoked_err {
         tokio_tungstenite::tungstenite::Error::Http(resp) => {
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -2452,7 +2476,10 @@ async fn cluster_events_sse_and_events_ws_push_live_sessions_and_plugin_reloads(
             }
         }
     }
-    assert!(got_plugin_ev, "expected plugins_changed SSE event on reload");
+    assert!(
+        got_plugin_ev,
+        "expected plugins_changed SSE event on reload"
+    );
 
     // 4. Dropping the SSE stream drops subscriber_count to 0 and tears down the supervisor (zero idle burn).
     drop(sse_stream);
@@ -2612,5 +2639,100 @@ async fn store_workflow_trigger_filters_self_loops_and_fires_on_matching_records
     unsafe {
         restore_env("ANIX_WF_HOME", prev_wf_home);
         restore_env("ANIX_WF_CONFIG", prev_wf_cfg);
+    }
+}
+
+#[tokio::test]
+async fn runtime_cluster_and_session_tasks_enforce_scoped_kill_boundary() {
+    let harness = IsolatedHarness::new();
+    let app = build_router(harness.state(false, false));
+
+    // 1. Local runtime tasks snapshot returns daemon PID and structured inventory.
+    let rt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/runtime/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    let rt_bytes = rt_resp.into_body().collect().await.unwrap().to_bytes();
+    let rt_json: serde_json::Value = serde_json::from_slice(&rt_bytes).unwrap();
+    assert_eq!(rt_json["ok"], true);
+    assert_eq!(rt_json["daemon_pid"], std::process::id());
+    assert!(rt_json["totals"].is_object());
+
+    // 2. Cluster tasks aggregates local node cleanly even without Hive peers.
+    let cl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/cluster/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cl_resp.status(), StatusCode::OK);
+    let cl_bytes = cl_resp.into_body().collect().await.unwrap().to_bytes();
+    let cl_json: serde_json::Value = serde_json::from_slice(&cl_bytes).unwrap();
+    assert_eq!(cl_json["ok"], true);
+    let nodes = cl_json["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["is_local"], true);
+    assert_eq!(nodes[0]["online"], true);
+    assert_eq!(nodes[0]["supported"], true);
+
+    // 3. Per-session tasks returns 200 OK with active=false for an idle session.
+    let sid = harness.engine.active_session_id();
+    let st_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/sessions/{sid}/tasks"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_bytes = st_resp.into_body().collect().await.unwrap().to_bytes();
+    let st_json: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
+    assert_eq!(st_json["ok"], true);
+    assert_eq!(st_json["session_id"], sid);
+    assert_eq!(st_json["active"], false);
+
+    // 4. Scoped kill strictly refuses PID 1 and the host daemon PID with 403 Forbidden.
+    for forbidden_pid in [1u32, std::process::id()] {
+        let kill_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/runtime/tasks/kill")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "target_type": "process",
+                            "pid": forbidden_pid,
+                            "force": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            kill_resp.status(),
+            StatusCode::FORBIDDEN,
+            "PID {forbidden_pid} must be rejected by scoped kill"
+        );
     }
 }

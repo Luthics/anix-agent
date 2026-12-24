@@ -346,6 +346,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hive/mesh", get(api_hive_mesh))
         .route("/api/hive/stream", get(api_hive_stream))
         .route("/api/cluster/events", get(api_cluster_events))
+        .route("/api/cluster/tasks", get(api_cluster_tasks))
+        .route("/api/runtime/tasks", get(api_runtime_tasks))
+        .route("/api/runtime/tasks/kill", post(api_runtime_task_kill))
         .route(
             "/api/hive/invite",
             get(api_hive_invite).post(api_hive_create_invite),
@@ -517,6 +520,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/wait", post(api_session_wait))
         .route("/api/sessions/{id}/approve", post(api_session_approve))
         .route("/api/sessions/{id}/cancel", post(api_session_cancel))
+        .route("/api/sessions/{id}/tasks", get(api_session_tasks))
+        .route(
+            "/api/sessions/{id}/tasks/cancel",
+            post(api_session_task_cancel),
+        )
         .route("/api/sessions/{id}/detach", post(api_detach_session))
         .route("/api/sessions/{id}/tree", get(api_session_tree))
         .route("/api/sessions/{id}/context", get(api_session_context))
@@ -653,6 +661,7 @@ mod plugin_service;
 mod plugins;
 mod sessions;
 mod store;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod wakeup;
@@ -670,11 +679,12 @@ use hive::*;
 use light_node::*;
 use locales::*;
 use node_proxy::*;
-pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
 use plugin_service::*;
+pub use plugin_service::{PluginServiceManager, run_plugin_service_reaper_loop};
 use plugins::*;
 use sessions::*;
 use store::*;
+use tasks::*;
 use wakeup::*;
 use workflows::*;
 

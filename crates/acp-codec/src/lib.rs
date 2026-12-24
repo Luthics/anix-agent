@@ -207,6 +207,34 @@ impl ElicitationOutcome {
     }
 }
 
+/// Background work item advertised by ACP v2 `state_update.background`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackgroundWorkItem {
+    ToolCall {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<Value>,
+    },
+    Terminal {
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<Value>,
+    },
+    Subagent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<Value>,
+    },
+    Other {
+        kind: String,
+        raw: Value,
+    },
+}
+
 /// Parsed `session/update` notification variants (with raw fallback for unknown/unstable updates).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionUpdate {
@@ -233,6 +261,32 @@ pub enum SessionUpdate {
         title: Option<String>,
         content: Option<Value>,
         raw_output: Option<Value>,
+        raw: Value,
+    },
+    /// ACP v2 `state_update` reporting session run state and active background work list.
+    StateUpdate {
+        state: String,
+        stop_reason: Option<String>,
+        background: Option<Vec<BackgroundWorkItem>>,
+        raw: Value,
+    },
+    /// ACP v2 `terminal_update` / `terminal_output_chunk` reporting managed terminal lifecycle.
+    TerminalUpdate {
+        terminal_id: String,
+        command: Option<String>,
+        cwd: Option<String>,
+        output: Option<String>,
+        exit_code: Option<i32>,
+        signal: Option<String>,
+        cancellable: Option<bool>,
+        raw: Value,
+    },
+    /// Adapter async-task / subagent lifecycle update (`async_task_*`, `subagent_*`).
+    AsyncTaskUpdate {
+        kind: String,
+        task_id: String,
+        status: Option<String>,
+        title: Option<String>,
         raw: Value,
     },
     Plan {
@@ -295,6 +349,12 @@ pub enum AcpEvent {
         id: RpcId,
         outcome: String,
         reason: Option<String>,
+        raw: Value,
+    },
+    /// Response to ACP v2 `tool_call/cancel` or `terminal/cancel`.
+    TaskCancelled {
+        id: RpcId,
+        method: String,
         raw: Value,
     },
     ResponseError {
@@ -385,6 +445,8 @@ enum PendingMethod {
     SessionSetConfigOption,
     SessionPrompt,
     SessionSteering,
+    ToolCallCancel,
+    TerminalCancel,
     Custom,
 }
 
@@ -400,6 +462,8 @@ impl PendingMethod {
             Self::SessionSetConfigOption => "session/set_config_option",
             Self::SessionPrompt => "session/prompt",
             Self::SessionSteering => "_session/steering",
+            Self::ToolCallCancel => "tool_call/cancel",
+            Self::TerminalCancel => "terminal/cancel",
             Self::Custom => "custom",
         }
     }
@@ -648,6 +712,36 @@ impl AcpClient {
         encode_ndjson(&frame)
     }
 
+    /// Encode an ACP v2 `tool_call/cancel` request to cancel a single background or foreground tool call.
+    pub fn encode_tool_call_cancel(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+    ) -> Result<(RpcId, String), CodecError> {
+        let id = self.alloc_id(PendingMethod::ToolCallCancel);
+        let params = json!({
+            "sessionId": session_id,
+            "toolCallId": tool_call_id,
+        });
+        let line = encode_request_line(&id, "tool_call/cancel", params)?;
+        Ok((id, line))
+    }
+
+    /// Encode an ACP v2 `terminal/cancel` request to cancel a single background or foreground terminal.
+    pub fn encode_terminal_cancel(
+        &mut self,
+        session_id: &str,
+        terminal_id: &str,
+    ) -> Result<(RpcId, String), CodecError> {
+        let id = self.alloc_id(PendingMethod::TerminalCancel);
+        let params = json!({
+            "sessionId": session_id,
+            "terminalId": terminal_id,
+        });
+        let line = encode_request_line(&id, "terminal/cancel", params)?;
+        Ok((id, line))
+    }
+
     /// Encode an arbitrary custom JSON-RPC request (useful for probing vendor extensions).
     pub fn encode_custom_request(
         &mut self,
@@ -871,6 +965,20 @@ fn dispatch_line(
                         raw: result,
                     });
                 }
+                Some(PendingMethod::ToolCallCancel) => {
+                    out.push(AcpEvent::TaskCancelled {
+                        id,
+                        method: "tool_call/cancel".to_owned(),
+                        raw: result,
+                    });
+                }
+                Some(PendingMethod::TerminalCancel) => {
+                    out.push(AcpEvent::TaskCancelled {
+                        id,
+                        method: "terminal/cancel".to_owned(),
+                        raw: result,
+                    });
+                }
                 Some(PendingMethod::Custom) | None => {
                     out.push(AcpEvent::UnknownResponse { id, result });
                 }
@@ -1001,6 +1109,117 @@ fn dispatch_agent_notification(method: &str, params: Value, out: &mut Vec<AcpEve
                 .map(ToOwned::to_owned),
             raw: update_val,
         },
+        "state_update" => {
+            let state = update_val
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let stop_reason = update_val
+                .get("stopReason")
+                .or_else(|| update_val.get("stop_reason"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let background = update_val
+                .get("background")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(parse_background_work_item).collect());
+            SessionUpdate::StateUpdate {
+                state,
+                stop_reason,
+                background,
+                raw: update_val,
+            }
+        }
+        "terminal_update" | "terminal_output_chunk" => {
+            let terminal_id = update_val
+                .get("terminalId")
+                .or_else(|| update_val.get("terminal_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let command = update_val
+                .get("command")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let cwd = update_val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let output = update_val
+                .get("output")
+                .and_then(|o| {
+                    o.as_str()
+                        .or_else(|| o.get("data").and_then(Value::as_str))
+                        .or_else(|| o.get("text").and_then(Value::as_str))
+                })
+                .or_else(|| update_val.get("data").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let exit_obj = update_val
+                .get("exitStatus")
+                .or_else(|| update_val.get("exit_status"));
+            let exit_code = exit_obj
+                .and_then(|e| {
+                    e.get("exitCode")
+                        .or_else(|| e.get("exit_code"))
+                        .or_else(|| e.get("code"))
+                        .and_then(Value::as_i64)
+                })
+                .or_else(|| update_val.get("exitCode").and_then(Value::as_i64))
+                .map(|c| c as i32);
+            let signal = exit_obj
+                .and_then(|e| e.get("signal").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let cancellable = update_val
+                .get("capabilities")
+                .and_then(|c| c.get("cancel"))
+                .map(|v| !v.is_null() && v.as_bool() != Some(false));
+            SessionUpdate::TerminalUpdate {
+                terminal_id,
+                command,
+                cwd,
+                output,
+                exit_code,
+                signal,
+                cancellable,
+                raw: update_val,
+            }
+        }
+        "async_task_spawned"
+        | "async_task_progress"
+        | "async_task_state_update"
+        | "subagent_spawned"
+        | "subagent_state_update"
+        | "subagent_update" => {
+            let task_id = update_val
+                .get("taskId")
+                .or_else(|| update_val.get("task_id"))
+                .or_else(|| update_val.get("sessionId"))
+                .or_else(|| update_val.get("session_id"))
+                .or_else(|| update_val.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let status = update_val
+                .get("status")
+                .or_else(|| update_val.get("state"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let title = update_val
+                .get("title")
+                .or_else(|| update_val.get("description"))
+                .or_else(|| update_val.get("task"))
+                .or_else(|| update_val.get("label"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            SessionUpdate::AsyncTaskUpdate {
+                kind: kind.to_owned(),
+                task_id,
+                status,
+                title,
+                raw: update_val,
+            }
+        }
         other => SessionUpdate::Other {
             kind: other.to_owned(),
             raw: update_val,
@@ -1187,6 +1406,43 @@ fn dispatch_agent_request(id: RpcId, method: &str, params: Value, out: &mut Vec<
     }
 }
 
+fn parse_background_work_item(val: &Value) -> BackgroundWorkItem {
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("unknown");
+    match kind {
+        "tool_call" => BackgroundWorkItem::ToolCall {
+            tool_call_id: val
+                .get("toolCallId")
+                .or_else(|| val.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            raw: Some(val.clone()),
+        },
+        "terminal" => BackgroundWorkItem::Terminal {
+            terminal_id: val
+                .get("terminalId")
+                .or_else(|| val.get("terminal_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            raw: Some(val.clone()),
+        },
+        "subagent" => BackgroundWorkItem::Subagent {
+            session_id: val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            raw: Some(val.clone()),
+        },
+        other => BackgroundWorkItem::Other {
+            kind: other.to_owned(),
+            raw: val.clone(),
+        },
+    }
+}
+
 fn str_field(val: &Value, key: &str) -> String {
     val.get(key)
         .and_then(Value::as_str)
@@ -1281,6 +1537,96 @@ mod tests {
             e,
             AcpEvent::FsReadTextFile { id: RpcId::Str(s), path, line: Some(5), limit: Some(20), .. }
             if s == "srv-1" && path == "/tmp/a.rs"
+        )));
+    }
+
+    #[test]
+    fn acp_v2_background_updates_and_task_cancel_roundtrip() {
+        let mut client = AcpClient::new();
+        let (tc_id, tc_frame) = client.encode_tool_call_cancel("s1", "call_99").unwrap();
+        let (tm_id, tm_frame) = client.encode_terminal_cancel("s1", "term_7").unwrap();
+        assert!(tc_frame.contains("\"method\":\"tool_call/cancel\""));
+        assert!(tm_frame.contains("\"method\":\"terminal/cancel\""));
+
+        let wire = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "state_update",
+                        "state": "running",
+                        "background": [
+                            { "type": "tool_call", "toolCallId": "call_99" },
+                            { "type": "terminal", "terminalId": "term_7" },
+                            { "type": "subagent", "sessionId": "sub_1" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term_7",
+                        "command": "npm run dev",
+                        "cwd": "/tmp/app",
+                        "capabilities": { "cancel": true }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "async_task_spawned",
+                        "taskId": "bg_1",
+                        "title": "Build index",
+                        "status": "running"
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": tc_id, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": tm_id, "result": {} }),
+        );
+        let mut events = Vec::new();
+        client.feed_bytes(wire.as_bytes(), &mut events);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::SessionUpdate {
+                update: SessionUpdate::StateUpdate { state, background: Some(bg), .. },
+                ..
+            } if state == "running" && bg.len() == 3
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::SessionUpdate {
+                update: SessionUpdate::TerminalUpdate { terminal_id, command: Some(cmd), cancellable: Some(true), .. },
+                ..
+            } if terminal_id == "term_7" && cmd == "npm run dev"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::SessionUpdate {
+                update: SessionUpdate::AsyncTaskUpdate { task_id, title: Some(t), .. },
+                ..
+            } if task_id == "bg_1" && t == "Build index"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::TaskCancelled { method, .. } if method == "tool_call/cancel"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::TaskCancelled { method, .. } if method == "terminal/cancel"
         )));
     }
 }

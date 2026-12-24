@@ -1368,7 +1368,10 @@ pub(super) fn trigger_store_workflows_for_records(
                 dedup_sig.push_str("!del");
             }
         }
-        let dedup_key = format!("store:{wf_name}:{}", anix_workflow::sha256_hex(dedup_sig.as_bytes()));
+        let dedup_key = format!(
+            "store:{wf_name}:{}",
+            anix_workflow::sha256_hex(dedup_sig.as_bytes())
+        );
         let primary = matched[matched.len() - 1];
 
         let payload = serde_json::json!({

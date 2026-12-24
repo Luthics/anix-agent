@@ -171,9 +171,7 @@ pub fn validate_plugin_id(raw: &str) -> Result<String, String> {
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(format!(
-            "plugin id `{raw}` may only contain [a-z0-9._-]"
-        ));
+        return Err(format!("plugin id `{raw}` may only contain [a-z0-9._-]"));
     }
     Ok(clean)
 }
@@ -377,7 +375,11 @@ impl PluginPermissionStore {
     }
 
     /// Grant a single declared scope on this host.
-    pub fn grant_scope(&self, manifest: &PluginManifest, scope: &str) -> Result<Vec<String>, String> {
+    pub fn grant_scope(
+        &self,
+        manifest: &PluginManifest,
+        scope: &str,
+    ) -> Result<Vec<String>, String> {
         let sc = validate_plugin_scope(scope)?;
         let mut current = self.effective_scopes(manifest);
         if !current.contains(&sc) {
@@ -632,7 +634,8 @@ mod tests {
 
     #[test]
     fn discover_install_containment_and_remove_plugins() {
-        let root = std::env::temp_dir().join(format!("anix-plugins-test-{}", Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("anix-plugins-test-{}", Uuid::new_v4().simple()));
         let src = root.join("src-demo");
         let plugins_dir = root.join("plugins");
         fs::create_dir_all(src.join("ui")).unwrap();
@@ -716,7 +719,11 @@ mod tests {
         assert!(!store.allows_access(&installed.manifest, PluginAccessLevel::Write));
 
         // Explicit local grant unlocks write scope; unknown scope is rejected.
-        assert!(store.grant_scope(&installed.manifest, "nonexistent").is_err());
+        assert!(
+            store
+                .grant_scope(&installed.manifest, "nonexistent")
+                .is_err()
+        );
         let after_grant = store.grant_scope(&installed.manifest, "control").unwrap();
         assert_eq!(after_grant, vec!["view", "control"]);
         assert!(store.allows_access(&installed.manifest, PluginAccessLevel::Write));

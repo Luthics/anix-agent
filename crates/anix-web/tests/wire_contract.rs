@@ -253,7 +253,11 @@ fn build_canonical_wire_fixture() -> Value {
                 cmd: "cargo test".to_owned(),
                 elapsed_ms: 420,
                 category: ToolCategory::Commands,
+                backgrounded: false,
+                cancellable: false,
+                terminal_id: None,
             }],
+            background_tasks: Vec::new(),
             plan_steps,
             queued_prompts: vec![QueuedPromptSnapshot {
                 id: "q-1".to_owned(),

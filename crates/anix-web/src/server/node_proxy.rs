@@ -832,10 +832,7 @@ pub(super) async fn pump_remote_ws<S>(
     }
 }
 
-fn map_remote_plugin_ws_err(
-    node_id: &str,
-    err: tokio_tungstenite::tungstenite::Error,
-) -> Response {
+fn map_remote_plugin_ws_err(node_id: &str, err: tokio_tungstenite::tungstenite::Error) -> Response {
     match err {
         tokio_tungstenite::tungstenite::Error::Http(resp) => {
             let status = resp.status();
@@ -995,50 +992,45 @@ async fn ws_node_plugin_service_proxy_inner(
         Duration::from_secs(6)
     };
 
-    let tcp = match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
-        .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("cannot connect to node `{node_id}` ({addr}): {err}"),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("timed out connecting to node `{node_id}` ({addr})"),
-            )
-                .into_response();
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-
-    if let Some(ref cfg) = pq_cfg {
-        let pq_stream = match tokio::time::timeout(
-            Duration::from_secs(8),
-            connect_pq_async(tcp, cfg),
-        )
-        .await
-        {
+    let tcp =
+        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
                 return (
                     StatusCode::BAD_GATEWAY,
-                    format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                    format!("cannot connect to node `{node_id}` ({addr}): {err}"),
                 )
                     .into_response();
             }
             Err(_) => {
                 return (
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                    format!("timed out connecting to node `{node_id}` ({addr})"),
                 )
                     .into_response();
             }
         };
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(ref cfg) = pq_cfg {
+        let pq_stream =
+            match tokio::time::timeout(Duration::from_secs(8), connect_pq_async(tcp, cfg)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("APQT/1 PQ handshake with node `{node_id}` failed: {err}"),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!("APQT/1 PQ handshake with node `{node_id}` timed out"),
+                    )
+                        .into_response();
+                }
+            };
         match tokio::time::timeout(
             Duration::from_secs(8),
             tokio_tungstenite::client_async(req, pq_stream),

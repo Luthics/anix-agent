@@ -1142,6 +1142,9 @@ impl Workbench {
                                     .unwrap_or(now)
                             }),
                             duration: None,
+                            backgrounded: t.backgrounded,
+                            cancellable: t.cancellable,
+                            terminal_id: t.terminal_id.clone(),
                         })
                         .collect();
                 }
@@ -1623,6 +1626,9 @@ impl Workbench {
                                         turn_id,
                                         started_at: Instant::now(),
                                         duration: None,
+                                        backgrounded: false,
+                                        cancellable: false,
+                                        terminal_id: None,
                                     });
                                 }
                             }

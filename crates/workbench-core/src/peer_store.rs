@@ -147,9 +147,7 @@ pub fn validate_namespace(raw: &str) -> Result<String, String> {
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(format!(
-            "namespace `{raw}` may only contain [a-z0-9._-]"
-        ));
+        return Err(format!("namespace `{raw}` may only contain [a-z0-9._-]"));
     }
     Ok(clean)
 }
@@ -382,11 +380,7 @@ impl PeerStore {
                 "namespace `{clean_ns}` reached max capacity ({MAX_RECORDS_PER_NAMESPACE} records)"
             ));
         }
-        let existing_ts = file
-            .records
-            .get(&clean_key)
-            .map(|r| r.ts_ms)
-            .unwrap_or(0);
+        let existing_ts = file.records.get(&clean_key).map(|r| r.ts_ms).unwrap_or(0);
         let ts_ms = now_unix_ms().max(existing_ts.saturating_add(1));
         let rec = StoreRecord {
             ns: clean_ns.clone(),
@@ -416,11 +410,7 @@ impl PeerStore {
             origin_node.trim()
         };
         let mut file = self.load_ns_file(&clean_ns);
-        let existing_ts = file
-            .records
-            .get(&clean_key)
-            .map(|r| r.ts_ms)
-            .unwrap_or(0);
+        let existing_ts = file.records.get(&clean_key).map(|r| r.ts_ms).unwrap_or(0);
         let ts_ms = now_unix_ms().max(existing_ts.saturating_add(1));
         let rec = StoreRecord {
             ns: clean_ns.clone(),
@@ -597,16 +587,33 @@ mod tests {
         };
         store.merge_records("tech_tree", &[b.clone(), a]).unwrap();
         assert_eq!(
-            store.get_record("tech_tree", "node/anix/x").unwrap().unwrap().value["status"],
+            store
+                .get_record("tech_tree", "node/anix/x")
+                .unwrap()
+                .unwrap()
+                .value["status"],
             "done"
         );
 
         // Delete creates monotonic tombstone that hides record from live listing.
-        let del = store.delete_record("tech_tree", "node/anix/x", "cdn-01").unwrap();
+        let del = store
+            .delete_record("tech_tree", "node/anix/x", "cdn-01")
+            .unwrap();
         assert!(del.deleted);
-        assert!(store.get_record("tech_tree", "node/anix/x").unwrap().is_none());
-        assert_eq!(store.list_records("tech_tree", false, None).unwrap().len(), 0);
-        assert_eq!(store.list_records("tech_tree", true, None).unwrap().len(), 1);
+        assert!(
+            store
+                .get_record("tech_tree", "node/anix/x")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.list_records("tech_tree", false, None).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.list_records("tech_tree", true, None).unwrap().len(),
+            1
+        );
 
         // Older non-deleted write cannot resurrect a newer tombstone.
         let stale = store.merge_records("tech_tree", &[b]).unwrap();

@@ -11,8 +11,8 @@ use crate::ask::{AskOptions, answer_waiting_ask, run_ask, run_stop};
 use crate::config::{
     ConcurrencyPolicy, CronExpr, HiveTriggerSpec, StoreTriggerSpec, WebhookTriggerSpec,
     WorkflowTriggerEntry, default_workflows_config_path, ensure_local_human_admin_cli,
-    generate_webhook_secret, load_workflows_config, parse_store_trigger_arg,
-    save_workflows_config, validate_webhook_slug,
+    generate_webhook_secret, load_workflows_config, parse_store_trigger_arg, save_workflows_config,
+    validate_webhook_slug,
 };
 use crate::runner::{
     ResumeOptions, RunOptions, cancel_workflow, resume_workflow, run_internal_attempt,
@@ -910,14 +910,15 @@ fn run_enable(
     };
 
     let store_spec: Option<StoreTriggerSpec> = match on_store {
-        Some(ref raw) => match parse_store_trigger_arg(raw, store_include_deletes, store_allow_self)
-        {
-            Ok(spec) => Some(spec),
-            Err(err) => {
-                eprintln!("anix-agent wf enable: {err}");
-                return ExitCode::from(2);
+        Some(ref raw) => {
+            match parse_store_trigger_arg(raw, store_include_deletes, store_allow_self) {
+                Ok(spec) => Some(spec),
+                Err(err) => {
+                    eprintln!("anix-agent wf enable: {err}");
+                    return ExitCode::from(2);
+                }
             }
-        },
+        }
         None => existing.as_ref().and_then(|e| e.store.clone()),
     };
 

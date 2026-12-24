@@ -29,6 +29,10 @@ pub const HOST_CAPABILITIES: &[&str] = &[
 ];
 
 /// Serializable snapshot of a running tool call for WebUI / Desktop clients.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveToolSnapshot {
     pub id: String,
@@ -37,6 +41,31 @@ pub struct ActiveToolSnapshot {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub category: crate::ToolCategory,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub backgrounded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancellable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+}
+
+/// Serializable snapshot of an ACP v2 / adapter-reported background task (`state_update.background`,
+/// `terminal_update`, or `async_task_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTaskSnapshot {
+    pub id: String,
+    /// `"tool_call" | "terminal" | "subagent" | "async_task"`
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub cancellable: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 /// Event subtype for daemon-generated subagent & workflow callback notifications.
@@ -611,6 +640,8 @@ pub struct WorkerSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ttft_ms: Option<u64>,
     pub active_tools: Vec<ActiveToolSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<BackgroundTaskSnapshot>,
     pub plan_steps: Vec<PlanStep>,
     /// Full text + message ID of messages currently queued (in FIFO order), displayed in the
     /// unified Queue Drawer and restored back into the composer draft if the user clicks Stop.

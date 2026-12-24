@@ -1097,13 +1097,13 @@ impl RunStore {
                         && let Some(rid) = val.get("run_id").and_then(|v| v.as_str())
                         && !self.meta_path(rid).is_file()
                     {
-                        let keep_discard_tombstone =
-                            val.get("discarded").and_then(|v| v.as_bool()) == Some(true)
-                                && now_secs.saturating_sub(
-                                    val.get("discarded_at_unix")
-                                        .and_then(|v| v.as_i64())
-                                        .unwrap_or(0),
-                                ) < 86_400;
+                        let keep_discard_tombstone = val.get("discarded").and_then(|v| v.as_bool())
+                            == Some(true)
+                            && now_secs.saturating_sub(
+                                val.get("discarded_at_unix")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0),
+                            ) < 86_400;
                         if !keep_discard_tombstone {
                             let _ = fs::remove_file(&path);
                         }
@@ -1203,10 +1203,7 @@ mod tests {
 
     #[test]
     fn discard_run_removes_dir_and_preserves_dedup_tombstone() {
-        let tmp = std::env::temp_dir().join(format!(
-            "anix-wf-discard-{}",
-            Uuid::new_v4().simple()
-        ));
+        let tmp = std::env::temp_dir().join(format!("anix-wf-discard-{}", Uuid::new_v4().simple()));
         let script = tmp.join("poll.sh");
         fs::create_dir_all(&tmp).unwrap();
         fs::write(&script, "#!/bin/sh\necho poll\n").unwrap();
@@ -1230,7 +1227,10 @@ mod tests {
             .unwrap();
         store.bind_run_by_key(dk, &meta.run_id).unwrap();
         assert_eq!(store.list_runs().len(), 1);
-        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
+        assert_eq!(
+            store.lookup_run_by_key(dk).as_deref(),
+            Some(meta.run_id.as_str())
+        );
 
         store
             .discard_run(&meta.run_id, meta.dedup_key.as_deref())
@@ -1241,9 +1241,15 @@ mod tests {
         assert!(store.list_runs().is_empty());
 
         // Dedup tombstone still prevents re-firing for the same dedup key (and survives GC within 24h).
-        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
+        assert_eq!(
+            store.lookup_run_by_key(dk).as_deref(),
+            Some(meta.run_id.as_str())
+        );
         let _ = store.gc_runs(0, 0, false);
-        assert_eq!(store.lookup_run_by_key(dk).as_deref(), Some(meta.run_id.as_str()));
+        assert_eq!(
+            store.lookup_run_by_key(dk).as_deref(),
+            Some(meta.run_id.as_str())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

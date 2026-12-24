@@ -130,9 +130,9 @@ pub fn validate_store_namespace(raw: &str) -> Result<String, String> {
     }
     let bytes = clean.as_bytes();
     if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
     {
         return Err(format!(
             "invalid store trigger namespace `{raw}` (expected [a-z0-9][a-z0-9._-]*)"

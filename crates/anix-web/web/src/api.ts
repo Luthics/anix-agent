@@ -2,6 +2,8 @@ import type {
   AttentionIngestRequestDto,
   AttentionIngestResultDto,
   AttentionReportDto,
+  CancelSessionTaskRequestDto,
+  ClusterTasksResponseDto,
   ContextBreakdownDto,
   CreateSessionRequest,
   DiffResponse,
@@ -12,6 +14,7 @@ import type {
   HiveStatusResponse,
   HostInfo,
   InstalledPluginDto,
+  KillRuntimeTaskRequestDto,
   LocaleListResponseDto,
   LocalePackDto,
   LocaleSummaryDto,
@@ -19,8 +22,10 @@ import type {
   MentionsListResponseDto,
   NodeUsageStatsDto,
   PluginsListResponseDto,
+  RuntimeTasksSnapshotDto,
   SessionListItem,
   SessionSnapshot,
+  SessionTasksResponseDto,
   StoreMutateResponseDto,
   StoreNamespacesResponseDto,
   StorePolicyResponseDto,
@@ -1679,6 +1684,61 @@ export function fetchMentionCandidates(
       timeoutMs: 5_000,
     },
   ).then((res) => res.items ?? []);
+}
+
+export function fetchSessionTasks(
+  sessionId: string,
+  nodeId: string | null = activeApiNodeId,
+): Promise<SessionTasksResponseDto> {
+  return requestJson<SessionTasksResponseDto>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/tasks`,
+    { timeoutMs: 8_000 },
+  );
+}
+
+export function cancelSessionTask(
+  sessionId: string,
+  req: CancelSessionTaskRequestDto,
+  nodeId: string | null = activeApiNodeId,
+): Promise<{ ok: boolean; error?: string }> {
+  return requestJson<{ ok: boolean; error?: string }>(
+    `${nodePrefix(nodeId)}/api/sessions/${encodeURIComponent(sessionId)}/tasks/cancel`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 8_000,
+    },
+  );
+}
+
+export function fetchRuntimeTasks(
+  nodeId: string | null = activeApiNodeId,
+): Promise<RuntimeTasksSnapshotDto> {
+  return requestJson<RuntimeTasksSnapshotDto>(`${nodePrefix(nodeId)}/api/runtime/tasks`, {
+    timeoutMs: 8_000,
+  });
+}
+
+export function fetchClusterTasks(): Promise<ClusterTasksResponseDto> {
+  return requestJson<ClusterTasksResponseDto>('/api/cluster/tasks', {
+    timeoutMs: 12_000,
+  });
+}
+
+export function killRuntimeTask(
+  req: KillRuntimeTaskRequestDto,
+  nodeId: string | null = null,
+): Promise<{ ok: boolean; error?: string }> {
+  return requestJson<{ ok: boolean; error?: string }>(
+    `${nodePrefix(nodeId)}/api/runtime/tasks/kill`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      timeoutMs: 8_000,
+    },
+  );
 }
 
 export type { InstalledPluginDto, MentionCandidateDto };

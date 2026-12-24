@@ -53,6 +53,7 @@ import {
 import type { SessionSnapshot, TimelineItem } from '../types';
 import { FilePreviewModal, type FilePreviewTarget } from './FilePreviewModal';
 import { PlanChecklist } from './PlanChecklist';
+import { RunningTasksDrawer } from './RunningTasksDrawer';
 
 interface TimelineProps {
   snapshot: SessionSnapshot;
@@ -72,6 +73,7 @@ interface TimelineProps {
   onPrefillReply?: (text: string) => void;
   onForkFromMessage?: (humanIndex: number | null, messageText: string) => void;
   onRewindAndEditMessage?: (humanIndex: number | null, messageText: string) => void;
+  onOpenTasksView?: () => void;
 }
 
 const PROCESS_TITLE_MINIMUM_MS = 150;
@@ -1121,6 +1123,7 @@ export function Timeline({
   onPrefillReply,
   onForkFromMessage,
   onRewindAndEditMessage,
+  onOpenTasksView,
 }: TimelineProps) {
   const { t } = useI18n();
   const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
@@ -1688,10 +1691,14 @@ export function Timeline({
               transcriptMode !== 'detailed' &&
               lastProjected?.kind === 'process_group' &&
               lastProjected.running;
+            const hasBackgroundOrSubagent = Boolean(
+              (focusedWorker?.background_tasks?.length ?? 0) > 0 ||
+                (focusedWorker?.active_subagents?.length ?? 0) > 0,
+            );
             const showFooter =
-              isBusy &&
+              (isBusy || hasBackgroundOrSubagent) &&
               !snapshot.acp_replay_pending &&
-              (!hasTrailingLiveGroup || Boolean(focusedWorker?.compacting));
+              (!hasTrailingLiveGroup || Boolean(focusedWorker?.compacting) || hasBackgroundOrSubagent);
             if (!showFooter) return null;
             const footerLabel = focusedWorker?.compacting
               ? 'Compacting context…'
@@ -1703,14 +1710,20 @@ export function Timeline({
                   ? transcriptMode === 'compact'
                     ? `${liveLabelForCategory(focusedWorker.active_tools[0].category ?? 'tools')}…`
                     : `Running ${focusedWorker.active_tools[0].name}…`
-                  : transcriptMode === 'compact'
-                    ? 'Working…'
-                    : 'Deep diving…';
+                  : focusedWorker?.background_tasks?.length
+                    ? `Background: ${focusedWorker.background_tasks[0].title || focusedWorker.background_tasks[0].kind}…`
+                    : transcriptMode === 'compact'
+                      ? 'Working…'
+                      : 'Deep diving…';
             return (
-              <div className="anix-running-footer">
-                <Loader2 size={14} className="anix-spin" />
-                <span className="anix-shimmer-text">{footerLabel}</span>
-              </div>
+              <RunningTasksDrawer
+                sessionId={sessionId}
+                activeNodeId={activeNodeId}
+                focusedWorker={focusedWorker}
+                footerLabel={footerLabel}
+                isBusy={isBusy}
+                onOpenTasksView={onOpenTasksView}
+              />
             );
           })()}
         </div>

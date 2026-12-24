@@ -76,6 +76,20 @@ export interface ActiveToolSnapshot {
   cmd: string;
   elapsed_ms: number;
   category?: ToolCategory;
+  backgrounded?: boolean;
+  cancellable?: boolean;
+  terminal_id?: string | null;
+}
+
+export interface BackgroundTaskSnapshot {
+  id: string;
+  kind: string;
+  title: string;
+  cmd: string;
+  cwd?: string | null;
+  status: string;
+  cancellable: boolean;
+  elapsed_ms: number;
 }
 
 export type AgentMessageIntent = 'request' | 'notice' | 'reply' | 'delegated_task';
@@ -143,6 +157,7 @@ export interface WorkerSnapshot {
   live_tps?: number | null;
   last_ttft_ms?: number | null;
   active_tools: ActiveToolSnapshot[];
+  background_tasks?: BackgroundTaskSnapshot[];
   plan_steps: PlanStep[];
   queued_prompts?: QueuedPromptSnapshot[];
   active_holds_count: number;
@@ -1229,4 +1244,172 @@ export interface MentionCandidateDto {
 export interface MentionsListResponseDto {
   ok: boolean;
   items: MentionCandidateDto[];
+}
+
+export interface OsProcessTaskDto {
+  pid: number;
+  ppid: number;
+  root_pid: number;
+  root_kind: 'worker' | 'acp' | 'mux' | string;
+  name: string;
+  cmdline: string;
+  active_child_cmdline?: string | null;
+  cwd?: string | null;
+  elapsed_secs: number;
+  total_rss_kb: number;
+  total_cpu_pct: number;
+  state: string;
+  child_count: number;
+  stalled: boolean;
+  attribution: 'exact' | 'cwd' | 'shared' | string;
+  matched_tool_id?: string | null;
+  pool_key?: string | null;
+  killable: boolean;
+}
+
+export interface SessionTaskItemDto {
+  id: string;
+  worker_id: string;
+  kind: 'tool_call' | 'terminal' | 'subagent' | 'background' | string;
+  name: string;
+  cmd: string;
+  cwd?: string | null;
+  status: string;
+  elapsed_ms: number;
+  stalled: boolean;
+  backgrounded: boolean;
+  cancellable: boolean;
+  terminal_id?: string | null;
+  matched_pid?: number | null;
+  matched_process?: OsProcessTaskDto | null;
+}
+
+export interface SessionSubagentTaskDto {
+  id: string;
+  worker_id: string;
+  pid?: number | null;
+  agent: string;
+  model?: string | null;
+  task: string;
+  is_async: boolean;
+  elapsed_ms: number;
+  stalled: boolean;
+}
+
+export interface SessionRuntimeTasksDto {
+  session_id: string;
+  title: string;
+  cwd: string;
+  backend: string;
+  acp_profile?: string | null;
+  parent_session_id?: string | null;
+  busy: boolean;
+  tasks: SessionTaskItemDto[];
+  subagents: SessionSubagentTaskDto[];
+  processes: OsProcessTaskDto[];
+  stalled_count: number;
+}
+
+export interface WorkflowTaskDto {
+  run_id: string;
+  workflow_name: string;
+  status: string;
+  runner_pid?: number | null;
+  runner_alive: boolean;
+  created_at: string;
+  updated_at: string;
+  waiting_prompt?: string | null;
+  waiting_until_unix?: number | null;
+  waiting_session_id?: string | null;
+  linked_sessions?: string[];
+}
+
+export interface PluginServiceTaskDto {
+  plugin_id: string;
+  pid: number;
+  port: number;
+  manifest_version: string;
+  uptime_secs: number;
+  idle_secs: number;
+  active_ws: number;
+  rss_kb: number;
+  cpu_pct: number;
+  child_count: number;
+}
+
+export interface RuntimeTasksTotalsDto {
+  active_sessions: number;
+  agent_tasks: number;
+  processes: number;
+  subagents: number;
+  workflows: number;
+  plugin_services: number;
+  stalled: number;
+}
+
+export interface RuntimeTasksSnapshotDto {
+  ok: boolean;
+  node_id: string;
+  os: string;
+  arch: string;
+  daemon_pid: number;
+  sampled_at_ms: number;
+  sessions: SessionRuntimeTasksDto[];
+  shared_processes: OsProcessTaskDto[];
+  workflows: WorkflowTaskDto[];
+  plugin_services: PluginServiceTaskDto[];
+  totals: RuntimeTasksTotalsDto;
+}
+
+export interface SessionTasksResponseDto {
+  ok: boolean;
+  node_id: string;
+  session_id: string;
+  active: boolean;
+  busy: boolean;
+  sampled_at_ms: number;
+  tasks: SessionTaskItemDto[];
+  subagents: SessionSubagentTaskDto[];
+  processes: OsProcessTaskDto[];
+  shared_processes: OsProcessTaskDto[];
+  stalled_count: number;
+}
+
+export interface ClusterNodeTasksEntryDto {
+  node_id: string;
+  is_local: boolean;
+  online: boolean;
+  supported: boolean;
+  os: string;
+  arch: string;
+  error?: string | null;
+  snapshot?: RuntimeTasksSnapshotDto | null;
+}
+
+export interface ClusterTasksResponseDto {
+  ok: boolean;
+  local_node_id: string;
+  sampled_at_ms: number;
+  nodes: ClusterNodeTasksEntryDto[];
+  totals: RuntimeTasksTotalsDto;
+}
+
+export interface CancelSessionTaskRequestDto {
+  kind: 'tool_call' | 'terminal' | 'process' | 'subagent';
+  worker_id?: string;
+  task_id?: string;
+  pid?: number;
+  force?: boolean;
+}
+
+export interface KillRuntimeTaskRequestDto {
+  target_type: 'process' | 'session_task' | 'session' | 'plugin_service' | 'workflow';
+  pid?: number;
+  force?: boolean;
+  session_id?: string;
+  worker_id?: string;
+  task_kind?: 'tool_call' | 'terminal';
+  task_id?: string;
+  plugin_id?: string;
+  run_id?: string;
 }

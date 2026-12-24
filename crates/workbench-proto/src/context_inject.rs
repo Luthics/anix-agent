@@ -109,7 +109,7 @@ pub fn extract_at_mentions(text: &str) -> Vec<String> {
 
     while i < len {
         // Toggle fenced code blocks (` ``` ` at start of line or after newline).
-        if !in_inline_code && text[i..].starts_with("```") {
+        if !in_inline_code && bytes[i..].starts_with(b"```") {
             in_fence = !in_fence;
             i += 3;
             continue;
@@ -120,7 +120,8 @@ pub fn extract_at_mentions(text: &str) -> Vec<String> {
             continue;
         }
         if in_fence || in_inline_code {
-            i += 1;
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
             continue;
         }
 
@@ -137,8 +138,8 @@ pub fn extract_at_mentions(text: &str) -> Vec<String> {
                 let mut end = start;
                 while end < len {
                     let ch = text[end..].chars().next().unwrap();
-                    let allowed = ch.is_ascii_alphanumeric()
-                        || matches!(ch, '-' | '_' | '.' | '/' | ':');
+                    let allowed =
+                        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':');
                     if !allowed {
                         break;
                     }
@@ -210,8 +211,15 @@ mod tests {
     fn incremental_context_injects_once_and_reinjects_on_version_change() {
         let mut state = BTreeMap::new();
         let b1 = apply_incremental_context(&mut state, "plugin:tech-tree", "v1", "Tech tree guide");
-        assert!(b1.as_deref().unwrap().starts_with("<anix-ctx id=\"plugin:tech-tree\" v=\"v1\">"));
-        assert!(apply_incremental_context(&mut state, "plugin:tech-tree", "v1", "Tech tree guide").is_none());
+        assert!(
+            b1.as_deref()
+                .unwrap()
+                .starts_with("<anix-ctx id=\"plugin:tech-tree\" v=\"v1\">")
+        );
+        assert!(
+            apply_incremental_context(&mut state, "plugin:tech-tree", "v1", "Tech tree guide")
+                .is_none()
+        );
 
         let b2 = apply_incremental_context(&mut state, "plugin:tech-tree", "v2", "Updated guide");
         assert!(b2.as_deref().unwrap().contains("v=\"v2\""));
@@ -220,8 +228,8 @@ mod tests {
     #[test]
     fn extract_mentions_handles_cjk_punctuation_and_ignores_code_and_emails() {
         let prompt = "请用 @skill:zhihu 和 @tree:anix/live-ui，顺便看 @tree。\n\
-                      Ignore user@example.com and `@tree:ignored` and:\n\
-                      ```\n@skill:fenced\n```";
+                      Ignore user@example.com and `中文模型 @tree:ignored` and:\n\
+                      ```text\n这里是中文模型输出 @skill:fenced\n```";
         assert_eq!(
             extract_at_mentions(prompt),
             vec!["skill:zhihu", "tree:anix/live-ui", "tree"]
@@ -231,8 +239,10 @@ mod tests {
     #[test]
     fn strip_anix_injected_prefixes_removes_mixed_ctx_ref_and_legacy_ui_tags() {
         let mut injected = BTreeMap::new();
-        let c1 = apply_incremental_context(&mut injected, "core:anix-platform", "1", "Platform").unwrap();
-        let c2 = apply_incremental_context(&mut injected, "plugin:tech-tree", "abc", "Guide").unwrap();
+        let c1 = apply_incremental_context(&mut injected, "core:anix-platform", "1", "Platform")
+            .unwrap();
+        let c2 =
+            apply_incremental_context(&mut injected, "plugin:tech-tree", "abc", "Guide").unwrap();
         let r1 = format_context_ref("tree:anix/live-ui", "{\"title\":\"Live UI\"}");
         let legacy = "<anix-ui-spec v=\"3\">spec</anix-ui-spec>".to_owned();
         let full = prepend_context_blocks(&[legacy, c1, c2, r1], "帮我点亮 @tree:anix/live-ui");

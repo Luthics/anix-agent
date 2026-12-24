@@ -560,7 +560,9 @@ pub(super) async fn api_store_peer_records(
     match tokio::task::spawn_blocking(move || {
         let clean_ns = validate_namespace(&ns)?;
         if !store.load_policy().is_synced(&clean_ns) {
-            return Err(format!("namespace `{clean_ns}` sync is disabled on this peer"));
+            return Err(format!(
+                "namespace `{clean_ns}` sync is disabled on this peer"
+            ));
         }
         store.list_records(&clean_ns, true, None)
     })

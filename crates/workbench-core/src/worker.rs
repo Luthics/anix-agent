@@ -79,6 +79,18 @@ pub struct WorkerSpec {
     pub is_delegated: bool,
 }
 
+/// One background task entry reported by an ACP v2 / async-task trace event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTaskEventEntry {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub status: String,
+    pub cancellable: bool,
+}
+
 /// Typed events streamed asynchronously from a running `anix` worker via `--trace-fd` & stderr.
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
@@ -125,12 +137,18 @@ pub enum WorkerEvent {
         tool_name: String,
         cmd: String,
         input: Option<String>,
+        backgrounded: bool,
+        cancellable: bool,
+        terminal_id: Option<String>,
     },
     ToolInput {
         worker_id: String,
         tool_call_id: String,
         cmd: Option<String>,
         input: Option<String>,
+        backgrounded: bool,
+        cancellable: bool,
+        terminal_id: Option<String>,
     },
     ToolWaiting {
         worker_id: String,
@@ -202,6 +220,11 @@ pub enum WorkerEvent {
         is_async: bool,
         exit_code: Option<i32>,
     },
+    BackgroundTasksUpdate {
+        worker_id: String,
+        state: Option<String>,
+        tasks: Vec<BackgroundTaskEventEntry>,
+    },
     CycleEnd {
         worker_id: String,
         cycle_id: u64,
@@ -270,6 +293,7 @@ impl WorkerEvent {
             | Self::Fold { worker_id, .. }
             | Self::PlanUpdate { worker_id, .. }
             | Self::SubagentUpdate { worker_id, .. }
+            | Self::BackgroundTasksUpdate { worker_id, .. }
             | Self::CycleEnd { worker_id, .. }
             | Self::Idle { worker_id, .. }
             | Self::ProviderError { worker_id, .. }
@@ -1364,7 +1388,9 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let acp_pid = f.get("acp_pid").and_then(Value::as_u64).map(|p| p as u32);
                 if session_id.is_some()
+                    || acp_pid.is_some()
                     || !available_models.is_empty()
                     || !model_options.is_empty()
                     || thought_level.is_some()
@@ -1380,6 +1406,7 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 {
                     Some(Box::new(AcpRunStartMeta {
                         session_id,
+                        acp_pid,
                         available_models,
                         model_options,
                         thought_level,
@@ -1445,6 +1472,20 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .filter(|s| !s.is_empty()),
+            backgrounded: f
+                .get("backgrounded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cancellable: f
+                .get("cancellable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            terminal_id: f
+                .get("terminal_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         }),
         "tool_input" => Some(WorkerEvent::ToolInput {
             worker_id: wid,
@@ -1459,6 +1500,20 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .filter(|s| !s.is_empty()),
+            backgrounded: f
+                .get("backgrounded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cancellable: f
+                .get("cancellable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            terminal_id: f
+                .get("terminal_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         }),
         "tool_waiting" => Some(WorkerEvent::ToolWaiting {
             worker_id: wid,
@@ -1561,6 +1616,61 @@ fn parse_trace_line(worker_id: &str, line: &str) -> Option<WorkerEvent> {
                 task: str_field(f.get("task")),
                 is_async: f.get("is_async").and_then(Value::as_bool).unwrap_or(false),
                 exit_code: f.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),
+            })
+        }
+        "background_tasks_update" => {
+            let state = f
+                .get("state")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let tasks = f
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let id = item.get("id").and_then(Value::as_str)?.trim();
+                            if id.is_empty() {
+                                return None;
+                            }
+                            Some(BackgroundTaskEventEntry {
+                                id: id.to_owned(),
+                                kind: item
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("async_task")
+                                    .to_owned(),
+                                title: item
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(id)
+                                    .to_owned(),
+                                cmd: item
+                                    .get("cmd")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                cwd: item.get("cwd").and_then(Value::as_str).map(str::to_owned),
+                                status: item
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("running")
+                                    .to_owned(),
+                                cancellable: item
+                                    .get("cancellable")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(WorkerEvent::BackgroundTasksUpdate {
+                worker_id: wid,
+                state,
+                tasks,
             })
         }
         "cycle_end" => Some(WorkerEvent::CycleEnd {
